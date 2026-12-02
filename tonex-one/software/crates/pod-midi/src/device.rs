@@ -1,0 +1,115 @@
+//! MIDI controller ports through `midir` (Windows MIDI on Windows). Input arrives on a background
+//! thread and is queued; output is used for pad LEDs.
+
+use crate::map::Control;
+use crate::Message;
+use anyhow::{anyhow, Context};
+use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+const CLIENT: &str = "pod-hd-open";
+
+/// Names of the MIDI inputs currently available.
+pub fn input_names() -> Vec<String> {
+    let Ok(input) = MidiInput::new(CLIENT) else { return Vec::new() };
+    input.ports().iter().filter_map(|p| input.port_name(p).ok()).collect()
+}
+
+/// Pad LED velocity for a lit pad. Akai APC mini (mk1) uses 1 for green; the mk2 uses a colour
+/// palette where 21 is green; generic controllers use 127. Inferred from Akai's documentation,
+/// to be confirmed on the owner's APC mini.
+fn lit_velocity(name: &str) -> u8 {
+    let n = name.to_ascii_lowercase();
+    if n.contains("apc mini mk2") {
+        21
+    } else if n.contains("apc mini") {
+        1
+    } else {
+        127
+    }
+}
+
+pub struct Controller {
+    name: String,
+    input: Option<MidiInputConnection<()>>,
+    output: Option<MidiOutputConnection>,
+    messages: Receiver<Message>,
+    lit_velocity: u8,
+    /// Last LED state sent per pad, so only changes go out.
+    leds: HashMap<Control, bool>,
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        let input = self.input.take();
+        let output = self.output.take();
+        if input.is_some() || output.is_some() {
+            let _ = std::thread::Builder::new()
+                .name("midi-ctrl-close".into())
+                .spawn(move || {
+                    drop(input);
+                    drop(output);
+                });
+        }
+    }
+}
+
+impl Controller {
+    /// Opens the input called `name` and, if there is one, the output of the same name.
+    pub fn open(name: &str, waker: Waker) -> anyhow::Result<Controller> {
+        let input = MidiInput::new(CLIENT)?;
+        let port = input.ports().into_iter().find(|p| input.port_name(p).is_ok_and(|n| n == name)).with_context(|| format!("MIDI input {name:?} not found"))?;
+        let (tx, rx) = channel();
+        let conn = input
+            .connect(&port, "pod-hd-open-in", move |_, bytes, _| {
+                if let Some(m) = Message::parse(bytes) {
+                    if tx.send(m).is_ok() {
+                        waker();
+                    }
+                }
+            }, ())
+            .map_err(|e| anyhow!("opening {name:?}: {e}"))?;
+        let output = MidiOutput::new(CLIENT).ok().and_then(|out| {
+            let port = out.ports().into_iter().find(|p| out.port_name(p).is_ok_and(|n| n == name))?;
+            out.connect(&port, "pod-hd-open-out").ok()
+        });
+        Ok(Controller { name: name.to_string(), input: Some(conn), output, messages: rx, lit_velocity: lit_velocity(name), leds: HashMap::new() })
+    }
+
+    /// Opens the first controller that looks like an APC mini, else the first non-ToneX MIDI input.
+    pub fn open_preferred(waker: Waker) -> Option<Controller> {
+        let names = input_names();
+        let pick = names
+            .iter()
+            .find(|n| n.to_ascii_lowercase().contains("apc"))
+            .or_else(|| names.iter().find(|n| !n.contains(crate::tonex::PORT_MATCH)))?;
+        Controller::open(pick, waker).ok()
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn poll(&self) -> Option<Message> {
+        self.messages.try_recv().ok()
+    }
+
+    /// Sends LED changes for pads (`Note` controls); faders have no LEDs.
+    pub fn show_leds(&mut self, leds: &[(Control, bool)]) {
+        let Some(out) = self.output.as_mut() else { return };
+        for &(control, lit) in leds {
+            let Control::Note { channel, note } = control else { continue };
+            if self.leds.get(&control) == Some(&lit) {
+                continue;
+            }
+            let velocity = if lit { self.lit_velocity } else { 0 };
+            if out.send(&[0x90 | (channel & 0x0f), note, velocity]).is_ok() {
+                self.leds.insert(control, lit);
+            }
+        }
+    }
+}

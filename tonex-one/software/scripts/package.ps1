@@ -1,0 +1,31 @@
+# Builds an optimized standalone ToneX One Software binary and copies it to dist\ with version!
+# Usage:  powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+$version = (Select-String -Path "Cargo.toml" -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+if (-not $version) { throw "No workspace version in Cargo.toml" }
+
+if (Test-Path "tone3000.key") {
+    $key = (Get-Content "tone3000.key" -Raw).Trim()
+    if (-not $key.StartsWith("t3k_pub_")) { throw "tone3000.key must hold the publishable key (t3k_pub_...)" }
+    $env:TONE3000_PUBLISHABLE_KEY = $key
+} else {
+    Write-Host "No tone3000.key: the app will ask for a TONE3000 publishable key if used"
+}
+
+New-Item -ItemType Directory -Force "dist" | Out-Null
+$out = "dist\OpenRig-for-ToneX-One-v$version.exe"
+
+cargo build --release -p tonex-one-software
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+Copy-Item "target\release\tonex-one-software.exe" $out -Force
+$hash = (Get-FileHash -Path $out -Algorithm SHA256).Hash.ToLower()
+$leaf = Split-Path -Leaf $out
+$shaOut = "$out.sha256"
+Set-Content -Path $shaOut -Value "$hash  $leaf" -Encoding Ascii
+Write-Host "Built $out"
+Write-Host "SHA256 $shaOut ($hash)"

@@ -1,0 +1,279 @@
+//! The TONE3000 REST API as this editor uses it: tones, their models (the files), search and
+//! the user's lists, and downloading a model next to a note of where it came from.
+
+use crate::oauth::{self, Format, Tokens};
+use crate::{crypto, http, Error, API};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct User {
+    pub username: String,
+    pub display_name: Option<String>,
+    pub url: Option<String>,
+}
+
+impl User {
+    pub fn name(&self) -> &str {
+        self.display_name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&self.username)
+    }
+}
+
+/// A tone: a capture someone shared (one or more model files).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tone {
+    pub id: u64,
+    pub title: String,
+    pub description: Option<String>,
+    pub gear: Option<String>,
+    pub format: Option<String>,
+    pub license: Option<String>,
+    pub user: Option<User>,
+    pub url: Option<String>,
+    pub downloads_count: Option<u64>,
+    pub favorites_count: Option<u64>,
+}
+
+impl Tone {
+    pub fn creator(&self) -> &str {
+        self.user.as_ref().map_or("", User::name)
+    }
+
+    pub fn page(&self) -> String {
+        self.url.clone().unwrap_or_else(|| format!("https://www.tone3000.com/tones/{}", self.id))
+    }
+}
+
+/// One file of a tone.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Model {
+    pub id: u64,
+    pub name: String,
+    pub model_url: String,
+    pub size: serde_json::Value,
+    pub tone_id: u64,
+    pub architecture_version: serde_json::Value,
+}
+
+impl Model {
+    /// "A1 · standard", "A2", … for the list.
+    pub fn detail(&self) -> String {
+        let text = |v: &serde_json::Value| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
+        let arch = text(&self.architecture_version).map(|a| if a.chars().all(|c| c.is_ascii_digit()) { format!("A{a}") } else { a });
+        [arch, text(&self.size)].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Page<T> {
+    pub data: Vec<T>,
+    pub page: u32,
+    pub total: u64,
+    pub total_pages: u32,
+}
+
+/// Where a downloaded file came from, kept next to it (`<file>.tone3000.json`): the credit and
+/// licence travel with the capture.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Provenance {
+    pub tone_id: u64,
+    pub model_id: u64,
+    pub title: String,
+    pub creator: String,
+    pub license: Option<String>,
+    pub url: String,
+}
+
+pub fn provenance_path(file: &Path) -> PathBuf {
+    let mut p = file.as_os_str().to_owned();
+    p.push(".tone3000.json");
+    PathBuf::from(p)
+}
+
+/// Reads a downloaded file's note, if it has one.
+pub fn provenance(file: &Path) -> Option<Provenance> {
+    serde_json::from_slice(&std::fs::read(provenance_path(file)).ok()?).ok()
+}
+
+/// Keeps the sign-in (encrypted for this Windows user) in one file.
+pub struct TokenStore {
+    path: PathBuf,
+}
+
+impl TokenStore {
+    pub fn new(path: PathBuf) -> TokenStore {
+        TokenStore { path }
+    }
+
+    pub fn load(&self) -> Option<Tokens> {
+        let plain = crypto::unprotect(&std::fs::read(&self.path).ok()?)?;
+        serde_json::from_slice(&plain).ok()
+    }
+
+    pub fn save(&self, tokens: &Tokens) -> Result<(), Error> {
+        let plain = serde_json::to_vec(tokens).expect("tokens serialize");
+        let sealed = crypto::protect(&plain).ok_or_else(|| Error::Other("couldn't encrypt the sign-in".into()))?;
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::write(&self.path, sealed).map_err(|e| Error::Other(format!("couldn't save the sign-in: {e}")))
+    }
+
+    pub fn clear(&self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A signed-in client. Refreshes the access token as needed (and saves it).
+pub struct Client {
+    key: String,
+    tokens: Tokens,
+    store: TokenStore,
+}
+
+impl Client {
+    pub fn new(key: String, tokens: Tokens, store: TokenStore) -> Client {
+        Client { key, tokens, store }
+    }
+
+    fn fresh_token(&mut self, force: bool) -> Result<String, Error> {
+        if force || self.tokens.stale() {
+            self.tokens = oauth::refresh(&self.key, &self.tokens)?;
+            self.store.save(&self.tokens)?;
+        }
+        Ok(self.tokens.access_token.clone())
+    }
+
+    /// GET with the bearer token; one retry after refreshing on 401.
+    fn get(&mut self, url: &str, json: bool) -> Result<Vec<u8>, Error> {
+        let mut force = false;
+        loop {
+            let token = self.fresh_token(force)?;
+            let r = http::get(url, Some(&token), json).map_err(Error::Network)?;
+            match r.status {
+                401 if !force => force = true,
+                401 => return Err(Error::SignedOut),
+                _ if r.ok() => return Ok(r.body),
+                s => return Err(Error::from_status(s, &r.body)),
+            }
+        }
+    }
+
+    fn get_json<T: DeserializeOwned>(&mut self, path_and_query: &str) -> Result<T, Error> {
+        let body = self.get(&format!("{API}{path_and_query}"), true)?;
+        serde_json::from_slice(&body).map_err(|e| Error::Other(format!("unexpected reply from TONE3000: {e}")))
+    }
+
+    pub fn tone(&mut self, id: u64) -> Result<Tone, Error> {
+        self.get_json(&format!("/tones/{id}"))
+    }
+
+    /// Every file of a tone, A1/custom and A2 alike (TONE3000 lists A2 only when asked).
+    pub fn models(&mut self, tone_id: u64) -> Result<Vec<Model>, Error> {
+        let mut all: Vec<Model> = self.get_json::<Page<Model>>(&format!("/models?tone_id={tone_id}&page_size=100"))?.data;
+        for m in self.get_json::<Page<Model>>(&format!("/models?tone_id={tone_id}&page_size=100&architecture=2"))?.data {
+            if !all.iter().any(|a| a.id == m.id) {
+                all.push(m);
+            }
+        }
+        Ok(all)
+    }
+
+    pub fn search(&mut self, query: &str, format: Format, a2: bool, page: u32) -> Result<Page<Tone>, Error> {
+        let mut q = format!("/tones/search?query={}&format={}&page={page}&page_size=25", crypto::url_encode(query), format.param());
+        if a2 && format == Format::Nam {
+            q.push_str("&architecture=2");
+        }
+        self.get_json(&q)
+    }
+
+    /// The user's favorites or downloads on TONE3000 (`list`: "favorited", "downloaded").
+    pub fn list(&mut self, list: &str, page: u32) -> Result<Page<Tone>, Error> {
+        self.get_json(&format!("/tones/{list}?page={page}&page_size=50"))
+    }
+
+    /// Downloads one file of `tone` into `dir/<tone id>-<title>/` with its provenance note.
+    /// Returns the file's path (re-downloads replace it).
+    pub fn download(&mut self, tone: &Tone, model: &Model, dir: &Path) -> Result<PathBuf, Error> {
+        let bytes = self.get(&model.model_url, false)?;
+        let folder = dir.join(format!("{}-{}", tone.id, safe_name(&tone.title)));
+        std::fs::create_dir_all(&folder).map_err(|e| Error::Other(format!("couldn't create {}: {e}", folder.display())))?;
+        let file = folder.join(file_name(tone, model, &bytes));
+        let tmp = file.with_extension("part");
+        std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &file)).map_err(|e| Error::Other(format!("couldn't save {}: {e}", file.display())))?;
+        let note = Provenance {
+            tone_id: tone.id,
+            model_id: model.id,
+            title: tone.title.clone(),
+            creator: tone.creator().to_string(),
+            license: tone.license.clone(),
+            url: tone.page(),
+        };
+        let _ = std::fs::write(provenance_path(&file), serde_json::to_vec_pretty(&note).expect("note serializes"));
+        Ok(file)
+    }
+}
+
+/// Letters, digits, spaces, `-` and `_` (others become `_`), trimmed and kept short.
+fn safe_name(s: &str) -> String {
+    let n: String = s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).take(60).collect();
+    let n = n.trim().to_string();
+    if n.is_empty() {
+        "tone".into()
+    } else {
+        n
+    }
+}
+
+/// The model's own name with the right extension: from the name, the URL, or the contents
+/// (a `.nam` file is JSON; an IR is a RIFF/WAVE file).
+fn file_name(tone: &Tone, model: &Model, bytes: &[u8]) -> String {
+    let ext_of = |s: &str| s.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| matches!(e.as_str(), "nam" | "wav" | "json"));
+    let url_file = model.model_url.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("");
+    let ext = ext_of(&model.name).or_else(|| ext_of(url_file)).unwrap_or_else(|| {
+        if bytes.starts_with(b"RIFF") || tone.format.as_deref() == Some("ir") {
+            "wav".into()
+        } else {
+            "nam".into()
+        }
+    });
+    let stem = model.name.strip_suffix(&format!(".{ext}")).unwrap_or(&model.name);
+    let stem = if stem.trim().is_empty() { format!("model-{}", model.id) } else { safe_name(stem) };
+    format!("{stem}.{ext}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_json_parses_with_missing_fields() {
+        let page: Page<Tone> = serde_json::from_str(
+            r#"{"data":[{"id":5,"title":"Plexi","user":{"username":"amp_guy","display_name":"Amp Guy"},"license":"t3k","format":"nam","extra":1}],"page":1,"page_size":10,"total":1,"total_pages":1}"#,
+        )
+        .unwrap();
+        assert_eq!((page.data[0].id, page.data[0].creator()), (5, "Amp Guy"));
+        assert_eq!(page.data[0].page(), "https://www.tone3000.com/tones/5");
+        let m: Model = serde_json::from_str(r#"{"id":9,"name":"Crunch.nam","model_url":"https://x/y","architecture_version":2,"size":"standard"}"#).unwrap();
+        assert_eq!(m.detail(), "A2 · standard");
+    }
+
+    #[test]
+    fn file_names_get_the_right_extension() {
+        let tone = Tone { format: Some("ir".into()), ..Tone::default() };
+        let m = |name: &str, url: &str| Model { id: 3, name: name.into(), model_url: url.into(), ..Model::default() };
+        assert_eq!(file_name(&Tone::default(), &m("Clean Channel.nam", "https://x/a"), b"{"), "Clean Channel.nam");
+        assert_eq!(file_name(&Tone::default(), &m("Clean", "https://x/files/abc.nam?sig=1"), b"{"), "Clean.nam");
+        assert_eq!(file_name(&tone, &m("4x12 / SM57", "https://x/abc"), b"RIFF"), "4x12 _ SM57.wav");
+        assert_eq!(file_name(&Tone::default(), &m("", "https://x/abc"), b"{"), "model-3.nam");
+    }
+}

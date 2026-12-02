@@ -1,0 +1,182 @@
+#ifndef TONEX_DSP_H
+#define TONEX_DSP_H
+
+#include <stdint.h>
+#include "fx.h"
+#include "amp_sim.h"
+#include "cab_ir.h"
+
+#define DSP_NUM_SLOTS       16
+#define DSP_CAP_POOL_SIZE   22
+#define DSP_A2LITE_WEIGHTS  1871
+#define DSP_BLOCK_SIZE      48
+#define DSP_CAP_NONE        0xFFu
+
+/* OCRAM2 address where boot loader places default a2lite.namb for Slot 0 */
+#define DEFAULT_NAMB_ADDR   0x2027D000u
+#define DEFAULT_NAMB_SIZE   7980u
+
+/* 2-Path Parallel Split / Merge configuration (9 bytes, stored per preset!) */
+typedef struct {
+    uint8_t enabled;     /* 0 = Serial (all 14 blocks in chain_order), 1 = Parallel Split (PRE -> A // B -> POST) */
+    uint8_t split_type;  /* 0 = Y-Split (full signal to both), 1 = Crossover (Lows -> Path A, Highs -> Path B) */
+    uint8_t xover_cc;    /* 0..127 -> 80 Hz .. 4000 Hz crossover split point */
+    uint8_t level_a;     /* 0..127 Path A output level (96 = 0 dB, 127 = +6 dB) */
+    uint8_t level_b;     /* 0..127 Path B output level (96 = 0 dB, 127 = +6 dB) */
+    uint8_t pan_a;       /* 0..127 Path A stereo pan (0 = Hard L, 64 = Center, 127 = Hard R) */
+    uint8_t pan_b;       /* 0..127 Path B stereo pan (0 = Hard L, 64 = Center, 127 = Hard R) */
+    uint8_t flags;       /* bit 0 = invert_phase_b (180 deg) */
+    uint8_t blend_cc;    /* 0..127 A/B Blend (0 = 100% A, 64 = 100% A + 100% B, 127 = 100% B) */
+} split_cfg_t;
+
+/* Shared NAM A2-Lite capture pool entry in OCRAM2 (0x20249000, 22 x 7516 B = ~165 KB) */
+typedef struct {
+    uint32_t valid;          /* 0x43415032 ("CAP2") when valid */
+    char     name[24];
+    float    weights[DSP_A2LITE_WEIGHTS];
+} capture_pool_slot_t;
+
+/* Compact preset metadata in OCRAM2 (0x20248000, 16 x ~172 B = ~2.7 KB) */
+typedef struct {
+    uint32_t    valid;        /* 0x4E414D32 ("NAM2") when valid */
+    char        name[20];
+    float       gain;         /* 0.0 .. 1.0 (synced with FX_NAM1 p0) */
+    float       bass;         /* 0.0 .. 1.0 (synced with FX_EQ p0) */
+    float       mid;          /* 0.0 .. 1.0 (synced with FX_EQ p1) */
+    float       treble;       /* 0.0 .. 1.0 (synced with FX_EQ p2) */
+    float       volume;       /* 0.0 .. 1.0 (master post-chain level) */
+    uint8_t     color_idx;    /* 0..7 LED palette */
+    uint8_t     bypass;       /* 0 = active, 1 = bypassed */
+    uint8_t     route_mode;   /* 0 = stereo wet, 1 = L=wet R=dry, 2 = internal test tone -> NAM */
+    uint8_t     nam1_cap_idx; /* 0..21 capture pool index for NAM 1 (0xFF = none) */
+    uint8_t     nam2_cap_idx; /* 0..21 capture pool index for NAM 2 (0xFF = none) */
+    uint8_t     cab1_ir_idx;  /* 0..19 IR pool index for CAB 1 custom IR (0xFF = none) */
+    uint8_t     cab2_ir_idx;  /* 0..19 IR pool index for CAB 2 custom IR (0xFF = none) */
+    uint8_t       chain_order[FX_NUM_BLOCKS];
+    uint8_t       block_lane[FX_NUM_BLOCKS]; /* LANE_PRE / LANE_A / LANE_B / LANE_POST */
+    split_cfg_t   split;
+    cab_mic_cfg_t cab_mic[CAB_NUM_UNITS];    /* Dual-mic & position per Cab IR block */
+    fx_block_t    fx[FX_NUM_BLOCKS];
+} preset_slot_t;
+
+typedef struct {
+    float      gain;
+    float      bass;
+    float      mid;
+    float      treble;
+    float      volume;
+    uint8_t    active_slot;
+    uint8_t    bypass;
+    uint8_t    route_mode;
+    uint8_t    color_idx;
+    uint8_t    usb_reamp;       /* 0 = clean stereo USB playback to 1/4" HP, 1 = USB DI into NAM */
+    uint8_t    vol_follow_knob; /* 1 = keep live volume across preset changes, 0 = recall per-preset */
+    uint8_t    hp_boost_cc;     /* 0..127 -> 0.0..+12.0 dB hardware AK4619VN DAC boost */
+    uint8_t    input_trim_cc;   /* 0..127 -> -15.0..+15.0 dB (64 = 0.0 dB; hybrid analog ADC + digital) */
+    float      in_trim_lin;     /* residual fine digital trim multiplier after AK4619VN analog 3 dB step */
+    uint8_t    stomp_mode;      /* 0 = A/B Dual (Stock default), 1 = Stomp Bypass, 2 = Extended Cycle (A/B/C...) */
+    uint8_t    ab_slot_a;       /* 0..15 Slot A for A/B Dual mode */
+    uint8_t    ab_slot_b;       /* 0..15 Slot B for A/B Dual mode */
+    uint8_t    ext_count;       /* 2..16 number of steps in Extended Cycle mode */
+    uint8_t    ext_slots[16];   /* Ordered hardware slot (0..15) for each step 0..ext_count-1 */
+    uint8_t    ext_led_mode;    /* 0=Off (level meter), 1=1-of-4 + Bank Color (4/bank), 2=1-of-4 + All-4 (5/bank), 3=Binary */
+    uint8_t    ext_bank_colors[4]; /* Palette index 0..6 for Banks 1..4 */
+    uint8_t    ext_step;        /* Active step index (0..ext_count-1) in Extended Cycle mode */
+    uint8_t    alt_layer;       /* 0 = Main knobs (Vol/B/M/T), 1 = ALT knobs (Gain/Gate/Dly/Rev) */
+    uint8_t    trails_en;       /* 1 = Delay & Reverb Spillover/Trails + Gapless switching (default ON) */
+    uint8_t    tuner_hold_en;   /* 1 = Hold Stomp 3.0s activates onboard Chromatic Tuner (CC 31, default ON) */
+    uint8_t    tuner_mute;      /* 1 = Mute guitar output while Tuner is active (CC 32, default ON) */
+    uint8_t    nam1_ready;      /* 1 if NAM 1 engine has a loaded capture */
+    uint8_t    nam2_ready;      /* 1 if NAM 2 engine has a loaded capture */
+    uint8_t    cab1_ir_ready;   /* 1 if CAB 1 has a custom .wav IR loaded */
+    uint8_t    cab2_ir_ready;   /* 1 if CAB 2 has a custom .wav IR loaded */
+    uint8_t       chain_order[FX_NUM_BLOCKS];
+    uint8_t       block_lane[FX_NUM_BLOCKS];
+    split_cfg_t   split;
+    cab_mic_cfg_t cab_mic[CAB_NUM_UNITS];
+    fx_block_t    fx[FX_NUM_BLOCKS];
+    uint32_t   last_block_cycles;
+    uint32_t   cpu_pct_x10;     /* e.g. 310 = 31.0% */
+    float      in_peak;         /* 0.0 .. 1.0 decaying peak meter */
+    float      out_peak;        /* 0.0 .. 1.0 decaying peak meter */
+    uint32_t   usb_rx_frames;
+    uint32_t   usb_rx_peak16;
+} dsp_state_t;
+
+void dsp_init(void);
+
+/* Load a .namb buffer into a slot's NAM unit (nam_unit: 0=NAM1, 1=NAM2) */
+int  dsp_load_namb_to_slot(int slot, const void *namb_data, uint32_t namb_len, const char *name);
+
+/* Load raw 1871 float32 weights into a slot's NAM1 (unit=0) or NAM2 (unit=1).
+ * _ex returns: 0 = error, 1 = loaded new weights, 2 = unchanged (identical weights already in RAM).
+ * When silent != 0, does not force FX_NAM1/2 enabled (caller applies exact FX state via cmd 0x35). */
+int  dsp_load_raw_weights_to_slot(int slot, const float *weights, int count, const char *name);
+int  dsp_load_raw_weights_unit(int slot, int nam_unit, const float *weights, int count, const char *name);
+int  dsp_load_raw_weights_unit_ex(int slot, int nam_unit, const float *weights, int count, const char *name, int silent);
+
+/* Unload/clear NAM2 on a slot */
+void dsp_clear_nam2(int slot);
+
+/* Load a 1024-sample int16 + scale custom Cab IR into a slot's CAB unit (0=CAB1, 1=CAB2) */
+int  dsp_load_ir_unit(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name);
+int  dsp_load_ir_unit_ex(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name, int silent);
+void dsp_clear_ir_unit(int slot, int cab_unit);
+
+/* Switch active preset slot (loads NAM1 + optional NAM2 + custom IRs into DTCM & restores FX chain) */
+int  dsp_select_slot(int slot);
+
+/* Save current live params + FX chain + order + split into a slot */
+void dsp_save_params_to_slot(int slot);
+
+/* Clone a full slot (NAM1/2 + CAB1/2 IRs + FX chain + split) on-device in <1 ms */
+int  dsp_clone_slot(int src_slot, int dst_slot);
+
+/* Silently write a slot's full metadata + FX chain + order + optional split/lanes/mics without interrupting live audio.
+ * If defer_live != 0, only updates SLOTS[slot] so caller can perform a single clickless dsp_select_slot(slot). */
+int  dsp_write_slot_state(int slot, float gain, float bass, float mid, float treble, float volume,
+                          uint8_t color_idx, uint8_t route_mode,
+                          const uint8_t order[FX_NUM_BLOCKS], const fx_block_t fx[FX_NUM_BLOCKS],
+                          const uint8_t *lanes_opt, const split_cfg_t *split_opt,
+                          const cab_mic_cfg_t *mics_opt, int defer_live);
+
+/* Live 2-Path Split / Merge + block lane assignment */
+void dsp_set_split_cfg(const split_cfg_t *cfg, const uint8_t lanes[FX_NUM_BLOCKS]);
+
+/* Live Cab Dual-Mic & Position config (unit: 0=CAB1, 1=CAB2) */
+void dsp_set_cab_mic(int unit, const cab_mic_cfg_t *cfg);
+
+/* Configure Extended Cycle mode (step count 2..16, 4-LED indicator mode, 4 bank colors, ordered slots) */
+void dsp_set_ext_stomp_cfg(uint8_t count, uint8_t led_mode, const uint8_t bank_colors[4], const uint8_t slots[16]);
+
+/* Live FX chain editing */
+void dsp_set_fx_param(uint8_t block, uint8_t pidx, uint8_t val);
+void dsp_set_fx_enable(uint8_t block, uint8_t en);
+void dsp_set_fx_model(uint8_t block, uint8_t model);
+int  dsp_set_chain_order(const uint8_t order[FX_NUM_BLOCKS]);
+
+/* Sync legacy CC 14..17 into FX_NAM1 / FX_EQ block params */
+void dsp_sync_legacy_knobs_to_fx(void);
+
+/* Set Global Guitar Input Trim (CC 25: 0..127 -> -15.0..+15.0 dB, 64 = 0.0 dB).
+ * Splits gain cleanly between AK4619VN analog preamp (-6..+9 dB in 3 dB steps) & float32 fine trim! */
+void dsp_set_input_trim_cc(uint8_t cc_val);
+
+/* Get valid-slot bitmask (bit i = slot i has valid preset) */
+uint16_t dsp_valid_slot_mask(void);
+
+/* Live state pointer */
+dsp_state_t *dsp_state(void);
+
+/* Read and reset peak-hold meters since last call (for 25 fps USB MIDI meter telemetry) */
+void dsp_take_peaks(float *in_pk_out, float *out_pk_out);
+
+/* USB Audio callbacks */
+void dsp_on_usb_audio_rx(const int16_t *stereo_in, int num_frames);
+void dsp_on_usb_audio_tx(int16_t *stereo_out, int num_frames);
+
+/* Main hardware audio block (48 frames @ 48 kHz = 1 ms) */
+void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP_BLOCK_SIZE],
+                          float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]);
+
+#endif /* TONEX_DSP_H */

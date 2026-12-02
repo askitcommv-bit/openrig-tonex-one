@@ -1,0 +1,37 @@
+[package]
+name = "tonex-one-software"
+description = "OpenRig for ToneX One (by askit.fun) — Open-source rig editor & firmware manager for ToneX One"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tonex-one-software"
+path = "src/main.rs"
+
+[dependencies]
+pod-store.workspace = true
+pod-midi.workspace = true
+pod-device.workspace = true
+pod-tone3000.workspace = true
+openrig-audio.workspace = true
+openrig-core.workspace = true
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+embed-resource = "3"

@@ -1,0 +1,6 @@
+[package]
+name = "pod-store"
+description = "Atomic per-user storage for ToneX One Software"
+edition.workspace = true
+version.workspace = true
+license.workspace = true

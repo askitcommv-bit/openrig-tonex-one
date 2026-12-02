@@ -1,0 +1,467 @@
+//! ToneX One hardware module (`TonexOneRig`) hosted inside `openrig_core::CoreShell`.
+//!
+//! All core application infrastructure (single-instance lock, window geometry, dark theme,
+//! GitHub auto-updater, askit.fun Support & About modal, low-latency audio engine & UI) lives
+//! in `openrig-core` + `openrig-audio`. This file wires only ToneX One-specific hardware,
+//! MIDI surface, TONE3000 browser, and firmware flashing.
+
+use crate::intent::{Intent, UiState};
+use crate::midi_surface::MidiSurface;
+use crate::tone3000::Tone3000;
+use crate::views;
+use eframe::egui;
+use openrig_core::{theme, AppMeta, CoreShell, CreditEntry, LicenseNotice, RigModule, WelcomeCreditLink};
+use std::sync::Arc;
+use std::time::Duration;
+
+const NAM_URL: &str = "https://github.com/sdatkinson/neural-amp-modeler";
+const TONE3000_EMBEDDED_URL: &str = "https://github.com/tone-3000/embedded";
+
+pub struct TonexOneRig {
+    ctx: egui::Context,
+    midi: Option<MidiSurface>,
+    last_synced_midi_map: Option<pod_midi::map::MidiMap>,
+    key_map: crate::key_map::KeyMap,
+    tone3000: Tone3000,
+    tonex: crate::tonex::TonexManager,
+    fw_boot: crate::sdp::FirmwareBootState,
+    ui: UiState,
+}
+
+impl RigModule for TonexOneRig {
+    fn meta() -> AppMeta {
+        let ver = env!("CARGO_PKG_VERSION");
+        AppMeta {
+            product_name: "OpenRig for ToneX One".into(),
+            target_subtitle: "for ToneX One".into(),
+            version: ver.into(),
+            github_repo: "askitcommv-bit/openrig-tonex-one".into(),
+            exe_prefix: "OpenRig-for-ToneX-One-v".into(),
+            user_agent: format!("OpenRig-for-ToneX-One/{ver}"),
+            single_instance_mutex: if crate::demo_scenes::active_scene().is_some() {
+                format!("Local\\ToneXOneShot_{}", std::process::id())
+            } else {
+                "Local\\ToneXOneSoftware_SingleInstance_v1".into()
+            },
+            window_title_match: "OpenRig for ToneX One".into(),
+            data_dir_name: "pod-hd-open".into(),
+            window_state_file: "tonex_window_state.json".into(),
+            min_window_size: [900.0, 560.0],
+            default_window_size: [1280.0, 800.0],
+            credits: vec![
+                CreditEntry::new(
+                    "Neural Amp Modeler (NAM)",
+                    NAM_URL,
+                    "A2 model architecture by Steven Atkinson (MIT)",
+                ),
+                CreditEntry::new(
+                    "TONE3000 Embedded",
+                    TONE3000_EMBEDDED_URL,
+                    "embedded A2 neural amp engines & community tone library (MIT)",
+                ),
+            ],
+            welcome_credits: vec![
+                WelcomeCreditLink::new(
+                    "Neural Amp Modeler (NAM) A2 by Steven Atkinson",
+                    NAM_URL,
+                    "Neural Amp Modeler (NAM) A2 architecture by Steven Atkinson (MIT)",
+                ),
+                WelcomeCreditLink::new(
+                    "TONE3000 engines",
+                    TONE3000_EMBEDDED_URL,
+                    "TONE3000 embedded A2 engines (MIT)",
+                ),
+            ],
+            credits_footer: "Also uses egui/eframe, midir, rfd, serde, windows-rs, and Teensyduino imxrt.h. Independent MIT open-source software by askit.fun — not affiliated with IK Multimedia.".into(),
+        }
+    }
+
+    fn license_notices() -> Vec<LicenseNotice> {
+        const MIT_BODY: &str = "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.";
+        vec![
+            LicenseNotice::new(
+                "OpenRig for ToneX One — MIT License",
+                format!("Copyright (c) 2026 askit.fun\n\n{MIT_BODY}"),
+            ),
+            LicenseNotice::new(
+                "TONE3000 Embedded — MIT License",
+                format!("Copyright (c) 2026 TONE3000\n\n{MIT_BODY}"),
+            ),
+            LicenseNotice::new(
+                "Neural Amp Modeler (NAM) — MIT License",
+                format!("Copyright (c) 2022 Steven Atkinson\n\n{MIT_BODY}"),
+            ),
+        ]
+    }
+
+    fn icon() -> Option<egui::IconData> {
+        Some(egui::IconData {
+            rgba: include_bytes!("../../assets/logo/icon-128.rgba").to_vec(),
+            width: 128,
+            height: 128,
+        })
+    }
+
+    fn init(cc: &eframe::CreationContext<'_>, shell: &mut CoreShell) -> Self {
+        let mut rig = Self {
+            ctx: cc.egui_ctx.clone(),
+            midi: None,
+            last_synced_midi_map: None,
+            key_map: crate::key_map::KeyMap::load(),
+            tone3000: Tone3000::new(cc.egui_ctx.clone()),
+            tonex: crate::tonex::TonexManager::new(cc.egui_ctx.clone()),
+            fw_boot: crate::sdp::FirmwareBootState::new(),
+            ui: UiState::default(),
+        };
+        if let Some(scene) = crate::demo_scenes::active_scene() {
+            shell.demo_mode = true;
+            crate::demo_scenes::apply(
+                &scene,
+                &mut rig.tonex,
+                &mut rig.fw_boot,
+                &mut shell.updater,
+                &mut shell.support,
+                &mut rig.tone3000,
+                &mut rig.key_map,
+                &mut rig.ui,
+            );
+        } else {
+            rig.connect_midi();
+        }
+        rig
+    }
+
+    fn update(&mut self, ctx: &egui::Context, shell: &mut CoreShell) {
+        self.tonex.pump();
+        if shell.demo_mode {
+            crate::demo_scenes::maintain(&mut self.tonex);
+        }
+        if matches!(
+            self.tonex.backup_status(),
+            crate::flash_backup::BackupStatus::Verified { .. }
+        ) && self.fw_boot.verified_backup_path.is_none()
+        {
+            self.fw_boot.refresh_backup_status();
+        }
+        self.fw_boot.poll_sdp(self.tonex.is_connected());
+        ctx.request_repaint_after(Duration::from_millis(500));
+
+        if let Some(m) = self.midi.as_mut() {
+            let tonex_state = self
+                .tonex
+                .is_connected()
+                .then_some((self.tonex.active_slot, self.tonex.bypass));
+            for act in m.pump(tonex_state) {
+                self.tonex.apply_midi_action(act);
+            }
+            if self.tonex.is_connected() {
+                let cur_map = m.router().map();
+                if !self.tonex.midi_map_synced
+                    || self.last_synced_midi_map.as_ref() != Some(cur_map)
+                {
+                    self.tonex.sync_midi_map_to_device(cur_map);
+                    self.last_synced_midi_map = Some(cur_map.clone());
+                }
+            }
+        }
+
+        for (kind, path) in self.tone3000.poll() {
+            let slot = self
+                .ui
+                .tone3000
+                .tonex_target_slot
+                .unwrap_or(self.tonex.selected_slot);
+            let unit = self.ui.tone3000.tonex_target_nam_unit & 1;
+            match kind {
+                pod_device::hub::ChainKind::Nam => {
+                    self.tonex.upload_file_unit(slot, unit, &path);
+                }
+                pod_device::hub::ChainKind::Ir => {
+                    self.tonex.apply(crate::tonex::TonexIntent::PickIrFile {
+                        slot,
+                        cab_unit: unit,
+                    });
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        self.key_map.publish(ctx);
+
+        let router = self.midi.as_ref().map(MidiSurface::router);
+        let learning = router.and_then(|r| r.learning());
+        if learning.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            out.push(Intent::MidiCancelLearn);
+        }
+
+        let typing = ctx.wants_keyboard_input()
+            || self.tonex.renaming_slot.is_some()
+            || shell.modal_blocks_shortcuts();
+        let key_consumed =
+            self.key_map
+                .handle_input(ctx, &self.tonex, typing, &mut out, &mut shell.notice);
+        let key_learning = self.key_map.learning();
+        if !key_consumed && key_learning.is_none() && !typing {
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+                out.push(Intent::Tonex(crate::tonex::TonexIntent::SaveSlot(
+                    self.tonex.active_slot,
+                )));
+            }
+        }
+
+        let midi_for_bar = self.midi.as_ref().map(|m| (m.name(), Some(m.router())));
+        views::top_bar::show(
+            ctx,
+            shell,
+            midi_for_bar,
+            &self.tonex,
+            self.fw_boot.sdp_present,
+            &mut out,
+        );
+        views::status_bar::show(ctx, shell, &self.tonex, learning, key_learning, &mut out);
+
+        if shell.show_error_banner(ctx, self.tonex.error.as_deref()) {
+            self.tonex.error = None;
+        }
+
+        views::tonex::show_library(ctx, shell, &mut self.tonex, router, &mut out);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(theme::BG).inner_margin(16.0))
+            .show(ctx, |ui| {
+                views::tonex::show_workspace(ui, ctx, &mut self.tonex, router, &mut out);
+            });
+        views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
+        views::tonex::show_cpu_warn_popup(ctx, &mut self.tonex);
+        views::firmware::show(ctx, &self.tonex, &mut self.fw_boot, &mut out);
+
+        if self.ui.tone3000.open {
+            views::tone3000::show(ctx, &self.tone3000, &mut self.ui.tone3000, &mut out);
+        }
+
+        for intent in out {
+            self.apply(intent, shell);
+        }
+    }
+}
+
+impl TonexOneRig {
+    fn connect_midi(&mut self) {
+        self.midi = None;
+        let ctx = self.ctx.clone();
+        self.midi = MidiSurface::connect(Arc::new(move || ctx.request_repaint()));
+    }
+
+    fn export_midi(&mut self, shell: &mut CoreShell) {
+        let Some(m) = self.midi.as_ref() else { return };
+        let name = format!("{} mappings.json", m.name());
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(name)
+            .add_filter("MIDI mappings", &["json"])
+            .save_file()
+        {
+            match m.export(&path) {
+                Ok(()) => {
+                    shell.notice = Some(format!("MIDI mappings saved to {}", path.display()))
+                }
+                Err(e) => shell.error = Some(format!("Couldn't save the mappings: {e}")),
+            }
+        }
+    }
+
+    fn import_midi(&mut self, shell: &mut CoreShell) {
+        let Some(m) = self.midi.as_mut() else { return };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("MIDI mappings", &["json"])
+            .pick_file()
+        {
+            match m.import(&path) {
+                Ok(()) => shell.notice = Some("MIDI mappings loaded.".into()),
+                Err(e) => shell.error = Some(e),
+            }
+        }
+    }
+
+    fn edit_midi(&mut self, f: impl FnOnce(&mut pod_midi::router::Router)) {
+        if let Some(m) = self.midi.as_mut() {
+            m.edit(f);
+        }
+    }
+
+    fn apply(&mut self, intent: Intent, shell: &mut CoreShell) {
+        match intent {
+            Intent::Tone3000(r) => self.tone3000.request(r),
+            Intent::MidiReconnect => self.connect_midi(),
+            Intent::MidiLearn(t) => self.edit_midi(|r| r.learn(t)),
+            Intent::MidiCancelLearn => self.edit_midi(|r| r.cancel_learn()),
+            Intent::MidiForget(t) => self.edit_midi(|r| r.forget(&t)),
+            Intent::MidiClear => self.edit_midi(|r| r.clear()),
+            Intent::MidiExport => self.export_midi(shell),
+            Intent::MidiImport => self.import_midi(shell),
+            Intent::KeyLearn(t) => {
+                shell.notice = None;
+                self.key_map.start_learn(t);
+            }
+            Intent::KeyCancelLearn => self.key_map.cancel_learn(),
+            Intent::KeyForget(t) => {
+                self.key_map.forget_target(&t);
+                shell.notice = Some("Cleared keyboard key mapping".into());
+            }
+            Intent::KeyClear => {
+                self.key_map.clear();
+                shell.notice = Some("Cleared all keyboard key mappings".into());
+            }
+            Intent::Tonex(crate::tonex::TonexIntent::BrowseTone3000 { slot, nam_unit }) => {
+                self.ui.tone3000.open = true;
+                self.ui.tone3000.tonex_target_slot = Some(slot);
+                self.ui.tone3000.tonex_target_nam_unit = nam_unit & 1;
+                self.tone3000
+                    .request(crate::tone3000::Request::SetFilter(pod_tone3000::Filter {
+                        format: pod_tone3000::Format::Nam,
+                        a2: true,
+                    }));
+                self.tone3000.rescan();
+            }
+            Intent::Tonex(ti) => self.tonex.apply(ti),
+            Intent::OpenFirmware => {
+                self.fw_boot.refresh_backup_status();
+                self.fw_boot.sdp_present = crate::sdp::is_sdp_present();
+                self.fw_boot.confirm_install = false;
+                self.fw_boot.confirm_restore = false;
+                self.fw_boot.open = true;
+            }
+            Intent::FirmwareBootRam => {
+                self.fw_boot.confirm_install = false;
+                self.fw_boot.confirm_restore = false;
+                let was_connected = self.tonex.is_connected();
+                if was_connected {
+                    self.tonex.apply(crate::tonex::TonexIntent::RebootToSdp);
+                }
+                self.fw_boot.start_ram_boot(self.ctx.clone(), was_connected);
+            }
+            Intent::FirmwareBackupStock => {
+                self.fw_boot.confirm_install = false;
+                self.fw_boot.confirm_restore = false;
+                self.fw_boot.backup_notice = None;
+                if let Err(msg) = self.tonex.start_stock_backup() {
+                    self.fw_boot.backup_notice = Some(msg);
+                }
+            }
+            Intent::FirmwareCancelBackup => {
+                self.tonex.cancel_stock_backup();
+                self.fw_boot.backup_notice =
+                    Some("Backup cancelled (read-only — nothing was written to flash).".into());
+            }
+            Intent::FirmwareExportBackupCopy => {
+                self.fw_boot.refresh_backup_status();
+                if let Some(src_bin) = self.fw_boot.verified_backup_path.clone() {
+                    let default_name = src_bin
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("tonex_one_stock_backup.bin")
+                        .to_string();
+                    if let Some(dst_bin) = rfd::FileDialog::new()
+                        .set_file_name(&default_name)
+                        .add_filter("Stock QSPI Flash Backup", &["bin"])
+                        .save_file()
+                    {
+                        match std::fs::copy(&src_bin, &dst_bin) {
+                            Ok(_) => {
+                                let src_sha = src_bin.with_extension("sha256");
+                                if src_sha.exists() {
+                                    let _ =
+                                        std::fs::copy(&src_sha, dst_bin.with_extension("sha256"));
+                                }
+                                shell.notice = Some(format!(
+                                    "Copied verified stock backup to {}",
+                                    dst_bin.display()
+                                ));
+                            }
+                            Err(e) => {
+                                shell.error = Some(format!("Failed to copy backup: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+            Intent::FirmwareImportBackup => {
+                self.fw_boot.backup_notice = None;
+                if let Some(src_bin) = rfd::FileDialog::new()
+                    .set_title("Load Verified OpenRig Stock Backup (.bin)")
+                    .add_filter("OpenRig Stock QSPI Backup", &["bin"])
+                    .pick_file()
+                {
+                    match crate::flash_ops::validate_stock_backup_file(&src_bin) {
+                        Ok(valid) => {
+                            let dir = pod_store::data_dir().join("backups");
+                            if let Err(e) = std::fs::create_dir_all(&dir) {
+                                self.fw_boot.backup_notice =
+                                    Some(format!("Failed to prepare backups folder: {e}"));
+                            } else {
+                                let fname = src_bin
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("tonex_one_stock_imported.bin");
+                                let dst_bin = dir.join(fname);
+                                let dst_sha = dst_bin.with_extension("sha256");
+                                let same_file = std::fs::canonicalize(&src_bin).ok()
+                                    == std::fs::canonicalize(&dst_bin).ok();
+                                let copy_res = if same_file {
+                                    Ok(())
+                                } else {
+                                    let tmp = dst_bin.with_extension("bin.tmp");
+                                    std::fs::write(&tmp, &valid.data)
+                                        .and_then(|_| std::fs::rename(&tmp, &dst_bin))
+                                        .and_then(|_| std::fs::write(&dst_sha, &valid.sidecar_text))
+                                };
+                                match copy_res {
+                                    Ok(()) => {
+                                        self.fw_boot.verified_backup_path = Some(dst_bin);
+                                        self.fw_boot.backup_notice = None;
+                                        shell.notice = Some(format!(
+                                            "Verified & loaded stock backup ({fname}, SHA {}…).",
+                                            &valid.sha256_hex[..12]
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.fw_boot.backup_notice =
+                                            Some(format!("Failed to import verified backup: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            self.fw_boot.backup_notice = Some(reason);
+                        }
+                    }
+                }
+            }
+            Intent::FirmwareInstallOpenRig => {
+                self.fw_boot.confirm_install = false;
+                self.fw_boot.confirm_restore = false;
+                self.fw_boot.backup_notice = None;
+                self.fw_boot.refresh_backup_status();
+                if self.fw_boot.verified_backup_path.is_none() {
+                    self.fw_boot.backup_notice =
+                        Some("Create a verified stock backup in Step 2 first.".into());
+                } else {
+                    let _ = self.tonex.start_install_openrig();
+                }
+            }
+            Intent::FirmwareRestoreStock => {
+                self.fw_boot.confirm_install = false;
+                self.fw_boot.confirm_restore = false;
+                self.fw_boot.backup_notice = None;
+                self.fw_boot.refresh_backup_status();
+                if let Some(bin_path) = self.fw_boot.verified_backup_path.clone() {
+                    let _ = self.tonex.start_restore_stock(bin_path);
+                } else {
+                    self.fw_boot.backup_notice =
+                        Some("No verified stock backup found to restore.".into());
+                }
+            }
+            Intent::FirmwareCancelFlashOp => {
+                self.tonex.cancel_flash_op();
+            }
+        }
+    }
+}

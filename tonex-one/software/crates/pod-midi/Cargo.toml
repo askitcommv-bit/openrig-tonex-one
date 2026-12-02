@@ -1,0 +1,12 @@
+[package]
+name = "pod-midi"
+description = "ToneX One USB MIDI protocol, NAM A2-Lite / IR upload, and external MIDI controller surface"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+midir = "0.10"

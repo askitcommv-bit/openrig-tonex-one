@@ -1,0 +1,520 @@
+//! Reusable OpenRig UI drawing primitives shared across all hardware modules.
+
+use crate::theme;
+use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, Pos2, RichText, Sense, Shape, Stroke};
+
+/// Small uppercase muted section label.
+pub fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        RichText::new(title.to_uppercase())
+            .size(11.0)
+            .strong()
+            .color(theme::MUTED),
+    );
+}
+
+/// Framed card container with a fixed outer width and inner padding.
+pub fn card(
+    ui: &mut egui::Ui,
+    outer_w: f32,
+    pad: f32,
+    fill: Color32,
+    border: Color32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let inner_w = (outer_w - pad * 2.0).max(40.0);
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(pad as i8))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            add_contents(ui);
+        });
+}
+
+/// Compact pill status badge (e.g. `"UP TO DATE"`, `"SHA-256"`, `"ACTIVE"`).
+pub fn status_badge(ui: &mut egui::Ui, label: &str, color: Color32) {
+    egui::Frame::NONE
+        .fill(color.gamma_multiply(0.16))
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.45)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).strong().size(10.5).color(color));
+        });
+}
+
+/// Paints a crisp, anti-aliased vector heart using native egui primitives (two circular lobes
+/// + a 45°-rotated square) so it never depends on Unicode font glyphs.
+pub fn paint_heart(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let d = size * 0.41;
+    let cx = center.x;
+    let cy = center.y + 0.1035 * d;
+    let r = d * std::f32::consts::FRAC_1_SQRT_2;
+
+    painter.circle_filled(pos2(cx - 0.5 * d, cy - 0.5 * d), r, color);
+    painter.circle_filled(pos2(cx + 0.5 * d, cy - 0.5 * d), r, color);
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(cx, cy - d),
+            pos2(cx + d, cy),
+            pos2(cx, cy + d),
+            pos2(cx - d, cy),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Paints single-line text inside `clip_rect`.
+///
+/// - If it fits within `clip_rect.width()`, renders statically and left-aligned.
+/// - If it overflows and the pointer is **not** hovering `clip_rect` (idle), ALWAYS starts from
+///   the first character at `clip_rect.left()` and truncates cleanly on the right with `"…"`.
+/// - If it overflows and the pointer **is** hovering `clip_rect`, smoothly ping-pong scrolls
+///   starting cleanly from character 0 so the user can read the full name.
+pub fn paint_scrolling_text(
+    ui: &egui::Ui,
+    clip_rect: egui::Rect,
+    text: &str,
+    font_id: egui::FontId,
+    color: Color32,
+) {
+    if clip_rect.width() <= 1.0 || !ui.is_rect_visible(clip_rect) {
+        return;
+    }
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font_id.clone(), color);
+    let text_w = galley.size().x;
+    let box_w = clip_rect.width();
+    let y = clip_rect.center().y - galley.size().y * 0.5;
+    let painter = ui
+        .painter()
+        .with_clip_rect(clip_rect.intersect(ui.clip_rect()));
+
+    if text_w <= box_w + 0.5 {
+        painter.galley(pos2(clip_rect.left(), y), galley, color);
+        return;
+    }
+
+    let hover_id = ui.id().with(("openrig_scroll_hover", text));
+    let hovered = ui.rect_contains_pointer(clip_rect);
+    if !hovered {
+        ui.ctx().data_mut(|d| {
+            d.remove::<f64>(hover_id);
+        });
+        let truncated = truncate_galley_with_ellipsis(ui.painter(), text, font_id, color, box_w);
+        let ty = clip_rect.center().y - truncated.size().y * 0.5;
+        painter.galley(pos2(clip_rect.left(), ty), truncated, color);
+        return;
+    }
+
+    let now = ui.input(|i| i.time);
+    let start_t = ui
+        .ctx()
+        .data_mut(|d| *d.get_temp_mut_or(hover_id, now));
+    let elapsed = (now - start_t).max(0.0);
+
+    let overflow = (text_w - box_w) as f64;
+    let pause_start = 0.45_f64;
+    let speed_fwd = 42.0_f64; // px/s
+    let pause_end = 1.0_f64;
+    let speed_back = 56.0_f64; // px/s
+    let dur_fwd = (overflow / speed_fwd).max(0.25);
+    let dur_back = (overflow / speed_back).max(0.25);
+    let period = pause_start + dur_fwd + pause_end + dur_back;
+    let t = elapsed % period;
+
+    let frac = if t < pause_start {
+        0.0
+    } else if t < pause_start + dur_fwd {
+        (t - pause_start) / dur_fwd
+    } else if t < pause_start + dur_fwd + pause_end {
+        1.0
+    } else {
+        1.0 - (t - pause_start - dur_fwd - pause_end) / dur_back
+    };
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
+    let offset = (overflow * frac) as f32;
+    painter.galley(pos2(clip_rect.left() - offset, y), galley, color);
+}
+
+/// Binary-searches the longest UTF-8 prefix of `text` that fits inside `max_w` with a trailing `"…"`.
+fn truncate_galley_with_ellipsis(
+    painter: &egui::Painter,
+    text: &str,
+    font_id: egui::FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let char_offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    if char_offsets.is_empty() {
+        return painter.layout_no_wrap(String::new(), font_id, color);
+    }
+
+    let mut lo = 0usize;
+    let mut hi = char_offsets.len();
+    let mut best: Option<std::sync::Arc<egui::Galley>> = None;
+
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let end_byte = if mid == char_offsets.len() {
+            text.len()
+        } else {
+            char_offsets[mid]
+        };
+        let prefix = text[..end_byte].trim_end();
+        let candidate = format!("{prefix}…");
+        let g = painter.layout_no_wrap(candidate, font_id.clone(), color);
+        if g.size().x <= max_w + 0.5 {
+            best = Some(g);
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    best.unwrap_or_else(|| painter.layout_no_wrap("…".to_owned(), font_id, color))
+}
+
+/// A clickable sidebar row: optional dim tag (e.g. `"2B"` or `"01"`), scrolling text,
+/// selection highlight, and active accent bar.
+pub fn row(
+    ui: &mut egui::Ui,
+    tag: Option<&str>,
+    text: &str,
+    selected: bool,
+    active: bool,
+    accent: Color32,
+) -> egui::Response {
+    row_with(ui, Sense::click(), tag, text, selected, active, accent)
+}
+
+/// [`row`] with a custom `Sense` (e.g. click-and-drag for reorderable presets).
+pub fn row_with(
+    ui: &mut egui::Ui,
+    sense: Sense,
+    tag: Option<&str>,
+    text: &str,
+    selected: bool,
+    active: bool,
+    accent: Color32,
+) -> egui::Response {
+    let row_w = (ui.available_width() - 4.0).max(100.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 26.0), sense);
+    let p = ui.painter();
+    if selected || resp.hovered() {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(6),
+            if selected {
+                theme::CARD
+            } else {
+                theme::CARD_HOVER
+            },
+        );
+    }
+    if active {
+        p.rect_filled(
+            egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+            CornerRadius::same(2),
+            accent,
+        );
+    }
+    let mut x = rect.left() + 12.0;
+    if let Some(tag) = tag {
+        p.text(
+            pos2(x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            tag,
+            egui::FontId::monospace(12.0),
+            theme::MUTED,
+        );
+        x += 36.0;
+    }
+    let color = if selected || active {
+        theme::TEXT
+    } else {
+        theme::MUTED
+    };
+    let text_rect = egui::Rect::from_min_max(
+        pos2(x, rect.top()),
+        pos2((rect.right() - 8.0).max(x), rect.bottom()),
+    );
+    paint_scrolling_text(
+        ui,
+        text_rect,
+        text,
+        egui::FontId::proportional(14.0),
+        color,
+    );
+    resp
+}
+
+/// Reads discrete mouse-wheel ticks while the pointer hovers `resp`, consuming the wheel event
+/// and zeroing `smooth_scroll_delta` / `raw_scroll_delta` so enclosing `ScrollArea`s do not
+/// scroll while fine-tuning a slider.
+///
+/// Scroll up returns positive steps (`+1` per detent); scroll down returns negative steps (`-1`).
+pub fn wheel_steps(ui: &egui::Ui, resp: &egui::Response) -> i32 {
+    if !resp.hovered() {
+        return 0;
+    }
+
+    let mut line_steps: i32 = 0;
+    let mut point_delta: f32 = 0.0;
+
+    ui.input_mut(|i| {
+        let mut kept = Vec::with_capacity(i.events.len());
+        for ev in i.events.drain(..) {
+            match ev {
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                } if !modifiers.ctrl && !modifiers.mac_cmd && !modifiers.command => {
+                    let d = if delta.y.abs() >= delta.x.abs() {
+                        delta.y
+                    } else {
+                        delta.x
+                    };
+                    if d != 0.0 {
+                        match unit {
+                            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                line_steps += d.signum() as i32;
+                            }
+                            egui::MouseWheelUnit::Point => {
+                                point_delta += d;
+                            }
+                        }
+                    }
+                }
+                other => kept.push(other),
+            }
+        }
+        i.events = kept;
+        // Swallow any smoothed scroll tail while hovering a slider so the ScrollArea stays put.
+        i.smooth_scroll_delta = egui::Vec2::ZERO;
+        i.raw_scroll_delta = egui::Vec2::ZERO;
+    });
+
+    let mut point_steps = 0i32;
+    if point_delta != 0.0 {
+        let acc_id = resp.id.with("openrig_wheel_pt_acc");
+        ui.ctx().data_mut(|d| {
+            let acc = d.get_temp_mut_or(acc_id, 0.0_f32);
+            *acc += point_delta;
+            const PTS_PER_STEP: f32 = 12.0;
+            let whole = (*acc / PTS_PER_STEP).trunc() as i32;
+            if whole != 0 {
+                *acc -= whole as f32 * PTS_PER_STEP;
+                point_steps = whole;
+            }
+        });
+    }
+
+    line_steps + point_steps
+}
+
+/// Pure helper: steps `value` by `steps * step` snapped cleanly to `step` multiples inside `range`
+/// with no floating-point drift or `-0.0`.
+pub fn step_f32_quantized(
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    steps: i32,
+) -> f32 {
+    if steps == 0 || step <= 0.0 {
+        return value.clamp(*range.start(), *range.end());
+    }
+    let inv = 1.0 / step;
+    let next_idx = (value * inv).round() + steps as f32;
+    let clean = (next_idx / inv).clamp(*range.start(), *range.end());
+    let clean = (clean * inv).round() / inv;
+    let clean = clean.clamp(*range.start(), *range.end());
+    if clean == 0.0 {
+        0.0
+    } else {
+        clean
+    }
+}
+
+/// Applies mouse-wheel fine stepping to an `f32` slider or drag value while hovered.
+pub fn apply_wheel_f32(
+    ui: &egui::Ui,
+    resp: &mut egui::Response,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+) -> bool {
+    let steps = wheel_steps(ui, resp);
+    if steps == 0 {
+        return false;
+    }
+    let next = step_f32_quantized(*value, range, step, steps);
+    if (next - *value).abs() > 1e-6 {
+        *value = next;
+        resp.mark_changed();
+        true
+    } else {
+        false
+    }
+}
+
+/// Applies mouse-wheel stepping to a `u8` slider by `step` units per detent while hovered.
+pub fn apply_wheel_u8(
+    ui: &egui::Ui,
+    resp: &mut egui::Response,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+    step: u8,
+) -> bool {
+    let steps = wheel_steps(ui, resp);
+    if steps == 0 {
+        return false;
+    }
+    let step_i = step.max(1) as i32;
+    let next = (*value as i32 + steps * step_i)
+        .clamp(*range.start() as i32, *range.end() as i32) as u8;
+    if next != *value {
+        *value = next;
+        resp.mark_changed();
+        true
+    } else {
+        false
+    }
+}
+
+/// Pure helper: advances a `u8` parameter by `steps` discrete displayed values according to `fmt`,
+/// so every wheel detent moves by the smallest visible step (e.g. `1%`, `0.5 dB`, `1 st`) and
+/// cleanly reaches exact `range.start()` / `range.end()` at the boundaries.
+pub fn step_u8_distinct(
+    value: u8,
+    range: std::ops::RangeInclusive<u8>,
+    steps: i32,
+    fmt: impl Fn(u8) -> String,
+) -> u8 {
+    let lo = *range.start();
+    let hi = *range.end();
+    let mut cur = value.clamp(lo, hi);
+    if steps == 0 || lo >= hi {
+        return cur;
+    }
+    let dir = steps.signum();
+    let lo_lbl = fmt(lo);
+    let hi_lbl = fmt(hi);
+    for _ in 0..steps.unsigned_abs() {
+        let cur_lbl = fmt(cur);
+        let mut cand = cur as i32;
+        loop {
+            cand += dir;
+            if cand < lo as i32 {
+                cur = lo;
+                break;
+            }
+            if cand > hi as i32 {
+                cur = hi;
+                break;
+            }
+            let c = cand as u8;
+            let lbl = fmt(c);
+            if lbl != cur_lbl {
+                if dir < 0 && lbl == lo_lbl {
+                    cur = lo;
+                } else if dir > 0 && lbl == hi_lbl {
+                    cur = hi;
+                } else {
+                    cur = c;
+                }
+                break;
+            }
+            if (dir < 0 && c == lo) || (dir > 0 && c == hi) {
+                cur = c;
+                break;
+            }
+        }
+    }
+    cur
+}
+
+/// Applies mouse-wheel stepping to a `u8` slider, moving by the smallest distinct formatted value
+/// on every detent while hovered.
+pub fn apply_wheel_u8_distinct(
+    ui: &egui::Ui,
+    resp: &mut egui::Response,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+    fmt: impl Fn(u8) -> String,
+) -> bool {
+    let steps = wheel_steps(ui, resp);
+    if steps == 0 {
+        return false;
+    }
+    let next = step_u8_distinct(*value, range, steps, fmt);
+    if next != *value {
+        *value = next;
+        resp.mark_changed();
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_f32_steps_by_exact_tenth_db() {
+        let mut v = -6.1_f32;
+        v = step_f32_quantized(v, -24.0..=24.0, 0.1, 1);
+        assert_eq!(format!("{v:+.1}"), "-6.0");
+        v = step_f32_quantized(v, -24.0..=24.0, 0.1, 1);
+        assert_eq!(format!("{v:+.1}"), "-5.9");
+        v = step_f32_quantized(v, -24.0..=24.0, 0.1, -1);
+        assert_eq!(format!("{v:+.1}"), "-6.0");
+
+        // Unsnapped dragged value still steps cleanly to the next 0.1 dB
+        let snapped = step_f32_quantized(-6.1342, -24.0..=24.0, 0.1, 1);
+        assert_eq!(format!("{snapped:+.1}"), "-6.0");
+
+        // Crossing zero never produces "-0.0"
+        let zero = step_f32_quantized(-0.1, -24.0..=24.0, 0.1, 1);
+        assert_eq!(zero, 0.0);
+        assert!(zero.is_sign_positive());
+    }
+
+    #[test]
+    fn wheel_u8_distinct_steps_percent_and_boost_cleanly() {
+        let pct = |v: u8| format!("{}%", (v as u32 * 100) / 127);
+        let mut v = 0u8;
+        for expected in 1..=100u32 {
+            v = step_u8_distinct(v, 0..=127, 1, pct);
+            assert_eq!(pct(v), format!("{expected}%"));
+        }
+        assert_eq!(v, 127);
+        for expected in (0..100u32).rev() {
+            v = step_u8_distinct(v, 0..=127, -1, pct);
+            assert_eq!(pct(v), format!("{expected}%"));
+        }
+        assert_eq!(v, 0);
+
+        let boost = |cc: u8| {
+            let db = ((cc as u32 * 24 + 63) / 127) as f32 * 0.5;
+            format!("+{db:.1} dB")
+        };
+        let mut b = 0u8;
+        b = step_u8_distinct(b, 0..=127, 1, boost);
+        assert_eq!(boost(b), "+0.5 dB");
+        b = step_u8_distinct(b, 0..=127, 1, boost);
+        assert_eq!(boost(b), "+1.0 dB");
+        b = step_u8_distinct(b, 0..=127, -2, boost);
+        assert_eq!(b, 0);
+        assert_eq!(boost(b), "+0.0 dB");
+    }
+}

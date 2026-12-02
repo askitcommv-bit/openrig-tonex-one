@@ -1,0 +1,2 @@
+// The icon Explorer and the taskbar show for the .exe (drawn by assets/logo/make_logo.py).
+1 ICON "../assets/logo/app.ico"

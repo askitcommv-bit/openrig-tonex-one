@@ -1,0 +1,131 @@
+#ifndef TONEX_FX_H
+#define TONEX_FX_H
+
+#include <stdint.h>
+
+/* Modular onboard ToneX One Cortex-M7 DSP block IDs (14 freely reorderable slots in chain_order[14]!)
+ * Original IDs 0..11 preserved; Cab IR Loaders appended at 12..13.
+ * In FW v1.2.6+, the 10 non-Amp/Cab slots are dynamically reassignable to any FXCAT_* effect type
+ * via bits 3..6 of `fx_block_t.model` (`cat = (model >> 3) & 0x0F`, `sub = model & 0x07`).
+ * When `(model >> 3) == 0`, each slot uses its classic out-of-the-box category (100% backwards-compatible). */
+enum {
+    FX_GATE   = 0,  /* Default: Gate (0=Classic Gate, 1=Hard Metal Gate) */
+    FX_COMP   = 1,  /* Default: Comp (0=Optical Smooth, 1=VCA Punch, 2=Dyna-Squish) */
+    FX_DRIVE  = 2,  /* Default: Drive (0=TS808, 1=Klon, 2=RAT, 3=Big Muff, 4=Bluesbreaker, 5=Treble Boost) */
+    FX_NAM1   = 3,  /* NAM A2-Lite Capture #1 (Primary Amp/Rig — fixed Amp/NAM slot) */
+    FX_NAM2   = 4,  /* NAM A2-Lite Capture #2 (Pedal / 2nd Amp — fixed Amp/NAM slot) */
+    FX_EQ     = 5,  /* Default: EQ (0=3-Band Amp Stack, 1=Mid-Scoop Metal, 2=Warm British, 3=Studio Tilt) */
+    FX_MOD    = 6,  /* Default: Mod 1 (0=Stereo Chorus, 1=Tri-Chorus, 2=Classic Flanger, 3=Jet Flanger, 4=Pitch Vibrato) */
+    FX_DELAY  = 7,  /* Default: Delay (0=Tape Stereo, 1=Ping-Pong, 2=Crisp Digital, 3=Analog BBD, 4=Mod Delay, 5=Slapback) */
+    FX_REVERB = 8,  /* Default: Reverb (0=Hall, 1=Plate, 2=Spring, 3=Studio Room, 4=Ambient Shimmer +1 Oct) */
+    FX_PITCH  = 9,  /* Default: Pitch (0=Octave Down, 1=Octave Up, 2=Organ -1/+1, 3=Detune Doubler, 4=Whammy -12..+12) */
+    FX_FILTER = 10, /* Default: Filter (0=Auto-Wah Up, 1=Funk Wah Down, 2=CryBaby Manual, 3=Q-Tron Bandpass, 4=LFO Filter) */
+    FX_MOD2   = 11, /* Default: Mod 2 (0=4-Stage Phaser, 1=8-Stage Phaser, 2=Uni-Vibe, 3=Optical Trem, 4=Harmonic Trem, 5=Rotary) */
+    FX_CAB1   = 12, /* Cab IR #1 (fixed Cab/IR slot) */
+    FX_CAB2   = 13, /* Cab IR #2 (fixed Cab/IR slot) */
+    FX_NUM_BLOCKS = 14
+};
+
+/* Assignable FX category codes encoded in bits 3..6 of `fx_block_t.model` (0 = use slot's default). */
+enum {
+    FXCAT_DEFAULT = 0,
+    FXCAT_GATE    = 1,
+    FXCAT_COMP    = 2,
+    FXCAT_DRIVE   = 3,
+    FXCAT_EQ      = 4,
+    FXCAT_FILTER  = 5,
+    FXCAT_MOD     = 6,
+    FXCAT_MOD2    = 7,
+    FXCAT_PITCH   = 8,
+    FXCAT_DELAY   = 9,
+    FXCAT_REVERB  = 10
+};
+
+#define FX_ASSIGNABLE_SLOTS 10
+
+/* Signal-path lane per block when 2-Path Parallel Split is enabled */
+enum {
+    LANE_PRE  = 0, /* Shared input chain BEFORE Split (can be empty -> Split starts right at Guitar IN!) */
+    LANE_A    = 1, /* Parallel Path A (top) */
+    LANE_B    = 2, /* Parallel Path B (bottom) */
+    LANE_POST = 3  /* Shared output chain AFTER Merge (can be empty -> Merge rejoins right at OUT!) */
+};
+
+typedef struct {
+    uint8_t enabled; /* 0 = bypassed, 1 = active */
+    uint8_t model;   /* 0..127: for Amp/Cab = model; for 10 FX slots = (cat << 3) | (sub_model & 7) */
+    uint8_t p[4];    /* 0..127 four full normalized parameters */
+} fx_block_t;
+
+/* Maps an assignable block ID (0..11 except 3,4) to a dense 0..9 state index (-1 for NAM/CAB). */
+static inline int fx_slot_index(uint8_t blk) {
+    switch (blk) {
+    case FX_GATE:   return 0;
+    case FX_COMP:   return 1;
+    case FX_DRIVE:  return 2;
+    case FX_EQ:     return 3;
+    case FX_MOD:    return 4;
+    case FX_DELAY:  return 5;
+    case FX_REVERB: return 6;
+    case FX_PITCH:  return 7;
+    case FX_FILTER: return 8;
+    case FX_MOD2:   return 9;
+    default:        return -1;
+    }
+}
+
+/* Default out-of-the-box FXCAT_* for each assignable slot (0 for NAM/CAB). */
+static inline uint8_t fx_default_cat(uint8_t blk) {
+    switch (blk) {
+    case FX_GATE:   return FXCAT_GATE;
+    case FX_COMP:   return FXCAT_COMP;
+    case FX_DRIVE:  return FXCAT_DRIVE;
+    case FX_EQ:     return FXCAT_EQ;
+    case FX_MOD:    return FXCAT_MOD;
+    case FX_DELAY:  return FXCAT_DELAY;
+    case FX_REVERB: return FXCAT_REVERB;
+    case FX_PITCH:  return FXCAT_PITCH;
+    case FX_FILTER: return FXCAT_FILTER;
+    case FX_MOD2:   return FXCAT_MOD2;
+    default:        return 0u;
+    }
+}
+
+/* Effective FXCAT_* for block `blk` given its 7-bit `raw_model` byte. */
+static inline uint8_t fx_effective_cat(uint8_t blk, uint8_t raw_model) {
+    uint8_t def = fx_default_cat(blk);
+    if (def == 0u) return 0u;
+    uint8_t ov = (raw_model >> 3) & 0x0Fu;
+    if (ov >= FXCAT_GATE && ov <= FXCAT_REVERB) return ov;
+    return def;
+}
+
+static inline uint8_t fx_sub_model(uint8_t raw_model) {
+    return raw_model & 0x07u;
+}
+
+void fx_init(void);
+void fx_reset_state(void);
+void fx_reset_pre_time_state(void); /* Reset pre-Delay/Reverb transient filters at 0.0 without touching trails! */
+void fx_reset_slot_state(int slot_idx); /* Clear a single assignable slot's DSP state when its category changes */
+void fx_begin_block(void); /* Reset per-48-sample dynamic buffer pool counters (Mod1 / Rotary dual-instance) */
+
+/* Individual 48-sample stereo block processors (run in ITCM/OCRAM @ 48 kHz) */
+void fx_process_gate(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_comp(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_pitch(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_filter(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_mod(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_mod2(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_delay(float l[48], float r[48], const fx_block_t *b);
+void fx_process_reverb(float l[48], float r[48], const fx_block_t *b);
+
+/* Spillover / Trails variants: input_en=1 feeds guitar into FX, input_en=0 lets existing tail ring out! */
+void fx_process_delay_trails(float l[48], float r[48], const fx_block_t *b, int input_en);
+void fx_process_reverb_trails(float l[48], float r[48], const fx_block_t *b, int input_en);
+int  fx_delay_has_tail(void);
+int  fx_reverb_has_tail(void);
+
+#endif /* TONEX_FX_H */

@@ -1,0 +1,545 @@
+#include "usb_dev.h"
+#include "usb_desc.h"
+#include "board.h"
+#include "../deps/imxrt.h"
+#include <stddef.h>
+
+extern void *memcpy(void *dst, const void *src, size_t n);
+extern void *memset(void *dst, int c, size_t n);
+
+/* ChipIdea / EHCI Device Queue Head (64 bytes each, table 2048-byte aligned in OCRAM2) */
+typedef struct __attribute__((aligned(64))) {
+    volatile uint32_t capabilities;
+    volatile uint32_t current;
+    volatile uint32_t next;
+    volatile uint32_t token;
+    volatile uint32_t buffer[5];
+    volatile uint32_t reserved;
+    volatile uint32_t setup[2];
+    volatile uint32_t pad[4];
+} usb_dqh_t;
+
+/* ChipIdea / EHCI Transfer Descriptor (32-byte aligned in OCRAM2) */
+typedef struct __attribute__((aligned(32))) {
+    volatile uint32_t next;
+    volatile uint32_t token;
+    volatile uint32_t buffer[5];
+    volatile uint32_t reserved;
+} usb_dtd_t;
+
+/* All USB DMA structures placed in OCRAM2 (.usbdma at 0x20240000) */
+static usb_dqh_t g_dqh[16] __attribute__((section(".usbdma.dqh"), aligned(2048)));
+static usb_dtd_t g_dtd_ep0_out __attribute__((section(".usbdma"), aligned(32)));
+static usb_dtd_t g_dtd_ep0_in  __attribute__((section(".usbdma"), aligned(32)));
+static usb_dtd_t g_dtd_aud_out[2] __attribute__((section(".usbdma"), aligned(32)));
+static usb_dtd_t g_dtd_aud_in  __attribute__((section(".usbdma"), aligned(32)));
+static usb_dtd_t g_dtd_mid_out __attribute__((section(".usbdma"), aligned(32)));
+static usb_dtd_t g_dtd_mid_in  __attribute__((section(".usbdma"), aligned(32)));
+
+static uint8_t g_ep0_buf[288]  __attribute__((section(".usbdma"), aligned(32)));
+static uint8_t g_aud_rx[2][256] __attribute__((section(".usbdma"), aligned(32)));
+static uint8_t g_aud_tx[2][256] __attribute__((section(".usbdma"), aligned(32)));
+static uint8_t g_mid_rx[64]    __attribute__((section(".usbdma"), aligned(32)));
+static uint8_t g_mid_tx[2048]  __attribute__((section(".usbdma"), aligned(32)));
+static uint8_t g_aud_rx_cur = 0;
+static uint8_t g_aud_tx_cur = 0;
+
+static usb_audio_rx_cb_t g_cb_aud_rx;
+static usb_audio_tx_cb_t g_cb_aud_tx;
+static usb_midi_rx_cb_t  g_cb_mid_rx;
+static usb_stats_t       g_stats;
+
+static uint8_t g_alt_if1 = 0;
+static uint8_t g_alt_if2 = 0;
+static int     g_mid_tx_busy = 0;
+static uint8_t  g_aud_out_idle_polls = 0;
+static uint8_t  g_aud_in_idle_polls  = 0;
+static uint16_t g_mid_out_idle_polls = 0;
+
+/* MIDI TX queue (512 x 4-byte USB-MIDI packets = 2048 bytes in DTCM — fits a full 1 KB SysEx in 1 DMA!) */
+#define MIDI_TX_Q_MASK 511u
+static uint32_t g_mid_tx_q[512];
+static uint32_t g_mid_tx_head = 0;
+static uint32_t g_mid_tx_tail = 0;
+
+static void ep_prime(int ep, int is_in, usb_dtd_t *dtd, void *buf, uint32_t len) {
+    int idx = ep * 2 + (is_in ? 1 : 0);
+    uint32_t bit = is_in ? (1u << (16 + ep)) : (1u << ep);
+    uint32_t addr = (uint32_t)buf;
+
+    dtd->next  = 1u; /* Terminate */
+    dtd->token = (len << 16) | (1u << 15) | (1u << 7); /* IOC | ACTIVE */
+    dtd->buffer[0] = addr;
+    dtd->buffer[1] = (addr + 4096u) & ~0xFFFu;
+    dtd->buffer[2] = (addr + 8192u) & ~0xFFFu;
+    dtd->buffer[3] = (addr + 12288u) & ~0xFFFu;
+    dtd->buffer[4] = (addr + 16384u) & ~0xFFFu;
+
+    g_dqh[idx].next  = (uint32_t)dtd;
+    g_dqh[idx].token = 0u;
+    __asm__ volatile("dsb" ::: "memory");
+    USB1_ENDPTPRIME = bit;
+    while (USB1_ENDPTPRIME & bit) {}
+}
+
+static void ep_flush(int ep, int is_in) {
+    uint32_t bit = is_in ? (1u << (16 + ep)) : (1u << ep);
+    USB1_ENDPTFLUSH = bit;
+    while (USB1_ENDPTFLUSH & bit) {}
+}
+
+static void ep0_send(const void *data, uint32_t len, uint32_t req_len) {
+    if (len > req_len) len = req_len;
+    if (len > sizeof(g_ep0_buf)) len = sizeof(g_ep0_buf);
+    if (len > 0 && data != g_ep0_buf) memcpy(g_ep0_buf, data, len);
+    ep_prime(0, 1, &g_dtd_ep0_in, g_ep0_buf, len);
+    /* Status stage OUT ZLP */
+    ep_prime(0, 0, &g_dtd_ep0_out, g_ep0_buf, 0);
+}
+
+static void ep0_ack_in(void) {
+    ep_prime(0, 1, &g_dtd_ep0_in, g_ep0_buf, 0);
+}
+
+static void ep0_stall(void) {
+    USB1_ENDPTCTRL0 |= USB_ENDPTCTRL_TXS | USB_ENDPTCTRL_RXS;
+}
+
+static uint32_t make_str_desc(const char *ascii) {
+    uint32_t n = 0;
+    while (ascii[n] && n < 60u) n++;
+    g_ep0_buf[0] = (uint8_t)(2u + n * 2u);
+    g_ep0_buf[1] = 0x03u;
+    for (uint32_t i = 0; i < n; i++) {
+        g_ep0_buf[2u + i * 2u] = (uint8_t)ascii[i];
+        g_ep0_buf[3u + i * 2u] = 0u;
+    }
+    return 2u + n * 2u;
+}
+
+static void prime_audio_out(void) {
+    g_aud_rx_cur ^= 1u;
+    ep_prime(1, 0, &g_dtd_aud_out[g_aud_rx_cur], g_aud_rx[g_aud_rx_cur], EP_AUDIO_MAXPKT);
+}
+
+static void fill_audio_in_buf(uint8_t idx) {
+    if (g_cb_aud_tx) {
+        g_cb_aud_tx((int16_t *)g_aud_tx[idx], 48);
+    } else {
+        memset(g_aud_tx[idx], 0, 192);
+    }
+}
+
+static void start_audio_in(void) {
+    g_aud_tx_cur = 0;
+    fill_audio_in_buf(0);
+    ep_prime(1, 1, &g_dtd_aud_in, g_aud_tx[0], 192u);
+    /* Pre-render next packet so the next completion re-primes in < 2 microseconds! */
+    fill_audio_in_buf(1);
+}
+
+static void prime_audio_in(void) {
+    uint8_t next = g_aud_tx_cur ^ 1u;
+    ep_prime(1, 1, &g_dtd_aud_in, g_aud_tx[next], 192u);
+    /* Now fill the just-completed buffer for the following 1ms USB frame */
+    fill_audio_in_buf(g_aud_tx_cur);
+    g_aud_tx_cur = next;
+}
+
+static void prime_midi_out(void) {
+    ep_prime(2, 0, &g_dtd_mid_out, g_mid_rx, EP_MIDI_MAXPKT);
+}
+
+static void pump_midi_in(void) {
+    if (g_mid_tx_busy || !g_stats.configured) return;
+    uint32_t n = 0;
+    /* Batch up to 512 USB-MIDI packets (2048 bytes) into ONE ChipIdea EHCI DMA transfer!
+     * Hardware splits into back-to-back 64-byte Bulk packets (~10x faster backup streaming!). */
+    while (g_mid_tx_tail != g_mid_tx_head && n < 512u) {
+        uint32_t pkt = g_mid_tx_q[g_mid_tx_tail & MIDI_TX_Q_MASK];
+        g_mid_tx_tail++;
+        g_mid_tx[n * 4u + 0u] = (uint8_t)(pkt & 0xFFu);
+        g_mid_tx[n * 4u + 1u] = (uint8_t)((pkt >> 8) & 0xFFu);
+        g_mid_tx[n * 4u + 2u] = (uint8_t)((pkt >> 16) & 0xFFu);
+        g_mid_tx[n * 4u + 3u] = (uint8_t)((pkt >> 24) & 0xFFu);
+        n++;
+    }
+    if (n > 0) {
+        g_mid_tx_busy = 1;
+        ep_prime(2, 1, &g_dtd_mid_in, g_mid_tx, n * 4u);
+    }
+}
+
+static void handle_bus_reset(void) {
+    USB1_ENDPTSETUPSTAT = USB1_ENDPTSETUPSTAT;
+    USB1_ENDPTCOMPLETE  = USB1_ENDPTCOMPLETE;
+    while (USB1_ENDPTPRIME) {}
+    USB1_ENDPTFLUSH = 0xFFFFFFFFu;
+    while (USB1_ENDPTFLUSH) {}
+    USB1_DEVICEADDR = 0u;
+    g_stats.configured = 0;
+    g_stats.audio_out_active = 0;
+    g_stats.audio_in_active = 0;
+    g_alt_if1 = 0;
+    g_alt_if2 = 0;
+    g_mid_tx_busy = 0;
+    g_mid_tx_head = 0;
+    g_mid_tx_tail = 0;
+}
+
+static void handle_setup(void) {
+    uint32_t s0, s1;
+    do {
+        USB1_USBCMD |= USB_USBCMD_SUTW;
+        s0 = g_dqh[0].setup[0];
+        s1 = g_dqh[0].setup[1];
+    } while (!(USB1_USBCMD & USB_USBCMD_SUTW));
+    USB1_USBCMD &= ~USB_USBCMD_SUTW;
+    USB1_ENDPTSETUPSTAT = 1u;
+
+    ep_flush(0, 0);
+    ep_flush(0, 1);
+
+    uint8_t  bmReqType = (uint8_t)(s0 & 0xFFu);
+    uint8_t  bRequest  = (uint8_t)((s0 >> 8) & 0xFFu);
+    uint16_t wValue    = (uint16_t)((s0 >> 16) & 0xFFFFu);
+    uint16_t wIndex    = (uint16_t)(s1 & 0xFFFFu);
+    uint16_t wLength   = (uint16_t)((s1 >> 16) & 0xFFFFu);
+
+    uint8_t req_kind = bmReqType & 0x60u;
+
+    if (req_kind == 0x00u) { /* Standard Request */
+        switch (bRequest) {
+        case 0x00u: /* GET_STATUS */
+            g_ep0_buf[0] = 0; g_ep0_buf[1] = 0;
+            ep0_send(g_ep0_buf, 2, wLength);
+            return;
+        case 0x01u: /* CLEAR_FEATURE */
+        case 0x03u: /* SET_FEATURE */
+            ep0_ack_in();
+            return;
+        case 0x05u: /* SET_ADDRESS */
+            USB1_DEVICEADDR = USB_DEVICEADDR_USBADRA | USB_DEVICEADDR_USBADR(wValue & 0x7Fu);
+            ep0_ack_in();
+            return;
+        case 0x06u: { /* GET_DESCRIPTOR */
+            uint8_t dtype = (uint8_t)(wValue >> 8);
+            uint8_t didx  = (uint8_t)(wValue & 0xFFu);
+            if (dtype == 0x01u) {
+                ep0_send(USB_DEV_DESC, sizeof(USB_DEV_DESC), wLength);
+                return;
+            }
+            if (dtype == 0x02u) {
+                ep0_send(USB_CFG_DESC, sizeof(USB_CFG_DESC), wLength);
+                return;
+            }
+            if (dtype == 0x03u) {
+                if (didx == 0u) {
+                    static const uint8_t LANG[4] = { 4, 0x03, 0x09, 0x04 };
+                    ep0_send(LANG, 4, wLength);
+                    return;
+                } else if (didx == 1u) {
+                    ep0_send(g_ep0_buf, make_str_desc("OpenToneX"), wLength);
+                    return;
+                } else if (didx == 2u) {
+                    ep0_send(g_ep0_buf, make_str_desc("ToneX One"), wLength);
+                    return;
+                } else if (didx == 3u) {
+                    ep0_send(g_ep0_buf, make_str_desc("TONEX-0002"), wLength);
+                    return;
+                }
+            }
+            ep0_stall();
+            return;
+        }
+        case 0x08u: /* GET_CONFIGURATION */
+            g_ep0_buf[0] = (uint8_t)g_stats.configured;
+            ep0_send(g_ep0_buf, 1, wLength);
+            return;
+        case 0x09u: /* SET_CONFIGURATION */
+            g_stats.configured = (wValue != 0u) ? 1u : 0u;
+            if (g_stats.configured) {
+                /* EP1 OUT & IN: Isochronous (type=1), maxpkt=200, MULT=1 on BOTH OUT and IN! */
+                g_dqh[2].capabilities = (1u << 30) | (EP_AUDIO_MAXPKT << 16) | (1u << 29);
+                g_dqh[2].next = 1u;
+                g_dqh[3].capabilities = (1u << 30) | (EP_AUDIO_MAXPKT << 16) | (1u << 29);
+                g_dqh[3].next = 1u;
+                USB1_ENDPTCTRL1 = USB_ENDPTCTRL_RXE | USB_ENDPTCTRL_RXR | USB_ENDPTCTRL_RXT(1) |
+                                  USB_ENDPTCTRL_TXE | USB_ENDPTCTRL_TXR | USB_ENDPTCTRL_TXT(1);
+
+                /* EP2 OUT & IN: Bulk MIDI (type=2), maxpkt=64 */
+                g_dqh[4].capabilities = (EP_MIDI_MAXPKT << 16) | (1u << 29);
+                g_dqh[4].next = 1u;
+                g_dqh[5].capabilities = (EP_MIDI_MAXPKT << 16) | (1u << 29);
+                g_dqh[5].next = 1u;
+                USB1_ENDPTCTRL2 = USB_ENDPTCTRL_RXE | USB_ENDPTCTRL_RXR | USB_ENDPTCTRL_RXT(2) |
+                                  USB_ENDPTCTRL_TXE | USB_ENDPTCTRL_TXR | USB_ENDPTCTRL_TXT(2);
+
+                g_mid_tx_busy = 0;
+                prime_midi_out();
+            }
+            ep0_ack_in();
+            return;
+        case 0x0Au: /* GET_INTERFACE */
+            if (wIndex == 1u) g_ep0_buf[0] = g_alt_if1;
+            else if (wIndex == 2u) g_ep0_buf[0] = g_alt_if2;
+            else g_ep0_buf[0] = 0u;
+            ep0_send(g_ep0_buf, 1, wLength);
+            return;
+        case 0x0Bu: /* SET_INTERFACE */
+            if (wIndex == 1u) {
+                g_alt_if1 = (uint8_t)(wValue & 0xFFu);
+                ep_flush(1, 0);
+                g_stats.audio_out_active = (g_alt_if1 == 1u) ? 1u : 0u;
+                if (g_stats.audio_out_active) prime_audio_out();
+            } else if (wIndex == 2u) {
+                g_alt_if2 = (uint8_t)(wValue & 0xFFu);
+                ep_flush(1, 1);
+                g_stats.audio_in_active = (g_alt_if2 == 1u) ? 1u : 0u;
+                if (g_stats.audio_in_active) start_audio_in();
+            }
+            ep0_ack_in();
+            return;
+        default:
+            ep0_stall();
+            return;
+        }
+    } else if (req_kind == 0x20u) { /* UAC1 Class-Specific Request (e.g. sampling freq) */
+        if (bmReqType & 0x80u) {
+            /* Return 48000 Hz (0x00BB80) for any GET_CUR / GET_MIN / GET_MAX */
+            g_ep0_buf[0] = 0x80u; g_ep0_buf[1] = 0xBBu; g_ep0_buf[2] = 0x00u; g_ep0_buf[3] = 0x00u;
+            ep0_send(g_ep0_buf, (wLength < 4u) ? wLength : 4u, wLength);
+        } else {
+            if (wLength > 0u) {
+                ep_prime(0, 0, &g_dtd_ep0_out, g_ep0_buf, (wLength > 64u) ? 64u : wLength);
+            }
+            ep0_ack_in();
+        }
+        return;
+    }
+
+    ep0_stall();
+}
+
+void usb_dev_init(usb_audio_rx_cb_t on_audio_rx,
+                  usb_audio_tx_cb_t on_audio_tx,
+                  usb_midi_rx_cb_t  on_midi_rx) {
+    g_cb_aud_rx = on_audio_rx;
+    g_cb_aud_tx = on_audio_tx;
+    g_cb_mid_rx = on_midi_rx;
+    memset(&g_stats, 0, sizeof(g_stats));
+    memset(g_dqh, 0, sizeof(g_dqh));
+
+    /* Enable USB1 480 MHz PLL3 */
+    CCM_ANALOG_PLL_USB1_CLR = CCM_ANALOG_PLL_USB1_BYPASS;
+    CCM_ANALOG_PLL_USB1_SET = CCM_ANALOG_PLL_USB1_ENABLE | CCM_ANALOG_PLL_USB1_POWER | CCM_ANALOG_PLL_USB1_EN_USB_CLKS;
+    while (!(CCM_ANALOG_PLL_USB1 & CCM_ANALOG_PLL_USB1_LOCK)) {}
+
+    /* Detach cleanly from ROM SDP so Windows drops 1FC9:0135 and enumerates our new device */
+    USB1_USBCMD &= ~USB_USBCMD_RS;
+    board_delay_ms(60);
+
+    /* Reset USB1 controller */
+    USB1_USBCMD = USB_USBCMD_RST;
+    while (USB1_USBCMD & USB_USBCMD_RST) {}
+
+    /* Reset & power up USBPHY1 */
+    USBPHY1_CTRL_SET = (1u << 31); /* SFTRST */
+    board_delay_ms(1);
+    USBPHY1_CTRL_CLR = (1u << 31) | (1u << 30); /* clear SFTRST & CLKGATE */
+    USBPHY1_PWD = 0u; /* power on all PHY blocks */
+
+    /* Configure Device Mode + Setup Lockout Off + Force Full-Speed (12 Mbps for UAC1 + MIDI!) */
+    USB1_USBMODE = USB_USBMODE_CM(2) | USB_USBMODE_SLOM;
+    USB1_PORTSC1 |= USB_PORTSC1_PFSC;
+    USB1_USBCMD = USB_USBCMD_ITC(0); /* immediate interrupt threshold */
+
+    /* Init EP0 OUT (idx 0) & EP0 IN (idx 1) queue heads */
+    g_dqh[0].capabilities = (64u << 16) | (1u << 29) | (1u << 15); /* maxpkt=64, ZLT=1, IOS=1 */
+    g_dqh[0].next = 1u;
+    g_dqh[1].capabilities = (64u << 16) | (1u << 29);              /* maxpkt=64, ZLT=1 */
+    g_dqh[1].next = 1u;
+
+    __asm__ volatile("dsb" ::: "memory");
+    USB1_ENDPOINTLISTADDR = (uint32_t)g_dqh;
+    USB1_USBSTS = USB1_USBSTS;
+
+    /* Connect D+ pull-up! */
+    USB1_USBCMD |= USB_USBCMD_RS;
+}
+
+void usb_dev_poll(void) {
+    uint32_t sts = USB1_USBSTS;
+    if (sts & (1u << 6)) { /* URI: USB Bus Reset */
+        USB1_USBSTS = (1u << 6);
+        handle_bus_reset();
+    }
+    if (sts & (1u << 2)) { /* PCI: Port Change */
+        USB1_USBSTS = (1u << 2);
+    }
+    if (sts & 1u) { /* UI: USB Interrupt (transfer complete / setup) */
+        USB1_USBSTS = 1u;
+    }
+
+    if (USB1_ENDPTSETUPSTAT & 1u) {
+        handle_setup();
+    }
+
+    uint32_t comp = USB1_ENDPTCOMPLETE;
+    if (comp) {
+        USB1_ENDPTCOMPLETE = comp;
+
+        /* EP1 OUT: Isochronous Audio OUT from Host/DAW (48 stereo 16-bit frames = 192 bytes) */
+        if (comp & (1u << 1)) {
+            uint8_t done_idx = g_aud_rx_cur;
+            uint32_t tok = g_dtd_aud_out[done_idx].token;
+            uint32_t rem = (tok >> 16) & 0x7FFFu;
+            uint32_t got = (rem <= EP_AUDIO_MAXPKT) ? (EP_AUDIO_MAXPKT - rem) : 0u;
+            g_stats.last_aud_out_tok = tok;
+            g_stats.last_aud_out_len = got;
+            if (tok & 0x08u) {
+                /* Recover cleanly from any ISO OUT transaction error */
+                ep_flush(1, 0);
+            }
+            /* Re-prime the OTHER buffer immediately before processing completed buffer! */
+            if (g_stats.audio_out_active) prime_audio_out();
+            g_stats.audio_rx_pkts++;
+            uint32_t nframes = got / 4u;
+            if (nframes > 50u) nframes = 50u;
+            if (nframes > 0u && !(tok & 0x08u) && g_cb_aud_rx) {
+                g_cb_aud_rx((const int16_t *)g_aud_rx[done_idx], (int)nframes);
+            }
+        }
+
+        /* EP1 IN: Isochronous Audio IN to Host/DAW (48 stereo 16-bit frames = 192 bytes) */
+        if (comp & (1u << 17)) {
+            g_stats.audio_tx_pkts++;
+            if (g_stats.audio_in_active) prime_audio_in();
+        }
+
+        /* EP2 OUT: Bulk USB-MIDI from Host/DAW/Line6-POD-HD-PRO */
+        if (comp & (1u << 2)) {
+            g_mid_out_idle_polls = 0;
+            uint32_t rem = (g_dtd_mid_out.token >> 16) & 0x7FFFu;
+            uint32_t got = (rem <= EP_MIDI_MAXPKT) ? (EP_MIDI_MAXPKT - rem) : 0u;
+            uint8_t local_mid[64];
+            if (got > 0u) memcpy(local_mid, g_mid_rx, got);
+            prime_midi_out();
+            g_stats.midi_rx_pkts++;
+            if (g_cb_mid_rx) {
+                for (uint32_t i = 0; i + 4u <= got; i += 4u) {
+                    g_cb_mid_rx(local_mid[i] & 0x0Fu, local_mid[i + 1u], local_mid[i + 2u], local_mid[i + 3u]);
+                }
+            }
+        }
+
+        /* EP2 IN: Bulk USB-MIDI TX complete */
+        if (comp & (1u << 18)) {
+            g_stats.midi_tx_pkts++;
+            g_mid_tx_busy = 0;
+        }
+    }
+
+    /* Self-heal Isochronous OUT/IN ONLY if genuinely unprimed AND no completion is pending!
+     * Checking USB1_ENDPTCOMPLETE prevents stealing a valid packet that completed right after line 381. */
+    if (g_stats.audio_out_active &&
+        !(USB1_ENDPTCOMPLETE & (1u << 1)) &&
+        !(USB1_ENDPTSTATUS & (1u << 1)) &&
+        !(USB1_ENDPTPRIME & (1u << 1))) {
+        if (++g_aud_out_idle_polls >= 4u) {
+            g_aud_out_idle_polls = 0;
+            g_stats.aud_out_reheals++;
+            prime_audio_out();
+        }
+    } else {
+        g_aud_out_idle_polls = 0;
+    }
+    if (g_stats.audio_in_active &&
+        !(USB1_ENDPTCOMPLETE & (1u << 17)) &&
+        !(USB1_ENDPTSTATUS & (1u << 17)) &&
+        !(USB1_ENDPTPRIME & (1u << 17))) {
+        if (++g_aud_in_idle_polls >= 4u) {
+            g_aud_in_idle_polls = 0;
+            prime_audio_in();
+        }
+    } else {
+        g_aud_in_idle_polls = 0;
+    }
+    /* Self-heal EP2 OUT (USB-MIDI RX) ONLY after 500 consecutive idle polls unprimed!
+     * Without debounce, a Bulk OUT packet completing between reading ENDPTCOMPLETE and ENDPTSTATUS
+     * would be silently overwritten during high-speed SysEx streams (flash write / NAM upload). */
+    if (g_stats.configured &&
+        !(USB1_ENDPTSTATUS & (1u << 2)) &&
+        !(USB1_ENDPTPRIME & (1u << 2)) &&
+        !(USB1_ENDPTCOMPLETE & (1u << 2))) {
+        if (++g_mid_out_idle_polls >= 500u) {
+            g_mid_out_idle_polls = 0;
+            if (!(USB1_ENDPTCOMPLETE & (1u << 2))) {
+                prime_midi_out();
+            }
+        }
+    } else {
+        g_mid_out_idle_polls = 0;
+    }
+
+    pump_midi_in();
+}
+
+int usb_midi_send(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
+    if (!g_stats.configured) return 0;
+    if ((uint32_t)(g_mid_tx_head - g_mid_tx_tail) >= 504u) return 0;
+    uint32_t pkt = (uint32_t)(cin & 0x0Fu) |
+                   ((uint32_t)b0 << 8) |
+                   ((uint32_t)b1 << 16) |
+                   ((uint32_t)b2 << 24);
+    g_mid_tx_q[g_mid_tx_head & MIDI_TX_Q_MASK] = pkt;
+    g_mid_tx_head++;
+    return 1;
+}
+
+int usb_midi_tx_idle(void) {
+    return (g_stats.configured && !g_mid_tx_busy && g_mid_tx_head == g_mid_tx_tail) ? 1 : 0;
+}
+
+void usb_midi_flush_tx(uint32_t timeout_ms) {
+    if (!g_stats.configured) return;
+    uint32_t start = ARM_DWT_CYCCNT;
+    uint32_t limit = timeout_ms * 600000u; /* 600 MHz CPU cycles */
+    while (!usb_midi_tx_idle()) {
+        if (USB1_ENDPTCOMPLETE & (1u << 18)) {
+            USB1_ENDPTCOMPLETE = (1u << 18);
+            g_stats.midi_tx_pkts++;
+            g_mid_tx_busy = 0;
+        }
+        pump_midi_in();
+        board_led_pwm_tick();
+        if ((uint32_t)(ARM_DWT_CYCCNT - start) >= limit) break;
+    }
+}
+
+void usb_midi_send_sysex(const uint8_t *data, int len) {
+    if (!g_stats.configured || len <= 0) return;
+    uint32_t needed = (uint32_t)((len + 2) / 3);
+    if ((uint32_t)(g_mid_tx_head - g_mid_tx_tail) + needed > 504u) return;
+    int i = 0;
+    while (i < len) {
+        int rem = len - i;
+        if (rem > 3) {
+            usb_midi_send(0x04u, data[i], data[i + 1], data[i + 2]);
+            i += 3;
+        } else if (rem == 3) {
+            usb_midi_send(0x07u, data[i], data[i + 1], data[i + 2]);
+            break;
+        } else if (rem == 2) {
+            usb_midi_send(0x06u, data[i], data[i + 1], 0u);
+            break;
+        } else {
+            usb_midi_send(0x05u, data[i], 0u, 0u);
+            break;
+        }
+    }
+}
+
+const usb_stats_t *usb_dev_stats(void) {
+    return &g_stats;
+}

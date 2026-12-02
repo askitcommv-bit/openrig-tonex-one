@@ -1,0 +1,101 @@
+#ifndef TONEX_CAB_IR_H
+#define TONEX_CAB_IR_H
+
+#include <stdint.h>
+#include "fx.h"
+
+/* 1024-sample (21.33 ms @ 48 kHz) Zero-Latency Partitioned-FFT Cabinet IR + Dual-Mic Studio Engine!
+ * Partition size B = 48 samples (matches DSP_BLOCK_SIZE), FFT size N = 128, 22 partitions = 1056 >= 1024.
+ * Supports:
+ *   - model == 0:     Custom uploaded .wav IR (1024 samples)
+ *   - model == 1..16: 16 Iconic Real-World Speaker Cabinets synthesized with Dual Studio Microphones,
+ *                     Cap-to-Edge position, Straight/45/90 deg angle, Close-to-Room distance & Blend! */
+#define CAB_IR_SAMPLES   1024u
+#define CAB_NUM_UNITS    2u
+#define CAB_IR_POOL_SIZE 20u
+#define CAB_IR_NONE      0xFFu
+
+/* 16 Iconic Speaker Cabinets (0 = Custom .wav IR, 1..16 = Built-in Cabinets) */
+enum {
+    CAB_MODEL_CUSTOM        = 0,  /* Custom uploaded .wav Impulse Response */
+    CAB_MODEL_MESA_412_V30  = 1,  /* Mesa Boogie Rectifier 4x12 (Celestion V30) */
+    CAB_MODEL_MARSH_412_GB  = 2,  /* Marshall 1960A 4x12 (Celestion Greenback G12M) */
+    CAB_MODEL_MARSH_412_T75 = 3,  /* Marshall 1960B 4x12 (Celestion G12T-75) */
+    CAB_MODEL_EVH_412       = 4,  /* EVH 5150 III 4x12 (Celestion G12EVH) */
+    CAB_MODEL_ORANGE_412    = 5,  /* Orange PPC412 4x12 (Celestion V30 Dark) */
+    CAB_MODEL_BOGNER_412    = 6,  /* Bogner Uberkab 4x12 (V30 + G12T-75 Mix) */
+    CAB_MODEL_FRIEDMAN_412  = 7,  /* Friedman 4x12 (Greenback + V30 Mix) */
+    CAB_MODEL_TWIN_212      = 8,  /* Fender '65 Twin 2x12 Open-Back (Jensen C12K) */
+    CAB_MODEL_VOX_212_BLUE  = 9,  /* Vox AC30 2x12 Open-Back (Celestion Alnico Blue) */
+    CAB_MODEL_MESA_212_V30  = 10, /* Mesa Boogie 2x12 Horizontal (Celestion V30) */
+    CAB_MODEL_JC120_212     = 11, /* Roland JC-120 2x12 Open-Back (Clean) */
+    CAB_MODEL_BASSMAN_410   = 12, /* Fender '59 Bassman 4x10 Open-Back (Jensen P10R) */
+    CAB_MODEL_TWEED_112     = 13, /* Fender Tweed Deluxe 1x12 Open-Back (Jensen P12Q) */
+    CAB_MODEL_CREAM_112     = 14, /* Boutique 1x12 (Celestion Creamback G12M-65) */
+    CAB_MODEL_SVT_810       = 15, /* Ampeg SVT-810E 8x10 Fridge (Classic Bass) */
+    CAB_MODEL_BASS_410_HRN  = 16, /* Aguilar / Ampeg 4x10 + Tweeter (Modern Bass) */
+    CAB_NUM_MODELS          = 17
+};
+
+/* 8 Studio Microphones (for Mic 1: 0..7; for Mic 2: 0=Off, 1..8 = MIC_SM57..MIC_M160) */
+enum {
+    MIC_SM57  = 0, /* Shure SM57 Dynamic */
+    MIC_R121  = 1, /* Royer R-121 Ribbon */
+    MIC_MD421 = 2, /* Sennheiser MD421 Dynamic */
+    MIC_U87   = 3, /* Neumann U87 Condenser */
+    MIC_E906  = 4, /* Sennheiser e906 Flat Dynamic */
+    MIC_C414  = 5, /* AKG C414 Condenser */
+    MIC_SM7B  = 6, /* Shure SM7B Broadcast Dynamic */
+    MIC_M160  = 7, /* Beyerdynamic M160 Hypercardioid Ribbon */
+    MIC_COUNT = 8
+};
+
+/* Dual-Mic & Position configuration per Cab unit (12 compact 7-bit bytes!) */
+typedef struct {
+    uint8_t mic1_type;   /* 0..7 (MIC_SM57 .. MIC_M160) */
+    uint8_t mic1_pos;    /* 0..127 (0 = Center Dust Cap, 64 = Cap Edge, 127 = Outer Cone) */
+    uint8_t mic1_angle;  /* 0 = Straight (0 deg on-axis), 1 = Angled 45 deg, 2 = Off-Axis 90 deg */
+    uint8_t mic1_dist;   /* 0..127 (0 = Close Grille 0", 48 = 3", 96 = 12", 127 = Room 24") */
+    uint8_t mic2_type;   /* 0 = Off (Single Mic), 1..8 = Mic 2 (mic2_type - 1 -> MIC_SM57..MIC_M160) */
+    uint8_t mic2_pos;    /* 0..127 (Cap -> Edge -> Cone) */
+    uint8_t mic2_angle;  /* 0 = Straight 0 deg, 1 = 45 deg, 2 = 90 deg */
+    uint8_t mic2_dist;   /* 0..127 (Close -> Room) */
+    uint8_t mic_blend;   /* 0..127 (0 = 100% Mic 1, 64 = 50/50, 127 = 100% Mic 2) */
+    uint8_t mic2_phase;  /* 0 = Normal (0 deg), 1 = Invert Mic 2 (180 deg) */
+    uint8_t room_mix;    /* 0..127 Studio Room Early Reflections Ambience */
+    uint8_t reserved;    /* 0 */
+} cab_mic_cfg_t;
+
+/* Shared IR pool slot in OCRAM2 (20 x 2080 B = 41,600 B) */
+typedef struct {
+    uint32_t valid;                    /* 0x49523130 ("IR10") when valid */
+    float    scale;                    /* peak scale factor: float_ir[n] = (float)pcm[n] * scale */
+    char     name[24];
+    int16_t  pcm[CAB_IR_SAMPLES];
+} cab_ir_pool_slot_t;
+
+void cab_ir_default_mic(cab_mic_cfg_t *m, int unit);
+void cab_ir_init(void);
+void cab_ir_reset(int unit);
+void cab_ir_reset_all(void);
+
+/* Load a 1024-sample float / int16 custom IR into active unit (0=CAB1, 1=CAB2) */
+void cab_ir_load_float(int unit, const float ir[CAB_IR_SAMPLES]);
+void cab_ir_load_i16(int unit, const int16_t pcm[CAB_IR_SAMPLES], float scale);
+
+/* Set Dual-Mic + Position config on active unit (re-synthesizes built-in cab IR in 58 us!) */
+void cab_ir_set_mic_cfg(int unit, const cab_mic_cfg_t *cfg);
+void cab_ir_get_mic_cfg(int unit, cab_mic_cfg_t *out);
+
+/* Load one of the 16 built-in speaker cabs (1..16) with current Mic 1 + Mic 2 positioning */
+void cab_ir_load_builtin(int unit, uint8_t model);
+
+/* Process 48-sample stereo block through Cab unit (0=CAB1, 1=CAB2):
+ *   b->model: 0=Custom .wav IR, 1..16=Built-in Cab + Dual-Mic Studio Positioning
+ *   b->p[0]:  Low Cut HPF (20..300 Hz)
+ *   b->p[1]:  High Cut LPF (2.0..18.0 kHz)
+ *   b->p[2]:  Level (-12..+12 dB, 64=0 dB)
+ *   b->p[3]:  Align Delay (0.0..5.0 ms for dual-cab phase alignment / stereo width) */
+void cab_ir_process(int unit, float l[48], float r[48], const fx_block_t *b);
+
+#endif /* TONEX_CAB_IR_H */

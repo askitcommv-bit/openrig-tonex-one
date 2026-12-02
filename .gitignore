@@ -1,0 +1,10 @@
+/target/
+**/target/
+**/dist/
+tone3000.key
+*.tmp
+*.elf
+*.o
+*.map
+.DS_Store
+Thumbs.db

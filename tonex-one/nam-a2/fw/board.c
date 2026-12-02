@@ -1,0 +1,241 @@
+#include "board.h"
+#include "codec.h"
+#include "../deps/imxrt.h"
+
+typedef struct {
+    volatile uint32_t *mux, *pad, *dr, *gdir;
+    uint32_t mask;
+} led_pin_t;
+
+static const led_pin_t LED_PINS[12] = {
+    /* 0: BASS R,G,B */
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_00, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_00, &GPIO1_DR, &GPIO1_GDIR, (1u << 16) },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_11,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B1_11,    &GPIO2_DR, &GPIO2_GDIR, (1u << 27) },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_09,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B1_09,    &GPIO2_DR, &GPIO2_GDIR, (1u << 25) },
+    /* 1: MID R,G,B */
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_05,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_05,    &GPIO2_DR, &GPIO2_GDIR, (1u << 5)  },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_10,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_10,    &GPIO2_DR, &GPIO2_GDIR, (1u << 10) },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_11,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_11,    &GPIO2_DR, &GPIO2_GDIR, (1u << 11) },
+    /* 2: TREBLE R,G,B */
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_09,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_09,    &GPIO2_DR, &GPIO2_GDIR, (1u << 9)  },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_04,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_04,    &GPIO2_DR, &GPIO2_GDIR, (1u << 4)  },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_03,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_03,    &GPIO2_DR, &GPIO2_GDIR, (1u << 3)  },
+    /* 3: ALT R,G,B */
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_01, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_01, &GPIO1_DR, &GPIO1_GDIR, (1u << 17) },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_02, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_02, &GPIO1_DR, &GPIO1_GDIR, (1u << 18) },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_03, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_03, &GPIO1_DR, &GPIO1_GDIR, (1u << 19) },
+};
+
+static void disable_watchdogs(void) {
+    if (WDOG1_WCR & WDOG_WCR_WDE) WDOG1_WCR &= ~WDOG_WCR_WDE;
+    if (WDOG2_WCR & WDOG_WCR_WDE) WDOG2_WCR &= ~WDOG_WCR_WDE;
+    if (WDOG3_CS & (1u << 7)) {
+        WDOG3_CNT = 0xD928C520u;
+        WDOG3_TOVAL = 0xFFFFu;
+        WDOG3_CS = (WDOG3_CS & ~(1u << 7)) | (1u << 5);
+    }
+}
+
+void board_init_clocks_600mhz(void) {
+    disable_watchdogs();
+
+    /* Enable all peripheral clocks */
+    CCM_CCGR0 = 0xFFFFFFFFu; CCM_CCGR1 = 0xFFFFFFFFu; CCM_CCGR2 = 0xFFFFFFFFu;
+    CCM_CCGR3 = 0xFFFFFFFFu; CCM_CCGR4 = 0xFFFFFFFFu; CCM_CCGR5 = 0xFFFFFFFFu;
+    CCM_CCGR6 = 0xFFFFFFFFu;
+
+    /* Enable I-Cache (leave D-Cache off so USB1 DMA in OCRAM2 is always coherent;
+     * NAM A2-Lite code/data live in 0-wait ITCM/DTCM so CPU load stays ~30%!). */
+    SCB_CACHE_ICIALLU = 0;
+    __asm__ volatile("dsb\nisb" ::: "memory");
+    SCB_CCR |= SCB_CCR_IC;
+    __asm__ volatile("dsb\nisb" ::: "memory");
+
+    /* Bump DCDC VDD_SOC to 1.25V (TRG=0x12) for 600 MHz */
+    DCDC_REG3 = (DCDC_REG3 & ~0x1Fu) | 0x12u;
+    while (!(DCDC_REG0 & (1u << 31))) {}
+
+    /* Lock ARM PLL1 to 1200 MHz / 2 = 600 MHz */
+    CCM_ANALOG_PLL_ARM_SET = CCM_ANALOG_PLL_ARM_BYPASS;
+    while (CCM_CDHIPR & 0x10000u) {}
+    CCM_CACRR = 1u;
+    while (CCM_CDHIPR & 0x10000u) {}
+    CCM_ANALOG_PLL_ARM = CCM_ANALOG_PLL_ARM_BYPASS | CCM_ANALOG_PLL_ARM_ENABLE | CCM_ANALOG_PLL_ARM_DIV_SELECT(100);
+    while (!(CCM_ANALOG_PLL_ARM & CCM_ANALOG_PLL_ARM_LOCK)) {}
+    CCM_ANALOG_PLL_ARM_CLR = CCM_ANALOG_PLL_ARM_BYPASS;
+
+    /* PIT on 24 MHz crystal */
+    CCM_CSCMR1 = (CCM_CSCMR1 & ~0x7Fu) | (1u << 6);
+    PIT_MCR = 0;
+
+    /* Enable DWT cycle counter */
+    ARM_DEMCR |= ARM_DEMCR_TRCENA;
+    ARM_DWT_CTRL |= ARM_DWT_CTRL_CYCCNTENA;
+}
+
+void board_delay_ms(uint32_t ms) {
+    while (ms--) {
+        PIT_TCTRL0 = 0;
+        PIT_LDVAL0 = 24000u - 1u;
+        PIT_TFLG0 = 1;
+        PIT_TCTRL0 = 1;
+        while (!(PIT_TFLG0 & 1u)) {}
+    }
+    PIT_TCTRL0 = 0;
+}
+
+static uint16_t read_adc1(uint32_t ch) {
+    IMXRT_ADC1.HC0 = ch;
+    for (int t = 0; t < 100000 && !(IMXRT_ADC1.HS & 1u); t++) {}
+    return (uint16_t)(IMXRT_ADC1.R0 & 0xFFFu);
+}
+
+void board_init_io(void) {
+    IOMUXC_GPR_GPR26 = 0; IOMUXC_GPR_GPR27 = 0; IOMUXC_GPR_GPR28 = 0; IOMUXC_GPR_GPR29 = 0;
+
+    /* Power on 3.3V UI/Pot rail (AD_B0_05 HIGH) */
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B0_05 = 0x15u;
+    GPIO1_DR |= (1u << 5);
+    GPIO1_GDIR |= (1u << 5);
+
+    /* Hold 1/4" output anti-pop mute ON (AD_B0_03 HIGH -> TP19 muted) and AK4619VN PDN LOW (B1_04 LOW),
+     * while enabling the analog split-rail power supply (AD_B0_00 HIGH -> TP23 = 3.30 V) early so the
+     * 220 uF +/-V rail capacitors finish ramping during the LED boot sweep before USB & codec init! */
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B0_03 = 0x15u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B0_03 = (4u << 3);
+    GPIO1_DR   |= (1u << 3);
+    GPIO1_GDIR |= (1u << 3);
+
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_04 = 0x15u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_B1_04 = (4u << 3);
+    GPIO2_DR   &= ~(1u << 20);
+    GPIO2_GDIR |= (1u << 20);
+
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B0_00 = 0x15u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B0_00 = (4u << 3);
+    GPIO1_DR   |= (1u << 0);
+    GPIO1_GDIR |= (1u << 0);
+
+    board_delay_ms(30);
+
+    /* Configure all 12 RGB LEDs as outputs (initially off) */
+    for (int i = 0; i < 12; i++) {
+        *LED_PINS[i].mux = 0x15u;
+        *LED_PINS[i].pad = (4u << 3);
+        *LED_PINS[i].dr &= ~LED_PINS[i].mask;
+        *LED_PINS[i].gdir |= LED_PINS[i].mask;
+    }
+
+    /* Configure Stomp footswitch (empirically verified complementary SPDT momentary poles:
+     *   GPIO_B1_08    = GPIO2_IO24: active-LOW  (1 = released, 0 = pressed)
+     *   GPIO_AD_B0_04 = GPIO1_IO04: active-HIGH (0 = released, 1 = pressed)
+     * Leave hardware external pull bias intact; only enable ALT5 GPIO input + SION. */
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_08    = 0x15u;
+    GPIO2_GDIR &= ~(1u << 24);
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B0_04 = 0x15u;
+    GPIO1_GDIR &= ~(1u << 4);
+
+    /* Configure physical ALT button (empirically verified: GPIO_SD_B1_04 = GPIO3_IO04, active-LOW) */
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_04 = 0x15u;
+    GPIO3_GDIR &= ~(1u << 4);
+
+    /* Disable digital keeper/pull on the 4 confirmed potentiometer ADC pins */
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_05 = 0u; /* BASS   = ADC1 ch10 */
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_04 = 0u; /* MID    = ADC1 ch09 */
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B0_14 = 0u; /* TREBLE = ADC1 ch03 */
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B0_15 = 0u; /* VOLUME = ADC1 ch04 */
+
+    /* Init & calibrate ADC1 (12-bit, 8-sample hardware average) */
+    IMXRT_ADC1.CFG = (2u << 2) | (3u << 0) | (1u << 4) | (3u << 8) | (1u << 14);
+    IMXRT_ADC1.GC  = (1u << 0) | (1u << 5);
+    IMXRT_ADC1.GC |= (1u << 7);
+    for (int t = 0; t < 100000 && (IMXRT_ADC1.GC & (1u << 7)); t++) {}
+}
+
+/* Software 6-bit RGB PWM targets (0..63) for accurate white balance & zero flicker (~2.3 kHz @ 600 MHz).
+ * Red LEDs have ~1.9V Vf vs ~3.1V for Green/Blue, so Red needs ~22% duty to match 100% Green! */
+static uint8_t g_led_rgb[4][3];
+
+void board_led_set_rgb15(int led, uint8_t r, uint8_t g, uint8_t b) {
+    if (led < 0 || led > 3) return;
+    g_led_rgb[led][0] = (r > 63u) ? 63u : r;
+    g_led_rgb[led][1] = (g > 63u) ? 63u : g;
+    g_led_rgb[led][2] = (b > 63u) ? 63u : b;
+}
+
+void board_led_pwm_tick(void) {
+    uint32_t phase = (board_cycles() >> 12) & 63u; /* 64-step cycle @ ~2.29 kHz */
+    for (int led = 0; led < 4; led++) {
+        const led_pin_t *p = &LED_PINS[led * 3];
+        if (phase < g_led_rgb[led][0]) *p[0].dr |= p[0].mask; else *p[0].dr &= ~p[0].mask;
+        if (phase < g_led_rgb[led][1]) *p[1].dr |= p[1].mask; else *p[1].dr &= ~p[1].mask;
+        if (phase < g_led_rgb[led][2]) *p[2].dr |= p[2].mask; else *p[2].dr &= ~p[2].mask;
+    }
+}
+
+void board_led_set(int led, int r, int g, int b) {
+    if (led < 0 || led > 3) return;
+    if (r && g && b) {
+        board_led_set_rgb15(led, 14u, 63u, 24u);
+    } else if (r && g) {
+        board_led_set_rgb15(led, 22u, 63u, 0u);
+    } else if (g && b) {
+        board_led_set_rgb15(led, 0u, 63u, 30u);
+    } else if (r && b) {
+        board_led_set_rgb15(led, 24u, 0u, 34u);
+    } else {
+        board_led_set_rgb15(led, r ? 32u : 0u, g ? 63u : 0u, b ? 44u : 0u);
+    }
+    /* Also set immediate GPIO state for pre-loop boot animation */
+    const led_pin_t *p = &LED_PINS[led * 3];
+    if (r) *p[0].dr |= p[0].mask; else *p[0].dr &= ~p[0].mask;
+    if (g) *p[1].dr |= p[1].mask; else *p[1].dr &= ~p[1].mask;
+    if (b) *p[2].dr |= p[2].mask; else *p[2].dr &= ~p[2].mask;
+}
+
+void board_led_color_idx(int led, uint8_t color_idx) {
+    /* Calibrated 0..63 RGB balance (Red Vf ~1.9V vs Green/Blue ~3.1V) */
+    static const uint8_t PAL[8][3] = {
+        { 0, 63,  0}, /* 0: Green */
+        { 0,  0, 44}, /* 1: Blue */
+        {32,  0,  0}, /* 2: Red */
+        {22, 63,  0}, /* 3: Yellow */
+        { 0, 63, 30}, /* 4: Cyan */
+        {24,  0, 34}, /* 5: Magenta */
+        {14, 63, 24}, /* 6: White (neutral balanced!) */
+        { 0,  0,  0}, /* 7: Off */
+    };
+    uint8_t c = color_idx & 7u;
+    board_led_set_rgb15(led, PAL[c][0], PAL[c][1], PAL[c][2]);
+}
+
+static inline float adc_pot_norm(uint16_t raw) {
+    /* Compensate for tiny physical potentiometer end-stop pads (~16 counts at 0 and 4095)
+     * so full CCW always reaches exact 0.000 (dead mute) and full CW reaches exact 1.000! */
+    if (raw <= 16u) return 0.0f;
+    if (raw >= 4079u) return 1.0f;
+    return (float)(raw - 16u) * (1.0f / 4063.0f);
+}
+
+void board_read_controls(board_controls_t *out) {
+    out->bass   = adc_pot_norm(read_adc1(10));
+    out->mid    = adc_pot_norm(read_adc1(9));
+    out->treble = adc_pot_norm(read_adc1(3));
+    out->volume = adc_pot_norm(read_adc1(4));
+    /* Require both complementary SPDT stomp poles to agree for zero-false-trigger debouncing */
+    out->stomp_pressed = (((GPIO2_PSR & (1u << 24)) == 0u) && ((GPIO1_PSR & (1u << 4)) != 0u)) ? 1 : 0;
+    /* Physical ALT button on GPIO_SD_B1_04 (GPIO3_IO04, active-LOW with external pull-up) */
+    out->alt_pressed   = ((GPIO3_PSR & (1u << 4)) == 0u) ? 1 : 0;
+}
+
+void board_reboot_to_sdp(void) {
+    /* Cleanly stop SAI1 IRQ and restore QSPI pins before detaching USB & resetting */
+    codec_shutdown();
+    /* Detach USB cleanly so Windows drops the audio/MIDI device before SDP re-enumerates */
+    USB1_USBCMD &= ~USB_USBCMD_RS;
+    board_delay_ms(60);
+    __asm__ volatile("dsb" ::: "memory");
+    SCB_AIRCR = 0x05FA0004u;
+    __asm__ volatile("dsb\nisb" ::: "memory");
+    for (;;) {}
+}

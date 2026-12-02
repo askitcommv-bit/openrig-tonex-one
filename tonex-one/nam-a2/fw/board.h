@@ -1,0 +1,36 @@
+#ifndef TONEX_BOARD_H
+#define TONEX_BOARD_H
+
+#include <stdint.h>
+
+typedef enum {
+    LED_BASS = 0,
+    LED_MID  = 1,
+    LED_TREB = 2,
+    LED_ALT  = 3
+} tonex_led_t;
+
+typedef struct {
+    float bass;     /* 0.0 .. 1.0 */
+    float mid;      /* 0.0 .. 1.0 */
+    float treble;   /* 0.0 .. 1.0 */
+    float volume;   /* 0.0 .. 1.0 */
+    int   stomp_pressed; /* 1 when stomp footswitch is held down */
+    int   alt_pressed;   /* 1 when physical ALT button (SD_B1_04) is held down */
+} board_controls_t;
+
+void board_init_clocks_600mhz(void);
+void board_init_io(void);
+void board_led_set(int led, int r, int g, int b);
+void board_led_set_rgb15(int led, uint8_t r, uint8_t g, uint8_t b);
+void board_led_color_idx(int led, uint8_t color_idx);
+void board_led_pwm_tick(void);
+void board_read_controls(board_controls_t *out);
+void board_delay_ms(uint32_t ms);
+void board_reboot_to_sdp(void);
+
+static inline uint32_t board_cycles(void) {
+    return *(volatile uint32_t *)0xE0001004u; /* ARM_DWT_CYCCNT */
+}
+
+#endif /* TONEX_BOARD_H */

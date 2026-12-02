@@ -1,0 +1,6 @@
+fw/build/
+fw/__pycache__/
+*.o
+*.elf
+*.bin
+*.pyc

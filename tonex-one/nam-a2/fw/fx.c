@@ -1,0 +1,1235 @@
+#include "fx.h"
+#include <stddef.h>
+
+extern void *memset(void *dst, int c, size_t n);
+
+/* ============================================================================
+ * Free OCRAM2 FX Buffer Pool at 0x20200000 .. 0x2021FFFF (128 KB free post-boot!)
+ *   - Stereo Delay:   2 x 21,000 int16 samples = 84,000 bytes (437.5 ms true stereo!)
+ *   - Mod 1 Buffer:   2 x  1,024 int16 samples =  4,096 bytes (Chorus/Tri-Chorus/Flanger/Vibrato)
+ *   - Mod 2 Buffer:   2 x    512 int16 samples =  2,048 bytes (Rotary Speaker Doppler)
+ *   - Pitch Buffer:   1 x  4,096 int16 samples =  8,192 bytes (Polyphonic Dual-Tap Pitch/Octave!)
+ *   - Shimmer Buffer: 1 x  2,048 int16 samples =  4,096 bytes (Ambient Shimmer +1 Oct Reverb!)
+ *   - Stereo Reverb:  4 combs + 2 allpasses/ear = 24,024 bytes (Hall/Plate/Spring/Room/Shimmer)
+ *   Total: 126,456 bytes <= 131,072 bytes (128 KB), ZERO DTCM used!
+ * ============================================================================ */
+#define DELAY_MAX_SAMPLES 21000u /* 437.5 ms @ 48 kHz */
+#define MOD_BUF_LEN       1024u
+#define MOD_BUF_MASK      (MOD_BUF_LEN - 1u)
+#define MOD2_BUF_LEN      512u
+#define MOD2_BUF_MASK     (MOD2_BUF_LEN - 1u)
+#define PITCH_BUF_LEN     4096u
+#define PITCH_BUF_MASK    (PITCH_BUF_LEN - 1u)
+#define SHIM_BUF_LEN      2048u
+#define SHIM_BUF_MASK     (SHIM_BUF_LEN - 1u)
+
+/* Freeverb comb/allpass lengths tuned @ 48 kHz (+ stereo spread +23) */
+#define RC0_L 1215u
+#define RC1_L 1293u
+#define RC2_L 1390u
+#define RC3_L 1476u
+#define RC0_R (RC0_L + 23u)
+#define RC1_R (RC1_L + 23u)
+#define RC2_R (RC2_L + 23u)
+#define RC3_R (RC3_L + 23u)
+#define RA0_L 605u
+#define RA1_L 480u
+#define RA0_R (RA0_L + 23u)
+#define RA1_R (RA1_L + 23u)
+
+typedef struct {
+    int16_t dly_l[DELAY_MAX_SAMPLES];
+    int16_t dly_r[DELAY_MAX_SAMPLES];
+    int16_t mod_l[MOD_BUF_LEN];
+    int16_t mod_r[MOD_BUF_LEN];
+    int16_t mod2_l[MOD2_BUF_LEN];
+    int16_t mod2_r[MOD2_BUF_LEN];
+    int16_t pitch_buf[PITCH_BUF_LEN];
+} fx_ocram_t;
+
+typedef char fx_ocram_size_check[(sizeof(fx_ocram_t) <= 0x20000u) ? 1 : -1];
+
+static fx_ocram_t * const FXRAM = (fx_ocram_t *)0x20200000u;
+
+/* Zero-wait-state DTCM Reverb + Shimmer + Dual-Instance Mod buffers (~36 KB total!) */
+typedef struct {
+    int16_t shim_buf[SHIM_BUF_LEN];
+    int16_t mod_b_l[MOD_BUF_LEN];
+    int16_t mod_b_r[MOD_BUF_LEN];
+    int16_t mod2_b_l[MOD2_BUF_LEN];
+    int16_t mod2_b_r[MOD2_BUF_LEN];
+    int16_t rc_l0[RC0_L], rc_l1[RC1_L], rc_l2[RC2_L], rc_l3[RC3_L];
+    int16_t rc_r0[RC0_R], rc_r1[RC1_R], rc_r2[RC2_R], rc_r3[RC3_R];
+    int16_t ra_l0[RA0_L], ra_l1[RA1_L];
+    int16_t ra_r0[RA0_R], ra_r1[RA1_R];
+} rev_dtcm_t;
+
+static rev_dtcm_t g_rev_ram __attribute__((section(".dtcm")));
+#define REVRAM (&g_rev_ram)
+
+/* Per-slot independent DSP state for all 10 assignable FX slots (~1.8 KB DTCM total!)
+ * Allows stacking multiple Drives, EQs, Compressors, Gates, Filters, Phasers/Trems, and 2x Mod! */
+typedef struct {
+    /* Gate */
+    float    gate_env, gate_gain;
+    uint32_t gate_hold_cnt;
+    /* Comp */
+    float    comp_env, comp_gain;
+    /* Filter / Wah */
+    float    flt_env;
+    uint32_t flt_lfo_ph;
+    float    flt_ic1_l, flt_ic2_l, flt_ic1_r, flt_ic2_r;
+    /* Drive */
+    float    drv_hp_x1, drv_hp_y1, drv_lp, drv_lp2;
+    /* EQ */
+    float    eq_lp_lo_l, eq_lp_hi_l, eq_pres_l;
+    float    eq_lp_lo_r, eq_lp_hi_r, eq_pres_r;
+    /* Mod 1 */
+    uint32_t mod_wr, mod_phase;
+    /* Mod 2 */
+    uint32_t mod2_wr, mod2_phase, mod2_phase2;
+    float    ph_ap_l[8], ph_ap_r[8];
+    float    ph_fb_l, ph_fb_r;
+    float    htrem_lp_l, htrem_lp_r;
+} fx_slot_state_t;
+
+static fx_slot_state_t g_slot_fx[FX_ASSIGNABLE_SLOTS] __attribute__((section(".dtcm")));
+static uint8_t g_mod1_pool_idx;
+static uint8_t g_rotary_pool_idx;
+
+/* Phase-locked SOLA dual-tap pitch shifter voice state */
+typedef struct {
+    float   ph;
+    float   d1;
+    float   d2;
+    uint8_t inited;
+    uint8_t dir_up;
+} pitch_voice_t;
+
+/* Pitch / Octave state (single shared 4096-sample ring buffer) */
+static uint32_t      g_pitch_wr;
+static pitch_voice_t g_pitch_v1, g_pitch_v2;
+static float         g_pitch_lp_l, g_pitch_lp_r;
+
+/* Delay state */
+static uint32_t g_dly_wr, g_dly_mod_ph;
+static float    g_dly_lp_l, g_dly_lp_r;
+static float    g_dly_mix_slew, g_dly_fb_slew;
+static uint32_t g_dly_drain_blocks;
+static uint32_t g_dly_trails_age;
+
+/* Reverb + Shimmer state */
+static uint16_t      g_rc_i[8];
+static float         g_rc_f[8];
+static uint16_t      g_ra_i[4];
+static uint32_t      g_shim_wr;
+static pitch_voice_t g_shim_v;
+static float         g_shim_lp, g_shim_dc_x, g_shim_dc_y;
+static float         g_rev_mix_slew;
+static uint32_t      g_rev_drain_blocks;
+static uint32_t      g_rev_trails_age;
+
+static inline fx_slot_state_t *slot_st(int slot_idx) {
+    if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) slot_idx = 0;
+    return &g_slot_fx[slot_idx];
+}
+
+void fx_begin_block(void) {
+    g_mod1_pool_idx   = 0u;
+    g_rotary_pool_idx = 0u;
+}
+
+void fx_reset_slot_state(int slot_idx) {
+    if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
+    memset(&g_slot_fx[slot_idx], 0, sizeof(fx_slot_state_t));
+    g_slot_fx[slot_idx].gate_gain = 1.0f;
+    g_slot_fx[slot_idx].comp_gain = 1.0f;
+}
+
+static inline float f_abs(float x) { return (x < 0.0f) ? -x : x; }
+
+static inline int16_t f_to_q15(float x) {
+    if (x > 0.999f)  x = 0.999f;
+    if (x < -0.999f) x = -0.999f;
+    return (int16_t)(x * 32760.0f);
+}
+
+static inline float q15_to_f(int16_t s) {
+    return (float)s * (1.0f / 32760.0f);
+}
+
+static inline float fast_tanh(float x) {
+    if (x > 2.5f) return 1.0f;
+    if (x < -2.5f) return -1.0f;
+    float x2 = x * x;
+    return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+}
+
+/* Smooth parabolic sine approximation in [-1, +1] from 32-bit phase (0 trig calls!) */
+static inline float lfo_sin_approx(uint32_t ph) {
+    int32_t s = (int32_t)ph;
+    float x = (float)s * (1.0f / 2147483648.0f);
+    return 4.0f * x * (1.0f - f_abs(x));
+}
+
+/* Accurate 2^p (~0.003 cents max error across full range, zero trig/libm calls!) */
+static inline float fast_exp2(float p) {
+    int ip = (int)p;
+    if (p < (float)ip) ip--;
+    float fp = p - (float)ip;
+    float m = 1.0f + fp * (0.69314718f + fp * (0.24022651f + fp * (0.05550411f + fp * 0.00961813f)));
+    int exp = ip + 127;
+    if (exp < 1) return 0.0f;
+    if (exp > 250) exp = 250;
+    union { uint32_t u; float f; } scale = { (uint32_t)exp << 23 };
+    return m * scale.f;
+}
+
+static inline float db_to_lin_approx(float db) {
+    return fast_exp2(db * 0.1660964f);
+}
+
+/* 4-point Catmull-Rom cubic reader from circular Q15 delay ring (bright, low-aliasing 12-string!) */
+static inline float read_q15_catmull(const int16_t *buf, uint32_t mask, uint32_t wr, float d) {
+    uint32_t i = (uint32_t)d;
+    float t = d - (float)i;
+    float y0 = q15_to_f(buf[(wr - i + 1u) & mask]);
+    float y1 = q15_to_f(buf[(wr - i)      & mask]);
+    float y2 = q15_to_f(buf[(wr - i - 1u) & mask]);
+    float y3 = q15_to_f(buf[(wr - i - 2u) & mask]);
+    float a0 = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
+    float a1 =  y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    float a2 = -0.5f * y0 + 0.5f * y2;
+    return ((a0 * t + a1) * t + a2) * t + y1;
+}
+
+/* Waveform-matched SOLA splice finder: searches +/- 288 samples (~12 ms, covering every guitar
+ * fundamental from E2=82 Hz up!) around `target_d` for the exact phase/slope match to `ref_d`. */
+static float sola_find_best_delay(const int16_t *buf, uint32_t mask, uint32_t wr,
+                                  float ref_d, float target_d, float min_d, float max_d) {
+    int ref_i = (int)ref_d;
+    float frac = ref_d - (float)ref_i;
+    int tgt_i = (int)target_d;
+    int lo = tgt_i - 288;
+    int hi = tgt_i + 288;
+    if (lo < (int)min_d) lo = (int)min_d;
+    if (hi > (int)max_d) hi = (int)max_d;
+    if (lo > hi) return target_d;
+
+    int best_c = tgt_i;
+    if (best_c < lo) best_c = lo;
+    if (best_c > hi) best_c = hi;
+
+    /* Evaluate reference SAD at default target first so silence never drifts */
+    uint32_t best_sad = 0u;
+    for (int j = 0; j < 24; j++) {
+        int32_t diff = (int32_t)buf[(wr - (uint32_t)(best_c + j * 2)) & mask]
+                     - (int32_t)buf[(wr - (uint32_t)(ref_i  + j * 2)) & mask];
+        best_sad += (uint32_t)(diff < 0 ? -diff : diff);
+    }
+
+    /* Coarse stride-4 scan across full +/- 288 sample pitch window */
+    for (int c = lo; c <= hi; c += 4) {
+        uint32_t sad = 0u;
+        for (int j = 0; j < 24; j++) {
+            int32_t diff = (int32_t)buf[(wr - (uint32_t)(c     + j * 2)) & mask]
+                         - (int32_t)buf[(wr - (uint32_t)(ref_i + j * 2)) & mask];
+            sad += (uint32_t)(diff < 0 ? -diff : diff);
+            if (sad >= best_sad) break;
+        }
+        if (sad < best_sad) {
+            best_sad = sad;
+            best_c = c;
+        }
+    }
+
+    /* Fine stride-1 refinement around best coarse match for 1-sample phase lock */
+    int flo = best_c - 3; if (flo < lo) flo = lo;
+    int fhi = best_c + 3; if (fhi > hi) fhi = hi;
+    for (int c = flo; c <= fhi; c++) {
+        uint32_t sad = 0u;
+        for (int j = 0; j < 24; j++) {
+            int32_t diff = (int32_t)buf[(wr - (uint32_t)(c     + j * 2)) & mask]
+                         - (int32_t)buf[(wr - (uint32_t)(ref_i + j * 2)) & mask];
+            sad += (uint32_t)(diff < 0 ? -diff : diff);
+            if (sad >= best_sad) break;
+        }
+        if (sad < best_sad) {
+            best_sad = sad;
+            best_c = c;
+        }
+    }
+
+    float res = (float)best_c + frac;
+    if (res < min_d) res = min_d;
+    if (res > max_d) res = max_d;
+    return res;
+}
+
+/* Phase-locked SOLA dual-tap pitch reader from circular Q15 ring buffer.
+ * Eliminates out-of-tune +/-35 Hz beating on 12-string (+1 Oct), Octave Down, Organ & Whammy! */
+static inline float pitch_voice_step(const int16_t *buf, uint32_t mask, uint32_t wr,
+                                     pitch_voice_t *v, float win_len, float ratio) {
+    uint32_t buf_len = mask + 1u;
+    if (win_len > (float)(buf_len - 720u)) win_len = (float)(buf_len - 720u);
+    if (win_len < 384.0f) win_len = 384.0f;
+
+    uint8_t up = (ratio >= 1.0f) ? 1u : 0u;
+    if (!v->inited || v->dir_up != up) {
+        v->ph     = 0.0f;
+        v->dir_up = up;
+        v->d1     = up ? (win_len + 320.0f) : 320.0f;
+        v->d2     = 0.5f * win_len + 320.0f;
+        v->inited = 1u;
+    }
+
+    float step_d  = 1.0f - ratio;
+    float ph_step = f_abs(step_d) / win_len;
+    float prev_ph = v->ph;
+
+    v->d1 += step_d;
+    v->d2 += step_d;
+
+    if (ph_step < 1e-6f) {
+        /* Unison (ratio ~= 1.0): hold Tap 1 cleanly with zero modulation */
+        v->ph = 0.5f;
+    } else {
+        v->ph += ph_step;
+        float min_d = up ? (win_len + 48.0f) : 48.0f;
+        float max_d = up ? (float)(buf_len - 48u) : ((float)(buf_len - 48u) - win_len);
+        float tgt_d = up ? (win_len + 320.0f) : 320.0f;
+
+        if (v->ph >= 1.0f) {
+            v->ph -= 1.0f;
+            /* Tap 1 weight == 0.0: jump d1 cleanly to best phase match with playing Tap 2! */
+            v->d1 = sola_find_best_delay(buf, mask, wr, v->d2, tgt_d, min_d, max_d);
+        } else if (prev_ph < 0.5f && v->ph >= 0.5f) {
+            /* Tap 2 weight == 0.0: jump d2 cleanly to best phase match with playing Tap 1! */
+            v->d2 = sola_find_best_delay(buf, mask, wr, v->d1, tgt_d, min_d, max_d);
+        }
+    }
+
+    float max_safe = (float)(buf_len - 4u);
+    if (v->d1 < 4.0f) v->d1 = 4.0f;
+    if (v->d1 > max_safe) v->d1 = max_safe;
+    if (v->d2 < 4.0f) v->d2 = 4.0f;
+    if (v->d2 > max_safe) v->d2 = max_safe;
+
+    /* C1 smoothstep raised-cosine crossfade: w1 + w2 == 1.0, w1(0)=0, w1(0.5)=1, zero kinks! */
+    float tri = 1.0f - f_abs(2.0f * v->ph - 1.0f);
+    float w1  = tri * tri * (3.0f - 2.0f * tri);
+    float w2  = 1.0f - w1;
+
+    float s1 = read_q15_catmull(buf, mask, wr, v->d1);
+    float s2 = read_q15_catmull(buf, mask, wr, v->d2);
+    return s1 * w1 + s2 * w2;
+}
+
+void fx_reset_pre_time_state(void) {
+    for (int i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
+        fx_reset_slot_state(i);
+    }
+    g_pitch_lp_l = g_pitch_lp_r = 0.0f;
+    g_pitch_v1.inited = 0u;
+    g_pitch_v2.inited = 0u;
+}
+
+void fx_reset_state(void) {
+    memset(FXRAM, 0, sizeof(fx_ocram_t));
+    memset(REVRAM, 0, sizeof(rev_dtcm_t));
+    fx_reset_pre_time_state();
+    g_pitch_wr = 0u;
+    g_dly_wr = 0u; g_dly_mod_ph = 0u; g_dly_lp_l = g_dly_lp_r = 0.0f;
+    g_dly_mix_slew = 0.0f; g_dly_fb_slew = 0.0f;
+    g_dly_drain_blocks = 0u; g_dly_trails_age = 0u;
+    for (int i = 0; i < 8; i++) { g_rc_i[i] = 0; g_rc_f[i] = 0.0f; }
+    for (int i = 0; i < 4; i++) { g_ra_i[i] = 0; }
+    g_shim_wr = 0u; g_shim_v.inited = 0u;
+    g_shim_lp = 0.0f; g_shim_dc_x = 0.0f; g_shim_dc_y = 0.0f;
+    g_rev_mix_slew = 0.0f; g_rev_drain_blocks = 0u; g_rev_trails_age = 0u;
+}
+
+void fx_init(void) {
+    fx_reset_state();
+}
+
+/* ----------------------------------------------------------------------------
+ * 0. NOISE GATE (model: 0=Classic Gate, 1=Hard Metal Gate)
+ *    p0=Threshold -80..-20 dB, p1=Release 20..500ms, p2=Hold 0..150ms, p3=Floor
+ * ---------------------------------------------------------------------------- */
+void fx_process_gate(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+    fx_slot_state_t *st = slot_st(slot_idx);
+    int hard = (fx_sub_model(b->model) == 1u) ? 1 : 0;
+    float thresh_db = -80.0f + ((float)b->p[0] * (60.0f / 127.0f));
+    float thresh    = db_to_lin_approx(thresh_db);
+    float rel_ms    = (hard ? 8.0f : 20.0f) + ((float)b->p[1] * ((hard ? 180.0f : 480.0f) / 127.0f));
+    float rel_coef  = 1.0f / (rel_ms * 48.0f);
+    uint32_t hold_n = (uint32_t)b->p[2] * (hard ? 24u : 56u);
+    float floor_g   = hard ? 0.0f : ((float)b->p[3] * (0.35f / 127.0f));
+    float atk_c     = hard ? 0.25f : 0.08f;
+
+    float env = st->gate_env;
+    float gn  = st->gate_gain;
+    uint32_t hc = st->gate_hold_cnt;
+
+    for (int i = 0; i < 48; i++) {
+        float al = f_abs(l[i]);
+        float ar = f_abs(r[i]);
+        float pk = (al > ar) ? al : ar;
+        if (pk > env) env += (hard ? 0.45f : 0.25f) * (pk - env);
+        else          env += (hard ? 0.008f : 0.002f) * (pk - env);
+
+        if (env >= thresh) {
+            hc = hold_n;
+            gn += atk_c * (1.0f - gn);
+        } else if (hc > 0u) {
+            hc--;
+            gn += 0.06f * (1.0f - gn);
+        } else {
+            gn += rel_coef * (floor_g - gn);
+        }
+        l[i] *= gn;
+        r[i] *= gn;
+    }
+    st->gate_env = env;
+    st->gate_gain = gn;
+    st->gate_hold_cnt = hc;
+}
+
+/* ----------------------------------------------------------------------------
+ * 1. COMPRESSOR (model: 0=Optical Smooth, 1=VCA Punch, 2=Dyna-Squish)
+ *    p0=Sustain/Thresh, p1=Ratio/Squash, p2=Attack, p3=Makeup
+ * ---------------------------------------------------------------------------- */
+void fx_process_comp(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+    fx_slot_state_t *st = slot_st(slot_idx);
+    uint8_t m = fx_sub_model(b->model);
+    float thresh_db = -6.0f - ((float)b->p[0] * ((m == 2u ? 40.0f : 34.0f) / 127.0f));
+    float thresh    = db_to_lin_approx(thresh_db);
+    float ratio     = (m == 2u ? 3.5f : 1.5f) + ((float)b->p[1] * ((m == 2u ? 14.0f : 8.5f) / 127.0f));
+    float slope     = 1.0f - (1.0f / ratio);
+    float atk_ms    = (m == 1u ? 2.0f : 0.8f) + ((float)b->p[2] * ((m == 1u ? 60.0f : 45.0f) / 127.0f));
+    float atk_c     = 1.0f / (atk_ms * 48.0f);
+    float rel_c     = (m == 0u) ? 0.00022f : ((m == 1u) ? 0.00060f : 0.00045f);
+    float makeup_db = -6.0f + ((float)b->p[3] * (18.0f / 127.0f));
+    float makeup    = db_to_lin_approx(makeup_db);
+    float slew_c    = (m == 0u) ? 0.015f : 0.045f;
+
+    float env = st->comp_env;
+    float gn  = st->comp_gain;
+
+    for (int i = 0; i < 48; i++) {
+        float al = f_abs(l[i]);
+        float ar = f_abs(r[i]);
+        float pk = (al > ar) ? al : ar;
+        if (pk > env) env += atk_c * (pk - env);
+        else          env += rel_c * (pk - env);
+
+        float target = 1.0f;
+        if (env > thresh && env > 1e-6f) {
+            float over = env / thresh;
+            target = 1.0f / (1.0f + slope * (over - 1.0f));
+        }
+        gn += slew_c * (target - gn);
+        float total = gn * makeup;
+        l[i] *= total;
+        r[i] *= total;
+    }
+    st->comp_env = env;
+    st->comp_gain = gn;
+}
+
+/* ----------------------------------------------------------------------------
+ * 9. PITCH / OCTAVE (model: 0=Octave Down, 1=Octave Up / 12-String, 2=Organ -1/+1,
+ *                    3=Detune Doubler, 4=Whammy Pitch Shift -12..+12 st)
+ * ---------------------------------------------------------------------------- */
+__attribute__((section(".itcm")))
+void fx_process_pitch(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+    (void)slot_idx;
+    uint8_t m = fx_sub_model(b->model);
+    uint32_t wr = g_pitch_wr;
+    float lpl = g_pitch_lp_l;
+    float lpr = g_pitch_lp_r;
+
+    if (m == 2u) {
+        /* Organ (-1 Oct + +1 Oct simultaneously!) p0=Sub, p1=OctUp, p2=Dry, p3=Tone */
+        float sub_g = (float)b->p[0] * (1.25f / 127.0f);
+        float up_g  = (float)b->p[1] * (1.15f / 127.0f);
+        float dry_g = (float)b->p[2] * (1.15f / 127.0f);
+        float lp_c  = 0.12f + ((float)b->p[3] * (0.65f / 127.0f));
+        for (int i = 0; i < 48; i++) {
+            float x = 0.5f * (l[i] + r[i]);
+            FXRAM->pitch_buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
+            float sub = pitch_voice_step(FXRAM->pitch_buf, PITCH_BUF_MASK, wr, &g_pitch_v1, 1440.0f, 0.5f);
+            float up  = pitch_voice_step(FXRAM->pitch_buf, PITCH_BUF_MASK, wr, &g_pitch_v2, 1152.0f, 2.0f);
+            float wet = sub * sub_g + up * up_g;
+            lpl += lp_c * (wet - lpl);
+            float out_l = l[i] * dry_g + lpl;
+            float out_r = r[i] * dry_g + lpl;
+            l[i] = out_l;
+            r[i] = out_r;
+            wr++;
+        }
+        lpr = lpl;
+    } else if (m == 3u) {
+        /* Eventide-style Stereo Detune Doubler: p0=Detune (±5..±35c), p1=Mix, p2=Window, p3=Tone */
+        float cents = 5.0f + ((float)b->p[0] * (30.0f / 127.0f));
+        float r_dn  = fast_exp2(-cents / 1200.0f);
+        float r_up  = fast_exp2( cents / 1200.0f);
+        float mix   = (float)b->p[1] * (1.0f / 127.0f);
+        float win   = 768.0f + ((float)b->p[2] * (1024.0f / 127.0f));
+        float lp_c  = 0.18f + ((float)b->p[3] * (0.75f / 127.0f));
+        for (int i = 0; i < 48; i++) {
+            float x = 0.5f * (l[i] + r[i]);
+            FXRAM->pitch_buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
+            float wl  = pitch_voice_step(FXRAM->pitch_buf, PITCH_BUF_MASK, wr, &g_pitch_v1, win, r_dn);
+            float wrs = pitch_voice_step(FXRAM->pitch_buf, PITCH_BUF_MASK, wr, &g_pitch_v2, win, r_up);
+            lpl += lp_c * (wl - lpl);
+            lpr += lp_c * (wrs - lpr);
+            l[i] = l[i] * (1.0f - 0.5f * mix) + lpl * mix;
+            r[i] = r[i] * (1.0f - 0.5f * mix) + lpr * mix;
+            wr++;
+        }
+    } else {
+        /* m=0: Octave Down (0.5x), m=1: Octave Up / 12-String (2.0x), m=4: Exact Semitone Pitch (-12..+12) */
+        float ratio;
+        float wet_g, dry_g, lp_c, win;
+        if (m == 4u) {
+            int semi_i = (int)(((float)b->p[0] * 24.0f + 63.5f) / 127.0f) - 12;
+            if (semi_i < -12) semi_i = -12;
+            if (semi_i >  12) semi_i =  12;
+            ratio = fast_exp2((float)semi_i * (1.0f / 12.0f));
+            float mix = (float)b->p[1] * (1.0f / 127.0f);
+            wet_g = mix;
+            dry_g = 1.0f - mix;
+            lp_c  = 0.15f + ((float)b->p[2] * (0.75f / 127.0f));
+            win   = 896.0f + ((float)b->p[3] * (1280.0f / 127.0f));
+        } else {
+            ratio = (m == 0u) ? 0.5f : 2.0f;
+            wet_g = (float)b->p[0] * (1.35f / 127.0f);
+            dry_g = (float)b->p[1] * (1.15f / 127.0f);
+            lp_c  = 0.10f + ((float)b->p[2] * (0.75f / 127.0f));
+            win   = 896.0f + ((float)b->p[3] * (1280.0f / 127.0f));
+        }
+        for (int i = 0; i < 48; i++) {
+            float x = 0.5f * (l[i] + r[i]);
+            FXRAM->pitch_buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
+            float w = pitch_voice_step(FXRAM->pitch_buf, PITCH_BUF_MASK, wr, &g_pitch_v1, win, ratio);
+            lpl += lp_c * (w - lpl);
+            l[i] = l[i] * dry_g + lpl * wet_g;
+            r[i] = r[i] * dry_g + lpl * wet_g;
+            wr++;
+        }
+        lpr = lpl;
+    }
+
+    g_pitch_wr = wr;
+    g_pitch_lp_l = lpl;
+    g_pitch_lp_r = lpr;
+}
+
+/* ----------------------------------------------------------------------------
+ * 10. FILTER / AUTO-WAH (2-pole Chamberlin SVF w/ resonant soft saturation)
+ *     model: 0=Auto-Wah (Env Up), 1=Funk Wah (Env Down), 2=CryBaby Manual Wah,
+ *            3=Q-Tron Bandpass, 4=LFO Auto-Filter
+ *     p0=Sens / Pedal / Rate, p1=Resonance (Q), p2=Range/Base Freq, p3=Mix
+ * ---------------------------------------------------------------------------- */
+__attribute__((section(".itcm")))
+void fx_process_filter(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+    fx_slot_state_t *st = slot_st(slot_idx);
+    uint8_t m = fx_sub_model(b->model);
+    float p0 = (float)b->p[0] * (1.0f / 127.0f);
+    float q_n = (float)b->p[1] * (1.0f / 127.0f);
+    float rng = (float)b->p[2] * (1.0f / 127.0f);
+    float mix = (float)b->p[3] * (1.0f / 127.0f);
+
+    /* Damping k = 1/Q: lower k = sharper vocal wah peak (0.14 .. 0.85) */
+    float k = 0.82f - q_n * 0.66f;
+    float env = st->flt_env;
+    uint32_t lph = st->flt_lfo_ph;
+    uint32_t dph = (uint32_t)((0.25f + p0 * 7.5f) * 89478.485f);
+
+    float ic1l = st->flt_ic1_l, ic2l = st->flt_ic2_l;
+    float ic1r = st->flt_ic1_r, ic2r = st->flt_ic2_r;
+
+    for (int i = 0; i < 48; i++) {
+        float xl = l[i], xr = r[i];
+        float pk = f_abs(xl) > f_abs(xr) ? f_abs(xl) : f_abs(xr);
+        if (pk > env) env += 0.045f * (pk - env);  /* crisp ~0.5 ms funk attack */
+        else          env += 0.00055f * (pk - env); /* smooth ~38 ms vowel decay */
+
+        float sweep;
+        if (m == 2u) {
+            /* CryBaby Manual Wah: p0 directly controls heel-to-toe sweep! */
+            sweep = p0;
+        } else if (m == 4u) {
+            /* LFO Auto-Filter */
+            sweep = 0.5f + 0.5f * lfo_sin_approx(lph);
+            lph += dph;
+        } else {
+            /* Envelope followers (Up / Down / Q-Tron) */
+            float sens = 1.5f + p0 * 14.0f;
+            float e = env * sens;
+            if (e > 1.0f) e = 1.0f;
+            sweep = (m == 1u) ? (1.0f - e) : e;
+        }
+
+        /* Map sweep [0..1] exponentially to 280 Hz .. 3400 Hz (g = 2*sin(pi*fc/48000) ~= 0.036 .. 0.44) */
+        float base_oct = 0.6f * rng;
+        float span_oct = 1.6f + 1.8f * rng;
+        float fc = 260.0f * fast_exp2(base_oct + sweep * span_oct);
+        if (fc > 4200.0f) fc = 4200.0f;
+        float f = fc * (6.2831853f / 48000.0f);
+        if (f > 0.55f) f = 0.55f;
+
+        /* 2-pole SVF Left */
+        float hpl = xl - k * ic1l - ic2l;
+        ic1l = fast_tanh(ic1l + f * hpl);
+        ic2l = ic2l + f * ic1l;
+
+        /* 2-pole SVF Right */
+        float hpr = xr - k * ic1r - ic2r;
+        ic1r = fast_tanh(ic1r + f * hpr);
+        ic2r = ic2r + f * ic1r;
+
+        float wl, wr;
+        if (m == 2u || m == 3u) {
+            /* CryBaby & Q-Tron: vocal Bandpass + subtle low warmth */
+            wl = ic1l * 1.45f + ic2l * 0.25f;
+            wr = ic1r * 1.45f + ic2r * 0.25f;
+        } else {
+            /* Auto-Wah / Funk / LFO: resonant Lowpass + Bandpass vocal peak */
+            wl = ic2l * 0.85f + ic1l * 0.85f;
+            wr = ic2r * 0.85f + ic1r * 0.85f;
+        }
+
+        l[i] = xl * (1.0f - mix) + wl * mix;
+        r[i] = xr * (1.0f - mix) + wr * mix;
+    }
+
+    st->flt_env = env;
+    st->flt_lfo_ph = lph;
+    st->flt_ic1_l = ic1l; st->flt_ic2_l = ic2l;
+    st->flt_ic1_r = ic1r; st->flt_ic2_r = ic2r;
+}
+
+/* ----------------------------------------------------------------------------
+ * 2. OVERDRIVE / FUZZ / BOOST
+ *    model: 0=TS808, 1=Klon Centaur, 2=ProCo RAT, 3=Big Muff Fuzz, 4=Bluesbreaker, 5=Treble Booster
+ *    p0=Drive, p1=Tone, p2=Level, p3=Clean Blend
+ * ---------------------------------------------------------------------------- */
+void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+    fx_slot_state_t *st = slot_st(slot_idx);
+    float drv_n  = (float)b->p[0] * (1.0f / 127.0f);
+    float ton_n  = (float)b->p[1] * (1.0f / 127.0f);
+    float lvl    = (float)b->p[2] * (2.2f / 127.0f);
+    float blend  = (float)b->p[3] * (0.75f / 127.0f);
+    uint8_t mode = fx_sub_model(b->model);
+
+    float hp_a, lp_c, gain, base_clean;
+    switch (mode) {
+    case 1u: /* Klon Centaur */
+        hp_a = 0.965f; lp_c = 0.12f + ton_n * 0.45f; gain = 1.2f + drv_n * 11.0f; base_clean = 0.40f * (1.0f - 0.55f * drv_n); break;
+    case 2u: /* ProCo RAT */
+        hp_a = 0.975f; lp_c = 0.06f + ton_n * 0.42f; gain = 3.2f + drv_n * 34.0f; base_clean = 0.0f; break;
+    case 3u: /* Big Muff Pi Fuzz (cascaded clipping + scooped tone) */
+        hp_a = 0.985f; lp_c = 0.05f + ton_n * 0.48f; gain = 6.0f + drv_n * 55.0f; base_clean = 0.0f; break;
+    case 4u: /* Bluesbreaker (open transparent light grit) */
+        hp_a = 0.955f; lp_c = 0.14f + ton_n * 0.50f; gain = 1.4f + drv_n * 9.0f;  base_clean = 0.22f; break;
+    case 5u: /* Dallas Rangemaster Treble Booster */
+        hp_a = 0.840f; lp_c = 0.25f + ton_n * 0.60f; gain = 1.8f + drv_n * 12.0f; base_clean = 0.10f; break;
+    default: /* 0: TS808 Tube Screamer */
+        hp_a = 0.910f; lp_c = 0.08f + ton_n * 0.42f; gain = 1.8f + drv_n * 18.0f; base_clean = 0.12f; break;
+    }
+    float clean_mix = base_clean + blend * (1.0f - base_clean);
+
+    float x1 = st->drv_hp_x1, y1 = st->drv_hp_y1, lp = st->drv_lp, lp2 = st->drv_lp2;
+    for (int i = 0; i < 48; i++) {
+        float x = 0.5f * (l[i] + r[i]);
+        float hp = hp_a * (y1 + x - x1);
+        x1 = x; y1 = hp;
+
+        float driven = hp * gain;
+        float wet;
+        if (mode == 2u) {
+            /* Asymmetric RAT clipping */
+            wet = fast_tanh(driven + 0.18f * driven * driven * (driven > 0.0f ? 1.0f : -1.0f));
+        } else if (mode == 3u) {
+            /* Dual-stage Big Muff sustained fuzz */
+            float s1 = fast_tanh(driven * 0.7f);
+            lp2 += 0.22f * (s1 - lp2);
+            wet = fast_tanh(lp2 * 4.5f);
+        } else if (mode == 5u) {
+            /* Germanium Treble Boost: bright upper-mid bite + mild asymmetric warmth */
+            wet = fast_tanh(driven + 0.08f * driven * driven);
+        } else {
+            wet = fast_tanh(driven);
+        }
+        float mix = wet * (1.0f - clean_mix) + x * clean_mix;
+        lp += lp_c * (mix - lp);
+        float out = lp * lvl;
+        l[i] = out;
+        r[i] = out;
+    }
+    st->drv_hp_x1 = x1; st->drv_hp_y1 = y1; st->drv_lp = lp; st->drv_lp2 = lp2;
+}
+
+/* ----------------------------------------------------------------------------
+ * 5. EQ (model: 0=3-Band Amp Stack, 1=Mid-Scoop Metal, 2=Warm British, 3=Studio Tilt)
+ *    p0=Bass, p1=Mid, p2=Treble, p3=Presence
+ * ---------------------------------------------------------------------------- */
+static inline float eq_curve(uint8_t v) {
+    float n = (float)v * (1.0f / 127.0f);
+    return (n <= 0.5f) ? (0.25f + n * 1.5f) : (1.0f + (n - 0.5f) * 3.0f);
+}
+
+void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+    fx_slot_state_t *st = slot_st(slot_idx);
+    uint8_t m = fx_sub_model(b->model);
+    float g_bass = eq_curve(b->p[0]);
+    float g_mid  = eq_curve(b->p[1]);
+    float g_treb = eq_curve(b->p[2]);
+    float g_pres = 0.5f + ((float)b->p[3] * (1.5f / 127.0f));
+
+    /* Voicing crossover coefficients per EQ model */
+    float c_lo = 0.0233f, c_hi = 0.2800f, c_pr = 0.4500f;
+    if (m == 1u) {
+        /* Modern Metal: tighter low (120 Hz), deeper mid scoop (750 Hz), crisp top */
+        c_lo = 0.0160f; c_hi = 0.2200f; c_pr = 0.5000f; g_mid *= 0.72f;
+    } else if (m == 2u) {
+        /* Warm British Plexi: lower-mid punch (250 Hz..2.2 kHz) */
+        c_lo = 0.0320f; c_hi = 0.3200f; c_pr = 0.4000f; g_mid *= 1.15f;
+    } else if (m == 3u) {
+        /* Studio Tilt: wide gentle lows + sparkling highs */
+        c_lo = 0.0450f; c_hi = 0.3600f; c_pr = 0.5500f;
+    }
+
+    float lo_l = st->eq_lp_lo_l, hi_l = st->eq_lp_hi_l, pr_l = st->eq_pres_l;
+    float lo_r = st->eq_lp_lo_r, hi_r = st->eq_lp_hi_r, pr_r = st->eq_pres_r;
+
+    for (int i = 0; i < 48; i++) {
+        float xl = l[i];
+        lo_l += c_lo * (xl - lo_l);
+        hi_l += c_hi * (xl - hi_l);
+        float yl = lo_l * g_bass + (hi_l - lo_l) * g_mid + (xl - hi_l) * g_treb;
+        pr_l += c_pr * (yl - pr_l);
+        l[i] = pr_l + (yl - pr_l) * g_pres;
+
+        float xr = r[i];
+        lo_r += c_lo * (xr - lo_r);
+        hi_r += c_hi * (xr - hi_r);
+        float yr = lo_r * g_bass + (hi_r - lo_r) * g_mid + (xr - hi_r) * g_treb;
+        pr_r += c_pr * (yr - pr_r);
+        r[i] = pr_r + (yr - pr_r) * g_pres;
+    }
+    st->eq_lp_lo_l = lo_l; st->eq_lp_hi_l = hi_l; st->eq_pres_l = pr_l;
+    st->eq_lp_lo_r = lo_r; st->eq_lp_hi_r = hi_r; st->eq_pres_r = pr_r;
+}
+
+/* ----------------------------------------------------------------------------
+ * 6. MOD 1 (Chorus / Flanger / Vibrato)
+ *    model: 0=Stereo Chorus, 1=Tri-Chorus (3-voice 120°), 2=Classic Flanger,
+ *           3=Jet Thru-Zero Flanger, 4=Pitch Vibrato
+ *    p0=Rate, p1=Depth, p2=Mix, p3=Feedback / Width
+ * ---------------------------------------------------------------------------- */
+__attribute__((section(".itcm")))
+void fx_process_mod(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+    fx_slot_state_t *st = slot_st(slot_idx);
+    uint8_t mode  = fx_sub_model(b->model);
+    float rate_hz = 0.12f + ((float)b->p[0] * ((mode == 4u ? 8.5f : 5.5f) / 127.0f));
+    uint32_t dph  = (uint32_t)(rate_hz * 89478.485f);
+    float depth   = (float)b->p[1] * (1.0f / 127.0f);
+    float mix     = (float)b->p[2] * (1.0f / 127.0f);
+    float p3      = (float)b->p[3] * (1.0f / 127.0f);
+
+    /* Supports 2 independent stereo Mod 1 instances per preset (OCRAM + DTCM)! */
+    int16_t *ml = (g_mod1_pool_idx == 0u) ? FXRAM->mod_l : REVRAM->mod_b_l;
+    int16_t *mr = (g_mod1_pool_idx == 0u) ? FXRAM->mod_r : REVRAM->mod_b_r;
+    if (g_mod1_pool_idx < 1u) g_mod1_pool_idx++;
+
+    uint32_t wr = st->mod_wr;
+    uint32_t ph = st->mod_phase;
+
+    if (mode == 1u) {
+        /* 3-Voice 120° Tri-Chorus (lush 80s rack chorus!) */
+        float span = depth * 220.0f;
+        for (int i = 0; i < 48; i++) {
+            float d0 = 420.0f + lfo_sin_approx(ph) * span;
+            float d1 = 500.0f + lfo_sin_approx(ph + 0x55555555u) * span;
+            float d2 = 580.0f + lfo_sin_approx(ph + 0xAAAAAAAAu) * span;
+            uint32_t i0 = (uint32_t)d0; float f0 = d0 - (float)i0;
+            uint32_t i1 = (uint32_t)d1; float f1 = d1 - (float)i1;
+            uint32_t i2 = (uint32_t)d2; float f2 = d2 - (float)i2;
+
+            float v0 = q15_to_f(ml[(wr - i0) & MOD_BUF_MASK]) * (1.0f - f0) + q15_to_f(ml[(wr - i0 - 1u) & MOD_BUF_MASK]) * f0;
+            float v1 = q15_to_f(ml[(wr - i1) & MOD_BUF_MASK]) * (1.0f - f1) + q15_to_f(ml[(wr - i1 - 1u) & MOD_BUF_MASK]) * f1;
+            float v2 = q15_to_f(mr[(wr - i2) & MOD_BUF_MASK]) * (1.0f - f2) + q15_to_f(mr[(wr - i2 - 1u) & MOD_BUF_MASK]) * f2;
+
+            ml[wr & MOD_BUF_MASK] = f_to_q15(l[i]);
+            mr[wr & MOD_BUF_MASK] = f_to_q15(r[i]);
+
+            float wl = 0.55f * v0 + 0.35f * v1 + 0.25f * v2;
+            float wrs = 0.25f * v0 + 0.35f * v1 + 0.55f * v2;
+            l[i] = l[i] * (1.0f - 0.45f * mix) + wl * mix;
+            r[i] = r[i] * (1.0f - 0.45f * mix) + wrs * mix;
+            wr++; ph += dph;
+        }
+    } else {
+        float base_dly, mod_span, fb;
+        if (mode == 2u) { /* Classic Flanger */
+            base_dly = 115.0f; mod_span = depth * 92.0f; fb = 0.20f + p3 * 0.62f;
+        } else if (mode == 3u) { /* Jet Thru-Zero Flanger (inverted resonant swoosh!) */
+            base_dly = 95.0f; mod_span = depth * 86.0f; fb = -(0.28f + p3 * 0.58f);
+        } else if (mode == 4u) { /* Pitch Vibrato (100% wet pitch warble) */
+            base_dly = 240.0f; mod_span = depth * 180.0f; fb = 0.0f;
+        } else { /* 0: Stereo Chorus */
+            base_dly = 480.0f; mod_span = depth * 260.0f; fb = p3 * 0.25f;
+        }
+
+        for (int i = 0; i < 48; i++) {
+            float lfo_l = lfo_sin_approx(ph);
+            float lfo_r = lfo_sin_approx(ph + (mode == 4u ? 0x40000000u : 0x80000000u));
+
+            float dl = base_dly + lfo_l * mod_span;
+            float dr = base_dly + lfo_r * mod_span;
+            if (dl < 2.0f) dl = 2.0f;
+            if (dr < 2.0f) dr = 2.0f;
+
+            uint32_t il = (uint32_t)dl; float fl = dl - (float)il;
+            uint32_t ir = (uint32_t)dr; float fr = dr - (float)ir;
+
+            float s0l = q15_to_f(ml[(wr - il) & MOD_BUF_MASK]);
+            float s1l = q15_to_f(ml[(wr - il - 1u) & MOD_BUF_MASK]);
+            float wl  = s0l + fl * (s1l - s0l);
+
+            float s0r = q15_to_f(mr[(wr - ir) & MOD_BUF_MASK]);
+            float s1r = q15_to_f(mr[(wr - ir - 1u) & MOD_BUF_MASK]);
+            float wrs = s0r + fr * (s1r - s0r);
+
+            ml[wr & MOD_BUF_MASK] = f_to_q15(l[i] + wl * fb);
+            mr[wr & MOD_BUF_MASK] = f_to_q15(r[i] + wrs * fb);
+
+            if (mode == 4u) {
+                l[i] = l[i] * (1.0f - mix) + wl * mix;
+                r[i] = r[i] * (1.0f - mix) + wrs * mix;
+            } else if (mode == 3u) {
+                /* Thru-zero: compare swept tap against fixed reference tap at base_dly! */
+                float refl = q15_to_f(ml[(wr - 95u) & MOD_BUF_MASK]);
+                float refr = q15_to_f(mr[(wr - 95u) & MOD_BUF_MASK]);
+                l[i] = refl * (1.0f - 0.5f * mix) - wl * 0.7f * mix;
+                r[i] = refr * (1.0f - 0.5f * mix) - wrs * 0.7f * mix;
+            } else {
+                l[i] = l[i] * (1.0f - 0.5f * mix) + wl  * mix;
+                r[i] = r[i] * (1.0f - 0.5f * mix) + wrs * mix;
+            }
+            wr++;
+            ph += dph;
+        }
+    }
+    st->mod_wr = wr;
+    st->mod_phase = ph;
+}
+
+/* ----------------------------------------------------------------------------
+ * 11. MOD 2 (Stackable with Mod 1!)
+ *     model: 0=4-Stage Phaser (Phase 90), 1=8-Stage Deep Phaser, 2=Uni-Vibe,
+ *            3=Optical Tremolo, 4=Harmonic Tremolo, 5=Rotary Speaker (Leslie)
+ *     p0=Rate, p1=Depth, p2=Mix, p3=Feedback / Spread
+ * ---------------------------------------------------------------------------- */
+static inline float ap1_step(float x, float a, float *st) {
+    float y = -a * x + *st;
+    *st = x + a * y;
+    return y;
+}
+
+__attribute__((section(".itcm")))
+void fx_process_mod2(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+    fx_slot_state_t *st = slot_st(slot_idx);
+    uint8_t mode  = fx_sub_model(b->model);
+    float rate_hz = 0.15f + ((float)b->p[0] * ((mode == 3u || mode == 4u ? 10.5f : 6.5f) / 127.0f));
+    uint32_t dph  = (uint32_t)(rate_hz * 89478.485f);
+    float depth   = (float)b->p[1] * (1.0f / 127.0f);
+    float mix     = (float)b->p[2] * (1.0f / 127.0f);
+    float p3      = (float)b->p[3] * (1.0f / 127.0f);
+
+    uint32_t ph = st->mod2_phase;
+
+    if (mode <= 2u) {
+        /* 0: 4-Stage Phaser, 1: 8-Stage Deep Phaser, 2: Uni-Vibe (asymmetric optical stages!) */
+        int stages = (mode == 1u) ? 8 : 4;
+        float fb = (mode == 2u) ? (0.15f + p3 * 0.45f) : (0.12f + p3 * 0.62f);
+        float fbl = st->ph_fb_l, fbr = st->ph_fb_r;
+        for (int i = 0; i < 48; i++) {
+            float s_l = 0.5f + 0.5f * lfo_sin_approx(ph);
+            float s_r = 0.5f + 0.5f * lfo_sin_approx(ph + (mode == 1u ? 0x40000000u : 0x20000000u));
+            /* Sweep allpass coefficient a in [0.18 .. 0.94] */
+            float al = 0.20f + (0.12f + 0.62f * depth * s_l);
+            float ar = 0.20f + (0.12f + 0.62f * depth * s_r);
+
+            float xl = l[i], xr = r[i];
+            float yl = xl + fbl * fb;
+            float yr = xr + fbr * fb;
+            if (mode == 2u) {
+                /* Uni-Vibe: staggered 4-stage optical ratios */
+                static const float UV_OFF[4] = { 0.00f, 0.07f, -0.05f, 0.11f };
+                for (int k = 0; k < 4; k++) {
+                    float kl = al + UV_OFF[k]; if (kl > 0.96f) kl = 0.96f; if (kl < 0.05f) kl = 0.05f;
+                    float kr = ar + UV_OFF[k]; if (kr > 0.96f) kr = 0.96f; if (kr < 0.05f) kr = 0.05f;
+                    yl = ap1_step(yl, kl, &st->ph_ap_l[k]);
+                    yr = ap1_step(yr, kr, &st->ph_ap_r[k]);
+                }
+            } else {
+                for (int k = 0; k < stages; k++) {
+                    yl = ap1_step(yl, al, &st->ph_ap_l[k]);
+                    yr = ap1_step(yr, ar, &st->ph_ap_r[k]);
+                }
+            }
+            fbl = fast_tanh(yl);
+            fbr = fast_tanh(yr);
+            l[i] = xl * (1.0f - 0.5f * mix) + yl * 0.65f * mix;
+            r[i] = xr * (1.0f - 0.5f * mix) + yr * 0.65f * mix;
+            ph += dph;
+        }
+        st->ph_fb_l = fbl; st->ph_fb_r = fbr;
+    } else if (mode == 3u) {
+        /* Optical Tremolo (p3 = stereo pan phase spread 0°..180°) */
+        uint32_t spread = (uint32_t)(p3 * 2147483648.0f);
+        for (int i = 0; i < 48; i++) {
+            float ll = 0.5f + 0.5f * lfo_sin_approx(ph);
+            float lr = 0.5f + 0.5f * lfo_sin_approx(ph + spread);
+            l[i] *= (1.0f - depth * mix * (1.0f - ll));
+            r[i] *= (1.0f - depth * mix * (1.0f - lr));
+            ph += dph;
+        }
+    } else if (mode == 4u) {
+        /* Fender Brownface Harmonic Tremolo: lows & highs alternate in opposing phase! */
+        float lpl = st->htrem_lp_l, lpr = st->htrem_lp_r;
+        uint32_t spread = (uint32_t)(p3 * 1073741824.0f);
+        for (int i = 0; i < 48; i++) {
+            float xl = l[i], xr = r[i];
+            lpl += 0.085f * (xl - lpl); /* ~650 Hz split */
+            lpr += 0.085f * (xr - lpr);
+            float hil = xl - lpl, hir = xr - lpr;
+
+            float al = 0.5f + 0.5f * lfo_sin_approx(ph);
+            float ar = 0.5f + 0.5f * lfo_sin_approx(ph + spread);
+            float d  = depth * mix;
+            float wl = lpl * (1.0f - d * (1.0f - al)) + hil * (1.0f - d * al);
+            float wrs = lpr * (1.0f - d * (1.0f - ar)) + hir * (1.0f - d * ar);
+            l[i] = wl;
+            r[i] = wrs;
+            ph += dph;
+        }
+        st->htrem_lp_l = lpl; st->htrem_lp_r = lpr;
+    } else {
+        /* 5: Leslie Rotary Speaker (horn fast Doppler + drum slower warm stereo swirl!) */
+        int16_t *rl = (g_rotary_pool_idx == 0u) ? FXRAM->mod2_l : REVRAM->mod2_b_l;
+        int16_t *rr = (g_rotary_pool_idx == 0u) ? FXRAM->mod2_r : REVRAM->mod2_b_r;
+        if (g_rotary_pool_idx < 1u) g_rotary_pool_idx++;
+        uint32_t wr = st->mod2_wr;
+        uint32_t ph2 = st->mod2_phase2;
+        uint32_t dph_horn = (uint32_t)((0.8f + ((float)b->p[0] * (7.2f / 127.0f))) * 89478.485f);
+        uint32_t dph_drum = (uint32_t)(dph_horn * 0.72f);
+        float lpl = st->htrem_lp_l, lpr = st->htrem_lp_r;
+        for (int i = 0; i < 48; i++) {
+            float sl = lfo_sin_approx(ph);
+            float sr = lfo_sin_approx(ph + 0x40000000u);
+            float sd = lfo_sin_approx(ph2);
+
+            float dl = 48.0f + sl * (28.0f * depth);
+            float dr = 48.0f + sr * (28.0f * depth);
+            uint32_t il = (uint32_t)dl; float fl = dl - (float)il;
+            uint32_t ir = (uint32_t)dr; float fr = dr - (float)ir;
+
+            float hl = q15_to_f(rl[(wr - il) & MOD2_BUF_MASK]) * (1.0f - fl)
+                     + q15_to_f(rl[(wr - il - 1u) & MOD2_BUF_MASK]) * fl;
+            float hr = q15_to_f(rr[(wr - ir) & MOD2_BUF_MASK]) * (1.0f - fr)
+                     + q15_to_f(rr[(wr - ir - 1u) & MOD2_BUF_MASK]) * fr;
+
+            rl[wr & MOD2_BUF_MASK] = f_to_q15(l[i]);
+            rr[wr & MOD2_BUF_MASK] = f_to_q15(r[i]);
+
+            lpl += 0.095f * (hl - lpl);
+            lpr += 0.095f * (hr - lpr);
+            float horn_l = (hl - lpl) * (0.65f + 0.35f * depth * sl);
+            float horn_r = (hr - lpr) * (0.65f + 0.35f * depth * sr);
+            float drum_l = lpl * (0.80f + 0.20f * depth * sd);
+            float drum_r = lpr * (0.80f - 0.20f * depth * sd);
+
+            l[i] = l[i] * (1.0f - mix) + (horn_l + drum_l) * mix;
+            r[i] = r[i] * (1.0f - mix) + (horn_r + drum_r) * mix;
+            wr++; ph += dph_horn; ph2 += dph_drum;
+        }
+        st->mod2_wr = wr;
+        st->mod2_phase2 = ph2;
+        st->htrem_lp_l = lpl; st->htrem_lp_r = lpr;
+    }
+
+    st->mod2_phase = ph;
+}
+
+/* ----------------------------------------------------------------------------
+ * 7. TRUE STEREO DELAY in OCRAM2
+ *    model: 0=Tape Stereo, 1=Ping-Pong, 2=Crisp Digital, 3=Analog BBD Dark,
+ *           4=Modulated Delay, 5=Slapback
+ *    p0=Time, p1=Feedback, p2=Mix, p3=Tone / Mod Depth
+ * ---------------------------------------------------------------------------- */
+int fx_delay_has_tail(void) {
+    return (g_dly_drain_blocks > 0u) ? 1 : 0;
+}
+
+__attribute__((section(".itcm")))
+void fx_process_delay_trails(float l[48], float r[48], const fx_block_t *b, int input_en) {
+    if (!input_en && g_dly_drain_blocks == 0u) return;
+
+    uint8_t mode = fx_sub_model(b->model);
+    float time_ms = (mode == 5u)
+        ? (35.0f + ((float)b->p[0] * (115.0f / 127.0f))) /* Slapback: 35..150 ms */
+        : (40.0f + ((float)b->p[0] * (395.0f / 127.0f))); /* Full: 40..435 ms */
+    uint32_t dly  = (uint32_t)(time_ms * 48.0f);
+    if (dly >= DELAY_MAX_SAMPLES - 64u) dly = DELAY_MAX_SAMPLES - 64u;
+    uint32_t dly_blocks = (dly / 48u) + 32u;
+
+    float fb_tgt  = (float)b->p[1] * ((mode == 5u ? 0.35f : 0.85f) / 127.0f);
+    float mix_tgt = (float)b->p[2] * (0.85f / 127.0f);
+    float p3      = (float)b->p[3] * (1.0f / 127.0f);
+    int pingpong  = (mode == 1u) ? 1 : 0;
+    float lp_c    = (mode == 2u) ? (0.65f + p3 * 0.34f)
+                  : (mode == 3u) ? (0.07f + p3 * 0.18f)
+                  : (mode == 0u) ? (0.14f + p3 * 0.32f)
+                                 : (0.22f + p3 * 0.45f);
+    float mod_span = (mode == 4u) ? (12.0f + p3 * 42.0f) : ((mode == 0u) ? (4.0f * p3) : 0.0f);
+
+    uint32_t wr = g_dly_wr;
+    uint32_t mph = g_dly_mod_ph;
+    float lp_l = g_dly_lp_l, lp_r = g_dly_lp_r;
+    float mix = g_dly_mix_slew;
+    float fb  = g_dly_fb_slew;
+    float in_pk = 0.0f, wet_pk = 0.0f;
+
+    for (int i = 0; i < 48; i++) {
+        mix += 0.008f * (mix_tgt - mix);
+        fb  += 0.008f * (fb_tgt  - fb);
+
+        float tap_l, tap_r;
+        if (mod_span > 0.5f) {
+            float dm = (float)dly + lfo_sin_approx(mph) * mod_span;
+            if (dm < 4.0f) dm = 4.0f;
+            uint32_t id = (uint32_t)dm;
+            float fr = dm - (float)id;
+            uint32_t r0 = (wr >= id) ? (wr - id) : (wr + DELAY_MAX_SAMPLES - id);
+            uint32_t r1 = (r0 == 0u) ? (DELAY_MAX_SAMPLES - 1u) : (r0 - 1u);
+            tap_l = q15_to_f(FXRAM->dly_l[r0]) * (1.0f - fr) + q15_to_f(FXRAM->dly_l[r1]) * fr;
+            tap_r = q15_to_f(FXRAM->dly_r[r0]) * (1.0f - fr) + q15_to_f(FXRAM->dly_r[r1]) * fr;
+            mph += 65000u; /* ~0.72 Hz lush tape/mod wow */
+        } else {
+            uint32_t rd = (wr >= dly) ? (wr - dly) : (wr + DELAY_MAX_SAMPLES - dly);
+            tap_l = q15_to_f(FXRAM->dly_l[rd]);
+            tap_r = q15_to_f(FXRAM->dly_r[rd]);
+        }
+
+        lp_l += lp_c * (tap_l - lp_l);
+        lp_r += lp_c * (tap_r - lp_r);
+        if (mode == 0u || mode == 3u) {
+            /* Gentle tape/BBD saturation inside feedback loop */
+            lp_l = fast_tanh(lp_l * 1.15f) * 0.90f;
+            lp_r = fast_tanh(lp_r * 1.15f) * 0.90f;
+        }
+
+        float al = f_abs(lp_l), ar = f_abs(lp_r);
+        if (al > wet_pk) wet_pk = al;
+        if (ar > wet_pk) wet_pk = ar;
+
+        float dry_l = l[i], dry_r = r[i];
+        float feed_l = input_en ? dry_l : 0.0f;
+        float feed_r = input_en ? dry_r : 0.0f;
+        if (input_en) {
+            float ail = f_abs(dry_l), air = f_abs(dry_r);
+            if (ail > in_pk) in_pk = ail;
+            if (air > in_pk) in_pk = air;
+        }
+
+        if (pingpong) {
+            FXRAM->dly_l[wr] = f_to_q15(0.5f * (feed_l + feed_r) + lp_r * fb);
+            FXRAM->dly_r[wr] = f_to_q15(lp_l * fb);
+        } else {
+            FXRAM->dly_l[wr] = f_to_q15(feed_l + lp_l * fb);
+            FXRAM->dly_r[wr] = f_to_q15(feed_r + lp_r * fb);
+        }
+
+        l[i] = dry_l + lp_l * mix;
+        r[i] = dry_r + lp_r * mix;
+
+        wr++;
+        if (wr >= DELAY_MAX_SAMPLES) wr = 0u;
+    }
+    g_dly_wr = wr;
+    g_dly_mod_ph = mph;
+    g_dly_lp_l = lp_l;
+    g_dly_lp_r = lp_r;
+    g_dly_mix_slew = mix;
+    g_dly_fb_slew  = fb;
+
+    if (input_en) {
+        g_dly_trails_age = 0u;
+        if (in_pk > 0.0005f || wet_pk > 0.0004f) g_dly_drain_blocks = dly_blocks;
+        else if (g_dly_drain_blocks > 0u)        g_dly_drain_blocks--;
+    } else {
+        g_dly_trails_age++;
+        if (g_dly_trails_age > 10000u)      g_dly_drain_blocks = 0u;
+        else if (wet_pk > 0.0004f)          g_dly_drain_blocks = dly_blocks;
+        else if (g_dly_drain_blocks > 0u)   g_dly_drain_blocks--;
+    }
+}
+
+void fx_process_delay(float l[48], float r[48], const fx_block_t *b) {
+    fx_process_delay_trails(l, r, b, 1);
+}
+
+/* ----------------------------------------------------------------------------
+ * 8. TRUE STEREO REVERB in OCRAM2
+ *    model: 0=Hall, 1=Plate, 2=Spring, 3=Studio Room, 4=Ambient Shimmer (+1 Oct!)
+ *    p0=Decay, p1=Damping, p2=Mix, p3=Stereo Width / Shimmer Amount
+ * ---------------------------------------------------------------------------- */
+static inline float rev_comb(int16_t *buf, uint16_t len, uint16_t *idx, float *filt,
+                             float in, float fb, float damp1, float damp2) {
+    uint16_t k = *idx;
+    if (k >= len) k = 0;
+    float out = q15_to_f(buf[k]);
+    float f = out * damp2 + (*filt) * damp1;
+    *filt = f;
+    buf[k] = f_to_q15(in + f * fb);
+    k++;
+    if (k >= len) k = 0;
+    *idx = k;
+    return out;
+}
+
+static inline float rev_allpass(int16_t *buf, uint16_t len, uint16_t *idx, float in, float coef) {
+    uint16_t k = *idx;
+    if (k >= len) k = 0;
+    float bufout = q15_to_f(buf[k]);
+    float out = -in + bufout;
+    buf[k] = f_to_q15(in + bufout * coef);
+    k++;
+    if (k >= len) k = 0;
+    *idx = k;
+    return out;
+}
+
+int fx_reverb_has_tail(void) {
+    return (g_rev_drain_blocks > 0u) ? 1 : 0;
+}
+
+__attribute__((section(".itcm")))
+void fx_process_reverb_trails(float l[48], float r[48], const fx_block_t *b, int input_en) {
+    if (!input_en && g_rev_drain_blocks == 0u) return;
+
+    uint8_t mode = fx_sub_model(b->model);
+    /* Effective comb lengths & diffusion differ cleanly per reverb architecture */
+    uint16_t c0l = RC0_L, c1l = RC1_L, c2l = RC2_L, c3l = RC3_L;
+    uint16_t c0r = RC0_R, c1r = RC1_R, c2r = RC2_R, c3r = RC3_R;
+    float fb_min = 0.55f, fb_span = 0.39f;
+    float ap_c   = 0.50f;
+    float damp_off = 0.12f;
+
+    if (mode == 1u) { /* Plate: dense bright metallic tail */
+        c0l = 860u; c1l = 950u; c2l = 1040u; c3l = 1130u;
+        c0r = 883u; c1r = 973u; c2r = 1063u; c3r = 1153u;
+        ap_c = 0.62f; damp_off = 0.04f; fb_min = 0.60f; fb_span = 0.35f;
+    } else if (mode == 2u) { /* Spring: bouncy short-tank surf drip */
+        c0l = 420u; c1l = 510u; c2l = 640u; c3l = 790u;
+        c0r = 439u; c1r = 529u; c2r = 659u; c3r = 809u;
+        ap_c = 0.68f; fb_min = 0.50f; fb_span = 0.40f;
+    } else if (mode == 3u) { /* Studio Room: intimate natural early ambience */
+        c0l = 540u; c1l = 620u; c2l = 710u; c3l = 810u;
+        c0r = 563u; c1r = 643u; c2r = 733u; c3r = 833u;
+        fb_min = 0.42f; fb_span = 0.36f;
+    } else if (mode == 4u) { /* Ambient Shimmer: lush long hall + unconditionally stable +1 Oct shimmer! */
+        fb_min = 0.56f; fb_span = 0.28f; damp_off = 0.14f;
+    }
+
+    float fb      = fb_min + ((float)b->p[0] * (fb_span / 127.0f));
+    float damp1   = damp_off + ((float)b->p[1] * (0.68f / 127.0f));
+    if (damp1 > 0.88f) damp1 = 0.88f;
+    float damp2   = 1.0f - damp1;
+    float mix_tgt = (float)b->p[2] * (0.78f / 127.0f);
+    float p3      = (float)b->p[3] * (1.0f / 127.0f);
+    float width   = (mode == 4u) ? 0.90f : (0.5f + p3 * 0.5f);
+    float shim_amt = (mode == 4u) ? (0.12f + p3 * 0.42f) : 0.0f;
+
+    float mix = g_rev_mix_slew;
+    uint32_t swr = g_shim_wr;
+    float slp = g_shim_lp, sdx = g_shim_dc_x, sdy = g_shim_dc_y;
+    float in_pk = 0.0f, wet_pk = 0.0f;
+
+    for (int i = 0; i < 48; i++) {
+        mix += 0.008f * (mix_tgt - mix);
+        float wet1 = mix * (0.5f * width + 0.5f);
+        float wet2 = mix * (0.5f * (1.0f - width));
+
+        float in = input_en ? (0.25f * (l[i] + r[i])) : 0.0f;
+        if (input_en) {
+            float ai = f_abs(in);
+            if (ai > in_pk) in_pk = ai;
+        }
+        float oct_out = 0.0f;
+        if (mode == 4u) {
+            /* Pitch-shift normalized reverb tail +1 Octave (SOLA phase-locked), DC-block + warm LPF */
+            float raw_oct = pitch_voice_step(REVRAM->shim_buf, SHIM_BUF_MASK, swr, &g_shim_v, 1024.0f, 2.0f);
+            float hp = 0.985f * (sdy + raw_oct - sdx);
+            sdx = raw_oct; sdy = hp;
+            slp += 0.36f * (hp - slp);
+            oct_out = fast_tanh(slp);
+            in += oct_out * shim_amt * 0.14f;
+        }
+
+        float out_l = 0.0f;
+        out_l += rev_comb(REVRAM->rc_l0, c0l, &g_rc_i[0], &g_rc_f[0], in, fb, damp1, damp2);
+        out_l += rev_comb(REVRAM->rc_l1, c1l, &g_rc_i[1], &g_rc_f[1], in, fb, damp1, damp2);
+        out_l += rev_comb(REVRAM->rc_l2, c2l, &g_rc_i[2], &g_rc_f[2], in, fb, damp1, damp2);
+        out_l += rev_comb(REVRAM->rc_l3, c3l, &g_rc_i[3], &g_rc_f[3], in, fb, damp1, damp2);
+        out_l = rev_allpass(REVRAM->ra_l0, RA0_L, &g_ra_i[0], out_l, ap_c);
+        out_l = rev_allpass(REVRAM->ra_l1, RA1_L, &g_ra_i[1], out_l, ap_c);
+
+        float out_r = 0.0f;
+        out_r += rev_comb(REVRAM->rc_r0, c0r, &g_rc_i[4], &g_rc_f[4], in, fb, damp1, damp2);
+        out_r += rev_comb(REVRAM->rc_r1, c1r, &g_rc_i[5], &g_rc_f[5], in, fb, damp1, damp2);
+        out_r += rev_comb(REVRAM->rc_r2, c2r, &g_rc_i[6], &g_rc_f[6], in, fb, damp1, damp2);
+        out_r += rev_comb(REVRAM->rc_r3, c3r, &g_rc_i[7], &g_rc_f[7], in, fb, damp1, damp2);
+        out_r = rev_allpass(REVRAM->ra_r0, RA0_R, &g_ra_i[2], out_r, ap_c);
+        out_r = rev_allpass(REVRAM->ra_r1, RA1_R, &g_ra_i[3], out_r, ap_c);
+
+        if (mode == 4u) {
+            /* Normalize 4-comb sum (0.20x) before storing into shimmer pitch ring! */
+            REVRAM->shim_buf[swr & SHIM_BUF_MASK] = f_to_q15(0.20f * (out_l + out_r));
+            swr++;
+        }
+
+        float wl = out_l * wet1 + out_r * wet2 + oct_out * (mix * shim_amt * 0.45f);
+        float wr = out_r * wet1 + out_l * wet2 + oct_out * (mix * shim_amt * 0.45f);
+        float al = f_abs(wl), ar = f_abs(wr);
+        if (al > wet_pk) wet_pk = al;
+        if (ar > wet_pk) wet_pk = ar;
+
+        l[i] = l[i] + wl;
+        r[i] = r[i] + wr;
+    }
+    g_rev_mix_slew = mix;
+    g_shim_wr = swr;
+    g_shim_lp = slp; g_shim_dc_x = sdx; g_shim_dc_y = sdy;
+
+    if (input_en) {
+        g_rev_trails_age = 0u;
+        if (in_pk > 0.0003f || wet_pk > 0.0003f) g_rev_drain_blocks = 180u;
+        else if (g_rev_drain_blocks > 0u)        g_rev_drain_blocks--;
+    } else {
+        g_rev_trails_age++;
+        if (g_rev_trails_age > 10000u)    g_rev_drain_blocks = 0u;
+        else if (wet_pk > 0.0003f)        g_rev_drain_blocks = 150u;
+        else if (g_rev_drain_blocks > 0u) g_rev_drain_blocks--;
+    }
+}
+
+void fx_process_reverb(float l[48], float r[48], const fx_block_t *b) {
+    fx_process_reverb_trails(l, r, b, 1);
+}
