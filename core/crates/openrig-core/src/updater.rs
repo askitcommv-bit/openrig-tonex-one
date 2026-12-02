@@ -936,13 +936,49 @@ mod http {
     #[cfg(not(windows))]
     mod win {
         use std::path::Path;
+        use std::process::Command;
 
         pub fn get_bytes(
-            _url: &str,
-            _user_agent: &str,
-            _accept: Option<&str>,
+            url: &str,
+            user_agent: &str,
+            accept: Option<&str>,
         ) -> Result<(u16, Vec<u8>), String> {
-            Err("GitHub auto-updater requires Windows WinHTTP.".into())
+            let mut cmd = Command::new("curl");
+            cmd.args([
+                "-sS",
+                "-L",
+                "--max-time",
+                "20",
+                "-A",
+                user_agent,
+                "-w",
+                "\n%{http_code}",
+            ]);
+            if let Some(a) = accept {
+                cmd.arg("-H").arg(format!("Accept: {a}"));
+            }
+            cmd.arg(url);
+            let out = cmd
+                .output()
+                .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    format!("curl exited with {}", out.status)
+                } else {
+                    err
+                });
+            }
+            let bytes = out.stdout;
+            let split = bytes
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .ok_or_else(|| "Malformed HTTP status from curl".to_string())?;
+            let status: u16 = std::str::from_utf8(&bytes[split + 1..])
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| "Invalid HTTP status code from curl".to_string())?;
+            Ok((status, bytes[..split].to_vec()))
         }
 
         pub fn download_to_file(
@@ -952,7 +988,7 @@ mod http {
             _expected_size: u64,
             _on_progress: impl FnMut(u64, u64),
         ) -> Result<u64, String> {
-            Err("GitHub auto-updater requires Windows WinHTTP.".into())
+            Err("Automatic .exe self-update is only available on Windows; pull and rebuild from GitHub on Linux.".into())
         }
     }
 

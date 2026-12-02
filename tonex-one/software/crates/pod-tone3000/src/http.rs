@@ -199,9 +199,91 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::{Response, Url};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
-    pub fn send(_: &str, _: &Url, _: &[(&str, &str)], _: &[u8]) -> Result<Response, String> {
-        Err("TONE3000 is only built for Windows so far".into())
+    pub fn send(method: &str, url: &Url, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, String> {
+        let scheme = if url.secure { "https" } else { "http" };
+        let default_port = if url.secure { 443 } else { 80 };
+        let full_url = if url.port == default_port {
+            format!("{scheme}://{}{}", url.host, url.path)
+        } else {
+            format!("{scheme}://{}:{}{}", url.host, url.port, url.path)
+        };
+
+        // Do NOT pass `-L`: redirects are handled in `super::get` so `Authorization` is stripped on host changes.
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-sS",
+            "--max-time",
+            "30",
+            "-X",
+            method,
+            "-A",
+            "OpenRig-ToneX-One/1.2",
+            "-D",
+            "-",
+            "-w",
+            "\n%{http_code}",
+        ]);
+        for &(k, v) in headers {
+            cmd.arg("-H").arg(format!("{k}: {v}"));
+        }
+        if !body.is_empty() {
+            cmd.args(["--data-binary", "@-"]);
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        cmd.arg(&full_url).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| format!("failed to run curl: {e}"))?;
+        if !body.is_empty() {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(body).map_err(|e| format!("curl stdin write: {e}"))?;
+            }
+        }
+        let out = child.wait_with_output().map_err(|e| format!("curl wait: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("curl exited with {}", out.status)
+            } else {
+                err
+            });
+        }
+
+        let raw = out.stdout;
+        let status_split = raw
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .ok_or_else(|| "malformed curl status trailer".to_string())?;
+        let status: u16 = std::str::from_utf8(&raw[status_split + 1..])
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(|| "invalid HTTP status from curl".to_string())?;
+        let payload = &raw[..status_split];
+
+        // Split HTTP response headers from body (handle CRLF or LF).
+        let (hdr_bytes, body_bytes) = if let Some(pos) = payload.windows(4).position(|w| w == b"\r\n\r\n") {
+            (&payload[..pos], &payload[pos + 4..])
+        } else if let Some(pos) = payload.windows(2).position(|w| w == b"\n\n") {
+            (&payload[..pos], &payload[pos + 2..])
+        } else {
+            (&[][..], payload)
+        };
+
+        let hdr_text = String::from_utf8_lossy(hdr_bytes);
+        let location = hdr_text.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("location").then(|| v.trim().to_string())
+        });
+
+        Ok(Response {
+            status,
+            location,
+            body: body_bytes.to_vec(),
+        })
     }
 }
 

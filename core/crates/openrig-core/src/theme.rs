@@ -62,14 +62,33 @@ fn install_fallback_fonts(ctx: &egui::Context) {
     }
     #[cfg(not(windows))]
     {
-        candidates.push((
-            "openrig_dejavu_sans",
-            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        ));
-        candidates.push((
-            "openrig_noto_sym",
-            PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf"),
-        ));
+        for (idx, path) in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansSymbols-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        ]
+        .iter()
+        .enumerate()
+        {
+            candidates.push((
+                match idx {
+                    0 => "openrig_dejavu_deb",
+                    1 => "openrig_dejavu_fed",
+                    2 => "openrig_dejavu_arch",
+                    3 => "openrig_noto_sym_deb",
+                    4 => "openrig_noto_sym2_deb",
+                    5 => "openrig_noto_sym_fed",
+                    6 => "openrig_noto_sym_arch",
+                    _ => "openrig_noto_sym2_arch",
+                },
+                PathBuf::from(path),
+            ));
+        }
     }
 
     let mut fonts = egui::FontDefinitions::default();

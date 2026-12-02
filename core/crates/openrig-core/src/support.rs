@@ -25,7 +25,6 @@ const SHOUTOUTS_API_URL: &str = "https://askit.fun/api/openrig-shoutouts.php";
 const API_KEY: Option<&str> = option_env!("OPENRIG_SHOUTOUTS_API_KEY");
 #[cfg(windows)]
 const TIMEOUT_MS: i32 = 8_000;
-#[cfg(windows)]
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -372,8 +371,9 @@ fn open_url_in_browser(url: &str) {
 }
 
 mod http {
+    use super::MAX_BYTES;
     #[cfg(windows)]
-    use super::{MAX_BYTES, TIMEOUT_MS};
+    use super::TIMEOUT_MS;
 
     #[cfg(windows)]
     struct Url {
@@ -554,12 +554,60 @@ mod http {
 
     #[cfg(not(windows))]
     mod win {
+        use super::MAX_BYTES;
+        use std::process::Command;
+
         pub fn get_json(
-            _url: &str,
-            _user_agent: &str,
-            _api_key: Option<&str>,
+            url: &str,
+            user_agent: &str,
+            api_key: Option<&str>,
         ) -> Result<(u16, Vec<u8>), String> {
-            Err("WinHTTP is only available on Windows".into())
+            let mut cmd = Command::new("curl");
+            cmd.args([
+                "-sS",
+                "-L",
+                "--max-time",
+                "10",
+                "--max-filesize",
+                &MAX_BYTES.to_string(),
+                "-A",
+                user_agent,
+                "-H",
+                "Accept: application/json",
+                "-w",
+                "\n%{http_code}",
+            ]);
+            if let Some(key) = api_key {
+                if !key.trim().is_empty() {
+                    cmd.arg("-H").arg(format!("X-API-Key: {}", key.trim()));
+                }
+            }
+            cmd.arg(url);
+            let out = cmd
+                .output()
+                .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    format!("curl exited with {}", out.status)
+                } else {
+                    err
+                });
+            }
+            let bytes = out.stdout;
+            let split = bytes
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .ok_or_else(|| "Malformed HTTP status from curl".to_string())?;
+            let status: u16 = std::str::from_utf8(&bytes[split + 1..])
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| "Invalid HTTP status code from curl".to_string())?;
+            let body = bytes[..split].to_vec();
+            if body.len() > MAX_BYTES {
+                return Err("response exceeded 2 MB limit".into());
+            }
+            Ok((status, body))
         }
     }
 

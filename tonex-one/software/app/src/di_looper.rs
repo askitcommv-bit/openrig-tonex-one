@@ -8,6 +8,7 @@
 //!   - Saves & loads custom `.wav` DI riffs in `pod_store::data_dir()/di_loops/`.
 
 use anyhow::{anyhow, bail, Context, Result};
+#[cfg(windows)]
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,10 +18,14 @@ use std::time::{Duration, Instant};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 const MAX_RECORD_SAMPLES: usize = (SAMPLE_RATE as usize) * 30; // 30 seconds max
+#[cfg(windows)]
 const PREROLL_SAMPLES: usize = (SAMPLE_RATE as usize) / 40;    // 25 ms pre-roll
+#[cfg(windows)]
 const STRUM_THRESH: f32 = 0.015;                               // ~-36 dBFS strum trigger
+#[cfg(windows)]
 const XFADE_SAMPLES: usize = 720;                              // 15 ms smooth loop crossfade
 const WAVEFORM_BINS: usize = 160;
+#[cfg(windows)]
 const TONEX_NAME_NEEDLE: &str = "ToneX One";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,7 +2,7 @@
 name = "openrig-core"
 description = "Hardware-agnostic OpenRig desktop core: shell, theme, low-latency audio UI, GitHub auto-updater, askit.fun support wall, window state, single-instance guard, and generic keyboard mapping"
 edition.workspace = true
-version = "1.1.4"
+version = "1.1.5"
 license.workspace = true
 
 [dependencies]
@@ -11,6 +11,9 @@ eframe = { version = "=0.31.1", default-features = false, features = ["default_f
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

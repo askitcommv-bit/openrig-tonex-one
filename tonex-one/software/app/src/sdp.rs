@@ -198,24 +198,34 @@ pub fn is_sdp_present() -> bool {
     win::find_sdp_device_path().is_some()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn is_sdp_present() -> bool {
+    linux_hidraw::find_sdp_device_path().is_some()
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn is_sdp_present() -> bool {
     false
 }
 
 /// Opens SDP (waiting up to `timeout`), uploads `a2lite.namb` + IVT-wrapped `fw_bin` to OCRAM,
 /// and jumps to `FW_BASE_ADDR`. Returns the HAB status word (`0x56787856` on open chips).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn boot_ram_firmware_with_timeout(
     fw_bin: &[u8],
     namb_bin: &[u8],
     timeout: Duration,
     on_progress: &dyn Fn(f32, &str),
 ) -> Result<u32> {
+    #[cfg(windows)]
+    use win as platform_sdp;
+    #[cfg(target_os = "linux")]
+    use linux_hidraw as platform_sdp;
+
     let deadline = Instant::now() + timeout;
     let mut dev = loop {
-        if let Some(path) = win::find_sdp_device_path() {
-            match win::HidSdp::open(&path) {
+        if let Some(path) = platform_sdp::find_sdp_device_path() {
+            match platform_sdp::HidSdp::open(&path) {
                 Ok(d) => break d,
                 Err(_) if Instant::now() < deadline => {}
                 Err(e) => return Err(e),
@@ -261,14 +271,158 @@ pub fn boot_ram_firmware_with_timeout(
     Ok(hab)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn boot_ram_firmware_with_timeout(
     _fw_bin: &[u8],
     _namb_bin: &[u8],
     _timeout: Duration,
     _on_progress: &dyn Fn(f32, &str),
 ) -> Result<u32> {
-    bail!("Built-in USB HID SDP loader is currently supported on Windows only")
+    bail!("Built-in USB HID SDP loader is currently supported on Windows and Linux only")
+}
+
+#[cfg(target_os = "linux")]
+mod linux_hidraw {
+    use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::io::AsRawFd;
+    use std::path::{Path, PathBuf};
+
+    pub fn find_sdp_device_path() -> Option<PathBuf> {
+        let entries = std::fs::read_dir("/sys/class/hidraw").ok()?;
+        let target = format!("{:08X}:{:08X}", SDP_VID as u32, SDP_PID as u32);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let uevent_path = entry.path().join("device").join("uevent");
+            let Ok(text) = std::fs::read_to_string(uevent_path) else {
+                continue;
+            };
+            let matches = text.lines().any(|line| {
+                line.strip_prefix("HID_ID=")
+                    .map(|val| val.to_ascii_uppercase().ends_with(&target))
+                    .unwrap_or(false)
+            });
+            if matches {
+                return Some(PathBuf::from("/dev").join(name));
+            }
+        }
+        None
+    }
+
+    pub struct HidSdp {
+        file: File,
+    }
+
+    impl HidSdp {
+        pub fn open(path: &Path) -> Result<Self> {
+            let file = OpenOptions::new().read(true).write(true).open(path).map_err(|e| {
+                if e.kind() == ErrorKind::PermissionDenied {
+                    anyhow!(
+                        "Permission denied opening {} for ToneX One SDP loader.\n\
+                         Install the udev rule in README.md (VID 1fc9 / PID 0135, MODE=\"0666\"), \
+                         reload udev, and reconnect USB-C.",
+                        path.display()
+                    )
+                } else {
+                    anyhow!("Failed to open ToneX One SDP HID device {}: {e}", path.display())
+                }
+            })?;
+            Ok(Self { file })
+        }
+
+        fn write_report(&mut self, payload: &[u8]) -> Result<()> {
+            self.file
+                .write_all(payload)
+                .map_err(|e| anyhow!("SDP hidraw write failed: {e}"))
+        }
+
+        fn read_report(&mut self, timeout_ms: u32) -> Result<Vec<u8>> {
+            let mut pfd = libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid pollfd pointer referencing our open hidraw descriptor.
+            let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms as libc::c_int) };
+            if ready < 0 {
+                bail!("SDP hidraw poll failed: {}", std::io::Error::last_os_error());
+            }
+            if ready == 0 {
+                bail!("SDP hidraw read timeout");
+            }
+            let mut buf = vec![0u8; 65];
+            let n = self
+                .file
+                .read(&mut buf)
+                .map_err(|e| anyhow!("SDP hidraw read failed: {e}"))?;
+            buf.truncate(n);
+            Ok(buf)
+        }
+
+        fn send_cmd(&mut self, cmd16: [u8; 16]) -> Result<()> {
+            let mut rep = [0u8; 17];
+            rep[0] = 0x01;
+            rep[1..17].copy_from_slice(&cmd16);
+            self.write_report(&rep)
+        }
+
+        pub fn read_status(&mut self) -> Result<u32> {
+            let mut cmd = [0u8; 16];
+            cmd[0] = 0x05;
+            cmd[1] = 0x05;
+            self.send_cmd(cmd)?;
+            let hab = self.read_report(2000)?;
+            let _st = self.read_report(2000)?;
+            if hab.len() < 5 {
+                return Err(anyhow!("Short HAB response from SDP ({} bytes)", hab.len()));
+            }
+            Ok(u32::from_le_bytes([hab[1], hab[2], hab[3], hab[4]]))
+        }
+
+        pub fn write_file(
+            &mut self,
+            addr: u32,
+            data: &[u8],
+            on_sent: impl Fn(usize),
+        ) -> Result<()> {
+            let mut cmd = [0u8; 16];
+            cmd[0] = 0x04;
+            cmd[1] = 0x04;
+            cmd[2..6].copy_from_slice(&addr.to_be_bytes());
+            cmd[6] = 0;
+            cmd[7..11].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            self.send_cmd(cmd)?;
+
+            let mut rep = [0u8; 1025];
+            rep[0] = 0x02;
+            let mut sent = 0usize;
+            for chunk in data.chunks(1024) {
+                rep[1..1 + chunk.len()].copy_from_slice(chunk);
+                if chunk.len() < 1024 {
+                    rep[1 + chunk.len()..].fill(0);
+                }
+                self.write_report(&rep)?;
+                sent += chunk.len();
+                if sent % (8 * 1024) == 0 || sent == data.len() {
+                    on_sent(sent);
+                }
+            }
+            let _hab = self.read_report(3000)?;
+            let _st = self.read_report(3000)?;
+            Ok(())
+        }
+
+        pub fn jump_and_run(&mut self, addr: u32) -> Result<()> {
+            let mut cmd = [0u8; 16];
+            cmd[0] = 0x0B;
+            cmd[1] = 0x0B;
+            cmd[2..6].copy_from_slice(&addr.to_be_bytes());
+            self.send_cmd(cmd)?;
+            std::thread::sleep(Duration::from_millis(80));
+            Ok(())
+        }
+    }
 }
 
 #[cfg(windows)]

@@ -24,10 +24,38 @@ pub fn acquire(mutex_name: &str, window_title_match: &str) -> Option<SingleInsta
     win::acquire_impl(mutex_name, window_title_match)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub struct SingleInstanceGuard(#[allow(dead_code)] std::fs::File);
+
+#[cfg(unix)]
+pub fn acquire(mutex_name: &str, _window_title_match: &str) -> Option<SingleInstanceGuard> {
+    use std::os::unix::io::AsRawFd;
+
+    let safe = crate::store::safe_file_name(mutex_name);
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = base.join(format!("{safe}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    // SAFETY: `file` owns a valid file descriptor; non-blocking exclusive flock is released on drop.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Some(SingleInstanceGuard(file))
+    } else {
+        None
+    }
+}
+
+#[cfg(all(not(windows), not(unix)))]
 pub struct SingleInstanceGuard;
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(unix)))]
 pub fn acquire(_mutex_name: &str, _window_title_match: &str) -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
 }
