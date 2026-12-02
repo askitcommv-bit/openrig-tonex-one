@@ -2,11 +2,19 @@
 
 Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite** firmware for the **IK Multimedia TONEX ONE** pedal, by **[askit.fun](https://askit.fun)**.
 
-> **Independent open-source software (MIT)** — not affiliated with or endorsed by IK Multimedia.
+> [!CAUTION]
+> **USE ENTIRELY AT YOUR OWN RISK — NO WARRANTY, NO LIABILITY**
+>
+> This repository contains unofficial, third-party desktop software and custom bare-metal hardware firmware. By downloading, building, flashing, or running anything from this repository, **you assume 100% of the risk**:
+>
+> - **Hardware & Flash Risk**: Flashing custom firmware to your pedal can fail, corrupt flash memory, cause loss of presets/settings, void your manufacturer warranty, or render your device inoperable ("bricked"). Always make and safely store a full factory flash backup (Step 2 in the app's Firmware tab) before writing to flash.
+> - **Audio & Equipment Safety**: Real-time DSP, software bugs, or misconfigured levels can produce unexpected loud audio spikes. Always check output, headphone, and monitor volume levels before connecting headphones, studio monitors, or amplifiers.
+> - **No Warranty & Zero Liability**: All software, firmware, source code, binaries, and documentation in this repository are provided **"AS IS"**, without warranty of any kind, express or implied (including merchantability, fitness for a particular purpose, or non-infringement). In no event shall **askit.fun**, the repository owner, or any contributors be liable for any claim, hardware damage, bricked devices, data/preset loss, voided warranties, hearing or equipment damage, or any other direct, indirect, incidental, special, or consequential damages arising out of or in connection with the use or inability to use this repository.
+> - **No Affiliation**: This is an independent open-source project and is **not** affiliated with, endorsed by, or supported by IK Multimedia. All product names and trademarks are the property of their respective owners.
 
 ## Download
 
-Download the latest signed-checksum Windows executable from **[Releases](https://github.com/askitcommv-bit/openrig-tonex-one/releases/latest)**:
+Download the latest Windows executable and checksum from **[Releases](https://github.com/askitcommv-bit/openrig-tonex-one/releases/latest)**:
 
 - `OpenRig-for-ToneX-One-v1.2.14.exe`
 - `OpenRig-for-ToneX-One-v1.2.14.exe.sha256`
@@ -45,10 +53,10 @@ Optional: set `TONE3000_PUBLISHABLE_KEY=t3k_pub_...` at build time to pre-config
 cargo test --manifest-path core/Cargo.toml -p openrig-audio -p openrig-core
 ```
 
-## Credits & Licenses
+## Credits & License
 
 - **Neural Amp Modeler (NAM)** — Steven Atkinson ([github.com/sdatkinson/neural-amp-modeler](https://github.com/sdatkinson/neural-amp-modeler), MIT)
 - **TONE3000 Embedded** — Embedded A2 engines & community tone library ([github.com/tone-3000/embedded](https://github.com/tone-3000/embedded), MIT)
 - **egui / eframe**, **midir**, **rfd**, **serde**, **windows-rs**, **anyhow**, and **Teensyduino `imxrt.h`**
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE) — provided **"AS IS"** with no warranty or liability of any kind. Use entirely at your own risk.
