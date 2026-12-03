@@ -205,7 +205,7 @@ pub fn is_sdp_present() -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn is_sdp_present() -> bool {
-    macos_hid::find_sdp_device_path().is_some()
+    macos_hid::is_sdp_present_cached()
 }
 
 #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
@@ -292,14 +292,51 @@ pub fn boot_ram_firmware_with_timeout(
 mod macos_hid {
     use super::*;
     use std::ffi::{CStr, CString};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
 
-    pub fn find_sdp_device_path() -> Option<CString> {
-        let api = hidapi::HidApi::new().ok()?;
+    /// Serializes macOS `hidapi` enumeration/open calls across the background SDP poller
+    /// and the RAM-boot worker thread.
+    static HID_LOCK: Mutex<()> = Mutex::new(());
+    static SDP_PRESENT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+    /// Non-blocking SDP presence check safe to call from the macOS UI main thread.
+    ///
+    /// On macOS, `hidapi`'s `hid_enumerate()` pumps `CFRunLoopRunInMode()` on the calling
+    /// thread; invoking it on the main thread re-enters `winit`'s `ApplicationDelegate`
+    /// while `draw_rect` holds its borrow and aborts. Polling on a dedicated background
+    /// thread gives `hidapi` its own private `CFRunLoop` and keeps UI frames non-blocking.
+    pub fn is_sdp_present_cached() -> bool {
+        let flag = SDP_PRESENT.get_or_init(|| {
+            let present = Arc::new(AtomicBool::new(false));
+            let bg = Arc::clone(&present);
+            let _ = std::thread::Builder::new()
+                .name("openrig-macos-sdp-poll".into())
+                .spawn(move || loop {
+                    if let Ok(_guard) = HID_LOCK.try_lock() {
+                        let found = find_sdp_device_path_unlocked().is_some();
+                        bg.store(found, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(1000));
+                });
+            present
+        });
+        flag.load(Ordering::Relaxed)
+    }
+
+    fn find_sdp_device_path_unlocked() -> Option<CString> {
+        let mut api = hidapi::HidApi::new_without_enumerate().ok()?;
+        api.add_devices(SDP_VID, SDP_PID).ok()?;
         let found = api
             .device_list()
             .find(|info| info.vendor_id() == SDP_VID && info.product_id() == SDP_PID)
             .map(|info| info.path().to_owned());
         found
+    }
+
+    pub fn find_sdp_device_path() -> Option<CString> {
+        let _guard = HID_LOCK.lock().ok()?;
+        find_sdp_device_path_unlocked()
     }
 
     pub struct HidSdp {
@@ -308,7 +345,10 @@ mod macos_hid {
 
     impl HidSdp {
         pub fn open(path: &CStr) -> Result<Self> {
-            let api = hidapi::HidApi::new().map_err(|e| {
+            let _guard = HID_LOCK
+                .lock()
+                .map_err(|_| anyhow!("macOS HID lock poisoned"))?;
+            let api = hidapi::HidApi::new_without_enumerate().map_err(|e| {
                 anyhow!(
                     "Failed to initialize macOS HID API for ToneX One SDP loader: {e}\n\
                      Check System Settings -> Privacy & Security -> Input Monitoring / USB Access \
