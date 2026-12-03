@@ -94,6 +94,7 @@ typedef struct {
     uint8_t       block_lane[FX_NUM_BLOCKS];
     split_cfg_t   split;
     cab_mic_cfg_t cab_mic[CAB_NUM_UNITS];
+    eq_ext_cfg_t  eq_ext;
     fx_block_t    fx[FX_NUM_BLOCKS];
     uint32_t   last_block_cycles;
     uint32_t   cpu_pct_x10;     /* e.g. 310 = 31.0% */
@@ -145,6 +146,9 @@ void dsp_set_split_cfg(const split_cfg_t *cfg, const uint8_t lanes[FX_NUM_BLOCKS
 
 /* Live Cab Dual-Mic & Position config (unit: 0=CAB1, 1=CAB2) */
 void dsp_set_cab_mic(int unit, const cab_mic_cfg_t *cfg);
+
+/* Live or per-slot 10-Band Graphic / 3- & 10-Band Parametric EQ config (slot_or_live: 0..15 or 0x7F = live) */
+void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *cfg);
 
 /* Configure Extended Cycle mode (step count 2..16, 4-LED indicator mode, 4 bank colors, ordered slots) */
 void dsp_set_ext_stomp_cfg(uint8_t count, uint8_t led_mode, const uint8_t bank_colors[4], const uint8_t slots[16]);

@@ -113,6 +113,33 @@ pub fn apply(
             tonex.selected_node = TonexSelection::Block(FX_NAM1);
             tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
         }
+        "eq-graphic" => {
+            use openrig_core::views::eq_panel::{db_to_gain_cc, MultiBandEqCfg};
+            tonex.fx[pod_midi::tonex::FX_EQ].enabled = true;
+            tonex.fx[pod_midi::tonex::FX_EQ].model = 5; // 10-Band Graphic
+            let mut eq = MultiBandEqCfg::default_10band();
+            for (i, db) in [-2.5_f32, 3.0, 1.5, -1.0, -3.5, 0.5, 2.5, 4.0, 2.0, -1.5].iter().enumerate() {
+                eq.bands[i].gain_cc = db_to_gain_cc(*db);
+            }
+            tonex.eq_ext = eq;
+            tonex.selected_node = TonexSelection::Block(pod_midi::tonex::FX_EQ);
+            tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+        }
+        "eq-parametric" => {
+            use openrig_core::views::eq_panel::{db_to_gain_cc, MultiBandEqCfg, EQ_FLAG_HIGH_SHELF, EQ_FLAG_LOW_SHELF, EQ_FLAG_VALID};
+            tonex.fx[pod_midi::tonex::FX_EQ].enabled = true;
+            tonex.fx[pod_midi::tonex::FX_EQ].model = 6; // 10-Band Parametric
+            let mut eq = MultiBandEqCfg::default_10band();
+            eq.flags = EQ_FLAG_VALID | EQ_FLAG_LOW_SHELF | EQ_FLAG_HIGH_SHELF;
+            eq.bands[0].gain_cc = db_to_gain_cc(-4.0);
+            eq.bands[2].gain_cc = db_to_gain_cc(3.0);
+            eq.bands[4].gain_cc = db_to_gain_cc(-4.5);
+            eq.bands[7].gain_cc = db_to_gain_cc(4.0);
+            eq.bands[9].gain_cc = db_to_gain_cc(2.5);
+            tonex.eq_ext = eq;
+            tonex.selected_node = TonexSelection::Block(pod_midi::tonex::FX_EQ);
+            tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+        }
         "library" => {
             tonex.apply(TonexIntent::SelectSlot(2));
             tonex.selected_node = TonexSelection::Block(FX_NAM1);

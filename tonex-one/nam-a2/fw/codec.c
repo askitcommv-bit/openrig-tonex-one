@@ -317,7 +317,9 @@ int codec_init(void) {
     g_hw_tx_rd = 0; g_hw_tx_wr = 0;
 
     g_vtor[0] = 0x2003FF00u;
-    for (int i = 1; i < 176; i++) g_vtor[i] = (uint32_t)default_isr;
+    for (int i = 1; i < 16; i++) g_vtor[i] = (uint32_t)default_isr;     /* SVC/PendSV/SysTick: harmless return */
+    for (int i = 2; i <= 6; i++) g_vtor[i] = (uint32_t)board_fault_isr; /* NMI + HardFault/MemManage/Bus/Usage */
+    for (int i = 16; i < 176; i++) g_vtor[i] = (uint32_t)board_unexpected_isr;
     g_vtor[16 + IRQ_SAI1] = (uint32_t)sai1_isr;
     SCB_VTOR_REG = (uint32_t)g_vtor;
     __asm__ volatile("dsb\nisb" ::: "memory");

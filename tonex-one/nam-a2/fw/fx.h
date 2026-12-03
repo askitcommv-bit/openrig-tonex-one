@@ -14,7 +14,7 @@ enum {
     FX_DRIVE  = 2,  /* Default: Drive (0=TS808, 1=Klon, 2=RAT, 3=Big Muff, 4=Bluesbreaker, 5=Treble Boost) */
     FX_NAM1   = 3,  /* NAM A2-Lite Capture #1 (Primary Amp/Rig — fixed Amp/NAM slot) */
     FX_NAM2   = 4,  /* NAM A2-Lite Capture #2 (Pedal / 2nd Amp — fixed Amp/NAM slot) */
-    FX_EQ     = 5,  /* Default: EQ (0=3-Band Amp Stack, 1=Mid-Scoop Metal, 2=Warm British, 3=Studio Tilt) */
+    FX_EQ     = 5,  /* Default: EQ (0=3-Band, 1=Mid-Scoop, 2=Warm British, 3=Studio Tilt, 4=3-Band Param, 5=10-Band GEQ, 6=10-Band Param) */
     FX_MOD    = 6,  /* Default: Mod 1 (0=Stereo Chorus, 1=Tri-Chorus, 2=Classic Flanger, 3=Jet Flanger, 4=Pitch Vibrato) */
     FX_DELAY  = 7,  /* Default: Delay (0=Tape Stereo, 1=Ping-Pong, 2=Crisp Digital, 3=Analog BBD, 4=Mod Delay, 5=Slapback) */
     FX_REVERB = 8,  /* Default: Reverb (0=Hall, 1=Plate, 2=Spring, 3=Studio Room, 4=Ambient Shimmer +1 Oct) */
@@ -42,6 +42,25 @@ enum {
 };
 
 #define FX_ASSIGNABLE_SLOTS 10
+
+/* Extended 10-band Graphic / 3-band & 10-band Parametric EQ configuration (32 bytes, 7-bit clean!)
+ * Matches openrig_core::views::eq_panel::MultiBandEqCfg byte-for-byte. */
+#define EQ_EXT_MAX_BANDS   10
+#define EQ_FLAG_LOW_SHELF  0x01u
+#define EQ_FLAG_HIGH_SHELF 0x02u
+#define EQ_FLAG_VALID      0x40u
+
+typedef struct {
+    uint8_t freq_cc; /* 0..127 -> 20 Hz .. 20 kHz logarithmic */
+    uint8_t gain_cc; /* 0..127 -> -12 .. +12 dB (64 = 0.0 dB) */
+    uint8_t q_cc;    /* 0..127 -> Q 0.40 .. 10.00 logarithmic */
+} eq_ext_band_t;
+
+typedef struct {
+    eq_ext_band_t bands[EQ_EXT_MAX_BANDS]; /* 30 bytes */
+    uint8_t       level_cc;                /* 0..127 -> -12 .. +12 dB output trim (64 = 0.0 dB) */
+    uint8_t       flags;                   /* bit0=LowShelf, bit1=HighShelf, bit6=Valid */
+} eq_ext_cfg_t;
 
 /* Signal-path lane per block when 2-Path Parallel Split is enabled */
 enum {
@@ -109,6 +128,8 @@ void fx_reset_state(void);
 void fx_reset_pre_time_state(void); /* Reset pre-Delay/Reverb transient filters at 0.0 without touching trails! */
 void fx_reset_slot_state(int slot_idx); /* Clear a single assignable slot's DSP state when its category changes */
 void fx_begin_block(void); /* Reset per-48-sample dynamic buffer pool counters (Mod1 / Rotary dual-instance) */
+void fx_eq_ext_default(eq_ext_cfg_t *cfg);
+void fx_set_eq_ext(const eq_ext_cfg_t *cfg);
 
 /* Individual 48-sample stereo block processors (run in ITCM/OCRAM @ 48 kHz) */
 void fx_process_gate(int slot_idx, float l[48], float r[48], const fx_block_t *b);

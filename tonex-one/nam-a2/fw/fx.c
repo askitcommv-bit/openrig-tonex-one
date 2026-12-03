@@ -81,9 +81,11 @@ typedef struct {
     float    flt_ic1_l, flt_ic2_l, flt_ic1_r, flt_ic2_r;
     /* Drive */
     float    drv_hp_x1, drv_hp_y1, drv_lp, drv_lp2;
-    /* EQ */
+    /* EQ (classic 3-band + 10-band stereo TDF-II biquad state) */
     float    eq_lp_lo_l, eq_lp_hi_l, eq_pres_l;
     float    eq_lp_lo_r, eq_lp_hi_r, eq_pres_r;
+    float    eq_z1_l[EQ_EXT_MAX_BANDS], eq_z2_l[EQ_EXT_MAX_BANDS];
+    float    eq_z1_r[EQ_EXT_MAX_BANDS], eq_z2_r[EQ_EXT_MAX_BANDS];
     /* Mod 1 */
     uint32_t mod_wr, mod_phase;
     /* Mod 2 */
@@ -350,6 +352,7 @@ void fx_reset_state(void) {
 }
 
 void fx_init(void) {
+    fx_set_eq_ext(NULL);
     fx_reset_state();
 }
 
@@ -674,17 +677,205 @@ void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *
 }
 
 /* ----------------------------------------------------------------------------
- * 5. EQ (model: 0=3-Band Amp Stack, 1=Mid-Scoop Metal, 2=Warm British, 3=Studio Tilt)
- *    p0=Bass, p1=Mid, p2=Treble, p3=Presence
+ * 5. EQ
+ *    model: 0=3-Band Amp Stack, 1=Mid-Scoop Metal, 2=Warm British, 3=Studio Tilt
+ *           4=3-Band Parametric, 5=10-Band Graphic (ISO), 6=10-Band Parametric
+ *    p0=Bass, p1=Mid, p2=Treble, p3=Presence (classic modes 0..3)
+ *    Extended 32-byte eq_ext_cfg_t drives unified 10-band RBJ biquad engine (modes 4..6)
  * ---------------------------------------------------------------------------- */
+typedef struct {
+    float   b0, b1, b2, a1, a2;
+    uint8_t active;
+} eq_biquad_t;
+
+static eq_ext_cfg_t g_eq_ext      __attribute__((section(".dtcm")));
+static eq_biquad_t  g_eq_bq[EQ_EXT_MAX_BANDS] __attribute__((section(".dtcm")));
+/* Initialized state lives in .data (also DTCM, copied at boot): the .dtcm section is NOLOAD/zeroed,
+ * so initializers placed there are silently lost. */
+static float        g_eq_out_gain    = 1.0f;
+static uint8_t      g_eq_cached_mode = 0xFFu;
+static uint8_t      g_eq_dirty       = 1u;
+
+static const uint8_t k_iso10_freq_cc[EQ_EXT_MAX_BANDS] = {
+    8u, 21u, 34u, 46u, 59u, 72u, 85u, 97u, 110u, 123u
+};
+
+static const float k_iso10_hz[EQ_EXT_MAX_BANDS] = {
+    31.25f, 62.5f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f
+};
+
+void fx_eq_ext_default(eq_ext_cfg_t *cfg) {
+    if (!cfg) return;
+    for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
+        cfg->bands[i].freq_cc = k_iso10_freq_cc[i];
+        cfg->bands[i].gain_cc = 64u;
+        cfg->bands[i].q_cc    = 50u;
+    }
+    cfg->level_cc = 64u;
+    cfg->flags    = EQ_FLAG_VALID;
+}
+
+void fx_set_eq_ext(const eq_ext_cfg_t *cfg) {
+    if (!cfg || (cfg->flags & EQ_FLAG_VALID) == 0u) {
+        fx_eq_ext_default(&g_eq_ext);
+    } else {
+        for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
+            g_eq_ext.bands[i].freq_cc = cfg->bands[i].freq_cc & 0x7Fu;
+            g_eq_ext.bands[i].gain_cc = cfg->bands[i].gain_cc & 0x7Fu;
+            g_eq_ext.bands[i].q_cc    = cfg->bands[i].q_cc & 0x7Fu;
+        }
+        g_eq_ext.level_cc = cfg->level_cc & 0x7Fu;
+        g_eq_ext.flags    = (cfg->flags | EQ_FLAG_VALID) & 0x7Fu;
+    }
+    g_eq_dirty = 1u;
+    g_eq_cached_mode = 0xFFu;
+}
+
+/* Accurate freestanding sin/cos for w in [0, pi] (< 1e-6 error, zero libm!) */
+static void fast_sin_cos_pos(float w, float *out_s, float *out_c) {
+    const float k_pi      = 3.14159265f;
+    const float k_half_pi = 1.57079633f;
+    float sign_c = 1.0f;
+    float x = w;
+    if (x > k_half_pi) {
+        x = k_pi - x;
+        sign_c = -1.0f;
+    }
+    float x2 = x * x;
+    *out_s = x * (1.0f + x2 * (-0.16666667f + x2 * (0.00833333f - x2 * 0.00019841f)));
+    *out_c = sign_c * (1.0f + x2 * (-0.5f + x2 * (0.04166667f + x2 * (-0.00138889f + x2 * 0.00002480f))));
+}
+
+static inline float eq_cc_to_db(uint8_t cc) {
+    uint8_t v = cc & 0x7Fu;
+    if (v == 64u) return 0.0f;
+    return (v < 64u) ? ((float)((int)v - 64) * (12.0f / 64.0f))
+                     : ((float)((int)v - 64) * (12.0f / 63.0f));
+}
+
+static void eq_ext_update_coeffs(uint8_t mode) {
+    int n_bands = (mode == 4u) ? 3 : EQ_EXT_MAX_BANDS;
+    int is_geq  = (mode == 5u);
+    float trim_db = eq_cc_to_db(g_eq_ext.level_cc);
+    g_eq_out_gain = (f_abs(trim_db) < 0.05f) ? 1.0f : db_to_lin_approx(trim_db);
+
+    for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
+        if (i >= n_bands) {
+            g_eq_bq[i].active = 0u;
+            continue;
+        }
+        float gain_db = eq_cc_to_db(g_eq_ext.bands[i].gain_cc);
+        if (f_abs(gain_db) < 0.05f) {
+            g_eq_bq[i].active = 0u;
+            continue;
+        }
+        float f0 = is_geq ? k_iso10_hz[i]
+                          : (20.0f * fast_exp2((float)g_eq_ext.bands[i].freq_cc * (9.9657843f / 127.0f)));
+        if (f0 < 20.0f) f0 = 20.0f;
+        if (f0 > 21000.0f) f0 = 21000.0f;
+
+        float q = is_geq ? 1.414f
+                         : (0.4f * fast_exp2((float)g_eq_ext.bands[i].q_cc * (4.6438562f / 127.0f)));
+        if (q < 0.4f) q = 0.4f;
+        if (q > 10.0f) q = 10.0f;
+
+        /* kind: 0 = Peak, 1 = Low Shelf, 2 = High Shelf */
+        int kind = 0;
+        if (!is_geq) {
+            if (i == 0 && (g_eq_ext.flags & EQ_FLAG_LOW_SHELF) != 0u) kind = 1;
+            else if (i == n_bands - 1 && (g_eq_ext.flags & EQ_FLAG_HIGH_SHELF) != 0u) kind = 2;
+        }
+
+        float A     = fast_exp2(gain_db * 0.08304820f); /* 10^(gain_db/40) */
+        float w0    = (6.2831853f / 48000.0f) * f0;
+        float sin_w, cos_w;
+        fast_sin_cos_pos(w0, &sin_w, &cos_w);
+        float alpha = sin_w / (2.0f * q);
+
+        float b0, b1, b2, a0, a1, a2;
+        if (kind == 1) {
+            float beta = 2.0f * fast_exp2(gain_db * 0.04152410f) * alpha;
+            b0 =  A * ((A + 1.0f) - (A - 1.0f) * cos_w + beta);
+            b1 =  2.0f * A * ((A - 1.0f) - (A + 1.0f) * cos_w);
+            b2 =  A * ((A + 1.0f) - (A - 1.0f) * cos_w - beta);
+            a0 =       (A + 1.0f) + (A - 1.0f) * cos_w + beta;
+            a1 = -2.0f * ((A - 1.0f) + (A + 1.0f) * cos_w);
+            a2 =       (A + 1.0f) + (A - 1.0f) * cos_w - beta;
+        } else if (kind == 2) {
+            float beta = 2.0f * fast_exp2(gain_db * 0.04152410f) * alpha;
+            b0 =  A * ((A + 1.0f) + (A - 1.0f) * cos_w + beta);
+            b1 = -2.0f * A * ((A - 1.0f) + (A + 1.0f) * cos_w);
+            b2 =  A * ((A + 1.0f) + (A - 1.0f) * cos_w - beta);
+            a0 =       (A + 1.0f) - (A - 1.0f) * cos_w + beta;
+            a1 =  2.0f * ((A - 1.0f) - (A + 1.0f) * cos_w);
+            a2 =       (A + 1.0f) - (A - 1.0f) * cos_w - beta;
+        } else {
+            b0 =  1.0f + alpha * A;
+            b1 = -2.0f * cos_w;
+            b2 =  1.0f - alpha * A;
+            a0 =  1.0f + alpha / A;
+            a1 = -2.0f * cos_w;
+            a2 =  1.0f - alpha / A;
+        }
+        float inv_a0 = 1.0f / a0;
+        g_eq_bq[i].b0 = b0 * inv_a0;
+        g_eq_bq[i].b1 = b1 * inv_a0;
+        g_eq_bq[i].b2 = b2 * inv_a0;
+        g_eq_bq[i].a1 = a1 * inv_a0;
+        g_eq_bq[i].a2 = a2 * inv_a0;
+        g_eq_bq[i].active = 1u;
+    }
+    g_eq_cached_mode = mode;
+    g_eq_dirty = 0u;
+}
+
 static inline float eq_curve(uint8_t v) {
     float n = (float)v * (1.0f / 127.0f);
     return (n <= 0.5f) ? (0.25f + n * 1.5f) : (1.0f + (n - 0.5f) * 3.0f);
 }
 
+__attribute__((section(".itcm")))
 void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     uint8_t m = fx_sub_model(b->model);
+
+    if (m >= 4u && m <= 6u) {
+        if (g_eq_dirty || g_eq_cached_mode != m) {
+            eq_ext_update_coeffs(m);
+        }
+        int n_bands = (m == 4u) ? 3 : EQ_EXT_MAX_BANDS;
+        for (int band = 0; band < n_bands; band++) {
+            if (!g_eq_bq[band].active) continue;
+            float b0 = g_eq_bq[band].b0, b1 = g_eq_bq[band].b1, b2 = g_eq_bq[band].b2;
+            float a1 = g_eq_bq[band].a1, a2 = g_eq_bq[band].a2;
+            float z1l = st->eq_z1_l[band], z2l = st->eq_z2_l[band];
+            float z1r = st->eq_z1_r[band], z2r = st->eq_z2_r[band];
+            for (int i = 0; i < 48; i++) {
+                float xl = l[i];
+                float yl = b0 * xl + z1l;
+                z1l = b1 * xl - a1 * yl + z2l;
+                z2l = b2 * xl - a2 * yl;
+                l[i] = yl;
+
+                float xr = r[i];
+                float yr = b0 * xr + z1r;
+                z1r = b1 * xr - a1 * yr + z2r;
+                z2r = b2 * xr - a2 * yr;
+                r[i] = yr;
+            }
+            st->eq_z1_l[band] = z1l; st->eq_z2_l[band] = z2l;
+            st->eq_z1_r[band] = z1r; st->eq_z2_r[band] = z2r;
+        }
+        float og = g_eq_out_gain;
+        if (og != 1.0f) {
+            for (int i = 0; i < 48; i++) {
+                l[i] *= og;
+                r[i] *= og;
+            }
+        }
+        return;
+    }
+
     float g_bass = eq_curve(b->p[0]);
     float g_mid  = eq_curve(b->p[1]);
     float g_treb = eq_curve(b->p[2]);

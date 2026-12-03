@@ -222,7 +222,7 @@ static void send_ping_reply(void) {
         st->bypass & 1u,
         st->route_mode & 0x7Fu,
         st->color_idx & 7u,
-        6,                                     /* patch = 6 -> v1.2.6 */
+        8,                                     /* patch = 8 -> v1.2.8 */
         0xF7
     };
     usb_midi_send_sysex(msg, sizeof(msg));
@@ -230,9 +230,9 @@ static void send_ping_reply(void) {
 
 static void send_fx_state_reply(void) {
     const dsp_state_t *st = dsp_state();
-    /* v2.2 format: F0 7D 4E 32 73 <slot> <n1> <n2> <num_blocks=14> <order[14]> <14 * {en, model7, p0..p3}>
-     *              <lanes[14]> <split_cfg[9]> <cab1_ir_ready> <cab2_ir_ready> <cab_mic0[12]> <cab_mic1[12]> F7 */
-    uint8_t out[5 + 4 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + FX_NUM_BLOCKS + 9 + 2 + 24 + 2];
+    /* v2.3 format: F0 7D 4E 32 73 <slot> <n1> <n2> <num_blocks=14> <order[14]> <14 * {en, model7, p0..p3}>
+     *              <lanes[14]> <split_cfg[9]> <cab1_ir_ready> <cab2_ir_ready> <cab_mic0[12]> <cab_mic1[12]> <eq_ext[32]> F7 */
+    uint8_t out[5 + 4 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + FX_NUM_BLOCKS + 9 + 2 + 24 + 32 + 2];
     int k = 0;
     out[k++] = 0xF0; out[k++] = 0x7D; out[k++] = 0x4E; out[k++] = 0x32; out[k++] = 0x73;
     out[k++] = st->active_slot & 0x0Fu;
@@ -272,6 +272,13 @@ static void send_fx_state_reply(void) {
         out[k++] = m->room_mix   & 0x7Fu;
         out[k++] = 0u;
     }
+    for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
+        out[k++] = st->eq_ext.bands[i].freq_cc & 0x7Fu;
+        out[k++] = st->eq_ext.bands[i].gain_cc & 0x7Fu;
+        out[k++] = st->eq_ext.bands[i].q_cc    & 0x7Fu;
+    }
+    out[k++] = st->eq_ext.level_cc & 0x7Fu;
+    out[k++] = (st->eq_ext.flags | EQ_FLAG_VALID) & 0x7Fu;
     out[k++] = 0xF7;
     usb_midi_send_sysex(out, k);
 }
@@ -950,6 +957,20 @@ static void handle_sysex(const uint8_t *buf, int len) {
         }
         dsp_set_split_cfg(&sp, lanes_ptr);
         uint8_t ack[7] = { 0xF0, 0x7D, 0x4E, 0x32, 0x78, 0x00, 0xF7 };
+        usb_midi_send_sysex(ack, sizeof(ack));
+    } else if (cmd == 0x3Bu && plen >= 33) { /* FX_SET_EQ_EXT: <slot 0..15 or 0x7F live> <32 eq bytes> */
+        uint8_t target = p[0] & 0x7Fu;
+        eq_ext_cfg_t eq;
+        for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
+            eq.bands[i].freq_cc = p[1 + i * 3]     & 0x7Fu;
+            eq.bands[i].gain_cc = p[1 + i * 3 + 1] & 0x7Fu;
+            eq.bands[i].q_cc    = p[1 + i * 3 + 2] & 0x7Fu;
+        }
+        eq.level_cc = p[31] & 0x7Fu;
+        eq.flags    = (p[32] | EQ_FLAG_VALID) & 0x7Fu;
+        int slot_arg = (target < DSP_NUM_SLOTS) ? (int)target : -1;
+        dsp_set_eq_ext(slot_arg, &eq);
+        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7B, target, 0x00, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
     } else if (cmd == 0x40u) { /* FLASH_RO_INFO: init FlexSPI1 + return JEDEC ID, size & openrig_installed */
         qspi_ro_info_t info;

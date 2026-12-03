@@ -20,18 +20,25 @@ typedef struct {
     uint32_t option1;
 } rom_serial_nor_opt_t;
 
+/* Must match NXP fsl_romapi.h flexspi_xfer_t exactly (36 bytes): seqId/seqNum are 32-bit and the
+ * C bool isParallelModeEnable is padded to 4 bytes. A byte-packed layout makes the ROM read
+ * rxBuffer/rxSize from past the end of this struct (stack garbage) and spin forever waiting for
+ * that many bytes (the FW v1.2.7 "Failed to request QSPI FCB" hang). */
 typedef struct {
-    uint32_t operation;      /* 0=Command, 1=Config, 2=Write, 3=Read */
+    uint32_t operation;            /* 0=Command, 1=Config, 2=Write, 3=Read */
     uint32_t baseAddress;
-    uint8_t  seqId;
-    uint8_t  seqNum;
-    uint8_t  isParallelModeEnable;
-    uint8_t  pad0;
+    uint32_t seqId;
+    uint32_t seqNum;
+    uint8_t  isParallelModeEnable; /* C bool */
+    uint8_t  pad0[3];
     uint32_t *txBuffer;
     uint32_t txSize;
     uint32_t *rxBuffer;
     uint32_t rxSize;
 } rom_flexspi_xfer_t;
+_Static_assert(sizeof(rom_flexspi_xfer_t) == 36u, "flexspi_xfer_t must be 36 bytes");
+_Static_assert(offsetof(rom_flexspi_xfer_t, txBuffer) == 20u, "flexspi_xfer_t.txBuffer offset");
+_Static_assert(offsetof(rom_flexspi_xfer_t, rxBuffer) == 28u, "flexspi_xfer_t.rxBuffer offset");
 
 /* Exact NXP flexspi_nor_config_t layout is 512 bytes (128 x u32):
  *   memConfig.sflashA1Size is at byte offset 0x050 (word 20).

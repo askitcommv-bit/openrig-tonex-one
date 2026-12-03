@@ -12,6 +12,7 @@ use crate::tonex::{
 };
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
 use openrig_core::views::audio_panel::{show_dual_rig_panel, AudioPanelLabels};
+use openrig_core::views::eq_panel::{show_multiband_eq_panel, EqPanelMode};
 use openrig_core::widgets::{apply_wheel_f32, apply_wheel_u8, apply_wheel_u8_distinct};
 use openrig_core::CoreShell;
 use pod_midi::map::Target;
@@ -2612,6 +2613,9 @@ fn signal_card_at(
             1 => "Mid-Scoop EQ".into(),
             2 => "Warm British".into(),
             3 => "Studio Tilt".into(),
+            4 => "3-Band Param".into(),
+            5 => "10-Band GEQ".into(),
+            6 => "10-Band Param".into(),
             _ => "3-Band EQ".into(),
         },
         FX_MOD => match sub_m {
@@ -3190,17 +3194,49 @@ fn block_inspector_card(
                     }, out);
                 }
                 FX_EQ => {
-                    model_picker(ui, blk, eff_blk, "Voicing:", sub_m, &["3-Band Amp Stack", "Modern Mid-Scoop", "Warm British", "Studio Tilt"], out);
-                    if blk == FX_EQ {
-                        cc_slider(ui, "Bass (CC 15)",   CC_BASS,   fb.p[0], midi, out);
-                        cc_slider(ui, "Mid (CC 16)",    CC_MID,    fb.p[1], midi, out);
-                        cc_slider(ui, "Treble (CC 17)", CC_TREBLE, fb.p[2], midi, out);
-                    } else {
-                        fx_slider(ui, blk, 0, "Bass",   fb.p[0], pct_fmt, out);
-                        fx_slider(ui, blk, 1, "Mid",    fb.p[1], pct_fmt, out);
-                        fx_slider(ui, blk, 2, "Treble", fb.p[2], pct_fmt, out);
+                    model_picker(
+                        ui,
+                        blk,
+                        eff_blk,
+                        "Voicing:",
+                        sub_m,
+                        &[
+                            "3-Band Amp Stack",
+                            "Modern Mid-Scoop",
+                            "Warm British",
+                            "Studio Tilt",
+                            "3-Band Parametric",
+                            "10-Band Graphic",
+                            "10-Band Parametric",
+                        ],
+                        out,
+                    );
+                    match sub_m {
+                        4 | 5 | 6 => {
+                            let eq_mode = match sub_m {
+                                4 => EqPanelMode::Parametric3,
+                                5 => EqPanelMode::Graphic10,
+                                _ => EqPanelMode::Parametric10,
+                            };
+                            ui.add_space(4.0);
+                            let mut eq_cfg = tonex.eq_ext;
+                            if show_multiband_eq_panel(ui, ("tonex_eq_ext", blk), eq_mode, &mut eq_cfg, color) {
+                                out.push(Intent::Tonex(TonexIntent::SetEqExt(eq_cfg)));
+                            }
+                        }
+                        _ => {
+                            if blk == FX_EQ {
+                                cc_slider(ui, "Bass (CC 15)",   CC_BASS,   fb.p[0], midi, out);
+                                cc_slider(ui, "Mid (CC 16)",    CC_MID,    fb.p[1], midi, out);
+                                cc_slider(ui, "Treble (CC 17)", CC_TREBLE, fb.p[2], midi, out);
+                            } else {
+                                fx_slider(ui, blk, 0, "Bass",   fb.p[0], pct_fmt, out);
+                                fx_slider(ui, blk, 1, "Mid",    fb.p[1], pct_fmt, out);
+                                fx_slider(ui, blk, 2, "Treble", fb.p[2], pct_fmt, out);
+                            }
+                            fx_slider(ui, blk, 3, "Presence", fb.p[3], pct_fmt, out);
+                        }
                     }
-                    fx_slider(ui, blk, 3, "Presence", fb.p[3], pct_fmt, out);
                 }
                 FX_MOD => {
                     model_picker(

@@ -1,0 +1,994 @@
+//! Reusable 10-Band Graphic & 3-Band / 10-Band Parametric EQ data model, RBJ frequency-response
+//! math, and interactive `egui` panel shared across all OpenRig desktop applications.
+//!
+//! All parameters are 7-bit clean (`0..=127`) so the 32-byte payload transfers directly over
+//! standard MIDI SysEx with zero 7-bit bit-packing overhead.
+
+use crate::theme;
+use crate::widgets::{apply_wheel_u8, apply_wheel_u8_distinct, wheel_steps};
+use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke};
+use serde::{Deserialize, Serialize};
+use std::f32::consts::PI;
+
+pub const EQ_MAX_BANDS: usize = 10;
+pub const EQ_FLAG_LOW_SHELF: u8 = 0x01;
+pub const EQ_FLAG_HIGH_SHELF: u8 = 0x02;
+pub const EQ_FLAG_VALID: u8 = 0x40;
+
+/// Standard 10-band ISO guitar graphic EQ center frequencies (Hz).
+pub const ISO_10_FREQS_HZ: [f32; EQ_MAX_BANDS] = [
+    31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+
+/// Short labels for the 10-band ISO graphic EQ faders.
+pub const ISO_10_LABELS: [&str; EQ_MAX_BANDS] = [
+    "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+];
+
+/// Default 3-band parametric center frequencies (Hz): Low, Mid, High.
+pub const PARAM_3_DEFAULT_FREQS_HZ: [f32; 3] = [120.0, 800.0, 4000.0];
+
+/// Distinct, readable band accent palette for parametric nodes & pills.
+const BAND_COLORS: [Color32; EQ_MAX_BANDS] = [
+    Color32::from_rgb(235, 105, 105), // 1: Sub / Low
+    Color32::from_rgb(240, 145, 85),  // 2: Bass
+    Color32::from_rgb(240, 190, 75),  // 3: Low-Mid
+    Color32::from_rgb(175, 215, 85),  // 4: Warm Mid
+    Color32::from_rgb(90, 215, 130),  // 5: Mid
+    Color32::from_rgb(70, 210, 185),  // 6: Upper-Mid
+    Color32::from_rgb(75, 185, 235),  // 7: Presence
+    Color32::from_rgb(115, 155, 245), // 8: Bite
+    Color32::from_rgb(175, 135, 245), // 9: Brilliance
+    Color32::from_rgb(235, 125, 205), // 10: Air
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqPanelMode {
+    Parametric3,
+    Graphic10,
+    Parametric10,
+}
+
+impl EqPanelMode {
+    pub fn active_bands(self) -> usize {
+        match self {
+            Self::Parametric3 => 3,
+            Self::Graphic10 | Self::Parametric10 => 10,
+        }
+    }
+
+    pub fn is_parametric(self) -> bool {
+        !matches!(self, Self::Graphic10)
+    }
+}
+
+/// Single EQ band stored as 7-bit CC values (`0..=127`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EqBandCfg {
+    pub freq_cc: u8,
+    pub gain_cc: u8,
+    pub q_cc: u8,
+}
+
+impl Default for EqBandCfg {
+    fn default() -> Self {
+        Self {
+            freq_cc: hz_to_freq_cc(1000.0),
+            gain_cc: 64,
+            q_cc: 50, // Q ≈ 1.41
+        }
+    }
+}
+
+/// 32-byte hardware-agnostic multi-band EQ configuration (10 bands + output trim + shelf flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiBandEqCfg {
+    pub bands: [EqBandCfg; EQ_MAX_BANDS],
+    pub level_cc: u8,
+    pub flags: u8,
+}
+
+impl Default for MultiBandEqCfg {
+    fn default() -> Self {
+        Self::default_10band()
+    }
+}
+
+impl MultiBandEqCfg {
+    /// Flat 10-band EQ initialized to standard ISO octave centers (`31 Hz .. 16 kHz`, `Q = 1.41`).
+    pub fn default_10band() -> Self {
+        let mut bands = [EqBandCfg::default(); EQ_MAX_BANDS];
+        for (i, &hz) in ISO_10_FREQS_HZ.iter().enumerate() {
+            bands[i] = EqBandCfg {
+                freq_cc: hz_to_freq_cc(hz),
+                gain_cc: 64,
+                q_cc: 50,
+            };
+        }
+        Self {
+            bands,
+            level_cc: 64,
+            flags: EQ_FLAG_VALID,
+        }
+    }
+
+    /// Flat 3-band parametric layout in bands `0..3` (`120 Hz` Low Shelf, `800 Hz` Mid Bell,
+    /// `4 kHz` High Shelf) with ISO defaults in `3..10`.
+    pub fn default_3band_parametric() -> Self {
+        let mut cfg = Self::default_10band();
+        cfg.bands[0] = EqBandCfg {
+            freq_cc: hz_to_freq_cc(PARAM_3_DEFAULT_FREQS_HZ[0]),
+            gain_cc: 64,
+            q_cc: 24, // Q ≈ 0.71 shelf
+        };
+        cfg.bands[1] = EqBandCfg {
+            freq_cc: hz_to_freq_cc(PARAM_3_DEFAULT_FREQS_HZ[1]),
+            gain_cc: 64,
+            q_cc: 38, // Q ≈ 1.05 musical bell
+        };
+        cfg.bands[2] = EqBandCfg {
+            freq_cc: hz_to_freq_cc(PARAM_3_DEFAULT_FREQS_HZ[2]),
+            gain_cc: 64,
+            q_cc: 24, // Q ≈ 0.71 shelf
+        };
+        cfg.flags = EQ_FLAG_VALID | EQ_FLAG_LOW_SHELF | EQ_FLAG_HIGH_SHELF;
+        cfg
+    }
+
+    /// True if all active bands are flat (`0.0 dB`) and output level is `0.0 dB`.
+    pub fn is_flat(&self, num_bands: usize) -> bool {
+        self.level_cc == 64 && self.bands.iter().take(num_bands).all(|b| b.gain_cc == 64)
+    }
+
+    /// Resets all band gains and output level to `0.0 dB` (preserving frequencies & Q).
+    pub fn flatten_gains(&mut self) {
+        for b in &mut self.bands {
+            b.gain_cc = 64;
+        }
+        self.level_cc = 64;
+        self.flags |= EQ_FLAG_VALID;
+    }
+
+    /// Encodes to exact 32-byte 7-bit clean payload (`0..=127` per byte).
+    pub fn to_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, b) in self.bands.iter().enumerate() {
+            out[i * 3] = b.freq_cc & 0x7F;
+            out[i * 3 + 1] = b.gain_cc & 0x7F;
+            out[i * 3 + 2] = b.q_cc & 0x7F;
+        }
+        out[30] = self.level_cc & 0x7F;
+        out[31] = (self.flags | EQ_FLAG_VALID) & 0x7F;
+        out
+    }
+
+    /// Decodes from a 32-byte payload; falls back to `default_10band()` if `EQ_FLAG_VALID` is clear.
+    pub fn from_bytes(raw: &[u8]) -> Self {
+        if raw.len() < 32 || (raw[31] & EQ_FLAG_VALID) == 0 {
+            return Self::default_10band();
+        }
+        let mut bands = [EqBandCfg::default(); EQ_MAX_BANDS];
+        for (i, b) in bands.iter_mut().enumerate() {
+            b.freq_cc = raw[i * 3] & 0x7F;
+            b.gain_cc = raw[i * 3 + 1] & 0x7F;
+            b.q_cc = raw[i * 3 + 2] & 0x7F;
+        }
+        Self {
+            bands,
+            level_cc: raw[30] & 0x7F,
+            flags: (raw[31] | EQ_FLAG_VALID) & 0x7F,
+        }
+    }
+}
+
+/// Maps `freq_cc` (`0..=127`) logarithmically to `20.0 .. 20_000.0 Hz`.
+pub fn freq_cc_to_hz(cc: u8) -> f32 {
+    20.0 * 1000.0_f32.powf((cc & 0x7F) as f32 / 127.0)
+}
+
+/// Inverse of [`freq_cc_to_hz`].
+pub fn hz_to_freq_cc(hz: f32) -> u8 {
+    let clamped = hz.clamp(20.0, 20_000.0);
+    let norm = (clamped / 20.0).log10() / 3.0;
+    (norm * 127.0).round().clamp(0.0, 127.0) as u8
+}
+
+/// Maps `gain_cc` (`0..=127`) to `-12.0 .. +12.0 dB` with exact `0.0 dB` at `64`.
+pub fn gain_cc_to_db(cc: u8) -> f32 {
+    let v = cc & 0x7F;
+    if v == 64 {
+        0.0
+    } else if v < 64 {
+        (v as f32 - 64.0) * (12.0 / 64.0)
+    } else {
+        (v as f32 - 64.0) * (12.0 / 63.0)
+    }
+}
+
+/// Inverse of [`gain_cc_to_db`].
+pub fn db_to_gain_cc(db: f32) -> u8 {
+    let clamped = db.clamp(-12.0, 12.0);
+    if clamped.abs() < 0.08 {
+        64
+    } else if clamped < 0.0 {
+        (64.0 + clamped * (64.0 / 12.0)).round().clamp(0.0, 64.0) as u8
+    } else {
+        (64.0 + clamped * (63.0 / 12.0)).round().clamp(64.0, 127.0) as u8
+    }
+}
+
+/// Maps `q_cc` (`0..=127`) logarithmically to `Q = 0.40 .. 10.00`.
+pub fn q_cc_to_q(cc: u8) -> f32 {
+    0.4 * 25.0_f32.powf((cc & 0x7F) as f32 / 127.0)
+}
+
+/// Formats frequency nicely (`31 Hz`, `820 Hz`, `1.25 kHz`, `16.0 kHz`).
+pub fn fmt_freq_hz(hz: f32) -> String {
+    if hz >= 10_000.0 {
+        format!("{:.1} kHz", hz / 1000.0)
+    } else if hz >= 1000.0 {
+        format!("{:.2} kHz", hz / 1000.0)
+    } else {
+        format!("{:.0} Hz", hz)
+    }
+}
+
+pub fn fmt_db(db: f32) -> String {
+    let clean = if db.abs() < 0.05 { 0.0 } else { db };
+    format!("{clean:+.1} dB")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BandKind {
+    Peak,
+    LowShelf,
+    HighShelf,
+}
+
+/// Normalized RBJ Audio EQ Cookbook biquad coefficients (`a0 = 1.0`).
+#[derive(Debug, Clone, Copy)]
+pub struct BiquadCoeffs {
+    pub b0: f32,
+    pub b1: f32,
+    pub b2: f32,
+    pub a1: f32,
+    pub a2: f32,
+}
+
+impl BiquadCoeffs {
+    pub const IDENTITY: Self = Self {
+        b0: 1.0,
+        b1: 0.0,
+        b2: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+    };
+
+    /// Computes normalized biquad coefficients at `fs` Hz (default 48 kHz to match hardware DSP).
+    pub fn design(kind: BandKind, freq_hz: f32, gain_db: f32, q: f32, fs: f32) -> Self {
+        if gain_db.abs() < 0.05 {
+            return Self::IDENTITY;
+        }
+        let f0 = freq_hz.clamp(20.0, fs * 0.45);
+        let q = q.clamp(0.4, 10.0);
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * f0 / fs;
+        let cos_w = w0.cos();
+        let sin_w = w0.sin();
+        let alpha = sin_w / (2.0 * q);
+
+        let (b0, b1, b2, a0, a1, a2) = match kind {
+            BandKind::Peak => (
+                1.0 + alpha * a,
+                -2.0 * cos_w,
+                1.0 - alpha * a,
+                1.0 + alpha / a,
+                -2.0 * cos_w,
+                1.0 - alpha / a,
+            ),
+            BandKind::LowShelf => {
+                let beta = 2.0 * a.sqrt() * alpha;
+                (
+                    a * ((a + 1.0) - (a - 1.0) * cos_w + beta),
+                    2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w),
+                    a * ((a + 1.0) - (a - 1.0) * cos_w - beta),
+                    (a + 1.0) + (a - 1.0) * cos_w + beta,
+                    -2.0 * ((a - 1.0) + (a + 1.0) * cos_w),
+                    (a + 1.0) + (a - 1.0) * cos_w - beta,
+                )
+            }
+            BandKind::HighShelf => {
+                let beta = 2.0 * a.sqrt() * alpha;
+                (
+                    a * ((a + 1.0) + (a - 1.0) * cos_w + beta),
+                    -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w),
+                    a * ((a + 1.0) + (a - 1.0) * cos_w - beta),
+                    (a + 1.0) - (a - 1.0) * cos_w + beta,
+                    2.0 * ((a - 1.0) - (a + 1.0) * cos_w),
+                    (a + 1.0) - (a - 1.0) * cos_w - beta,
+                )
+            }
+        };
+
+        let inv_a0 = 1.0 / a0.max(1e-9);
+        Self {
+            b0: b0 * inv_a0,
+            b1: b1 * inv_a0,
+            b2: b2 * inv_a0,
+            a1: a1 * inv_a0,
+            a2: a2 * inv_a0,
+        }
+    }
+
+    /// Evaluates exact dB magnitude response at frequency `hz` for sample rate `fs`.
+    pub fn mag_db(&self, hz: f32, fs: f32) -> f32 {
+        let w = 2.0 * PI * hz / fs;
+        let c1 = w.cos();
+        let s1 = w.sin();
+        let c2 = (2.0 * w).cos();
+        let s2 = (2.0 * w).sin();
+        let nr = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let ni = -self.b1 * s1 - self.b2 * s2;
+        let dr = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let di = -self.a1 * s1 - self.a2 * s2;
+        let num = nr * nr + ni * ni;
+        let den = (dr * dr + di * di).max(1e-18);
+        10.0 * (num / den).max(1e-12).log10()
+    }
+}
+
+/// Returns the active `(kind, freq_hz, gain_db, q)` for band `idx` in `mode`.
+pub fn band_params(cfg: &MultiBandEqCfg, mode: EqPanelMode, idx: usize) -> (BandKind, f32, f32, f32) {
+    let b = cfg.bands[idx];
+    let gain_db = gain_cc_to_db(b.gain_cc);
+    match mode {
+        EqPanelMode::Graphic10 => (BandKind::Peak, ISO_10_FREQS_HZ[idx], gain_db, 1.414),
+        EqPanelMode::Parametric3 | EqPanelMode::Parametric10 => {
+            let last = mode.active_bands() - 1;
+            let kind = if idx == 0 && (cfg.flags & EQ_FLAG_LOW_SHELF) != 0 {
+                BandKind::LowShelf
+            } else if idx == last && (cfg.flags & EQ_FLAG_HIGH_SHELF) != 0 {
+                BandKind::HighShelf
+            } else {
+                BandKind::Peak
+            };
+            (kind, freq_cc_to_hz(b.freq_cc), gain_db, q_cc_to_q(b.q_cc))
+        }
+    }
+}
+
+/// Evaluates combined EQ frequency response (in dB, including output trim) at `hz` (@ 48 kHz).
+pub fn eval_total_mag_db(cfg: &MultiBandEqCfg, mode: EqPanelMode, hz: f32) -> f32 {
+    let mut sum = gain_cc_to_db(cfg.level_cc);
+    for i in 0..mode.active_bands() {
+        let (kind, f0, g, q) = band_params(cfg, mode, i);
+        if g.abs() >= 0.05 {
+            sum += BiquadCoeffs::design(kind, f0, g, q, 48_000.0).mag_db(hz, 48_000.0);
+        }
+    }
+    sum
+}
+
+/// Renders the shared interactive EQ panel (10-Band Graphic faders OR 3/10-Band Parametric curve
+/// editor) and returns `true` if `cfg` was modified.
+pub fn show_multiband_eq_panel(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    mode: EqPanelMode,
+    cfg: &mut MultiBandEqCfg,
+    accent: Color32,
+) -> bool {
+    let prev = *cfg;
+    let base_id = ui.make_persistent_id(id_salt);
+
+    match mode {
+        EqPanelMode::Graphic10 => show_graphic_10_ui(ui, base_id, cfg, accent),
+        EqPanelMode::Parametric3 | EqPanelMode::Parametric10 => {
+            show_parametric_ui(ui, base_id, mode, cfg, accent);
+        }
+    }
+
+    if *cfg != prev {
+        cfg.flags |= EQ_FLAG_VALID;
+        true
+    } else {
+        false
+    }
+}
+
+fn hz_to_x(rect: Rect, hz: f32) -> f32 {
+    let norm = ((hz.clamp(20.0, 20_000.0) / 20.0).log10() / 3.0).clamp(0.0, 1.0);
+    rect.left() + norm * rect.width()
+}
+
+fn x_to_hz(rect: Rect, x: f32) -> f32 {
+    let norm = ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+    20.0 * 1000.0_f32.powf(norm)
+}
+
+fn db_to_y(rect: Rect, db: f32) -> f32 {
+    let norm = (1.0 - (db.clamp(-15.0, 15.0) + 15.0) / 30.0).clamp(0.0, 1.0);
+    rect.top() + norm * rect.height()
+}
+
+fn y_to_db(rect: Rect, y: f32) -> f32 {
+    let norm = ((y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+    (15.0 - norm * 30.0).clamp(-12.0, 12.0)
+}
+
+fn paint_response_canvas(
+    ui: &egui::Ui,
+    rect: Rect,
+    cfg: &MultiBandEqCfg,
+    mode: EqPanelMode,
+    selected_band: Option<usize>,
+    accent: Color32,
+    show_labels: bool,
+) {
+    let p = ui.painter().with_clip_rect(rect);
+    p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(16, 18, 24));
+
+    // Frequency gridlines (log scale)
+    for &(hz, lbl) in &[
+        (50.0, "50"),
+        (100.0, "100"),
+        (250.0, "250"),
+        (500.0, "500"),
+        (1000.0, "1k"),
+        (2000.0, "2k"),
+        (4000.0, "4k"),
+        (8000.0, "8k"),
+        (16000.0, "16k"),
+    ] {
+        let x = hz_to_x(rect, hz);
+        p.line_segment(
+            [pos2(x, rect.top()), pos2(x, rect.bottom())],
+            Stroke::new(1.0_f32, Color32::from_rgb(30, 34, 42)),
+        );
+        if show_labels {
+            p.text(
+                pos2(x + 3.0, rect.bottom() - 4.0),
+                egui::Align2::LEFT_BOTTOM,
+                lbl,
+                FontId::monospace(9.0),
+                Color32::from_rgb(95, 102, 118),
+            );
+        }
+    }
+
+    // dB horizontal gridlines
+    for &(db, lbl) in &[(12.0, "+12"), (6.0, "+6"), (0.0, "0 dB"), (-6.0, "-6"), (-12.0, "-12")] {
+        let y = db_to_y(rect, db);
+        let col = if db == 0.0 {
+            Color32::from_rgb(60, 66, 80)
+        } else {
+            Color32::from_rgb(28, 31, 40)
+        };
+        p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0_f32, col));
+        if show_labels && (db == 12.0 || db == 0.0 || db == -12.0) {
+            p.text(
+                pos2(rect.left() + 5.0, y - 2.0),
+                egui::Align2::LEFT_BOTTOM,
+                lbl,
+                FontId::monospace(9.0),
+                Color32::from_rgb(95, 102, 118),
+            );
+        }
+    }
+
+    // Precompute active biquads once per frame
+    let n_bands = mode.active_bands();
+    let mut biquads = [BiquadCoeffs::IDENTITY; EQ_MAX_BANDS];
+    let mut active_mask = [false; EQ_MAX_BANDS];
+    for i in 0..n_bands {
+        let (kind, f0, g, q) = band_params(cfg, mode, i);
+        if g.abs() >= 0.05 {
+            biquads[i] = BiquadCoeffs::design(kind, f0, g, q, 48_000.0);
+            active_mask[i] = true;
+        }
+    }
+    let trim_db = gain_cc_to_db(cfg.level_cc);
+
+    let steps = 96usize;
+    let zero_y = db_to_y(rect, 0.0);
+
+    // Optional selected-band highlight curve
+    if let Some(sel) = selected_band {
+        if sel < n_bands && active_mask[sel] {
+            let bcol = BAND_COLORS[sel % BAND_COLORS.len()];
+            let mut pts = Vec::with_capacity(steps + 1);
+            for s in 0..=steps {
+                let frac = s as f32 / steps as f32;
+                let hz = 20.0 * 1000.0_f32.powf(frac);
+                let db = biquads[sel].mag_db(hz, 48_000.0);
+                pts.push(pos2(rect.left() + frac * rect.width(), db_to_y(rect, db)));
+            }
+            p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, bcol.gamma_multiply(0.7))));
+        }
+    }
+
+    // Combined magnitude response curve + translucent area fill toward 0 dB
+    let mut curve = Vec::with_capacity(steps + 1);
+    for s in 0..=steps {
+        let frac = s as f32 / steps as f32;
+        let hz = 20.0 * 1000.0_f32.powf(frac);
+        let mut db = trim_db;
+        for i in 0..n_bands {
+            if active_mask[i] {
+                db += biquads[i].mag_db(hz, 48_000.0);
+            }
+        }
+        curve.push(pos2(rect.left() + frac * rect.width(), db_to_y(rect, db)));
+    }
+    let fill_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
+    for seg in curve.windows(2) {
+        let poly = vec![
+            seg[0],
+            seg[1],
+            pos2(seg[1].x, zero_y),
+            pos2(seg[0].x, zero_y),
+        ];
+        p.add(egui::Shape::convex_polygon(poly, fill_col, Stroke::NONE));
+    }
+    p.add(egui::Shape::line(curve, Stroke::new(2.0_f32, accent)));
+
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, Color32::from_rgb(48, 52, 64)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn show_graphic_10_ui(
+    ui: &mut egui::Ui,
+    base_id: egui::Id,
+    cfg: &mut MultiBandEqCfg,
+    accent: Color32,
+) {
+    // 1. Live frequency-response preview strip
+    let graph_w = ui.available_width().max(320.0);
+    let (graph_rect, _) = ui.allocate_exact_size(vec2(graph_w, 66.0), Sense::hover());
+    paint_response_canvas(ui, graph_rect, cfg, EqPanelMode::Graphic10, None, accent, true);
+
+    ui.add_space(8.0);
+
+    // 2. 10 crisp vertical ISO faders (31 Hz .. 16 kHz)
+    let fader_h = 128.0_f32;
+    let total_w = ui.available_width().max(380.0);
+    let col_w = ((total_w - 36.0) / EQ_MAX_BANDS as f32).clamp(34.0, 68.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+
+        // Left dB scale column (+12 / 0 / -12)
+        let (scale_rect, _) = ui.allocate_exact_size(vec2(30.0, fader_h + 34.0), Sense::hover());
+        let sp = ui.painter();
+        let top_y = scale_rect.top() + 18.0;
+        let mid_y = top_y + fader_h * 0.5;
+        let bot_y = top_y + fader_h;
+        sp.text(pos2(scale_rect.right() - 4.0, top_y), egui::Align2::RIGHT_CENTER, "+12", FontId::monospace(9.5), theme::MUTED);
+        sp.text(pos2(scale_rect.right() - 4.0, mid_y), egui::Align2::RIGHT_CENTER, "0", FontId::monospace(9.5), theme::TEXT);
+        sp.text(pos2(scale_rect.right() - 4.0, bot_y), egui::Align2::RIGHT_CENTER, "-12", FontId::monospace(9.5), theme::MUTED);
+
+        for i in 0..EQ_MAX_BANDS {
+            let (col_rect, _) = ui.allocate_exact_size(vec2(col_w, fader_h + 34.0), Sense::hover());
+            let track_rect = Rect::from_min_max(
+                pos2(col_rect.left() + 2.0, col_rect.top() + 18.0),
+                pos2(col_rect.right() - 2.0, col_rect.top() + 18.0 + fader_h),
+            );
+            let mut resp = ui.interact(track_rect, base_id.with(("geq_band", i)), Sense::click_and_drag());
+
+            if resp.double_clicked() {
+                cfg.bands[i].gain_cc = 64;
+                resp.mark_changed();
+            } else if resp.dragged() || resp.clicked() {
+                if let Some(ptr) = resp.interact_pointer_pos() {
+                    let norm = (1.0 - (ptr.y - track_rect.top()) / track_rect.height().max(1.0)).clamp(0.0, 1.0);
+                    let db = -12.0 + norm * 24.0;
+                    cfg.bands[i].gain_cc = db_to_gain_cc(db);
+                    resp.mark_changed();
+                }
+            }
+            apply_wheel_u8(ui, &mut resp, &mut cfg.bands[i].gain_cc, 0..=127, 1);
+
+            let db = gain_cc_to_db(cfg.bands[i].gain_cc);
+            let cx = track_rect.center().x;
+            let mid_y = track_rect.center().y;
+            let norm = ((db + 12.0) / 24.0).clamp(0.0, 1.0);
+            let thumb_y = track_rect.bottom() - norm * track_rect.height();
+
+            let p = ui.painter();
+            // Frequency header label
+            p.text(
+                pos2(cx, col_rect.top() + 7.0),
+                egui::Align2::CENTER_CENTER,
+                ISO_10_LABELS[i],
+                FontId::proportional(11.0),
+                if db.abs() >= 0.1 { theme::TEXT } else { theme::MUTED },
+            );
+
+            // Track groove + center tick
+            let groove = Rect::from_center_size(pos2(cx, mid_y), vec2(6.0, track_rect.height()));
+            p.rect_filled(groove, CornerRadius::same(3), Color32::from_rgb(20, 23, 30));
+            p.line_segment(
+                [pos2(cx - 8.0, mid_y), pos2(cx + 8.0, mid_y)],
+                Stroke::new(1.0_f32, Color32::from_rgb(65, 70, 84)),
+            );
+
+            // Colored gain bar from 0 dB center to thumb
+            if (thumb_y - mid_y).abs() > 1.0 {
+                let fill = Rect::from_min_max(
+                    pos2(cx - 3.0, thumb_y.min(mid_y)),
+                    pos2(cx + 3.0, thumb_y.max(mid_y)),
+                );
+                p.rect_filled(fill, CornerRadius::same(2), accent.gamma_multiply(0.85));
+            }
+
+            // Fader cap
+            let cap = Rect::from_center_size(pos2(cx, thumb_y), vec2(22.0, 11.0));
+            let cap_fill = if resp.dragged() {
+                accent
+            } else if resp.hovered() {
+                Color32::from_rgb(76, 84, 100)
+            } else {
+                Color32::from_rgb(54, 60, 74)
+            };
+            p.rect_filled(cap, CornerRadius::same(3), cap_fill);
+            p.rect_stroke(
+                cap,
+                CornerRadius::same(3),
+                Stroke::new(1.0_f32, if db.abs() >= 0.1 || resp.hovered() { accent } else { Color32::from_rgb(90, 96, 112) }),
+                egui::StrokeKind::Inside,
+            );
+            p.line_segment(
+                [pos2(cap.left() + 4.0, cap.center().y), pos2(cap.right() - 4.0, cap.center().y)],
+                Stroke::new(1.0_f32, Color32::from_rgb(225, 230, 240)),
+            );
+
+            // Live dB readout underneath
+            let db_txt = if db.abs() < 0.05 { "0.0".into() } else { format!("{db:+.1}") };
+            p.text(
+                pos2(cx, col_rect.bottom() - 6.0),
+                egui::Align2::CENTER_CENTER,
+                db_txt,
+                FontId::monospace(9.5),
+                if db.abs() >= 0.1 { accent } else { theme::MUTED },
+            );
+
+            resp.on_hover_text(format!(
+                "{} Hz: {} · Drag or scroll wheel to fine-tune · Double-click to reset to 0.0 dB",
+                ISO_10_LABELS[i],
+                fmt_db(db)
+            ));
+        }
+    });
+
+    ui.add_space(6.0);
+    show_eq_footer_controls(ui, cfg, accent);
+}
+
+fn show_parametric_ui(
+    ui: &mut egui::Ui,
+    base_id: egui::Id,
+    mode: EqPanelMode,
+    cfg: &mut MultiBandEqCfg,
+    accent: Color32,
+) {
+    let n_bands = mode.active_bands();
+    let sel_id = base_id.with("sel_band");
+    let mut sel: usize = ui
+        .ctx()
+        .data_mut(|d| *d.get_temp_mut_or(sel_id, 0usize))
+        .min(n_bands - 1);
+
+    // 1. Large interactive 20 Hz .. 20 kHz curve canvas with draggable band nodes
+    let graph_w = ui.available_width().max(340.0);
+    let (graph_rect, _) = ui.allocate_exact_size(vec2(graph_w, 168.0), Sense::hover());
+    paint_response_canvas(ui, graph_rect, cfg, mode, Some(sel), accent, true);
+
+    // Draggable numbered band nodes
+    let p = ui.painter().with_clip_rect(graph_rect);
+    for i in 0..n_bands {
+        let (_, f0, g, q) = band_params(cfg, mode, i);
+        let center = pos2(hz_to_x(graph_rect, f0), db_to_y(graph_rect, g));
+        let hit = Rect::from_center_size(center, vec2(22.0, 22.0));
+        let mut resp = ui.interact(hit, base_id.with(("peq_node", i)), Sense::click_and_drag());
+
+        if resp.clicked() || resp.dragged() {
+            sel = i;
+        }
+        if resp.double_clicked() {
+            cfg.bands[i].gain_cc = 64;
+            sel = i;
+            resp.mark_changed();
+        } else if resp.dragged() {
+            if let Some(ptr) = resp.interact_pointer_pos() {
+                cfg.bands[i].freq_cc = hz_to_freq_cc(x_to_hz(graph_rect, ptr.x));
+                cfg.bands[i].gain_cc = db_to_gain_cc(y_to_db(graph_rect, ptr.y));
+                resp.mark_changed();
+            }
+        }
+        // Mouse wheel directly on a node adjusts its Q bandwidth!
+        let w_steps = wheel_steps(ui, &resp);
+        if w_steps != 0 {
+            sel = i;
+            let next_q = (cfg.bands[i].q_cc as i32 + w_steps * 2).clamp(0, 127) as u8;
+            if next_q != cfg.bands[i].q_cc {
+                cfg.bands[i].q_cc = next_q;
+                resp.mark_changed();
+            }
+        }
+
+        let bcol = BAND_COLORS[i % BAND_COLORS.len()];
+        let is_sel = sel == i;
+        let r = if is_sel { 9.5 } else if resp.hovered() { 8.5 } else { 7.5 };
+        if is_sel {
+            p.circle_stroke(center, r + 3.0, Stroke::new(1.5_f32, bcol.gamma_multiply(0.55)));
+        }
+        p.circle_filled(
+            center,
+            r,
+            if is_sel || g.abs() >= 0.1 {
+                bcol
+            } else {
+                Color32::from_rgb(44, 48, 60)
+            },
+        );
+        p.circle_stroke(center, r, Stroke::new(1.2_f32, Color32::from_rgb(18, 20, 26)));
+        p.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            format!("{}", i + 1),
+            FontId::proportional(if is_sel { 10.5 } else { 9.5 }),
+            if is_sel || g.abs() >= 0.1 {
+                Color32::from_rgb(14, 16, 20)
+            } else {
+                theme::TEXT
+            },
+        );
+
+        resp.on_hover_text(format!(
+            "Band {} · {} · {} · Q {:.2}\nDrag: Freq / Gain · Scroll wheel: Q · Double-click: Reset 0 dB",
+            i + 1,
+            fmt_freq_hz(f0),
+            fmt_db(g),
+            q
+        ));
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(sel_id, sel));
+    ui.add_space(6.0);
+
+    // 2. Band selector pills + optional Low/High Shelf & Reset Band
+    ui.horizontal_wrapped(|ui| {
+        eq_inline_label(ui, RichText::new("Band:").size(11.5).color(theme::MUTED));
+        for i in 0..n_bands {
+            let bcol = BAND_COLORS[i % BAND_COLORS.len()];
+            let active = gain_cc_to_db(cfg.bands[i].gain_cc).abs() >= 0.1;
+            let lbl = if active {
+                format!("{}●", i + 1)
+            } else {
+                format!("{}", i + 1)
+            };
+            let txt = RichText::new(lbl)
+                .size(11.5)
+                .color(if sel == i || active { bcol } else { theme::MUTED });
+            if ui.selectable_label(sel == i, txt).clicked() {
+                sel = i;
+                ui.ctx().data_mut(|d| d.insert_temp(sel_id, sel));
+            }
+        }
+
+        let last = n_bands - 1;
+        if sel == 0 {
+            let mut shelf = (cfg.flags & EQ_FLAG_LOW_SHELF) != 0;
+            if ui
+                .checkbox(&mut shelf, RichText::new("Low Shelf").size(11.5).color(theme::MUTED))
+                .on_hover_text("Switch Band 1 between Peaking Bell and Low Shelf")
+                .changed()
+            {
+                if shelf {
+                    cfg.flags |= EQ_FLAG_LOW_SHELF;
+                } else {
+                    cfg.flags &= !EQ_FLAG_LOW_SHELF;
+                }
+            }
+        } else if sel == last {
+            let mut shelf = (cfg.flags & EQ_FLAG_HIGH_SHELF) != 0;
+            if ui
+                .checkbox(&mut shelf, RichText::new("High Shelf").size(11.5).color(theme::MUTED))
+                .on_hover_text("Switch top band between Peaking Bell and High Shelf")
+                .changed()
+            {
+                if shelf {
+                    cfg.flags |= EQ_FLAG_HIGH_SHELF;
+                } else {
+                    cfg.flags &= !EQ_FLAG_HIGH_SHELF;
+                }
+            }
+        }
+
+        if ui.small_button("Reset Band").clicked() {
+            let def_hz = if mode == EqPanelMode::Parametric3 {
+                PARAM_3_DEFAULT_FREQS_HZ[sel]
+            } else {
+                ISO_10_FREQS_HZ[sel]
+            };
+            cfg.bands[sel] = EqBandCfg {
+                freq_cc: hz_to_freq_cc(def_hz),
+                gain_cc: 64,
+                q_cc: if mode == EqPanelMode::Parametric3 { 38 } else { 50 },
+            };
+        }
+    });
+
+    // 3. Selected band fine sliders (Frequency, Gain, Q — flush-left + mouse-wheel!)
+    let bcol = BAND_COLORS[sel % BAND_COLORS.len()];
+    ui.horizontal(|ui| {
+        eq_left_label(ui, 128.0, RichText::new(format!("Band {} Freq", sel + 1)).size(12.0).color(bcol));
+        let mut r = ui.add(egui::Slider::new(&mut cfg.bands[sel].freq_cc, 0..=127).show_value(false));
+        apply_wheel_u8(ui, &mut r, &mut cfg.bands[sel].freq_cc, 0..=127, 1);
+        eq_left_label(
+            ui,
+            72.0,
+            RichText::new(fmt_freq_hz(freq_cc_to_hz(cfg.bands[sel].freq_cc)))
+                .monospace()
+                .size(11.5)
+                .color(theme::MUTED),
+        );
+    });
+    ui.horizontal(|ui| {
+        eq_left_label(ui, 128.0, RichText::new(format!("Band {} Gain", sel + 1)).size(12.0));
+        let mut r = ui.add(egui::Slider::new(&mut cfg.bands[sel].gain_cc, 0..=127).show_value(false));
+        if r.double_clicked() {
+            cfg.bands[sel].gain_cc = 64;
+            r.mark_changed();
+        }
+        apply_wheel_u8_distinct(ui, &mut r, &mut cfg.bands[sel].gain_cc, 0..=127, |v| {
+            fmt_db(gain_cc_to_db(v))
+        });
+        eq_left_label(
+            ui,
+            72.0,
+            RichText::new(fmt_db(gain_cc_to_db(cfg.bands[sel].gain_cc)))
+                .monospace()
+                .size(11.5)
+                .color(theme::MUTED),
+        );
+    });
+    ui.horizontal(|ui| {
+        eq_left_label(ui, 128.0, RichText::new(format!("Band {} Q (Width)", sel + 1)).size(12.0));
+        let mut r = ui.add(egui::Slider::new(&mut cfg.bands[sel].q_cc, 0..=127).show_value(false));
+        apply_wheel_u8(ui, &mut r, &mut cfg.bands[sel].q_cc, 0..=127, 1);
+        eq_left_label(
+            ui,
+            72.0,
+            RichText::new(format!("{:.2}", q_cc_to_q(cfg.bands[sel].q_cc)))
+                .monospace()
+                .size(11.5)
+                .color(theme::MUTED),
+        );
+    });
+
+    ui.add_space(4.0);
+    show_eq_footer_controls(ui, cfg, accent);
+}
+
+fn show_eq_footer_controls(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, _accent: Color32) {
+    ui.horizontal(|ui| {
+        eq_left_label(ui, 128.0, RichText::new("Output Level").size(12.0));
+        let mut r = ui.add(egui::Slider::new(&mut cfg.level_cc, 0..=127).show_value(false));
+        if r.double_clicked() {
+            cfg.level_cc = 64;
+            r.mark_changed();
+        }
+        apply_wheel_u8_distinct(ui, &mut r, &mut cfg.level_cc, 0..=127, |v| {
+            fmt_db(gain_cc_to_db(v))
+        });
+        eq_left_label(
+            ui,
+            72.0,
+            RichText::new(fmt_db(gain_cc_to_db(cfg.level_cc)))
+                .monospace()
+                .size(11.5)
+                .color(theme::MUTED),
+        );
+        if ui
+            .small_button("Flat All")
+            .on_hover_text("Reset all band gains and output level to 0.0 dB")
+            .clicked()
+        {
+            cfg.flatten_gains();
+        }
+    });
+}
+
+fn eq_inline_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
+    let widget_text: egui::WidgetText = text.into();
+    let galley = widget_text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let row_h = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(galley.size().y + ui.spacing().button_padding.y * 2.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x, row_h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let pos = Pos2::new(rect.left(), rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(pos, galley, ui.visuals().text_color());
+    }
+}
+
+fn eq_left_label(ui: &mut egui::Ui, width: f32, text: RichText) {
+    let widget_text: egui::WidgetText = text.into();
+    let galley = widget_text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        width,
+        egui::TextStyle::Body,
+    );
+    let row_h = ui.spacing().interact_size.y.max(galley.size().y);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let pos = Pos2::new(rect.left(), rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(pos, galley, ui.visuals().text_color());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_roundtrip_and_uninitialized_defaults() {
+        let mut cfg = MultiBandEqCfg::default_3band_parametric();
+        cfg.bands[1].gain_cc = db_to_gain_cc(6.0);
+        cfg.level_cc = db_to_gain_cc(-3.0);
+        let bytes = cfg.to_bytes();
+        assert!(bytes.iter().all(|&b| b <= 127), "all SysEx bytes must be 7-bit clean");
+        assert_eq!(MultiBandEqCfg::from_bytes(&bytes), cfg);
+
+        // Zeroed bytes from legacy flash fall back cleanly to flat 10-band defaults
+        let legacy = [0u8; 32];
+        let decoded = MultiBandEqCfg::from_bytes(&legacy);
+        assert!(decoded.is_flat(10));
+        assert_eq!(decoded.level_cc, 64);
+    }
+
+    #[test]
+    fn rbj_peaking_and_shelf_responses_match_target_db() {
+        let flat = MultiBandEqCfg::default_10band();
+        for &hz in &[31.25, 250.0, 1000.0, 4000.0, 16000.0] {
+            assert!(eval_total_mag_db(&flat, EqPanelMode::Graphic10, hz).abs() < 1e-4);
+        }
+
+        // +6 dB peaking bell at 1000 Hz hits +6.0 dB at 1 kHz and ~0 dB far away
+        let peak = BiquadCoeffs::design(BandKind::Peak, 1000.0, 6.0, 1.414, 48_000.0);
+        assert!((peak.mag_db(1000.0, 48_000.0) - 6.0).abs() < 0.05);
+        assert!(peak.mag_db(50.0, 48_000.0).abs() < 0.15);
+
+        // -6 dB low shelf at 200 Hz hits ~-6 dB at 20 Hz and ~0 dB at 10 kHz
+        let ls = BiquadCoeffs::design(BandKind::LowShelf, 200.0, -6.0, 0.707, 48_000.0);
+        assert!((ls.mag_db(20.0, 48_000.0) - (-6.0)).abs() < 0.25);
+        assert!(ls.mag_db(10_000.0, 48_000.0).abs() < 0.1);
+
+        // +6 dB high shelf at 4 kHz hits ~+6 dB at 18 kHz and ~0 dB at 50 Hz
+        let hs = BiquadCoeffs::design(BandKind::HighShelf, 4000.0, 6.0, 0.707, 48_000.0);
+        assert!((hs.mag_db(18_000.0, 48_000.0) - 6.0).abs() < 0.35);
+        assert!(hs.mag_db(50.0, 48_000.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn gain_and_freq_cc_mappings_are_monotonic_and_exact_at_center() {
+        assert_eq!(gain_cc_to_db(64), 0.0);
+        assert_eq!(gain_cc_to_db(0), -12.0);
+        assert_eq!(gain_cc_to_db(127), 12.0);
+        assert_eq!(db_to_gain_cc(0.0), 64);
+        assert!((freq_cc_to_hz(hz_to_freq_cc(1000.0)) - 1000.0).abs() < 30.0);
+    }
+}

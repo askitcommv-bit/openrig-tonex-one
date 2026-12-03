@@ -228,6 +228,17 @@ void board_read_controls(board_controls_t *out) {
     out->alt_pressed   = ((GPIO3_PSR & (1u << 4)) == 0u) ? 1 : 0;
 }
 
+/* Visible halt for exceptions that must never return: an empty handler would return straight into the
+ * faulting instruction (or re-pending IRQ) and look exactly like a silent hang. All 4 LEDs show the colour. */
+static void board_halt_with_color(uint8_t r, uint8_t g, uint8_t b) {
+    __asm__ volatile("cpsid i" ::: "memory");
+    for (int l = 0; l < 4; l++) board_led_set_rgb15(l, r, g, b);
+    for (;;) board_led_pwm_tick();
+}
+
+void board_fault_isr(void)      { board_halt_with_color(0u, 0u, 63u); }  /* HardFault/MemManage/Bus/Usage: blue */
+void board_unexpected_isr(void) { board_halt_with_color(63u, 0u, 63u); } /* IRQ with no handler: magenta */
+
 void board_reboot_to_sdp(void) {
     /* Cleanly stop SAI1 IRQ and restore QSPI pins before detaching USB & resetting */
     codec_shutdown();

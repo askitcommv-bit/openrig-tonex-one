@@ -35,17 +35,17 @@ COMMON_FLAGS = [
 ]
 
 SOURCES = [
-    ("main.c",    os.path.join(SCRIPT_DIR, "main.c"),    ["-O2"]),
-    ("board.c",   os.path.join(SCRIPT_DIR, "board.c"),   ["-O2"]),
-    ("codec.c",   os.path.join(SCRIPT_DIR, "codec.c"),   ["-O2"]),
-    ("usb_dev.c", os.path.join(SCRIPT_DIR, "usb_dev.c"), ["-O2"]),
-    ("qspi_ro.c", os.path.join(SCRIPT_DIR, "qspi_ro.c"), ["-O2"]),
+    ("main.c",    os.path.join(SCRIPT_DIR, "main.c"),    ["-Os"]),
+    ("board.c",   os.path.join(SCRIPT_DIR, "board.c"),   ["-Os"]),
+    ("codec.c",   os.path.join(SCRIPT_DIR, "codec.c"),   ["-Os"]),
+    ("usb_dev.c", os.path.join(SCRIPT_DIR, "usb_dev.c"), ["-Os"]),
+    ("qspi_ro.c", os.path.join(SCRIPT_DIR, "qspi_ro.c"), ["-Os"]),
     ("fx.c",      os.path.join(SCRIPT_DIR, "fx.c"),      ["-O3", "-ffast-math"]),
     ("amp_sim.c", os.path.join(SCRIPT_DIR, "amp_sim.c"), ["-O3", "-ffast-math"]),
     ("cab_ir.c",  os.path.join(SCRIPT_DIR, "cab_ir.c"),  ["-O3", "-ffast-math"]),
     ("tuner.c",   os.path.join(SCRIPT_DIR, "tuner.c"),   ["-O3", "-ffast-math"]),
     ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-O3", "-ffast-math"]),
-    ("namb_reader.c", os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "namb", "namb_reader.c"), ["-O2"]),
+    ("namb_reader.c", os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "namb", "namb_reader.c"), ["-Os"]),
     ("nam_a2lite.c",  os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "engines", "cortex-m7", "a2lite", "nam_a2lite.c"),
      ["-O3", "-ffast-math", "-include", FMAXF_H]),
 ]

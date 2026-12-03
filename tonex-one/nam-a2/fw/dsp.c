@@ -15,12 +15,17 @@ extern int   memcmp(const void *a, const void *b, size_t n);
 #define IR_VALID_MAGIC   0x49523130u
 
 /* OCRAM2 Pools:
- *   0x20248000: 16 preset metadata slots (~2.7 KB)
+ *   0x20248000: 16 preset metadata slots (~3.0 KB)
+ *   0x20248E00: 16 per-slot 10-band Graphic/Parametric EQ configs (16 x 32 B = 512 B -> 0x20248FFF)
  *   0x20249000: 22 shared NAM captures (22 x 7516 B = 165,352 B -> 0x202715E8)
  *   0x20271600: 20 shared 1024-sample Cab IRs (20 x 2080 B = 41,600 B -> 0x2027B880 < 0x2027D000!) */
 static preset_slot_t       * const SLOTS    = (preset_slot_t *)0x20248000u;
+static eq_ext_cfg_t        * const EQ_SLOTS = (eq_ext_cfg_t *)0x20248E00u;
 static capture_pool_slot_t * const CAP_POOL = (capture_pool_slot_t *)0x20249000u;
 static cab_ir_pool_slot_t  * const IR_POOL  = (cab_ir_pool_slot_t *)0x20271600u;
+
+typedef char slots_eq_overlap_check[(DSP_NUM_SLOTS * sizeof(preset_slot_t) <= 0x0E00u) ? 1 : -1];
+typedef char eq_ext_size_check[(sizeof(eq_ext_cfg_t) == 32u) ? 1 : -1];
 
 /* TWO hot zero-wait DTCM NAM A2-Lite engines (e.g. NAM 2 = Pedal Capture -> NAM 1 = Amp Capture,
  * or in single-NAM rigs the spare engine runs zero-gap background prewarm for instant switching!) */
@@ -805,6 +810,7 @@ static void commit_switch_at_zero(void) {
     if (g_sw_reload_irs) {
         cab_ir_set_mic_cfg(0, &g_dsp.cab_mic[0]);
         cab_ir_set_mic_cfg(1, &g_dsp.cab_mic[1]);
+        fx_set_eq_ext(&g_dsp.eq_ext);
         apply_slot_irs_to_engines(g_sw_pending_cab1_ir, g_sw_pending_cab2_ir, g_dsp.fx);
         g_sw_reload_irs = 0u;
     }
@@ -976,6 +982,12 @@ int dsp_select_slot(int slot) {
     g_dsp.split       = s->split;
     g_dsp.cab_mic[0]  = s->cab_mic[0];
     g_dsp.cab_mic[1]  = s->cab_mic[1];
+    if ((EQ_SLOTS[slot].flags & EQ_FLAG_VALID) != 0u) {
+        g_dsp.eq_ext = EQ_SLOTS[slot];
+    } else {
+        fx_eq_ext_default(&g_dsp.eq_ext);
+        EQ_SLOTS[slot] = g_dsp.eq_ext;
+    }
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
         g_dsp.chain_order[i] = s->chain_order[i];
         g_dsp.block_lane[i]  = s->block_lane[i];
@@ -984,6 +996,7 @@ int dsp_select_slot(int slot) {
     if (!g_hw_clock_seen) {
         cab_ir_set_mic_cfg(0, &g_dsp.cab_mic[0]);
         cab_ir_set_mic_cfg(1, &g_dsp.cab_mic[1]);
+        fx_set_eq_ext(&g_dsp.eq_ext);
         apply_slot_irs_to_engines(s->cab1_ir_idx, s->cab2_ir_idx, g_dsp.fx);
     } else {
         g_sw_pending_cab1_ir = s->cab1_ir_idx;
@@ -1008,6 +1021,7 @@ void dsp_save_params_to_slot(int slot) {
     s->split      = g_dsp.split;
     s->cab_mic[0] = g_dsp.cab_mic[0];
     s->cab_mic[1] = g_dsp.cab_mic[1];
+    EQ_SLOTS[slot] = g_dsp.eq_ext;
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
         s->chain_order[i] = g_dsp.chain_order[i];
         s->block_lane[i]  = g_dsp.block_lane[i];
@@ -1025,6 +1039,7 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     uint8_t prev_nam2_cap = dst->nam2_cap_idx;
     uint8_t prev_cab2_ir  = dst->cab2_ir_idx;
     *dst = *src;
+    EQ_SLOTS[dst_slot] = EQ_SLOTS[src_slot];
     dst->nam1_cap_idx = DSP_CAP_NONE;
     dst->nam2_cap_idx = prev_nam2_cap;
     dst->cab1_ir_idx  = CAB_IR_NONE;
@@ -1144,6 +1159,35 @@ void dsp_set_split_cfg(const split_cfg_t *cfg, const uint8_t lanes[FX_NUM_BLOCKS
     }
 }
 
+void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *cfg) {
+    if (!cfg) return;
+    eq_ext_cfg_t clean;
+    if ((cfg->flags & EQ_FLAG_VALID) == 0u) {
+        fx_eq_ext_default(&clean);
+    } else {
+        for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
+            clean.bands[i].freq_cc = cfg->bands[i].freq_cc & 0x7Fu;
+            clean.bands[i].gain_cc = cfg->bands[i].gain_cc & 0x7Fu;
+            clean.bands[i].q_cc    = cfg->bands[i].q_cc & 0x7Fu;
+        }
+        clean.level_cc = cfg->level_cc & 0x7Fu;
+        clean.flags    = (cfg->flags | EQ_FLAG_VALID) & 0x7Fu;
+    }
+    if (slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
+        EQ_SLOTS[slot_or_live] = clean;
+        if ((uint8_t)slot_or_live == g_dsp.active_slot) {
+            g_dsp.eq_ext = clean;
+            fx_set_eq_ext(&g_dsp.eq_ext);
+        }
+    } else {
+        g_dsp.eq_ext = clean;
+        if (g_dsp.active_slot < DSP_NUM_SLOTS) {
+            EQ_SLOTS[g_dsp.active_slot] = clean;
+        }
+        fx_set_eq_ext(&g_dsp.eq_ext);
+    }
+}
+
 void dsp_set_ext_stomp_cfg(uint8_t count, uint8_t led_mode, const uint8_t bank_colors[4], const uint8_t slots[16]) {
     if (count < 2u) count = 2u;
     if (count > 16u) count = 16u;
@@ -1231,7 +1275,11 @@ void dsp_take_peaks(float *in_peak_out, float *out_peak_out) {
 
 void dsp_init(void) {
     memset(&g_dsp, 0, sizeof(g_dsp));
-    for (int i = 0; i < DSP_NUM_SLOTS; i++) SLOTS[i].valid = 0;
+    for (int i = 0; i < DSP_NUM_SLOTS; i++) {
+        SLOTS[i].valid = 0;
+        fx_eq_ext_default(&EQ_SLOTS[i]);
+    }
+    fx_eq_ext_default(&g_dsp.eq_ext);
     for (int i = 0; i < DSP_CAP_POOL_SIZE; i++) CAP_POOL[i].valid = 0;
     for (uint32_t i = 0u; i < CAB_IR_POOL_SIZE; i++) IR_POOL[i].valid = 0;
     fx_init();

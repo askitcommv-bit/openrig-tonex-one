@@ -7,6 +7,7 @@ use crate::tonex_audio::{
     TonexAudioBridge,
 };
 use eframe::egui;
+use openrig_core::views::eq_panel::MultiBandEqCfg;
 use pod_midi::router::TonexAction;
 use pod_midi::tonex::{
     self, default_block_lanes, default_cab_mics, default_fx_blocks, default_fx_params_for_category,
@@ -192,6 +193,8 @@ pub struct TonexPreset {
     pub split: TonexSplitCfg,
     #[serde(default = "default_cab_mics")]
     pub cab_mics: [TonexCabMicCfg; 2],
+    #[serde(default = "MultiBandEqCfg::default_10band")]
+    pub eq_ext: MultiBandEqCfg,
     #[serde(default = "default_fx_blocks_vec", deserialize_with = "deserialize_fx_blocks")]
     pub fx: [TonexFxBlock; FX_NUM_BLOCKS],
 }
@@ -220,6 +223,7 @@ impl Default for TonexPreset {
             block_lane: default_block_lanes(),
             split: TonexSplitCfg::default(),
             cab_mics: default_cab_mics(),
+            eq_ext: MultiBandEqCfg::default_10band(),
             fx: default_fx_blocks(),
         }
     }
@@ -328,6 +332,7 @@ struct SavedSnapshot {
     block_lane: [u8; FX_NUM_BLOCKS],
     split: TonexSplitCfg,
     cab_mics: [TonexCabMicCfg; 2],
+    eq_ext: MultiBandEqCfg,
     fx: [TonexFxBlock; FX_NUM_BLOCKS],
 }
 
@@ -459,6 +464,7 @@ pub enum TonexIntent {
     MoveFxBlockTo { block: usize, to_pos: usize },
     SetSplitCfg(TonexSplitCfg),
     SetCabMic { unit: usize, cfg: TonexCabMicCfg },
+    SetEqExt(MultiBandEqCfg),
     SetBlockLane { block: usize, lane: u8 },
     MoveBlockToLane { block: usize, lane: u8, target_pos: Option<usize> },
     ApplyFxPreset { block: usize, model: u8, p: [u8; 4] },
@@ -529,6 +535,7 @@ pub struct CopiedFxBlock {
     pub label: String,
     pub fx: TonexFxBlock,
     pub cab_mic: Option<TonexCabMicCfg>,
+    pub eq_ext: Option<MultiBandEqCfg>,
     pub capture_path: Option<String>,
     pub capture_name: String,
     pub meta_note: String,
@@ -685,6 +692,7 @@ pub struct TonexManager {
     pub block_lane: [u8; FX_NUM_BLOCKS],
     pub split: TonexSplitCfg,
     pub cab_mics: [TonexCabMicCfg; 2],
+    pub eq_ext: MultiBandEqCfg,
     pub fx: [TonexFxBlock; FX_NUM_BLOCKS],
     pub selected_node: TonexSelection,
     pub scroll_to_node: bool,
@@ -714,6 +722,8 @@ pub struct TonexManager {
     unsaved_drafts: [Option<SavedSnapshot>; NUM_SLOTS],
     pending_mic_send: [Option<TonexCabMicCfg>; 2],
     last_mic_tx: Instant,
+    pending_eq_send: Option<MultiBandEqCfg>,
+    last_eq_tx: Instant,
     hw_in_peak: f32,
     hw_out_peak: f32,
     pub backup_job: Option<crate::flash_backup::StockBackupJob>,
@@ -812,6 +822,7 @@ impl TonexManager {
             block_lane: default_block_lanes(),
             split: TonexSplitCfg::default(),
             cab_mics: default_cab_mics(),
+            eq_ext: MultiBandEqCfg::default_10band(),
             fx: default_fx_blocks(),
             selected_node: TonexSelection::Block(FX_NAM1),
             scroll_to_node: false,
@@ -838,6 +849,8 @@ impl TonexManager {
             unsaved_drafts: [const { None }; NUM_SLOTS],
             pending_mic_send: [None, None],
             last_mic_tx: Instant::now() - Duration::from_secs(1),
+            pending_eq_send: None,
+            last_eq_tx: Instant::now() - Duration::from_secs(1),
             hw_in_peak: 0.0,
             hw_out_peak: 0.0,
             backup_job: None,
@@ -882,6 +895,7 @@ impl TonexManager {
             block_lane: self.block_lane,
             split: self.split,
             cab_mics: self.cab_mics,
+            eq_ext: self.eq_ext,
             fx: self.fx,
         }
     }
@@ -904,6 +918,7 @@ impl TonexManager {
             || base.block_lane != cur.block_lane
             || base.split != cur.split
             || base.cab_mics != cur.cab_mics
+            || base.eq_ext != cur.eq_ext
             || base.fx != cur.fx
     }
 
@@ -943,6 +958,7 @@ impl TonexManager {
         self.block_lane = snap.block_lane;
         self.split = snap.split;
         self.cab_mics = snap.cab_mics;
+        self.eq_ext = snap.eq_ext;
         self.fx = snap.fx;
         if let Some(dev) = self.device.as_mut() {
             let _ = dev.set_cc(CC_GAIN, snap.gain);
@@ -962,6 +978,7 @@ impl TonexManager {
             let _ = dev.set_split_cfg(&snap.split, &snap.block_lane);
             let _ = dev.set_cab_mic(0, &snap.cab_mics[0]);
             let _ = dev.set_cab_mic(1, &snap.cab_mics[1]);
+            let _ = dev.set_eq_ext(0x7F, &snap.eq_ext.to_bytes());
         }
         self.push_fx_chain_to_device(snap.chain_order, snap.fx);
     }
@@ -1231,6 +1248,22 @@ impl TonexManager {
             self.ctx.request_repaint_after(Duration::from_millis(16));
         }
 
+        // Flush any 60 Hz coalesced Multi-Band Graphic / Parametric EQ edits smoothly to ToneX One!
+        if self.pending_eq_send.is_some() && self.last_eq_tx.elapsed() >= Duration::from_millis(16) {
+            self.last_eq_tx = Instant::now();
+            if let Some(cfg) = self.pending_eq_send.take() {
+                if let Some(dev) = self.device.as_mut() {
+                    if dev.set_eq_ext(0x7F, &cfg.to_bytes()).is_err() {
+                        self.handle_disconnect();
+                        return;
+                    }
+                }
+            }
+        }
+        if self.pending_eq_send.is_some() {
+            self.ctx.request_repaint_after(Duration::from_millis(16));
+        }
+
         // Reclaim TonexMidi cleanly as soon as the fast background backup thread finishes!
         if let Some(job) = self.backup_job.as_mut() {
             if let Some(dev) = job.try_reclaim_device() {
@@ -1450,6 +1483,11 @@ impl TonexManager {
         self.block_lane = st.lanes;
         self.split = st.split;
         self.cab_mics = st.cab_mics;
+        if let Some(raw_eq) = st.eq_ext {
+            self.eq_ext = MultiBandEqCfg::from_bytes(&raw_eq);
+        } else {
+            self.eq_ext = self.presets()[slot as usize].eq_ext;
+        }
         self.fx = st.blocks;
         self.gain = st.blocks[FX_NAM1].p[0];
         self.bass = st.blocks[FX_EQ].p[0];
@@ -1661,6 +1699,7 @@ impl TonexManager {
                 &p.split,
                 &p.cab_mics,
             );
+            let _ = dev.set_eq_ext(slot, &p.eq_ext.to_bytes());
         }
         self.valid_mask |= 1u16 << slot;
         true
@@ -1791,11 +1830,13 @@ impl TonexManager {
                     p.block_lane = snap.block_lane;
                     p.split = snap.split;
                     p.cab_mics = snap.cab_mics;
+                    p.eq_ext = snap.eq_ext;
                     p.fx = snap.fx;
                 }
                 self.save_bank();
                 if let Some(dev) = self.device.as_mut() {
                     if slot == self.active_slot {
+                        let _ = dev.set_eq_ext(0x7F, &snap.eq_ext.to_bytes());
                         let _ = dev.save_slot_params(slot);
                     } else {
                         let _ = dev.write_slot_state(
@@ -1813,6 +1854,7 @@ impl TonexManager {
                             &snap.split,
                             &snap.cab_mics,
                         );
+                        let _ = dev.set_eq_ext(slot, &snap.eq_ext.to_bytes());
                     }
                 }
                 if slot == self.active_slot {
@@ -1871,6 +1913,7 @@ impl TonexManager {
                     cloned.block_lane = self.block_lane;
                     cloned.split = self.split;
                     cloned.cab_mics = self.cab_mics;
+                    cloned.eq_ext = self.eq_ext;
                     cloned.fx = self.fx;
                 }
                 let trimmed = name.trim();
@@ -2174,6 +2217,20 @@ impl TonexManager {
                     self.pending_mic_send[u] = Some(cfg);
                 }
             }
+            TonexIntent::SetEqExt(cfg) => {
+                self.eq_ext = cfg;
+                if self.last_eq_tx.elapsed() >= Duration::from_millis(16) {
+                    self.last_eq_tx = Instant::now();
+                    self.pending_eq_send = None;
+                    if let Some(dev) = self.device.as_mut() {
+                        if dev.set_eq_ext(0x7F, &cfg.to_bytes()).is_err() {
+                            self.handle_disconnect();
+                        }
+                    }
+                } else {
+                    self.pending_eq_send = Some(cfg);
+                }
+            }
             TonexIntent::SetBlockLane { block, lane } => {
                 if block < FX_NUM_BLOCKS {
                     self.block_lane[block] = lane & 3;
@@ -2242,6 +2299,22 @@ impl TonexManager {
                             let _ = dev.set_fx_param(block as u8, 1, 64);
                             let _ = dev.set_fx_param(block as u8, 2, 64);
                             let _ = dev.set_fx_param(block as u8, 3, 64);
+                        }
+                    }
+                    // When switching an EQ block into 3-Band Parametric (4) or 10-Band Parametric (6)
+                    // while currently flat on the other layout's default frequencies, load musical defaults!
+                    if fx_effective_block(block, m) == FX_EQ {
+                        let sub = fx_sub_model(block, m);
+                        if sub == 4 && self.eq_ext == MultiBandEqCfg::default_10band() {
+                            self.eq_ext = MultiBandEqCfg::default_3band_parametric();
+                            if let Some(dev) = self.device.as_mut() {
+                                let _ = dev.set_eq_ext(0x7F, &self.eq_ext.to_bytes());
+                            }
+                        } else if (sub == 5 || sub == 6) && self.eq_ext == MultiBandEqCfg::default_3band_parametric() {
+                            self.eq_ext = MultiBandEqCfg::default_10band();
+                            if let Some(dev) = self.device.as_mut() {
+                                let _ = dev.set_eq_ext(0x7F, &self.eq_ext.to_bytes());
+                            }
                         }
                     }
                     if let Some(dev) = self.device.as_mut() {
@@ -2546,6 +2619,7 @@ impl TonexManager {
                     preset.block_lane = self.block_lane;
                     preset.split = self.split;
                     preset.cab_mics = self.cab_mics;
+                    preset.eq_ext = self.eq_ext;
                     preset.fx = self.fx;
                 }
                 let def_name = if preset.name.trim().is_empty() {
@@ -2619,6 +2693,7 @@ impl TonexManager {
                     p.block_lane = self.block_lane;
                     p.split = self.split;
                     p.cab_mics = self.cab_mics;
+                    p.eq_ext = self.eq_ext;
                     p.fx = self.fx;
                 }
                 let def_name = format!("{}.txsetlist", sl.name.trim());
@@ -2677,6 +2752,7 @@ impl TonexManager {
                     p.block_lane = self.block_lane;
                     p.split = self.split;
                     p.cab_mics = self.cab_mics;
+                    p.eq_ext = self.eq_ext;
                     p.fx = self.fx;
                 }
                 let payload = crate::tonex_bundle::BundlePayload::FullBackup {
@@ -2859,6 +2935,7 @@ impl TonexManager {
                         label: label.clone(),
                         fx: fb,
                         cab_mic,
+                        eq_ext: (eff_block == FX_EQ).then_some(self.eq_ext),
                         capture_path,
                         capture_name,
                         meta_note,
@@ -2966,6 +3043,12 @@ impl TonexManager {
                             copied.fx.enabled,
                         ) {
                             Ok(note) => {
+                                if let Some(eq_cfg) = copied.eq_ext {
+                                    self.eq_ext = eq_cfg;
+                                    if let Some(dev) = self.device.as_mut() {
+                                        let _ = dev.set_eq_ext(0x7F, &eq_cfg.to_bytes());
+                                    }
+                                }
                                 if let Some(sync) = copied.tempo_sync {
                                     match copied.eff_block {
                                         FX_DELAY => self.delay_sync = sync,
@@ -3278,6 +3361,7 @@ impl TonexManager {
     fn handle_disconnect(&mut self) {
         self.device = None;
         self.pending_mic_send = [None, None];
+        self.pending_eq_send = None;
         self.hw_in_peak = 0.0;
         self.hw_out_peak = 0.0;
         if self.di_looper.snapshot().mode != crate::di_looper::LooperMode::Idle {

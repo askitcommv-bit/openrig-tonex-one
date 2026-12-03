@@ -4,7 +4,7 @@ members = ["crates/pod-store", "crates/pod-device", "crates/pod-midi", "crates/p
 
 [workspace.package]
 edition = "2021"
-version = "1.2.15"
+version = "1.2.17"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]

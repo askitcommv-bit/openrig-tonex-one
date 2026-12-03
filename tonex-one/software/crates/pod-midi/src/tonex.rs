@@ -342,6 +342,7 @@ pub struct TonexFxState {
     pub lanes: [u8; FX_NUM_BLOCKS],
     pub split: TonexSplitCfg,
     pub cab_mics: [TonexCabMicCfg; 2],
+    pub eq_ext: Option<[u8; 32]>,
     pub blocks: [TonexFxBlock; FX_NUM_BLOCKS],
 }
 
@@ -816,6 +817,19 @@ impl TonexMidi {
             0,
             0xF7,
         ];
+        self.output.send(&msg).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Sends the 32-byte 7-bit clean 10-band Graphic / 3- & 10-band Parametric EQ config (`0x3B`).
+    /// `slot_or_live`: `0..=15` for per-slot write, or `0x7F` for live active slot update.
+    pub fn set_eq_ext(&mut self, slot_or_live: u8, eq_bytes: &[u8; 32]) -> Result<()> {
+        let mut msg = [0u8; 39];
+        msg[0..5].copy_from_slice(&[0xF0, 0x7D, 0x4E, 0x32, 0x3B]);
+        msg[5] = slot_or_live & 0x7F;
+        for i in 0..32 {
+            msg[6 + i] = eq_bytes[i] & 0x7F;
+        }
+        msg[38] = 0xF7;
         self.output.send(&msg).map_err(|e| anyhow!("{e}"))
     }
 
@@ -1513,6 +1527,7 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     cab1_ir_ready = bytes[so + 9] != 0;
                     cab2_ir_ready = bytes[so + 10] != 0;
                     let mo = so + 11;
+                    let mut eq_ext_parsed = None;
                     if bytes.len() >= mo + 24 + 1 {
                         for u in 0..2 {
                             let b = mo + u * 12;
@@ -1530,7 +1545,26 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                                 room_mix: bytes[b + 10] & 0x7F,
                             };
                         }
+                        let eo = mo + 24;
+                        if bytes.len() >= eo + 32 + 1 {
+                            let mut raw = [0u8; 32];
+                            raw.copy_from_slice(&bytes[eo..eo + 32]);
+                            eq_ext_parsed = Some(raw);
+                        }
                     }
+                    return Some(TonexEvent::FxState(TonexFxState {
+                        slot: bytes[5] & 0x0F,
+                        nam1_ready: bytes[6] != 0,
+                        nam2_ready: bytes[7] != 0,
+                        cab1_ir_ready,
+                        cab2_ir_ready,
+                        order,
+                        lanes,
+                        split,
+                        cab_mics,
+                        eq_ext: eq_ext_parsed,
+                        blocks,
+                    }));
                 }
                 return Some(TonexEvent::FxState(TonexFxState {
                     slot: bytes[5] & 0x0F,
@@ -1542,6 +1576,7 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     lanes,
                     split,
                     cab_mics,
+                    eq_ext: None,
                     blocks,
                 }));
             }
