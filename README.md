@@ -16,8 +16,8 @@ Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite
 
 Download the latest Windows executable and checksum from **[Releases](https://github.com/askitcommv-bit/openrig-tonex-one/releases/latest)**:
 
-- `OpenRig-for-ToneX-One-v1.2.14.exe`
-- `OpenRig-for-ToneX-One-v1.2.14.exe.sha256`
+- `OpenRig-for-ToneX-One-v1.2.15.exe`
+- `OpenRig-for-ToneX-One-v1.2.15.exe.sha256`
 
 The Windows app also includes a built-in GitHub updater that checks `askitcommv-bit/openrig-tonex-one` releases and verifies SHA-256 checksums before updating.
 
