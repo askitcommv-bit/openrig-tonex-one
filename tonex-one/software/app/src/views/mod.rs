@@ -1,4 +1,5 @@
 pub mod firmware;
+pub mod knob_menu;
 pub mod midi_menu;
 pub mod status_bar;
 pub mod tone3000;

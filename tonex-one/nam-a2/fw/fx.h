@@ -127,6 +127,14 @@ void fx_init(void);
 void fx_reset_state(void);
 void fx_reset_pre_time_state(void); /* Reset pre-Delay/Reverb transient filters at 0.0 without touching trails! */
 void fx_reset_slot_state(int slot_idx); /* Clear a single assignable slot's DSP state when its category changes */
+/* EQ block Low Cut / High Cut (12 dB/oct, every voicing; FW v1.2.11+).
+ * lo_cc: 0 = off, 1..127 = 20..600 Hz.  hi_cc: 127 = off, 0..126 = 1.5..20 kHz. */
+#define EQ_CUT_LO_OFF 0u
+#define EQ_CUT_HI_OFF 127u
+void fx_set_eq_cut(uint8_t lo_cc, uint8_t hi_cc);
+
+/* Gain already applied to the signal reaching Delay / Reverb (see dsp.c volume_before_time_fx). */
+void fx_set_time_fx_level(float g);
 void fx_begin_block(void); /* Reset per-48-sample dynamic buffer pool counters (Mod1 / Rotary dual-instance) */
 void fx_eq_ext_default(eq_ext_cfg_t *cfg);
 void fx_set_eq_ext(const eq_ext_cfg_t *cfg);

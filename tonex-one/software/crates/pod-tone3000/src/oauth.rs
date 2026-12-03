@@ -127,10 +127,15 @@ pub struct Selected {
     pub tone_id: Option<u64>,
 }
 
+/// [`select_tone_as`] with the browser's "back to" page naming plain "OpenRig".
+pub fn select_tone(key: &str, filter: Filter, cancel: &AtomicBool, opened: impl FnOnce(&str)) -> Result<Selected, Error> {
+    select_tone_as("OpenRig", key, filter, cancel, opened)
+}
+
 /// Opens TONE3000's sign-in and tone picker in the browser and waits (up to 10 minutes, or
 /// until `cancel`) for the user to come back. `opened` gets the page's address (to open it
-/// again if the tab is lost).
-pub fn select_tone(key: &str, filter: Filter, cancel: &AtomicBool, opened: impl FnOnce(&str)) -> Result<Selected, Error> {
+/// again if the tab is lost). The page the browser lands on afterwards says "Back to `app_name`".
+pub fn select_tone_as(app_name: &str, key: &str, filter: Filter, cancel: &AtomicBool, opened: impl FnOnce(&str)) -> Result<Selected, Error> {
     let pkce = Pkce::new();
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| Error::Other(format!("couldn't listen for the sign-in: {e}")))?;
     let port = listener.local_addr().map_err(|e| Error::Other(e.to_string()))?.port();
@@ -138,7 +143,7 @@ pub fn select_tone(key: &str, filter: Filter, cancel: &AtomicBool, opened: impl 
     let url = authorize_url(key, &redirect, &pkce.challenge, &pkce.state, filter);
     open_browser(&url)?;
     opened(&url);
-    let cb = wait_for_callback(&listener, cancel, Duration::from_secs(600))?;
+    let cb = wait_for_callback(&listener, &done_page(app_name), cancel, Duration::from_secs(600))?;
     if cb.state.as_deref() != Some(pkce.state.as_str()) {
         return Err(Error::Other("the sign-in reply didn't match this request; try again".into()));
     }
@@ -178,11 +183,26 @@ fn token_request(body: &str) -> Result<Tokens, Error> {
     Tokens::from_response(&r.body)
 }
 
-const DONE_PAGE: &str = "<!doctype html><meta charset=utf-8><title>POD HD Pro Edit</title>\
+/// The page the browser shows once TONE3000 sends the user back.
+fn done_page(app_name: &str) -> String {
+    let mut name = String::with_capacity(app_name.len());
+    for c in app_name.chars() {
+        match c {
+            '<' => name.push_str("&lt;"),
+            '>' => name.push_str("&gt;"),
+            '&' => name.push_str("&amp;"),
+            '"' => name.push_str("&quot;"),
+            c => name.push(c),
+        }
+    }
+    format!(
+        "<!doctype html><meta charset=utf-8><title>{name}</title>\
 <body style=\"font-family:sans-serif;background:#16181d;color:#e6e6e6;display:grid;place-items:center;height:90vh\">\
-<div><h2>Back to POD HD Pro Edit</h2><p>You can close this tab.</p></div>";
+<div><h2>Back to {name}</h2><p>You can close this tab.</p></div>"
+    )
+}
 
-fn wait_for_callback(listener: &TcpListener, cancel: &AtomicBool, timeout: Duration) -> Result<Callback, Error> {
+fn wait_for_callback(listener: &TcpListener, page: &str, cancel: &AtomicBool, timeout: Duration) -> Result<Callback, Error> {
     listener.set_nonblocking(true).map_err(|e| Error::Other(e.to_string()))?;
     let deadline = Instant::now() + timeout;
     loop {
@@ -194,7 +214,7 @@ fn wait_for_callback(listener: &TcpListener, cancel: &AtomicBool, timeout: Durat
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                if let Some(cb) = answer(stream) {
+                if let Some(cb) = answer(stream, page) {
                     return Ok(cb);
                 }
             }
@@ -205,7 +225,7 @@ fn wait_for_callback(listener: &TcpListener, cancel: &AtomicBool, timeout: Durat
 }
 
 /// Reads one request; the callback's query if it is `/callback`, else answers 404 (favicon…).
-fn answer(mut stream: TcpStream) -> Option<Callback> {
+fn answer(mut stream: TcpStream, page: &str) -> Option<Callback> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::new();
@@ -219,7 +239,7 @@ fn answer(mut stream: TcpStream) -> Option<Callback> {
     let text = String::from_utf8_lossy(&buf);
     let target = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let (status, body) = if path == "/callback" { ("200 OK", DONE_PAGE) } else { ("404 Not Found", "") };
+    let (status, body) = if path == "/callback" { ("200 OK", page) } else { ("404 Not Found", "") };
     let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     (path == "/callback").then(|| Callback::parse(query))
 }
@@ -250,6 +270,12 @@ pub fn open_browser(url: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn done_page_names_the_app() {
+        assert!(done_page("OpenRig for ToneX One").contains("<h2>Back to OpenRig for ToneX One</h2>"));
+        assert!(done_page("A<b>").contains("Back to A&lt;b&gt;"));
+    }
 
     #[test]
     fn callback_query_parses() {
@@ -283,7 +309,7 @@ mod tests {
                 assert!(reply.starts_with(if path == "/favicon.ico" { "HTTP/1.1 404" } else { "HTTP/1.1 200" }));
             }
         });
-        let cb = wait_for_callback(&listener, &AtomicBool::new(false), Duration::from_secs(10)).unwrap();
+        let cb = wait_for_callback(&listener, &done_page("OpenRig"), &AtomicBool::new(false), Duration::from_secs(10)).unwrap();
         client.join().unwrap();
         assert_eq!((cb.code.as_deref(), cb.tone_id), (Some("c1"), Some(7)));
     }

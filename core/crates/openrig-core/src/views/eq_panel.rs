@@ -80,12 +80,38 @@ impl Default for EqBandCfg {
     }
 }
 
-/// 32-byte hardware-agnostic multi-band EQ configuration (10 bands + output trim + shelf flags).
+/// Low Cut value that means off (`low_cut_cc`).
+pub const LOW_CUT_OFF: u8 = 0;
+/// High Cut value that means off (`high_cut_cc`).
+pub const HIGH_CUT_OFF: u8 = 127;
+
+fn high_cut_off() -> u8 {
+    HIGH_CUT_OFF
+}
+
+/// Low Cut corner frequency: `None` when off, else 20..600 Hz (log scale over 1..127).
+pub fn low_cut_hz(cc: u8) -> Option<f32> {
+    (cc != LOW_CUT_OFF).then(|| 20.0 * 30.0_f32.powf((cc & 0x7F) as f32 / 127.0))
+}
+
+/// High Cut corner frequency: `None` when off, else 1.5..20 kHz (log scale over 0..126).
+pub fn high_cut_hz(cc: u8) -> Option<f32> {
+    (cc < HIGH_CUT_OFF).then(|| 1500.0 * (20_000.0_f32 / 1500.0).powf(cc as f32 / 126.0))
+}
+
+/// Hardware-agnostic multi-band EQ configuration: 10 bands + output trim + shelf flags (the
+/// 32-byte block of [`Self::to_bytes`]), plus a 12 dB/oct Low Cut and High Cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultiBandEqCfg {
     pub bands: [EqBandCfg; EQ_MAX_BANDS],
     pub level_cc: u8,
     pub flags: u8,
+    /// See [`low_cut_hz`]. Not part of the 32-byte block.
+    #[serde(default)]
+    pub low_cut_cc: u8,
+    /// See [`high_cut_hz`]. Not part of the 32-byte block.
+    #[serde(default = "high_cut_off")]
+    pub high_cut_cc: u8,
 }
 
 impl Default for MultiBandEqCfg {
@@ -109,6 +135,8 @@ impl MultiBandEqCfg {
             bands,
             level_cc: 64,
             flags: EQ_FLAG_VALID,
+            low_cut_cc: LOW_CUT_OFF,
+            high_cut_cc: HIGH_CUT_OFF,
         }
     }
 
@@ -177,6 +205,8 @@ impl MultiBandEqCfg {
             bands,
             level_cc: raw[30] & 0x7F,
             flags: (raw[31] | EQ_FLAG_VALID) & 0x7F,
+            low_cut_cc: LOW_CUT_OFF,
+            high_cut_cc: HIGH_CUT_OFF,
         }
     }
 }
@@ -263,6 +293,22 @@ impl BiquadCoeffs {
         a1: 0.0,
         a2: 0.0,
     };
+
+    /// 12 dB/oct Butterworth high-pass (`highpass`) or low-pass at `freq_hz` (matches the hardware cuts).
+    pub fn butterworth(highpass: bool, freq_hz: f32, fs: f32) -> Self {
+        let w0 = 2.0 * PI * freq_hz.clamp(10.0, fs * 0.45) / fs;
+        let (sin_w, cos_w) = w0.sin_cos();
+        let alpha = sin_w * std::f32::consts::FRAC_1_SQRT_2;
+        let k = if highpass { 1.0 + cos_w } else { 1.0 - cos_w };
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        Self {
+            b0: 0.5 * k * inv_a0,
+            b1: if highpass { -k } else { k } * inv_a0,
+            b2: 0.5 * k * inv_a0,
+            a1: -2.0 * cos_w * inv_a0,
+            a2: (1.0 - alpha) * inv_a0,
+        }
+    }
 
     /// Computes normalized biquad coefficients at `fs` Hz (default 48 kHz to match hardware DSP).
     pub fn design(kind: BandKind, freq_hz: f32, gain_db: f32, q: f32, fs: f32) -> Self {
@@ -488,8 +534,17 @@ fn paint_response_canvas(
         }
     }
     let trim_db = gain_cc_to_db(cfg.level_cc);
+    let cuts: Vec<BiquadCoeffs> = [
+        low_cut_hz(cfg.low_cut_cc).map(|f| BiquadCoeffs::butterworth(true, f, 48_000.0)),
+        high_cut_hz(cfg.high_cut_cc).map(|f| BiquadCoeffs::butterworth(false, f, 48_000.0)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
 
-    let steps = 96usize;
+    // One point per 2 px: the response is exact at every point, and narrow (high-Q) bands need
+    // this density to draw as curves rather than corners.
+    let steps = ((rect.width() / 2.0) as usize).clamp(96, 1024);
     let zero_y = db_to_y(rect, 0.0);
 
     // Optional selected-band highlight curve
@@ -517,6 +572,9 @@ fn paint_response_canvas(
             if active_mask[i] {
                 db += biquads[i].mag_db(hz, 48_000.0);
             }
+        }
+        for c in &cuts {
+            db += c.mag_db(hz, 48_000.0);
         }
         curve.push(pos2(rect.left() + frac * rect.width(), db_to_y(rect, db)));
     }
@@ -875,7 +933,38 @@ fn show_parametric_ui(
     show_eq_footer_controls(ui, cfg, accent);
 }
 
+fn cut_label(hz: Option<f32>) -> String {
+    match hz {
+        None => "Off".into(),
+        Some(f) if f >= 1000.0 => format!("{:.1} kHz", f / 1000.0),
+        Some(f) => format!("{f:.0} Hz"),
+    }
+}
+
+/// Low Cut and High Cut sliders (double-click: off). Returns true when either changed. Drawn in
+/// the multi-band panels' footer; apps call it for other EQ voicings that have the same cuts.
+pub fn cut_sliders(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg) -> bool {
+    let prev = (cfg.low_cut_cc, cfg.high_cut_cc);
+    for (label, hint, value, off, fmt) in [
+        ("Low Cut", "Removes lows below this (12 dB/oct) · double-click: Off", &mut cfg.low_cut_cc, LOW_CUT_OFF, low_cut_hz as fn(u8) -> Option<f32>),
+        ("High Cut", "Removes highs above this (12 dB/oct) · double-click: Off", &mut cfg.high_cut_cc, HIGH_CUT_OFF, high_cut_hz as fn(u8) -> Option<f32>),
+    ] {
+        ui.horizontal(|ui| {
+            eq_left_label(ui, 128.0, RichText::new(label).size(12.0));
+            let mut r = ui.add(egui::Slider::new(value, 0..=127).show_value(false)).on_hover_text(hint);
+            if r.double_clicked() {
+                *value = off;
+                r.mark_changed();
+            }
+            apply_wheel_u8_distinct(ui, &mut r, value, 0..=127, |v| cut_label(fmt(v)));
+            eq_left_label(ui, 72.0, RichText::new(cut_label(fmt(*value))).monospace().size(11.5).color(theme::MUTED));
+        });
+    }
+    prev != (cfg.low_cut_cc, cfg.high_cut_cc)
+}
+
 fn show_eq_footer_controls(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, _accent: Color32) {
+    cut_sliders(ui, cfg);
     ui.horizontal(|ui| {
         eq_left_label(ui, 128.0, RichText::new("Output Level").size(12.0));
         let mut r = ui.add(egui::Slider::new(&mut cfg.level_cc, 0..=127).show_value(false));
@@ -943,6 +1032,26 @@ fn eq_left_label(ui: &mut egui::Ui, width: f32, text: RichText) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cuts_off_by_default_and_minus_3_db_at_corner() {
+        let cfg = MultiBandEqCfg::default_10band();
+        assert_eq!((low_cut_hz(cfg.low_cut_cc), high_cut_hz(cfg.high_cut_cc)), (None, None));
+        assert!((low_cut_hz(1).unwrap() - 20.5).abs() < 0.5 && (low_cut_hz(127).unwrap() - 600.0).abs() < 0.5);
+        assert!((high_cut_hz(0).unwrap() - 1500.0).abs() < 0.5 && (high_cut_hz(126).unwrap() - 20_000.0).abs() < 1.0);
+        let hp = BiquadCoeffs::butterworth(true, 100.0, 48_000.0);
+        assert!((hp.mag_db(100.0, 48_000.0) + 3.01).abs() < 0.05);
+        assert!(hp.mag_db(10_000.0, 48_000.0).abs() < 0.05);
+        let lp = BiquadCoeffs::butterworth(false, 5000.0, 48_000.0);
+        assert!((lp.mag_db(5000.0, 48_000.0) + 3.01).abs() < 0.05);
+        assert!(lp.mag_db(100.0, 48_000.0).abs() < 0.05);
+        // Older saved configs without the fields load with both cuts off.
+        let mut v = serde_json::to_value(cfg).unwrap();
+        v.as_object_mut().unwrap().remove("low_cut_cc");
+        v.as_object_mut().unwrap().remove("high_cut_cc");
+        let back: MultiBandEqCfg = serde_json::from_value(v).unwrap();
+        assert_eq!(back, cfg);
+    }
 
     #[test]
     fn bytes_roundtrip_and_uninitialized_defaults() {

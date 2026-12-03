@@ -54,5 +54,7 @@ int qspi_ro_sha256_all(uint8_t out_digest[32], void (*keepalive_cb)(void));
 
 /* Fast CRC32 (IEEE 802.3). */
 uint32_t qspi_crc32(const uint8_t *data, uint32_t len);
+/* Running CRC32: start with 0xFFFFFFFF, feed pieces, finish with ~state (= qspi_crc32 of the whole). */
+uint32_t qspi_crc32_update(uint32_t state, const uint8_t *data, uint32_t len);
 
 #endif

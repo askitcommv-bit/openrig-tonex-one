@@ -27,7 +27,7 @@ typedef struct __attribute__((aligned(32))) {
     volatile uint32_t reserved;
 } usb_dtd_t;
 
-/* All USB DMA structures placed in OCRAM2 (.usbdma at 0x20240000) */
+/* All USB DMA structures placed in OCRAM2 (.usbdma at 0x20241800, see link_fw.ld) */
 static usb_dqh_t g_dqh[16] __attribute__((section(".usbdma.dqh"), aligned(2048)));
 static usb_dtd_t g_dtd_ep0_out __attribute__((section(".usbdma"), aligned(32)));
 static usb_dtd_t g_dtd_ep0_in  __attribute__((section(".usbdma"), aligned(32)));

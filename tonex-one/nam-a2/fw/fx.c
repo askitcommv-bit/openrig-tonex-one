@@ -86,6 +86,7 @@ typedef struct {
     float    eq_lp_lo_r, eq_lp_hi_r, eq_pres_r;
     float    eq_z1_l[EQ_EXT_MAX_BANDS], eq_z2_l[EQ_EXT_MAX_BANDS];
     float    eq_z1_r[EQ_EXT_MAX_BANDS], eq_z2_r[EQ_EXT_MAX_BANDS];
+    float    eq_cut_z[4][2]; /* Low Cut L/R, High Cut L/R: TDF-II z1, z2 */
     /* Mod 1 */
     uint32_t mod_wr, mod_phase;
     /* Mod 2 */
@@ -134,6 +135,21 @@ static uint32_t      g_rev_trails_age;
 static inline fx_slot_state_t *slot_st(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) slot_idx = 0;
     return &g_slot_fx[slot_idx];
+}
+
+/* Gain the signal reaching Delay / Reverb already carries: the part of the preset volume dsp.c
+ * applies before them (1.0 when it stays at the output). Their saturating stages and tail
+ * detectors work relative to it, so they behave the same at any volume.
+ * Rises at once but falls with a ~1.5 s time constant: after a switch to a quieter preset the
+ * buffers still hold the louder preset's tail, which must not be measured against the new,
+ * lower level (it would be crushed by the saturation). */
+static float g_time_lvl     = 1.0f;
+static float g_time_lvl_inv = 1.0f;
+
+void fx_set_time_fx_level(float g) {
+    if (g < 1e-3f) g = 1e-3f;
+    g_time_lvl     = (g >= g_time_lvl) ? g : g + (g_time_lvl - g) * 0.99933f; /* per 1 ms block */
+    g_time_lvl_inv = 1.0f / g_time_lvl;
 }
 
 void fx_begin_block(void) {
@@ -829,6 +845,53 @@ static void eq_ext_update_coeffs(uint8_t mode) {
     g_eq_dirty = 0u;
 }
 
+/* EQ block Low Cut (HPF) / High Cut (LPF), Butterworth (Q 0.707), shared by every EQ voicing. */
+static eq_biquad_t g_eq_cut[2] __attribute__((section(".dtcm"))); /* zeroed: both inactive */
+
+static void cut_design(eq_biquad_t *bq, float f0, int highpass) {
+    float s, c;
+    fast_sin_cos_pos(6.2831853f * f0 * (1.0f / 48000.0f), &s, &c);
+    float alpha = s * 0.70710678f; /* sin(w) / (2 Q), Q = 1/sqrt(2) */
+    float inv_a0 = 1.0f / (1.0f + alpha);
+    float k = highpass ? (1.0f + c) : (1.0f - c);
+    bq->b0 = 0.5f * k * inv_a0;
+    bq->b1 = (highpass ? -k : k) * inv_a0;
+    bq->b2 = bq->b0;
+    bq->a1 = -2.0f * c * inv_a0;
+    bq->a2 = (1.0f - alpha) * inv_a0;
+    bq->active = 1u;
+}
+
+void fx_set_eq_cut(uint8_t lo_cc, uint8_t hi_cc) {
+    lo_cc &= 0x7Fu;
+    hi_cc &= 0x7Fu;
+    if (lo_cc == EQ_CUT_LO_OFF) g_eq_cut[0].active = 0u;
+    else cut_design(&g_eq_cut[0], 20.0f * fast_exp2((float)lo_cc * (4.9068906f / 127.0f)), 1); /* 20..600 Hz */
+    if (hi_cc >= EQ_CUT_HI_OFF) g_eq_cut[1].active = 0u;
+    else cut_design(&g_eq_cut[1], 1500.0f * fast_exp2((float)hi_cc * (3.7369656f / 126.0f)), 0); /* 1.5..20 kHz */
+}
+
+static inline void run_cut(const eq_biquad_t *bq, float z[2], float x[48]) {
+    float z1 = z[0], z2 = z[1];
+    for (int i = 0; i < 48; i++) {
+        float in = x[i];
+        float y = bq->b0 * in + z1;
+        z1 = bq->b1 * in - bq->a1 * y + z2;
+        z2 = bq->b2 * in - bq->a2 * y;
+        x[i] = y;
+    }
+    z[0] = z1;
+    z[1] = z2;
+}
+
+static inline void eq_apply_cuts(fx_slot_state_t *st, float l[48], float r[48]) {
+    for (int k = 0; k < 2; k++) {
+        if (!g_eq_cut[k].active) continue;
+        run_cut(&g_eq_cut[k], st->eq_cut_z[k * 2], l);
+        run_cut(&g_eq_cut[k], st->eq_cut_z[k * 2 + 1], r);
+    }
+}
+
 static inline float eq_curve(uint8_t v) {
     float n = (float)v * (1.0f / 127.0f);
     return (n <= 0.5f) ? (0.25f + n * 1.5f) : (1.0f + (n - 0.5f) * 3.0f);
@@ -873,6 +936,7 @@ void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b) 
                 r[i] *= og;
             }
         }
+        eq_apply_cuts(st, l, r);
         return;
     }
 
@@ -914,6 +978,7 @@ void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b) 
     }
     st->eq_lp_lo_l = lo_l; st->eq_lp_hi_l = hi_l; st->eq_pres_l = pr_l;
     st->eq_lp_lo_r = lo_r; st->eq_lp_hi_r = hi_r; st->eq_pres_r = pr_r;
+    eq_apply_cuts(st, l, r);
 }
 
 /* ----------------------------------------------------------------------------
@@ -1222,8 +1287,8 @@ void fx_process_delay_trails(float l[48], float r[48], const fx_block_t *b, int 
         lp_r += lp_c * (tap_r - lp_r);
         if (mode == 0u || mode == 3u) {
             /* Gentle tape/BBD saturation inside feedback loop */
-            lp_l = fast_tanh(lp_l * 1.15f) * 0.90f;
-            lp_r = fast_tanh(lp_r * 1.15f) * 0.90f;
+            lp_l = fast_tanh(lp_l * (1.15f * g_time_lvl_inv)) * (0.90f * g_time_lvl);
+            lp_r = fast_tanh(lp_r * (1.15f * g_time_lvl_inv)) * (0.90f * g_time_lvl);
         }
 
         float al = f_abs(lp_l), ar = f_abs(lp_r);
@@ -1262,12 +1327,12 @@ void fx_process_delay_trails(float l[48], float r[48], const fx_block_t *b, int 
 
     if (input_en) {
         g_dly_trails_age = 0u;
-        if (in_pk > 0.0005f || wet_pk > 0.0004f) g_dly_drain_blocks = dly_blocks;
+        if (in_pk > 0.0005f * g_time_lvl || wet_pk > 0.0004f * g_time_lvl) g_dly_drain_blocks = dly_blocks;
         else if (g_dly_drain_blocks > 0u)        g_dly_drain_blocks--;
     } else {
         g_dly_trails_age++;
         if (g_dly_trails_age > 10000u)      g_dly_drain_blocks = 0u;
-        else if (wet_pk > 0.0004f)          g_dly_drain_blocks = dly_blocks;
+        else if (wet_pk > 0.0004f * g_time_lvl) g_dly_drain_blocks = dly_blocks;
         else if (g_dly_drain_blocks > 0u)   g_dly_drain_blocks--;
     }
 }
@@ -1370,7 +1435,7 @@ void fx_process_reverb_trails(float l[48], float r[48], const fx_block_t *b, int
             float hp = 0.985f * (sdy + raw_oct - sdx);
             sdx = raw_oct; sdy = hp;
             slp += 0.36f * (hp - slp);
-            oct_out = fast_tanh(slp);
+            oct_out = fast_tanh(slp * g_time_lvl_inv) * g_time_lvl;
             in += oct_out * shim_amt * 0.14f;
         }
 
@@ -1411,12 +1476,12 @@ void fx_process_reverb_trails(float l[48], float r[48], const fx_block_t *b, int
 
     if (input_en) {
         g_rev_trails_age = 0u;
-        if (in_pk > 0.0003f || wet_pk > 0.0003f) g_rev_drain_blocks = 180u;
+        if (in_pk > 0.0003f * g_time_lvl || wet_pk > 0.0003f * g_time_lvl) g_rev_drain_blocks = 180u;
         else if (g_rev_drain_blocks > 0u)        g_rev_drain_blocks--;
     } else {
         g_rev_trails_age++;
         if (g_rev_trails_age > 10000u)    g_rev_drain_blocks = 0u;
-        else if (wet_pk > 0.0003f)        g_rev_drain_blocks = 150u;
+        else if (wet_pk > 0.0003f * g_time_lvl) g_rev_drain_blocks = 150u;
         else if (g_rev_drain_blocks > 0u) g_rev_drain_blocks--;
     }
 }

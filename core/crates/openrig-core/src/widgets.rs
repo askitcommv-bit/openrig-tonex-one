@@ -518,3 +518,28 @@ mod tests {
         assert_eq!(boost(b), "+0.0 dB");
     }
 }
+
+
+/// Badges showing how a control is mapped: its keyboard key (green) and/or its MIDI control
+/// (cyan), e.g. `1` and `CC 20`. Every OpenRig app draws mappings with this, so they look the
+/// same everywhere. Laid out from `anchor` (vertical centre) to the right, or to the left when
+/// `align_right`; returns the width used.
+pub fn paint_mapping_badges(painter: &egui::Painter, anchor: Pos2, align_right: bool, key: Option<&str>, midi: Option<&str>) -> f32 {
+    let badges = [(key, theme::OK, Color32::from_rgb(28, 42, 34)), (midi, theme::CYAN, Color32::from_rgb(22, 38, 44))];
+    let mut x = anchor.x;
+    let mut used = 0.0;
+    let items: Vec<_> = if align_right { badges.iter().rev().collect() } else { badges.iter().collect() };
+    for (text, fg, bg) in items {
+        let Some(text) = text else { continue };
+        let g = painter.layout_no_wrap(text.to_string(), egui::FontId::monospace(9.0), *fg);
+        let w = g.size().x + 6.0;
+        let left = if align_right { x - w } else { x };
+        let r = egui::Rect::from_min_size(pos2(left, anchor.y - 6.5), vec2(w, 13.0));
+        painter.rect_filled(r, CornerRadius::same(3), *bg);
+        painter.rect_stroke(r, CornerRadius::same(3), egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.65)), egui::StrokeKind::Inside);
+        painter.galley(pos2(r.left() + 3.0, r.center().y - g.size().y * 0.5), g, *fg);
+        x = if align_right { left - 3.0 } else { r.right() + 3.0 };
+        used += w + 3.0;
+    }
+    used
+}

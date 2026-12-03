@@ -202,6 +202,85 @@ pub fn default_block_lanes() -> [u8; FX_NUM_BLOCKS] {
     lanes
 }
 
+/// A block setting a pedal knob is assigned to (Firmware v1.2.10+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TonexKnobTarget {
+    pub block: u8,
+    pub pidx: u8,
+}
+
+/// The pedal's Bass / Mid / Treble knobs whose job a preset can reassign.
+pub const KNOB_NAMES: [&str; 3] = ["Bass", "Mid", "Treble"];
+/// Knob layers: Main, and ALT (after pressing the ALT button).
+pub const KNOB_LAYER_NAMES: [&str; 2] = ["Main", "ALT"];
+/// What each knob does when not reassigned, per layer.
+pub const KNOB_BUILTIN_JOBS: [[&str; 3]; 2] = [["Bass", "Mid", "Treble"], ["Gate threshold", "Delay mix", "Reverb mix"]];
+
+/// A preset's knob assignments: per layer (Main, ALT) and knob (Bass, Mid, Treble), the block
+/// setting it controls, or `None` for its built-in job. The Volume knob is never reassigned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TonexKnobMap {
+    pub layers: [[Option<TonexKnobTarget>; 3]; 2],
+}
+
+impl TonexKnobMap {
+    /// Wire value of a knob left on its built-in job.
+    const BUILTIN: u8 = 0x7F;
+
+    /// Assigns `target` to `layer`/`knob`; a setting sits on one knob at most, so it leaves any other.
+    pub fn assign(&mut self, layer: usize, knob: usize, target: TonexKnobTarget) {
+        for l in &mut self.layers {
+            for k in l.iter_mut() {
+                if *k == Some(target) {
+                    *k = None;
+                }
+            }
+        }
+        self.layers[layer][knob] = Some(target);
+    }
+
+    /// Puts `layer`/`knob` back on its built-in job.
+    pub fn clear(&mut self, layer: usize, knob: usize) {
+        self.layers[layer][knob] = None;
+    }
+
+    /// The (layer, knob) controlling `target`, if any.
+    pub fn knob_of(&self, target: TonexKnobTarget) -> Option<(usize, usize)> {
+        (0..2).flat_map(|l| (0..3).map(move |k| (l, k))).find(|&(l, k)| self.layers[l][k] == Some(target))
+    }
+
+    pub fn to_wire(&self) -> [u8; 12] {
+        let mut w = [0u8; 12];
+        for l in 0..2 {
+            for k in 0..3 {
+                let i = (l * 3 + k) * 2;
+                match self.layers[l][k] {
+                    Some(t) if (t.block as usize) < FX_NUM_BLOCKS && t.pidx < 4 => {
+                        w[i] = t.block;
+                        w[i + 1] = t.pidx;
+                    }
+                    _ => w[i] = Self::BUILTIN,
+                }
+            }
+        }
+        w
+    }
+
+    pub fn from_wire(w: &[u8; 12]) -> Self {
+        let mut m = Self::default();
+        for l in 0..2 {
+            for k in 0..3 {
+                let i = (l * 3 + k) * 2;
+                let (block, pidx) = (w[i] & 0x7F, w[i + 1] & 0x7F);
+                if (block as usize) < FX_NUM_BLOCKS && pidx < 4 {
+                    m.layers[l][k] = Some(TonexKnobTarget { block, pidx });
+                }
+            }
+        }
+        m
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TonexSplitCfg {
     pub enabled: bool,
@@ -343,6 +422,10 @@ pub struct TonexFxState {
     pub split: TonexSplitCfg,
     pub cab_mics: [TonexCabMicCfg; 2],
     pub eq_ext: Option<[u8; 32]>,
+    /// Knob assignments (Firmware v1.2.10+; `None` from older firmware).
+    pub knobs: Option<[u8; 12]>,
+    /// EQ block Low Cut / High Cut (Firmware v1.2.11+; `None` from older firmware).
+    pub eq_cuts: Option<[u8; 2]>,
     pub blocks: [TonexFxBlock; FX_NUM_BLOCKS],
 }
 
@@ -385,6 +468,8 @@ pub struct TonexTelemetry {
     pub bypass: bool,
     pub route_mode: u8,
     pub color_idx: u8,
+    /// Firmware v1.2.13+: started from flash (it is the installed firmware) or loaded into RAM.
+    pub booted_from_flash: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +534,21 @@ pub enum TonexEvent {
     FlashWriteBeginAck { ok: bool },
     FlashSectorAck { status: u8 },
     FlashWriteEndAck { ok: bool, sha256: [u8; 32] },
+    /// Answer to [`TonexMidi::request_installed_match`] (Firmware v1.2.14+).
+    InstalledFirmware(InstalledFirmware),
+}
+
+/// How the OpenRig firmware installed in flash compares with the running one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstalledFirmware {
+    /// Byte-identical to the running firmware.
+    Same,
+    /// Another (usually older) OpenRig firmware.
+    Different,
+    /// No OpenRig installed (stock firmware).
+    NotInstalled,
+    /// The pedal couldn't read its flash.
+    Unknown,
 }
 
 struct TxMsg {
@@ -822,14 +922,42 @@ impl TonexMidi {
 
     /// Sends the 32-byte 7-bit clean 10-band Graphic / 3- & 10-band Parametric EQ config (`0x3B`).
     /// `slot_or_live`: `0..=15` for per-slot write, or `0x7F` for live active slot update.
-    pub fn set_eq_ext(&mut self, slot_or_live: u8, eq_bytes: &[u8; 32]) -> Result<()> {
-        let mut msg = [0u8; 39];
+    /// Sets a slot's (0..15) or the live preset's (0x7F) multi-band EQ block plus its
+    /// Low Cut / High Cut (`cuts`: 0 / 127 = off; Firmware v1.2.11+, ignored by older firmware).
+    pub fn set_eq_ext(&mut self, slot_or_live: u8, eq_bytes: &[u8; 32], cuts: [u8; 2]) -> Result<()> {
+        let mut msg = [0u8; 41];
         msg[0..5].copy_from_slice(&[0xF0, 0x7D, 0x4E, 0x32, 0x3B]);
         msg[5] = slot_or_live & 0x7F;
         for i in 0..32 {
             msg[6 + i] = eq_bytes[i] & 0x7F;
         }
-        msg[38] = 0xF7;
+        msg[38] = cuts[0] & 0x7F;
+        msg[39] = cuts[1] & 0x7F;
+        msg[40] = 0xF7;
+        self.output.send(&msg).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Asks whether the firmware installed in flash is the one running (Firmware v1.2.14+; the
+    /// pedal compares in slices so audio keeps running) -> [`TonexEvent::InstalledFirmware`].
+    pub fn request_installed_match(&mut self) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x4A, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Marks `slot` as holding unsaved edits in the pedal's RAM (`true`) or saved (`false`): a
+    /// flash save then keeps the slot's saved copy (Firmware v1.2.12+; ignored by older firmware).
+    pub fn set_slot_draft(&mut self, slot: u8, draft: bool) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x3E, slot & 0x0F, draft as u8, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Sets a slot's (0..15) or the live preset's (0x7F) knob assignments (Firmware v1.2.10+).
+    pub fn set_knob_map(&mut self, slot_or_live: u8, wire: &[u8; 12]) -> Result<()> {
+        let mut msg = [0u8; 19];
+        msg[0..5].copy_from_slice(&[0xF0, 0x7D, 0x4E, 0x32, 0x3C]);
+        msg[5] = slot_or_live & 0x7F;
+        for i in 0..12 {
+            msg[6 + i] = wire[i] & 0x7F;
+        }
+        msg[18] = 0xF7;
         self.output.send(&msg).map_err(|e| anyhow!("{e}"))
     }
 
@@ -952,10 +1080,23 @@ impl TonexMidi {
         scale: f32,
         silent: bool,
     ) -> Result<()> {
+        self.upload_ir_raw(slot, cab_unit & 1, name, pcm, scale, silent)
+    }
+
+    /// Streams a 2048-sample long IR to `slot`'s CAB 1 (Firmware v1.2.11+); its second half takes
+    /// the slot's CAB 2 IR, and CAB 2 is switched off unless `silent`.
+    pub fn upload_ir_long(&mut self, slot: u8, name: &str, pcm: &[i16], scale: f32, silent: bool) -> Result<()> {
+        if pcm.len() != CAB_IR_LONG_SAMPLES {
+            bail!("expected {CAB_IR_LONG_SAMPLES} samples, got {}", pcm.len());
+        }
+        self.upload_ir_raw(slot, 0x02, name, pcm, scale, silent)
+    }
+
+    /// `unit` byte: 0 / 1 = CAB 1 / CAB 2, 0x02 = long IR (CAB 1).
+    fn upload_ir_raw(&mut self, slot: u8, unit: u8, name: &str, pcm: &[i16], scale: f32, silent: bool) -> Result<()> {
         let slot = slot & 0x0F;
-        let unit = cab_unit & 1;
         let commit_slot = if silent { slot | 0x40 } else { slot };
-        let mut raw = Vec::with_capacity(4 + CAB_IR_SAMPLES * 2);
+        let mut raw = Vec::with_capacity(4 + pcm.len() * 2);
         raw.extend_from_slice(&scale.to_le_bytes());
         for &s in pcm {
             raw.extend_from_slice(&s.to_le_bytes());
@@ -1398,6 +1539,15 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     bypass: bytes[18] != 0,
                     route_mode: bytes[19],
                     color_idx: bytes[20],
+                    booted_from_flash: (bytes.len() >= 24 && bytes[21] != 0xF7 && bytes[22] != 0xF7).then(|| bytes[22] & 1 == 1),
+                }));
+            }
+            0x6F if bytes.len() >= 7 => {
+                return Some(TonexEvent::InstalledFirmware(match bytes[5] {
+                    0 => InstalledFirmware::Same,
+                    1 => InstalledFirmware::Different,
+                    2 => InstalledFirmware::NotInstalled,
+                    _ => InstalledFirmware::Unknown,
                 }));
             }
             0x42 if bytes.len() >= 8 => {
@@ -1528,6 +1678,8 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     cab2_ir_ready = bytes[so + 10] != 0;
                     let mo = so + 11;
                     let mut eq_ext_parsed = None;
+                    let mut knobs_parsed = None;
+                    let mut cuts_parsed = None;
                     if bytes.len() >= mo + 24 + 1 {
                         for u in 0..2 {
                             let b = mo + u * 12;
@@ -1550,6 +1702,15 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                             let mut raw = [0u8; 32];
                             raw.copy_from_slice(&bytes[eo..eo + 32]);
                             eq_ext_parsed = Some(raw);
+                            let ko = eo + 32;
+                            if bytes.len() >= ko + 12 + 1 {
+                                let mut k = [0u8; 12];
+                                k.copy_from_slice(&bytes[ko..ko + 12]);
+                                knobs_parsed = Some(k);
+                                if bytes.len() >= ko + 12 + 2 + 1 {
+                                    cuts_parsed = Some([bytes[ko + 12] & 0x7F, bytes[ko + 13] & 0x7F]);
+                                }
+                            }
                         }
                     }
                     return Some(TonexEvent::FxState(TonexFxState {
@@ -1563,6 +1724,8 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                         split,
                         cab_mics,
                         eq_ext: eq_ext_parsed,
+                        knobs: knobs_parsed,
+                        eq_cuts: cuts_parsed,
                         blocks,
                     }));
                 }
@@ -1577,6 +1740,8 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     split,
                     cab_mics,
                     eq_ext: None,
+                    knobs: None,
+                    eq_cuts: None,
                     blocks,
                 }));
             }
@@ -1661,10 +1826,50 @@ pub fn extract_a2lite_weights(path: &Path) -> Result<(String, Vec<f32>)> {
     Ok((e.name, e.weights))
 }
 
-/// Loads any standard RIFF `.wav` Cabinet Impulse Response (16/24/32-bit PCM or 32-bit IEEE float,
-/// mono or stereo, any sample rate), resamples to 48 kHz, RMS-normalizes to comfortable unity level,
-/// and packs into `(name, [i16; 1024], scale)` ready for ToneX One `upload_ir_unit`.
+/// Long cab IR length (Firmware v1.2.11+: CAB 1 only, using CAB 2's memory).
+pub const CAB_IR_LONG_SAMPLES: usize = 2048;
+/// An IR counts as long when cutting it at 1024 samples would drop more than this much of its energy.
+const LONG_IR_TAIL_DB: f32 = -35.0;
+
+/// A cab IR read from a `.wav`, ready for the pedal: always a 1024-sample version, plus a
+/// 2048-sample version when the IR rings on past 1024 samples (see [`LONG_IR_TAIL_DB`]).
+pub struct WavIr {
+    pub name: String,
+    pub short: [i16; CAB_IR_SAMPLES],
+    pub short_scale: f32,
+    pub long: Option<(Vec<i16>, f32)>,
+}
+
+/// Cuts `src` to `n` samples with a 32-sample fade-out, RMS-normalizes it to 0.85 (custom IRs
+/// then match the built-in cabs) and packs it as int16 + peak scale.
+fn shape_ir(src: &[f32], n: usize) -> (Vec<i16>, f32) {
+    let mut ir: Vec<f32> = (0..n).map(|i| src.get(i).copied().unwrap_or(0.0)).collect();
+    for i in (n - 32)..n {
+        ir[i] *= (n - 1 - i) as f32 / 31.0;
+    }
+    let energy: f32 = ir.iter().map(|&x| x * x).sum();
+    if energy > 1e-12 {
+        let norm = 0.85 / energy.sqrt();
+        for x in &mut ir {
+            *x *= norm;
+        }
+    }
+    let peak = ir.iter().fold(0.0f32, |m, &x| m.max(x.abs())).max(1e-6);
+    let inv_scale = 32767.0 / peak;
+    let pcm = ir.iter().map(|&x| (x * inv_scale).round().clamp(-32767.0, 32767.0) as i16).collect();
+    (pcm, peak / 32767.0)
+}
+
+/// The 1024-sample version only: `(name, pcm, scale)`.
 pub fn extract_wav_ir(path: &Path) -> Result<(String, [i16; CAB_IR_SAMPLES], f32)> {
+    let ir = extract_wav_ir_full(path)?;
+    Ok((ir.name, ir.short, ir.short_scale))
+}
+
+/// Loads any standard RIFF `.wav` Cabinet Impulse Response (16/24/32-bit PCM or 32-bit IEEE float,
+/// mono or stereo, any sample rate), resamples it band-limited to 48 kHz, trims leading silence,
+/// and shapes it for the pedal ([`WavIr`]).
+pub fn extract_wav_ir_full(path: &Path) -> Result<WavIr> {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Custom IR").to_string();
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -1734,23 +1939,8 @@ pub fn extract_wav_ir(path: &Path) -> Result<(String, [i16; CAB_IR_SAMPLES], f32
         mono.push(if s.is_finite() { s } else { 0.0 });
     }
 
-    // Resample to 48,000 Hz if needed (clean cubic/linear interpolation)
-    let resampled: Vec<f32> = if sample_rate == 48_000 {
-        mono
-    } else {
-        let ratio = sample_rate as f64 / 48_000.0;
-        let out_len = ((mono.len() as f64 / ratio).ceil() as usize).min(CAB_IR_SAMPLES * 4);
-        let mut out = Vec::with_capacity(out_len);
-        for i in 0..out_len {
-            let src_pos = i as f64 * ratio;
-            let idx = src_pos.floor() as usize;
-            let frac = (src_pos - idx as f64) as f32;
-            let a = mono.get(idx).copied().unwrap_or(0.0);
-            let b = mono.get(idx + 1).copied().unwrap_or(a);
-            out.push(a + (b - a) * frac);
-        }
-        out
-    };
+    // Band-limited resample to 48 kHz (anti-aliased when downsampling).
+    let resampled = crate::resample::resample(&mono, sample_rate, 48_000, CAB_IR_SAMPLES * 4);
 
     // Trim excessive leading digital silence (> 8 samples below -80 dB of peak) to keep zero latency!
     let raw_peak = resampled.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
@@ -1761,35 +1951,18 @@ pub fn extract_wav_ir(path: &Path) -> Result<(String, [i16; CAB_IR_SAMPLES], f32
     let first_nz = resampled.iter().position(|&x| x.abs() >= thresh).unwrap_or(0);
     let start = if first_nz > 8 { first_nz - 4 } else { 0 };
 
-    let mut ir = [0.0f32; CAB_IR_SAMPLES];
-    for i in 0..CAB_IR_SAMPLES {
-        ir[i] = resampled.get(start + i).copied().unwrap_or(0.0);
-    }
-    // Smooth fade-out on final 32 samples to prevent truncation click
-    for i in (CAB_IR_SAMPLES - 32)..CAB_IR_SAMPLES {
-        let w = (CAB_IR_SAMPLES - 1 - i) as f32 / 31.0;
-        ir[i] *= w;
-    }
+    let src = &resampled[start.min(resampled.len())..];
 
-    // RMS-normalize to 0.85 (~-1.4 dB) so custom IRs match built-in cabs cleanly
-    let energy: f32 = ir.iter().map(|&x| x * x).sum();
-    if energy > 1e-12 {
-        let norm = 0.85 / energy.sqrt();
-        for x in &mut ir {
-            *x *= norm;
-        }
-    }
+    let (short_vec, short_scale) = shape_ir(src, CAB_IR_SAMPLES);
+    let mut short = [0i16; CAB_IR_SAMPLES];
+    short.copy_from_slice(&short_vec);
 
-    // Pack into i16 + exact float32 peak scale so we preserve full 16-bit dynamic range!
-    let peak = ir.iter().fold(0.0f32, |m, &x| m.max(x.abs())).max(1e-6);
-    let scale = peak / 32767.0;
-    let inv_scale = 32767.0 / peak;
-    let mut pcm = [0i16; CAB_IR_SAMPLES];
-    for i in 0..CAB_IR_SAMPLES {
-        pcm[i] = (ir[i] * inv_scale).round().clamp(-32767.0, 32767.0) as i16;
-    }
+    let head: f32 = src.iter().take(CAB_IR_SAMPLES).map(|&x| x * x).sum();
+    let tail: f32 = src.iter().skip(CAB_IR_SAMPLES).take(CAB_IR_LONG_SAMPLES - CAB_IR_SAMPLES).map(|&x| x * x).sum();
+    let is_long = tail > (head + tail) * 10f32.powf(LONG_IR_TAIL_DB / 10.0);
+    let long = is_long.then(|| shape_ir(src, CAB_IR_LONG_SAMPLES));
 
-    Ok((name, pcm, scale))
+    Ok(WavIr { name, short, short_scale, long })
 }
 
 fn find_a2lite_in_json(v: &Value) -> Option<Vec<f32>> {
@@ -1827,6 +2000,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn knob_map_wire_round_trip_and_one_knob_per_setting() {
+        let mut m = TonexKnobMap::default();
+        assert_eq!(m.to_wire(), [0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0]);
+        let delay_mix = TonexKnobTarget { block: FX_DELAY as u8, pidx: 2 };
+        m.assign(1, 1, delay_mix);
+        m.assign(0, 2, TonexKnobTarget { block: FX_DRIVE as u8, pidx: 0 });
+        assert_eq!(TonexKnobMap::from_wire(&m.to_wire()), m);
+        m.assign(0, 0, delay_mix); // moves, not duplicates
+        assert_eq!(m.knob_of(delay_mix), Some((0, 0)));
+        assert_eq!(m.layers[1][1], None);
+        // Out-of-range bytes from the wire fall back to the built-in job.
+        let mut w = m.to_wire();
+        w[4] = 40;
+        assert_eq!(TonexKnobMap::from_wire(&w).layers[0][2], None);
+    }
+
+    #[test]
     fn parses_ping_reply() {
         // Legacy 22-byte Ping reply (v2.4 -> patch defaults to 0)
         let pkt = [
@@ -1847,6 +2037,16 @@ mod tests {
         let Some(TonexEvent::Telemetry(t2)) = parse_incoming(&pkt2) else { panic!("expected telemetry") };
         assert_eq!((t2.fw_major, t2.fw_minor, t2.fw_patch), (1, 2, 3));
         assert_eq!(t2.cpu_pct, 42);
+        assert_eq!(t2.booted_from_flash, None);
+
+        // 24-byte Ping reply (v1.2.13+): boot source after the patch byte
+        for (flag, want) in [(1u8, true), (0u8, false)] {
+            let pkt3 = [
+                0xF0, 0x7D, 0x4E, 0x32, 0x41, 1, 2, 16, 0, 42, 0x01, 0x00, 0x00, 64, 64, 64, 64, 64, 0, 0, 0, 13, flag, 0xF7,
+            ];
+            let Some(TonexEvent::Telemetry(t3)) = parse_incoming(&pkt3) else { panic!("expected telemetry") };
+            assert_eq!((t3.fw_patch, t3.booted_from_flash), (13, Some(want)));
+        }
     }
 
     #[test]
@@ -1933,5 +2133,96 @@ mod tests {
         println!("Live Rust A2.nam upload (\"{a2_name}\") to slot 5: ack={ack2:?} in {:.1} ms", t1.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(ack2, Some((5, true)));
         dev.select_slot(0).expect("restore slot 0");
+    }
+
+    /// A 96 kHz float WAV IR with a 30 kHz component: the import must drop it, not fold it to 18 kHz.
+    #[test]
+    fn wav_ir_96k_is_band_limited_on_import() {
+        let rate = 96_000u32;
+        let n = 4096usize;
+        let mut samples = vec![0.0f32; n];
+        for (i, s) in samples.iter_mut().enumerate() {
+            let t = i as f64 / rate as f64;
+            let decay = (-(i as f64) / 600.0).exp();
+            *s = ((2.0 * std::f64::consts::PI * 1_000.0 * t).sin() * decay
+                + (2.0 * std::f64::consts::PI * 30_000.0 * t).sin() * decay) as f32;
+        }
+        let mut wav = Vec::new();
+        let data_len = (n * 4) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in &samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!("openrig_ir96k_{}.wav", std::process::id()));
+        std::fs::write(&path, &wav).unwrap();
+        let (_, pcm, scale) = extract_wav_ir(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        // Energy at 18 kHz (where 30 kHz would alias) vs 1 kHz, over the first 512 output samples.
+        let amp = |f: f64| {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, &v) in pcm[..512].iter().enumerate() {
+                let ph = 2.0 * std::f64::consts::PI * f * i as f64 / 48_000.0;
+                let x = v as f64 * scale as f64;
+                re += x * ph.cos();
+                im += x * ph.sin();
+            }
+            (re * re + im * im).sqrt()
+        };
+        let ratio_db = 20.0 * (amp(18_000.0) / amp(1_000.0)).log10();
+        assert!(ratio_db < -50.0, "30 kHz aliased to 18 kHz at {ratio_db:.1} dB relative to 1 kHz");
+    }
+
+    fn write_float_wav(samples: &[f32], rate: u32, tag: &str) -> std::path::PathBuf {
+        let mut wav = Vec::new();
+        let data_len = (samples.len() * 4) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!("openrig_ir_{tag}_{}.wav", std::process::id()));
+        std::fs::write(&path, &wav).unwrap();
+        path
+    }
+
+    /// Close-mic cab IRs (a few ms) stay 1024; roomy IRs that ring past 21 ms get a 2048 version.
+    #[test]
+    fn long_irs_are_detected_by_their_tail() {
+        let ir = |tau_ms: f64| -> Vec<f32> {
+            (0..4800).map(|i| ((i as f64 * 0.37).sin() * (-(i as f64) / (tau_ms * 48.0)).exp()) as f32).collect()
+        };
+        let short_path = write_float_wav(&ir(2.0), 48_000, "short");
+        let long_path = write_float_wav(&ir(15.0), 48_000, "long");
+        let short = extract_wav_ir_full(&short_path).unwrap();
+        let long = extract_wav_ir_full(&long_path).unwrap();
+        let _ = std::fs::remove_file(&short_path);
+        let _ = std::fs::remove_file(&long_path);
+        assert!(short.long.is_none(), "a 2 ms decay is a normal IR");
+        let (pcm, scale) = long.long.expect("a 15 ms decay rings past 1024 samples");
+        assert_eq!(pcm.len(), CAB_IR_LONG_SAMPLES);
+        assert!(scale > 0.0);
+        assert!(pcm[1500] != 0, "the second half carries the tail");
     }
 }

@@ -8,7 +8,9 @@ extern int   memcmp(const void *a, const void *b, size_t n);
 #define CAB_FFT_N      128u
 #define CAB_FFT_HALF   64u
 #define CAB_PART_LEN   48u
-#define CAB_NUM_PARTS  22u  /* 22 * 48 = 1056 >= 1024 samples */
+#define CAB_NUM_PARTS  22u  /* 22 * 48 = 1056 >= 1024 samples (one unit, normal layout) */
+#define CAB_POOL_PARTS (CAB_NUM_PARTS * CAB_NUM_UNITS) /* both units' partitions: 44 */
+#define CAB_LONG_PARTS 43u  /* 43 * 48 = 2064 >= 2048: a long IR on CAB 1 uses both units' partitions */
 #define CAB_BINS       65u  /* N/2 + 1 = 65 complex frequency bins */
 #define CAB_ALIGN_MAX  256u /* up to 5.33 ms @ 48 kHz */
 #define CAB_ALIGN_MASK (CAB_ALIGN_MAX - 1u)
@@ -53,11 +55,18 @@ static float   g_tw128_im[64] __attribute__((section(".dtcm")));
 static uint8_t g_bitrev64[64] __attribute__((section(".dtcm")));
 static uint8_t g_tables_ready = 0u;
 
+/* IR spectra and input delay lines for both units, as one pool of partitions: normally unit 0
+ * uses [0, 22) and unit 1 [22, 44); with a long (2048-sample) IR on unit 0 it uses [0, 43) and
+ * unit 1 passes audio through untouched. Same memory as two separate units. */
+static float g_h_re[CAB_POOL_PARTS][CAB_BINS]   __attribute__((section(".dtcm")));
+static float g_h_im[CAB_POOL_PARTS][CAB_BINS]   __attribute__((section(".dtcm")));
+static float g_fdl_re[CAB_POOL_PARTS][CAB_BINS] __attribute__((section(".dtcm")));
+static float g_fdl_im[CAB_POOL_PARTS][CAB_BINS] __attribute__((section(".dtcm")));
+static uint8_t g_long_mode = 0u; /* 1: unit 0 runs a long IR over the whole pool */
+
 typedef struct {
-    float         h_re[CAB_NUM_PARTS][CAB_BINS];
-    float         h_im[CAB_NUM_PARTS][CAB_BINS];
-    float         fdl_re[CAB_NUM_PARTS][CAB_BINS];
-    float         fdl_im[CAB_NUM_PARTS][CAB_BINS];
+    uint32_t      part0;  /* first pool partition */
+    uint32_t      nparts; /* partitions in use (0: unit passes audio through) */
     float         overlap[CAB_PART_LEN];
     float         align_buf[CAB_ALIGN_MAX];
     uint32_t      align_wr;
@@ -514,6 +523,9 @@ void cab_ir_init(void) {
         g_tables_ready = 1u;
     }
     memset(g_cab, 0, sizeof(g_cab));
+    g_long_mode = 0u;
+    g_cab[0].part0 = 0u;             g_cab[0].nparts = CAB_NUM_PARTS;
+    g_cab[1].part0 = CAB_NUM_PARTS;  g_cab[1].nparts = CAB_NUM_PARTS;
     cab_ir_default_mic(&g_cab[0].mic_cfg, 0);
     cab_ir_default_mic(&g_cab[1].mic_cfg, 1);
     cab_ir_load_builtin(0, CAB_MODEL_MESA_412_V30);
@@ -523,8 +535,10 @@ void cab_ir_init(void) {
 void cab_ir_reset(int unit) {
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
     cab_engine_t *e = &g_cab[unit];
-    memset(e->fdl_re, 0, sizeof(e->fdl_re));
-    memset(e->fdl_im, 0, sizeof(e->fdl_im));
+    if (e->nparts) {
+        memset(g_fdl_re[e->part0], 0, e->nparts * sizeof(g_fdl_re[0]));
+        memset(g_fdl_im[e->part0], 0, e->nparts * sizeof(g_fdl_im[0]));
+    }
     memset(e->overlap, 0, sizeof(e->overlap));
     memset(e->align_buf, 0, sizeof(e->align_buf));
     e->align_wr = 0u;
@@ -538,42 +552,91 @@ void cab_ir_reset_all(void) {
     cab_ir_reset(1);
 }
 
-static void load_ir_partitions(cab_engine_t *e, const float ir[CAB_IR_SAMPLES]) {
+/* Normal (two 1024-sample units) or long (unit 0 over the whole pool) layout. Switching resets
+ * both units' delay lines; the unit that loses or regains its partitions must load again (it
+ * reports "nothing loaded", so cab_ir_process reloads a built-in cab and dsp.c a custom IR). */
+static void set_layout(uint8_t long_mode) {
+    if (g_long_mode == long_mode) return;
+    g_long_mode = long_mode;
+    g_cab[0].nparts = long_mode ? CAB_LONG_PARTS : CAB_NUM_PARTS;
+    g_cab[1].nparts = long_mode ? 0u : CAB_NUM_PARTS;
+    g_cab[1].loaded_model  = 0xFFu;
+    g_cab[1].has_custom    = 0u;
+    g_cab[1].custom_active = 0u;
+    if (!long_mode) {
+        g_cab[0].loaded_model  = 0xFFu;
+        g_cab[0].has_custom    = 0u;
+        g_cab[0].custom_active = 0u;
+    }
+    cab_ir_reset(0);
+    cab_ir_reset(1);
+}
+
+int cab_ir_long_active(void) {
+    return g_long_mode;
+}
+
+/* Spectra of `n` samples (float `ir`, or int16 `pcm` x `scale`, or two int16 halves) into the
+ * unit's partitions; samples past `n` are zero. */
+static void load_ir_partitions(cab_engine_t *e, const float *ir, const int16_t *pcm, const int16_t *pcm_tail,
+                               float scale, uint32_t n) {
     float tmp[CAB_FFT_N];
-    for (uint32_t p = 0u; p < CAB_NUM_PARTS; p++) {
+    for (uint32_t p = 0u; p < e->nparts; p++) {
         memset(tmp, 0, sizeof(tmp));
         uint32_t base = p * CAB_PART_LEN;
         for (uint32_t i = 0u; i < CAB_PART_LEN; i++) {
             uint32_t idx = base + i;
-            tmp[i] = (idx < CAB_IR_SAMPLES) ? ir[idx] : 0.0f;
+            float v = 0.0f;
+            if (idx < n) {
+                if (ir) v = ir[idx];
+                else if (idx < CAB_IR_SAMPLES) v = (float)pcm[idx] * scale;
+                else v = (float)pcm_tail[idx - CAB_IR_SAMPLES] * scale;
+            }
+            tmp[i] = v;
         }
-        rfft128_fwd(tmp, e->h_re[p], e->h_im[p]);
+        rfft128_fwd(tmp, g_h_re[e->part0 + p], g_h_im[e->part0 + p]);
     }
 }
 
-void cab_ir_load_float(int unit, const float ir[CAB_IR_SAMPLES]) {
-    if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
-    cab_engine_t *e = &g_cab[unit];
-    load_ir_partitions(e, ir);
+static void mark_custom(cab_engine_t *e) {
     e->has_custom    = 1u;
     e->custom_active = 1u;
     e->loaded_model  = CAB_MODEL_CUSTOM;
 }
 
+void cab_ir_load_float(int unit, const float ir[CAB_IR_SAMPLES]) {
+    if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
+    if (unit == 0) set_layout(0u);
+    else if (g_long_mode) return; /* unit 1 has no partitions while unit 0 runs a long IR */
+    cab_engine_t *e = &g_cab[unit];
+    load_ir_partitions(e, ir, 0, 0, 1.0f, CAB_IR_SAMPLES);
+    mark_custom(e);
+}
+
 void cab_ir_load_i16(int unit, const int16_t pcm[CAB_IR_SAMPLES], float scale) {
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
-    for (uint32_t i = 0u; i < CAB_IR_SAMPLES; i++) {
-        g_synth_ir[i] = (float)pcm[i] * scale;
-    }
-    cab_ir_load_float(unit, g_synth_ir);
+    if (unit == 0) set_layout(0u);
+    else if (g_long_mode) return;
+    cab_engine_t *e = &g_cab[unit];
+    load_ir_partitions(e, 0, pcm, 0, scale, CAB_IR_SAMPLES);
+    mark_custom(e);
+}
+
+void cab_ir_load_long(const int16_t head[CAB_IR_SAMPLES], const int16_t tail[CAB_IR_SAMPLES], float scale) {
+    set_layout(1u);
+    cab_engine_t *e = &g_cab[0];
+    load_ir_partitions(e, 0, head, tail, scale, CAB_LONG_SAMPLES);
+    mark_custom(e);
 }
 
 void cab_ir_load_builtin(int unit, uint8_t model) {
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
     uint8_t m = (model >= 1u && model < CAB_NUM_MODELS) ? model : CAB_MODEL_MESA_412_V30;
+    if (unit == 0) set_layout(0u);
+    else if (g_long_mode) return;
     cab_engine_t *e = &g_cab[unit];
     synthesize_cab_with_mics(m, &e->mic_cfg, g_synth_ir);
-    load_ir_partitions(e, g_synth_ir);
+    load_ir_partitions(e, g_synth_ir, 0, 0, 1.0f, CAB_IR_SAMPLES);
     e->loaded_model  = m;
     e->custom_active = 0u;
 }
@@ -611,6 +674,7 @@ __attribute__((section(".itcm")))
 void cab_ir_process(int unit, float l[48], float r[48], const fx_block_t *b) {
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
     cab_engine_t *e = &g_cab[unit];
+    if (e->nparts == 0u) return; /* unit 1 while unit 0 runs a long IR: audio passes through */
 
     uint8_t want_model = (b->model < CAB_NUM_MODELS) ? b->model : CAB_MODEL_MESA_412_V30;
     if (want_model == CAB_MODEL_CUSTOM) {
@@ -628,28 +692,30 @@ void cab_ir_process(int unit, float l[48], float r[48], const fx_block_t *b) {
         g_time_out[i] = 0.0f;
     }
 
+    uint32_t np  = e->nparts;
+    uint32_t p0  = e->part0;
     uint32_t pos = e->fdl_pos;
-    rfft128_fwd(g_time_out, e->fdl_re[pos], e->fdl_im[pos]);
+    rfft128_fwd(g_time_out, g_fdl_re[p0 + pos], g_fdl_im[p0 + pos]);
 
     for (uint32_t k = 0u; k < CAB_BINS; k++) {
         g_acc_re[k] = 0.0f;
         g_acc_im[k] = 0.0f;
     }
     uint32_t f_idx = pos;
-    for (uint32_t p = 0u; p < CAB_NUM_PARTS; p++) {
-        const float *xr = e->fdl_re[f_idx];
-        const float *xi = e->fdl_im[f_idx];
-        const float *hr = e->h_re[p];
-        const float *hi = e->h_im[p];
+    for (uint32_t p = 0u; p < np; p++) {
+        const float *xr = g_fdl_re[p0 + f_idx];
+        const float *xi = g_fdl_im[p0 + f_idx];
+        const float *hr = g_h_re[p0 + p];
+        const float *hi = g_h_im[p0 + p];
         for (uint32_t k = 0u; k < CAB_BINS; k++) {
             float ar = xr[k], ai = xi[k];
             float br = hr[k], bi = hi[k];
             g_acc_re[k] += ar * br - ai * bi;
             g_acc_im[k] += ar * bi + ai * br;
         }
-        f_idx = (f_idx == 0u) ? (CAB_NUM_PARTS - 1u) : (f_idx - 1u);
+        f_idx = (f_idx == 0u) ? (np - 1u) : (f_idx - 1u);
     }
-    e->fdl_pos = (pos + 1u >= CAB_NUM_PARTS) ? 0u : (pos + 1u);
+    e->fdl_pos = (pos + 1u >= np) ? 0u : (pos + 1u);
 
     rfft128_inv(g_acc_re, g_acc_im, g_time_out);
 

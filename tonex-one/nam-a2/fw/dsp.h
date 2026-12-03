@@ -16,6 +16,35 @@
 #define DEFAULT_NAMB_ADDR   0x2027D000u
 #define DEFAULT_NAMB_SIZE   7980u
 
+/* Per-preset EQ block Low Cut / High Cut (see fx_set_eq_cut). */
+#define EQ_CUT_MAGIC 0x43u /* 'C' */
+typedef struct {
+    uint8_t magic; /* EQ_CUT_MAGIC when valid */
+    uint8_t lo_cc; /* 0 = off */
+    uint8_t hi_cc; /* 127 = off */
+    uint8_t reserved;
+} eq_cut_cfg_t;
+
+/* Per-preset knob assignments: the Bass / Mid / Treble knobs on the Main and ALT layers can each
+ * control a block setting instead of their built-in job (Main: tone stack Bass / Mid / Treble;
+ * ALT: Gate threshold / Delay mix / Reverb mix). The Volume knob keeps its job on both layers. */
+#define KNOB_COUNT     3u     /* 0 = Bass, 1 = Mid, 2 = Treble */
+#define KNOB_LAYERS    2u     /* 0 = Main, 1 = ALT */
+#define KNOB_BUILTIN   0x7Fu  /* target.block: the knob's built-in job */
+#define KNOB_MAP_MAGIC 0x4Bu  /* 'K' */
+#define KNOB_MAP_WIRE  (KNOB_LAYERS * KNOB_COUNT * 2u) /* 12 bytes on the wire: {block, pidx} x 6 */
+
+typedef struct {
+    uint8_t block; /* 0..FX_NUM_BLOCKS-1, or KNOB_BUILTIN */
+    uint8_t pidx;  /* 0..3 */
+} knob_target_t;
+
+typedef struct {
+    uint8_t       magic; /* KNOB_MAP_MAGIC when valid */
+    knob_target_t t[KNOB_LAYERS][KNOB_COUNT];
+    uint8_t       reserved[3];
+} knob_map_t; /* 16 B */
+
 /* 2-Path Parallel Split / Merge configuration (9 bytes, stored per preset!) */
 typedef struct {
     uint8_t enabled;     /* 0 = Serial (all 14 blocks in chain_order), 1 = Parallel Split (PRE -> A // B -> POST) */
@@ -90,11 +119,14 @@ typedef struct {
     uint8_t    nam2_ready;      /* 1 if NAM 2 engine has a loaded capture */
     uint8_t    cab1_ir_ready;   /* 1 if CAB 1 has a custom .wav IR loaded */
     uint8_t    cab2_ir_ready;   /* 1 if CAB 2 has a custom .wav IR loaded */
+    uint8_t    cab1_ir_long;    /* 1 if CAB 1 plays a long (2048-sample) IR (CAB 2 passes through) */
     uint8_t       chain_order[FX_NUM_BLOCKS];
     uint8_t       block_lane[FX_NUM_BLOCKS];
     split_cfg_t   split;
     cab_mic_cfg_t cab_mic[CAB_NUM_UNITS];
     eq_ext_cfg_t  eq_ext;
+    knob_map_t    knobs;            /* active preset's knob assignments */
+    eq_cut_cfg_t  eq_cut;           /* active preset's EQ Low Cut / High Cut */
     fx_block_t    fx[FX_NUM_BLOCKS];
     uint32_t   last_block_cycles;
     uint32_t   cpu_pct_x10;     /* e.g. 310 = 31.0% */
@@ -122,6 +154,9 @@ void dsp_clear_nam2(int slot);
 /* Load a 1024-sample int16 + scale custom Cab IR into a slot's CAB unit (0=CAB1, 1=CAB2) */
 int  dsp_load_ir_unit(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name);
 int  dsp_load_ir_unit_ex(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name, int silent);
+/* Load a 2048-sample int16 + scale long IR into a slot's CAB 1; its second half takes the slot's
+ * CAB 2 IR entry and CAB 2 passes audio through (switched off unless `silent`). */
+int  dsp_load_ir_long_ex(int slot, const int16_t pcm[CAB_LONG_SAMPLES], float scale, const char *name, int silent);
 void dsp_clear_ir_unit(int slot, int cab_unit);
 
 /* Switch active preset slot (loads NAM1 + optional NAM2 + custom IRs into DTCM & restores FX chain) */
@@ -146,6 +181,20 @@ void dsp_set_split_cfg(const split_cfg_t *cfg, const uint8_t lanes[FX_NUM_BLOCKS
 
 /* Live Cab Dual-Mic & Position config (unit: 0=CAB1, 1=CAB2) */
 void dsp_set_cab_mic(int unit, const cab_mic_cfg_t *cfg);
+
+/* Overwrites slot `slot`'s records (preset, EQ cuts, knobs, EQ) in `sector0`, a copy of the 4 KB
+ * pool sector at 0x20248000, with the copies saved in flash (pool image at QSPI `flash_pool_off`). */
+int dsp_restore_saved_slot_records(uint8_t *sector0, uint32_t flash_pool_off, int slot);
+
+/* Set a slot's (0..15) or the live preset's (0x7F; also stored in the active slot, like EQ) EQ cuts. */
+void dsp_set_eq_cut(int slot_or_live, uint8_t lo_cc, uint8_t hi_cc);
+
+/* Knob assignments: all built-in; validate (bad entries -> built-in); wire format (12 bytes, 7-bit). */
+void knob_map_default(knob_map_t *m);
+void knob_map_from_wire(knob_map_t *m, const uint8_t wire[KNOB_MAP_WIRE]);
+void knob_map_to_wire(const knob_map_t *m, uint8_t wire[KNOB_MAP_WIRE]);
+/* Set a slot's (0..15) or the live preset's (0x7F) knob assignments. */
+void dsp_set_knob_map(int slot_or_live, const knob_map_t *m);
 
 /* Live or per-slot 10-Band Graphic / 3- & 10-Band Parametric EQ config (slot_or_live: 0..15 or 0x7F = live) */
 void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *cfg);

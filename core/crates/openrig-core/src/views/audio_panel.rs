@@ -18,6 +18,10 @@ pub struct AudioPanelLabels<'a> {
     pub left_mono_label: &'a str,
     pub right_mono_label: &'a str,
     pub show_reamp_send: bool,
+    /// The monitor runs on the `openrig-audio` WASAPI engine: show its Engine / Buffer choices
+    /// and engine telemetry. Apps whose rig streams audio another way (e.g. the POD HD Pro's
+    /// USB hub) turn this off; the panel then shows the backend's own status note.
+    pub show_engine_controls: bool,
 }
 
 impl<'a> AudioPanelLabels<'a> {
@@ -28,6 +32,7 @@ impl<'a> AudioPanelLabels<'a> {
             left_mono_label: "Left Centered",
             right_mono_label: "Right Centered",
             show_reamp_send: true,
+            show_engine_controls: true,
         }
     }
 }
@@ -56,7 +61,8 @@ fn inline_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::R
         .interact_size
         .y
         .max(galley.size().y + ui.spacing().button_padding.y * 2.0);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x, row_h), egui::Sense::hover());
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(galley.size().x, row_h), egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(pos, galley, ui.visuals().text_color());
@@ -171,7 +177,8 @@ pub fn show_dual_rig_panel(
     });
 
     // 2. Engine mode + Buffer size + DAW-shareable policy
-    ui.horizontal_wrapped(|ui| {
+    if labels.show_engine_controls {
+        ui.horizontal_wrapped(|ui| {
         inline_label(ui, RichText::new("Engine:").size(11.5).color(theme::MUTED));
         let prev_mode = cfg.latency_mode;
         egui::ComboBox::from_id_salt(format!("{salt}_latency_mode"))
@@ -226,10 +233,14 @@ pub fn show_dual_rig_panel(
             }
         }
     });
+    }
 
     // 3. Channel mix
     ui.horizontal_wrapped(|ui| {
-        inline_label(ui, RichText::new("Monitor Mix:").size(11.5).color(theme::MUTED));
+        inline_label(
+            ui,
+            RichText::new("Monitor Mix:").size(11.5).color(theme::MUTED),
+        );
         let prev_mix = cfg.monitor_mix;
         ui.selectable_value(&mut cfg.monitor_mix, ChannelMix::Stereo, "Stereo");
         ui.selectable_value(
@@ -285,7 +296,7 @@ pub fn show_dual_rig_panel(
     }
 
     // 5. Live telemetry & status notes
-    if telemetry.monitor.active {
+    if telemetry.monitor.active && labels.show_engine_controls {
         let color = if telemetry.monitor.destination_is_bluetooth {
             theme::WARN
         } else {

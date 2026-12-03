@@ -4,7 +4,8 @@
 //! - [`Render`]: sound played into a playback device;
 //! - [`names`] / [`rename`]: a device's name as Windows shows it, "device (interface)", and
 //!   renaming its device part the way Windows' Sound control panel does;
-//! - [`cables`]: the devices that come in pairs, like a virtual cable's two sides.
+//! - [`cables`]: the devices that come in pairs, like a virtual cable's two sides;
+//! - [`EndpointVolume`]: a device's volume slider and mute as Windows' Sound settings show them.
 //!
 //! Streams run at 48 kHz float stereo whatever the device's own format (Windows converts).
 //! COM is entered (multithreaded) on whichever thread calls in.
@@ -18,6 +19,7 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
     WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
 };
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ};
@@ -397,5 +399,55 @@ impl Drop for Render {
     fn drop(&mut self) {
         // SAFETY: stopping a client owned here.
         let _ = unsafe { self.client.Stop() };
+    }
+}
+
+/// A device's volume as Windows' Sound settings show it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VolumeState {
+    /// Slider position, 0.0 ..= 1.0 (Windows' own perceptual scale, not linear gain).
+    pub level: f32,
+    /// The gain the slider applies, in dB (0.0 at the top).
+    pub db: f32,
+    pub muted: bool,
+}
+
+/// A device's master volume slider (0.0 ..= 1.0) and mute, as Windows' Sound settings show them.
+/// Shared-mode streams into the device are scaled by this slider.
+pub struct EndpointVolume {
+    volume: IAudioEndpointVolume,
+}
+
+// SAFETY: COM object of the multithreaded apartment, used by one thread at a time.
+unsafe impl Send for EndpointVolume {}
+
+impl EndpointVolume {
+    pub fn open(id: &str) -> anyhow::Result<EndpointVolume> {
+        // SAFETY: standard COM activation on a device found above.
+        let volume: IAudioEndpointVolume = unsafe { device(id)?.Activate(CLSCTX_ALL, None)? };
+        Ok(EndpointVolume { volume })
+    }
+
+    /// The slider position, the gain it applies, and whether the device is muted.
+    pub fn get(&self) -> Result<VolumeState, Lost> {
+        com();
+        // SAFETY: COM calls on an interface owned here.
+        unsafe {
+            let level = self.volume.GetMasterVolumeLevelScalar().map_err(|_| Lost)?;
+            let db = self.volume.GetMasterVolumeLevel().map_err(|_| Lost)?;
+            let muted = self.volume.GetMute().map_err(|_| Lost)?.as_bool();
+            Ok(VolumeState { level, db, muted })
+        }
+    }
+
+    /// Moves the slider to `level` (0.0 ..= 1.0) and unmutes.
+    pub fn set(&self, level: f32) -> Result<(), Lost> {
+        com();
+        // SAFETY: COM calls on an interface owned here; no event context.
+        unsafe {
+            self.volume.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null()).map_err(|_| Lost)?;
+            self.volume.SetMute(false, std::ptr::null()).map_err(|_| Lost)?;
+        }
+        Ok(())
     }
 }

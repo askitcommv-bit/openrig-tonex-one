@@ -83,6 +83,12 @@ void cab_ir_reset_all(void);
 void cab_ir_load_float(int unit, const float ir[CAB_IR_SAMPLES]);
 void cab_ir_load_i16(int unit, const int16_t pcm[CAB_IR_SAMPLES], float scale);
 
+/* Long (2048-sample) IR on CAB 1, as two 1024-sample halves sharing `scale`. It uses both units'
+ * memory: CAB 2 passes audio through until a 1024-sample IR or built-in cab loads into CAB 1. */
+#define CAB_LONG_SAMPLES 2048u
+void cab_ir_load_long(const int16_t head[CAB_IR_SAMPLES], const int16_t tail[CAB_IR_SAMPLES], float scale);
+int  cab_ir_long_active(void);
+
 /* Set Dual-Mic + Position config on active unit (re-synthesizes built-in cab IR in 58 us!) */
 void cab_ir_set_mic_cfg(int unit, const cab_mic_cfg_t *cfg);
 void cab_ir_get_mic_cfg(int unit, cab_mic_cfg_t *out);

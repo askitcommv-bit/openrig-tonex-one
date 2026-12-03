@@ -22,11 +22,15 @@ pub mod bridge;
 pub mod convert;
 pub mod resampler;
 pub mod ringbuf;
+pub mod pull;
+pub mod push;
 pub mod router;
 pub mod types;
 
 pub use backend::{list_endpoints, resolve_endpoint};
 pub use bridge::{DualRigBridge, DualRigConfig, DualRigTelemetry};
+pub use pull::{CaptureSource, PullCapture, PullCaptureConfig};
+pub use push::{PushRender, PushRenderConfig};
 pub use router::{AudioProcessor, AudioRouteHandle, RoutePolicy};
 pub use types::{
     is_likely_bluetooth_name, AudioEndpoint, BufferPreference, ChannelMix, EndpointSelector, Flow,

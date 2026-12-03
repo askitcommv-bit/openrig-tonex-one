@@ -159,6 +159,17 @@ pub fn show(
     let has_backup =
         fw.verified_backup_path.is_some() || matches!(backup_st, BackupStatus::Verified { .. });
 
+    // "Upgrade": Step 1 is done once the bundled firmware runs; continue with Step 3's confirmation.
+    if fw.pending_upgrade && fw_ready_v24 && !busy {
+        fw.pending_upgrade = false;
+        if has_backup {
+            fw.confirm_install = true;
+            fw.confirm_restore = false;
+        } else {
+            fw.backup_notice = Some("To finish upgrading, make a stock backup in Step 2, then install in Step 3.".into());
+        }
+    }
+
     let mut open = fw.open;
     let mut close_clicked = false;
 
@@ -172,11 +183,27 @@ pub fn show(
             ui.spacing_mut().item_spacing.y = 4.0;
 
             // ── Compact Status Strip (exact same width as all step cards) ─────────
+            // Where the running firmware came from (v1.2.13+), and what's installed (v1.2.14+).
+            use pod_midi::tonex::InstalledFirmware;
+            let installed_same = tonex.fw_installed == Some(InstalledFirmware::Same);
+            let source = match (tonex.fw_from_flash, tonex.fw_installed) {
+                (Some(true), _) => " (installed)",
+                (Some(false), Some(InstalledFirmware::Same)) => " (running from RAM · same version installed)",
+                (Some(false), Some(InstalledFirmware::Different)) => " (running from RAM · a different version is installed)",
+                (Some(false), Some(InstalledFirmware::NotInstalled)) => " (running from RAM · stock firmware installed)",
+                (Some(false), _) => " (running from RAM)",
+                (None, _) => "",
+            };
             let (dot_col, status_line) = if fw_ready_v24 {
                 let ver = tonex
                     .fw_version_label()
                     .unwrap_or_else(|| BUNDLED_FW_VERSION.into());
-                (theme::OK, format!("Ready · OpenRig {ver} connected"))
+                (theme::OK, format!("Ready · OpenRig {ver} connected{source}"))
+            } else if needs_v24_update && tonex.fw_update_available() {
+                let ver = tonex
+                    .fw_version_label()
+                    .unwrap_or_else(|| "older".into());
+                (theme::WARN, format!("Connected · OpenRig {ver}{source} → {BUNDLED_FW_VERSION} available"))
             } else if needs_v24_update {
                 let ver = tonex
                     .fw_version_label()
@@ -507,13 +534,22 @@ pub fn show(
                     render_flash_op_status(ui, &flash_st, true, out);
 
                     ui.add_space(3.0);
-                    let f_enabled = fw_ready_v24 && has_backup && !busy;
+                    // Older OpenRig installed: one button upgrades (Step 1, then this install).
+                    let upgrade = connected && !fw_ready_v24 && tonex.fw_update_available();
+                    let f_enabled = (fw_ready_v24 || upgrade) && has_backup && !busy && !fw.pending_upgrade;
                     let f_lbl = if install_running {
                         format!("Installing OpenRig {BUNDLED_FW_VERSION}…")
                     } else if !has_backup {
                         "Complete Step 2 Backup First".to_string()
+                    } else if fw.pending_upgrade {
+                        format!("Upgrading: loading {BUNDLED_FW_VERSION} in RAM…")
+                    } else if upgrade {
+                        let ver = tonex.fw_version_label().unwrap_or_else(|| "older".into());
+                        format!("Upgrade {ver} → {BUNDLED_FW_VERSION}")
                     } else if !fw_ready_v24 {
                         format!("Complete Step 1 ({BUNDLED_FW_VERSION}) First")
+                    } else if tonex.fw_from_flash == Some(true) || installed_same {
+                        format!("Reinstall OpenRig {BUNDLED_FW_VERSION}")
                     } else {
                         format!("Install OpenRig {BUNDLED_FW_VERSION} to Pedal")
                     };
@@ -531,9 +567,14 @@ pub fn show(
                     .min_size(Vec2::new(ui.available_width(), 30.0));
                     let f_resp = ui.add_enabled(f_enabled, f_btn);
                     if f_resp.clicked() {
-                        fw.confirm_install = true;
-                        fw.confirm_restore = false;
-                        fw.risk_accepted = false;
+                        if upgrade {
+                            fw.pending_upgrade = true;
+                            out.push(Intent::FirmwareBootRam);
+                        } else {
+                            fw.confirm_install = true;
+                            fw.confirm_restore = false;
+                            fw.risk_accepted = false;
+                        }
                     }
                     if !has_backup {
                         f_resp.on_disabled_hover_text("Complete Step 2 stock backup first to unlock.");

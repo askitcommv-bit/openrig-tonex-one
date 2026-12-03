@@ -1,0 +1,479 @@
+//! The shared signal-flow row: IN → blocks → OUT as one wrapping row, or the PRE / PATH A /
+//! PATH B / POST lanes of a parallel layout. Drawn from a [`FlowView`]; clicks, power dots and
+//! drag-and-drop come back through a [`FlowHost`] as [`RigEvent`]s.
+
+use super::model::{BlockActions, BlockId, BlockTile, FlowLayout, FlowView, InspectorFilter, IoTile, LaneRole, LaneSpec, NodeId, NodeTile, RigEvent};
+use crate::mapping::{mapping_menu_items, MappingAction, MappingInfo};
+use crate::theme;
+use crate::widgets::section;
+use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
+
+/// Tile size in the serial row.
+const CARD_W: f32 = 114.0;
+const CARD_H: f32 = 68.0;
+/// Tile width inside parallel lanes.
+const LANE_CARD_W: f32 = 110.0;
+const IO_LANE_W: f32 = 108.0;
+const ARROW_W: f32 = 16.0;
+const ROW_GAP: f32 = 22.0;
+const BUS_PAD: f32 = 14.0;
+const ARROW_COL: Color32 = Color32::from_rgb(120, 128, 146);
+/// Side gutters of the PATH A / PATH B lanes, where the split and merge connectors run.
+const PATH_GUTTER: f32 = 22.0;
+const LANE_GAP: f32 = 12.0;
+
+/// Drag-and-drop payload for block tiles.
+#[derive(Debug, Clone, Copy)]
+pub struct DraggedRigBlock(pub BlockId);
+
+/// What the app adds on top of the shared drawing. Block tiles get the shared right-click menu
+/// (Copy / Paste / Change Effect Type, then Keyboard / MIDI mapping) and mapping badges; the app
+/// only says what applies to its device.
+pub trait FlowHost {
+    fn event(&mut self, ev: RigEvent);
+    /// Extra interaction on IN / OUT / SPLIT / MERGE tiles (block tiles use the shared menu).
+    fn decorate(&mut self, _node: NodeId, _resp: &egui::Response) {}
+    /// Copy / Paste / Change Effect Type for a block.
+    fn block_actions(&self, _block: BlockId) -> BlockActions {
+        BlockActions::default()
+    }
+    /// How a node's on/off is mapped to keys / MIDI (menu section and badges); `None` = not mappable.
+    fn mapping(&self, _ctx: &egui::Context, _node: NodeId) -> Option<MappingInfo> {
+        None
+    }
+    fn mapping_action(&mut self, _node: NodeId, _action: MappingAction) {}
+}
+
+/// The shared block menu; picks are collected and handed to the host afterwards.
+fn block_menu(ui: &mut egui::Ui, actions: &BlockActions, info: Option<&MappingInfo>, block: BlockId, events: &mut Vec<RigEvent>, mapping: &mut Option<MappingAction>) {
+    if let Some(name) = &actions.copy_name {
+        if ui.button(format!("Copy {name} Settings")).clicked() {
+            events.push(RigEvent::Copy(block));
+            ui.close_menu();
+        }
+    }
+    if let Some(what) = &actions.paste {
+        if ui.button(format!("Paste {what} Here")).on_hover_text("Paste the copied block's type and all its settings onto this one").clicked() {
+            events.push(RigEvent::Paste(block));
+            ui.close_menu();
+        }
+    }
+    if !actions.types.is_empty() {
+        ui.menu_button("Change Effect Type ▸", |ui| {
+            ui.set_min_width(190.0);
+            for t in &actions.types {
+                if ui.selectable_label(t.current, &t.label).clicked() && !t.current {
+                    events.push(RigEvent::ChangeType { block, type_id: t.id });
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+    if actions.copy_name.is_some() || actions.paste.is_some() || !actions.types.is_empty() {
+        ui.separator();
+    }
+    if let Some(info) = info {
+        *mapping = mapping_menu_items(ui, info);
+    }
+}
+
+/// Flow title row: whatever `extra` adds (a Split A/B toggle, an amp-placement picker…) first,
+/// then the section title. Pair it with [`super::inspector_view_bar`] above the inspector stack.
+pub fn flow_title_row(ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        extra(ui);
+        section(ui, title);
+    });
+}
+
+/// Older layout (still used by OpenRig for POD HD Pro): title on the left; on the right the
+/// inspector filter and, left of it, `extra`. New screens use [`flow_title_row`] +
+/// [`super::inspector_view_bar`].
+pub fn flow_header(ui: &mut egui::Ui, title: &str, filter: &mut InspectorFilter, extra: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        section(ui, title);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.selectable_value(filter, InspectorFilter::All, "All");
+            ui.selectable_value(filter, InspectorFilter::ActiveOnly, "Active Only")
+                .on_hover_text("Show only IN, enabled blocks, and OUT in the editor list below");
+            ui.selectable_value(filter, InspectorFilter::SelectedOnly, "Focused")
+                .on_hover_text("Show only the single clicked tile below");
+            ui.label(RichText::new("View:").size(11.0).color(theme::MUTED));
+            ui.separator();
+            extra(ui);
+        });
+    });
+}
+
+/// Draws the whole signal flow.
+pub fn show_signal_flow(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost) {
+    match &view.layout {
+        FlowLayout::Serial => serial(ui, view, host),
+        FlowLayout::Parallel { lanes, split, merge } => parallel(ui, view, lanes, split, merge, host),
+    }
+}
+
+fn serial(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost) {
+    let total_tiles = view.blocks.len() + 2;
+    let avail_w = ui.available_width().max(CARD_W * 2.0 + ARROW_W + BUS_PAD * 2.0);
+    let cols = (((avail_w - BUS_PAD * 2.0) + ARROW_W) / (CARD_W + ARROW_W)).floor().clamp(2.0, total_tiles as f32) as usize;
+    let num_rows = total_tiles.div_ceil(cols);
+    let total_h = num_rows as f32 * CARD_H + (num_rows.saturating_sub(1)) as f32 * ROW_GAP;
+    let (flow_rect, _) = ui.allocate_exact_size(vec2(avail_w, total_h), Sense::hover());
+    let stroke = Stroke::new(1.4_f32, ARROW_COL);
+
+    let tile_rect_for = |idx: usize| -> egui::Rect {
+        let r = idx / cols;
+        let c = idx % cols;
+        let x = flow_rect.left() + BUS_PAD + c as f32 * (CARD_W + ARROW_W);
+        let y = flow_rect.top() + r as f32 * (CARD_H + ROW_GAP);
+        egui::Rect::from_min_size(pos2(x, y), vec2(CARD_W, CARD_H))
+    };
+
+    // Arrows and wrap-back buses first, so the tiles sit on top of them.
+    {
+        let p = ui.painter();
+        for idx in 0..(total_tiles - 1) {
+            let cur = tile_rect_for(idx);
+            let next = tile_rect_for(idx + 1);
+            if idx / cols == (idx + 1) / cols {
+                let y = cur.center().y;
+                let (x0, x1) = (cur.right() + 2.0, next.left() - 2.0);
+                p.line_segment([pos2(x0, y), pos2(x1, y)], stroke);
+                arrow_head(p, pos2(x1, y), stroke);
+            } else {
+                let y_r = cur.center().y;
+                let y_bus = cur.bottom() + ROW_GAP * 0.5;
+                let x_right = cur.right() + 9.5;
+                let x_left = flow_rect.left() + BUS_PAD - 9.5;
+                let y_next = next.center().y;
+                let x_next_in = next.left() - 2.0;
+                let pts = [
+                    pos2(cur.right() + 1.5, y_r),
+                    pos2(x_right, y_r),
+                    pos2(x_right, y_bus),
+                    pos2(x_left, y_bus),
+                    pos2(x_left, y_next),
+                    pos2(x_next_in, y_next),
+                ];
+                for seg in pts.windows(2) {
+                    p.line_segment([seg[0], seg[1]], stroke);
+                }
+                arrow_head(p, pos2(x_next_in, y_next), stroke);
+            }
+        }
+    }
+
+    io_tile(ui, tile_rect_for(0), view, NodeId::Input, &view.input, host);
+    for (pos, b) in view.blocks.iter().enumerate() {
+        block_tile(ui, tile_rect_for(pos + 1), view, b, host);
+    }
+    io_tile(ui, tile_rect_for(total_tiles - 1), view, NodeId::Output, &view.output, host);
+}
+
+/// Where a lane row and its SPLIT / MERGE tile ended up, for the connectors.
+#[derive(Default, Clone, Copy)]
+struct LaneRects {
+    frame: Option<egui::Rect>,
+    split: Option<egui::Rect>,
+    merge: Option<egui::Rect>,
+}
+
+fn parallel(ui: &mut egui::Ui, view: &FlowView, lanes: &[LaneSpec], split: &NodeTile, merge: &NodeTile, host: &mut dyn FlowHost) {
+    let mut rects = [LaneRects::default(); 4];
+    for (i, role) in [LaneRole::Pre, LaneRole::PathA, LaneRole::PathB, LaneRole::Post].into_iter().enumerate() {
+        for lane in lanes.iter().filter(|l| l.role == role) {
+            let path = matches!(role, LaneRole::PathA | LaneRole::PathB);
+            let margin = egui::Margin { left: if path { PATH_GUTTER as i8 } else { 0 }, right: if path { PATH_GUTTER as i8 } else { 0 }, top: 0, bottom: 0 };
+            rects[i] = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| lane_row(ui, view, lane, split, merge, host)).inner;
+            ui.add_space(LANE_GAP);
+        }
+    }
+    paint_connectors(ui, &rects, split.color, merge.color);
+}
+
+/// SPLIT branches down the left gutter into PATH A and PATH B; both paths leave through the
+/// right gutter and join on the way down into MERGE. Arrow heads mark every entry.
+fn paint_connectors(ui: &egui::Ui, r: &[LaneRects; 4], split_col: Color32, merge_col: Color32) {
+    let (Some(pre), Some(a), Some(b), Some(post)) = (r[0].frame, r[1].frame, r[2].frame, r[3].frame) else { return };
+    let p = ui.painter();
+    let (ya, yb) = (a.center().y, b.center().y);
+    if let Some(sp) = r[0].split {
+        let st = Stroke::new(1.6_f32, split_col.gamma_multiply(0.85));
+        let x_l = a.left() - PATH_GUTTER * 0.5;
+        let y1 = (pre.bottom() + a.top()) * 0.5;
+        let sx = sp.center().x;
+        for seg in [[pos2(sx, sp.bottom() + 1.0), pos2(sx, y1)], [pos2(sx, y1), pos2(x_l, y1)], [pos2(x_l, y1), pos2(x_l, yb)]] {
+            p.line_segment(seg, st);
+        }
+        for y in [ya, yb] {
+            p.line_segment([pos2(x_l, y), pos2(a.left() - 1.0, y)], st);
+            arrow_head(p, pos2(a.left() - 1.0, y), st);
+        }
+        p.circle_filled(pos2(x_l, ya), 2.2, st.color);
+    }
+    if let Some(mg) = r[3].merge {
+        let st = Stroke::new(1.6_f32, merge_col.gamma_multiply(0.85));
+        let x_r = a.right() + PATH_GUTTER * 0.5;
+        let y2 = (b.bottom() + post.top()) * 0.5;
+        let mx = mg.center().x;
+        for y in [ya, yb] {
+            p.line_segment([pos2(a.right() + 1.0, y), pos2(x_r, y)], st);
+        }
+        for seg in [[pos2(x_r, ya), pos2(x_r, y2)], [pos2(x_r, y2), pos2(mx, y2)], [pos2(mx, y2), pos2(mx, mg.top() - 1.0)]] {
+            p.line_segment(seg, st);
+        }
+        p.circle_filled(pos2(x_r, yb), 2.2, st.color);
+        let tip = pos2(mx, mg.top() - 1.0);
+        p.line_segment([pos2(tip.x - 3.5, tip.y - 4.0), tip], st);
+        p.line_segment([pos2(tip.x + 3.5, tip.y - 4.0), tip], st);
+    }
+}
+
+fn lane_row(ui: &mut egui::Ui, view: &FlowView, lane: &LaneSpec, split: &NodeTile, merge: &NodeTile, host: &mut dyn FlowHost) -> LaneRects {
+    let mut out = LaneRects::default();
+    let frame = egui::Frame::default()
+        .fill(lane.bg)
+        .stroke(Stroke::new(1.0_f32, lane.color.gamma_multiply(0.45)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(8, 6));
+    let blocks: Vec<&BlockTile> = view.lane_blocks(lane.id).collect();
+    let row_resp = frame
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                ui.add_sized([56.0, CARD_H], egui::Label::new(RichText::new(&lane.tag).strong().size(10.5).color(lane.color)));
+
+                match lane.role {
+                    LaneRole::Pre => {
+                        let (r, _) = ui.allocate_exact_size(vec2(IO_LANE_W, CARD_H), Sense::hover());
+                        io_tile(ui, r, view, NodeId::Input, &view.input, host);
+                        small_arrow(ui);
+                    }
+                    LaneRole::Post => {
+                        out.merge = Some(node_tile(ui, view, NodeId::Merge, merge, 82.0, host));
+                        small_arrow(ui);
+                    }
+                    _ => {}
+                }
+
+                if blocks.is_empty() {
+                    let (er, _) = ui.allocate_exact_size(vec2(260.0, 44.0), Sense::hover());
+                    ui.painter().rect_stroke(er, CornerRadius::same(6), Stroke::new(1.0_f32, lane.color.gamma_multiply(0.35)), egui::StrokeKind::Inside);
+                    ui.painter().text(er.center(), egui::Align2::CENTER_CENTER, &lane.empty_hint, egui::FontId::proportional(10.5), theme::MUTED);
+                } else {
+                    for (i, b) in blocks.iter().enumerate() {
+                        let (r, _) = ui.allocate_exact_size(vec2(LANE_CARD_W, CARD_H), Sense::hover());
+                        block_tile(ui, r, view, b, host);
+                        if i + 1 < blocks.len() {
+                            small_arrow(ui);
+                        }
+                    }
+                }
+
+                match lane.role {
+                    LaneRole::Pre => {
+                        small_arrow(ui);
+                        out.split = Some(node_tile(ui, view, NodeId::Split, split, 76.0, host));
+                    }
+                    LaneRole::Post => {
+                        small_arrow(ui);
+                        let (r, _) = ui.allocate_exact_size(vec2(IO_LANE_W, CARD_H), Sense::hover());
+                        io_tile(ui, r, view, NodeId::Output, &view.output, host);
+                    }
+                    _ => {}
+                }
+            });
+        })
+        .response;
+
+    // The whole lane accepts a dragged block.
+    if let Some(d) = row_resp.dnd_release_payload::<DraggedRigBlock>() {
+        if view.block(d.0).is_some_and(|b| b.lane != lane.id) {
+            host.event(RigEvent::MoveToLane { block: d.0, lane: lane.id });
+        }
+    }
+    if row_resp.dnd_hover_payload::<DraggedRigBlock>().is_some() {
+        ui.painter().rect_stroke(row_resp.rect, CornerRadius::same(8), Stroke::new(2.0_f32, lane.color), egui::StrokeKind::Inside);
+    }
+    out.frame = Some(row_resp.rect);
+    out
+}
+
+fn node_tile(ui: &mut egui::Ui, view: &FlowView, node: NodeId, tile: &NodeTile, width: f32, host: &mut dyn FlowHost) -> egui::Rect {
+    let sel = view.selected == Some(node);
+    let btn = egui::Button::new(RichText::new(&tile.label).strong().size(11.0).color(tile.color))
+        .min_size(vec2(width, CARD_H))
+        .fill(tile.fill)
+        .stroke(Stroke::new(if sel { 2.0_f32 } else { 1.1_f32 }, tile.color));
+    let resp = ui.add(btn).on_hover_text(&tile.hover);
+    if resp.clicked() {
+        host.event(RigEvent::Select(node));
+    }
+    host.decorate(node, &resp);
+    resp.rect
+}
+
+fn io_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, node: NodeId, t: &IoTile, host: &mut dyn FlowHost) {
+    let selected = view.selected == Some(node);
+    let resp = ui.interact(rect, ui.make_persistent_id((view.id_salt, "io", node == NodeId::Input)), Sense::click());
+    if resp.clicked() {
+        host.event(RigEvent::Select(node));
+    }
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(8), if resp.hovered() { theme::CARD_HOVER } else { t.fill });
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(if selected { 2.0_f32 } else { 1.1_f32 }, if selected { t.color } else { t.color.gamma_multiply(0.6) }),
+        egui::StrokeKind::Inside,
+    );
+    p.text(pos2(rect.left() + 9.0, rect.top() + 7.0), egui::Align2::LEFT_TOP, &t.tag, egui::FontId::proportional(9.5), t.color);
+    p.text(pos2(rect.right() - 8.0, rect.top() + 7.0), egui::Align2::RIGHT_TOP, &t.badge, egui::FontId::monospace(9.5), theme::MUTED);
+    let mut job = egui::text::LayoutJob::simple(t.title.clone(), egui::FontId::proportional(12.5), theme::TEXT, rect.width() - 18.0);
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.fonts(|f| f.layout_job(job));
+    p.galley(pos2(rect.left() + 9.0, rect.top() + 23.0), galley, theme::TEXT);
+    let vu = egui::Rect::from_min_max(pos2(rect.left() + 9.0, rect.bottom() - 17.0), pos2(rect.right() - 9.0, rect.bottom() - 8.0));
+    paint_inline_vu(p, vu, t.peak, t.active);
+    let resp = resp.on_hover_text(&t.hover);
+    host.decorate(node, &resp);
+}
+
+fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTile, host: &mut dyn FlowHost) {
+    let node = NodeId::Block(b.id);
+    let selected = view.selected == Some(node);
+    let sense = if b.draggable { Sense::click_and_drag() } else { Sense::click() };
+    let resp = ui.interact(rect, ui.make_persistent_id((view.id_salt, "blk", b.id)), sense);
+    if resp.clicked() {
+        host.event(RigEvent::Select(node));
+    }
+    if b.draggable {
+        resp.dnd_set_drag_payload(DraggedRigBlock(b.id));
+    }
+    if let Some(d) = resp.dnd_release_payload::<DraggedRigBlock>() {
+        if d.0 != b.id {
+            host.event(RigEvent::MoveOnto { block: d.0, target: b.id });
+        }
+    }
+    let pos_of = |id: BlockId| view.blocks.iter().position(|x| x.id == id);
+    let hover_from = resp.dnd_hover_payload::<DraggedRigBlock>().filter(|d| d.0 != b.id).and_then(|d| pos_of(d.0));
+
+    // The shared right-click menu, on the tile and on its power dot.
+    let actions = host.block_actions(b.id);
+    let info = host.mapping(ui.ctx(), node);
+    let mut menu_events = Vec::new();
+    let mut mapping_pick = None;
+    resp.context_menu(|ui| block_menu(ui, &actions, info.as_ref(), b.id, &mut menu_events, &mut mapping_pick));
+
+    let power_rect = egui::Rect::from_center_size(pos2(rect.right() - 14.0, rect.top() + 15.0), vec2(18.0, 18.0));
+    if b.toggleable {
+        let power_resp = ui.interact(power_rect, resp.id.with("pwr"), Sense::click());
+        if power_resp.clicked() {
+            host.event(RigEvent::Toggle(b.id));
+        }
+        power_resp.context_menu(|ui| block_menu(ui, &actions, info.as_ref(), b.id, &mut menu_events, &mut mapping_pick));
+    }
+    for ev in menu_events {
+        host.event(ev);
+    }
+    if let Some(a) = mapping_pick {
+        host.mapping_action(node, a);
+    }
+
+    let painter = ui.painter();
+    let dragged = resp.dragged();
+    let border = if hover_from.is_some() {
+        theme::TEXT
+    } else if selected {
+        b.color
+    } else if b.lit {
+        b.color.gamma_multiply(0.7)
+    } else {
+        Color32::from_rgb(65, 68, 76)
+    };
+    let fill = if dragged { theme::CARD.gamma_multiply(0.55) } else if resp.hovered() { theme::CARD_HOVER } else { theme::CARD };
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(if selected || hover_from.is_some() { 2.0_f32 } else { 1.0_f32 }, border), egui::StrokeKind::Inside);
+    if let (Some(from), Some(here)) = (hover_from, pos_of(b.id)) {
+        let bar_x = if from < here { rect.right() + 2.0 } else { rect.left() - 2.0 };
+        painter.line_segment([pos2(bar_x, rect.top() + 4.0), pos2(bar_x, rect.bottom() - 4.0)], Stroke::new(3.0_f32, b.color));
+    }
+
+    painter.text(pos2(rect.left() + 10.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, &b.category, egui::FontId::proportional(9.5), if b.lit { b.color } else { theme::MUTED });
+    let mut job = egui::text::LayoutJob::simple(b.name.clone(), egui::FontId::proportional(12.5), if b.lit { theme::TEXT } else { theme::MUTED }, rect.width() - 18.0);
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.fonts(|f| f.layout_job(job));
+    painter.galley(pos2(rect.left() + 10.0, rect.top() + 26.0), galley, theme::TEXT);
+
+    if b.draggable {
+        painter.text(
+            pos2(rect.center().x, rect.bottom() - 10.0),
+            egui::Align2::CENTER_CENTER,
+            "⋮⋮",
+            egui::FontId::proportional(10.0),
+            if resp.hovered() { theme::TEXT.gamma_multiply(0.6) } else { Color32::from_rgb(70, 74, 84) },
+        );
+    }
+    if let Some(m) = &info {
+        crate::widgets::paint_mapping_badges(painter, pos2(rect.left() + 8.0, rect.bottom() - 11.5), false, m.key.as_deref(), m.midi.as_deref());
+    }
+    if b.toggleable {
+        painter.circle_filled(power_rect.center(), 5.5, if b.lit { b.color } else { theme::BG });
+        painter.circle_stroke(power_rect.center(), 5.5, Stroke::new(1.5_f32, if b.enabled { b.color } else { theme::MUTED }));
+    }
+
+    if dragged {
+        if let Some(ptr) = ui.ctx().pointer_interact_pos() {
+            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new((view.id_salt, "drag_ghost")));
+            let gp = ui.ctx().layer_painter(layer);
+            let g = gp.layout_no_wrap(b.name.clone(), egui::FontId::proportional(12.0), theme::TEXT);
+            let grect = egui::Rect::from_min_size(ptr + vec2(12.0, 10.0), g.size() + vec2(18.0, 10.0));
+            gp.rect_filled(grect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(30, 34, 44, 235));
+            gp.rect_stroke(grect, CornerRadius::same(6), Stroke::new(1.5_f32, b.color), egui::StrokeKind::Inside);
+            gp.galley(grect.min + vec2(9.0, 5.0), g, theme::TEXT);
+        }
+    }
+
+    resp.on_hover_text(&b.hover);
+}
+
+fn arrow_head(p: &egui::Painter, tip: egui::Pos2, stroke: Stroke) {
+    p.line_segment([pos2(tip.x - 4.0, tip.y - 3.5), tip], stroke);
+    p.line_segment([pos2(tip.x - 4.0, tip.y + 3.5), tip], stroke);
+}
+
+/// The small arrow between tiles inside a lane.
+pub fn small_arrow(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(12.0, CARD_H), Sense::hover());
+    let p = ui.painter();
+    let y = r.center().y;
+    let st = Stroke::new(1.4_f32, ARROW_COL);
+    p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], st);
+    arrow_head(p, pos2(r.right(), y), st);
+}
+
+/// Compact live level bar, as in the IN / OUT tiles.
+pub fn paint_inline_vu(painter: &egui::Painter, rect: egui::Rect, peak: f32, active: bool) {
+    painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(18, 20, 26));
+    let db = if peak > 1e-5 { (20.0 * peak.log10()).clamp(-54.0, 0.0) } else { -54.0 };
+    let norm = ((db + 54.0) / 54.0).clamp(0.0, 1.0);
+    if norm > 0.005 {
+        let fill_w = (rect.width() * norm).max(2.0);
+        let fill_rect = egui::Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+        let col = if !active {
+            Color32::from_rgb(70, 74, 84)
+        } else if db > -3.0 {
+            theme::ERR
+        } else if db > -12.0 {
+            theme::WARN
+        } else {
+            theme::OK
+        };
+        painter.rect_filled(fill_rect, CornerRadius::same(3), col);
+    }
+    painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(0.8_f32, Color32::from_rgb(48, 52, 62)), egui::StrokeKind::Inside);
+}

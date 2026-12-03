@@ -16,8 +16,8 @@ pub const SDP_PID: u16 = 0x0135;
 
 pub const FW_BASE_ADDR: u32 = 0x2022_0000;
 pub const NAMB_ADDR: u32 = 0x2027_D000;
-pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 2, 8);
-pub const BUNDLED_FW_VERSION: &str = "v1.2.8";
+pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 2, 14);
+pub const BUNDLED_FW_VERSION: &str = "v1.2.14";
 
 /// Compiled ToneX One Open Firmware binary (`nam-a2/fw/build/tonex_nam_a2.bin`) bundled in RAM.
 pub const BUNDLED_FW_BIN: &[u8] = include_bytes!("../../assets/firmware/tonex_nam_a2.bin");
@@ -59,6 +59,9 @@ pub struct FirmwareBootState {
     pub confirm_install: bool,
     pub confirm_restore: bool,
     pub risk_accepted: bool,
+    /// "Upgrade" was clicked: once the new firmware runs from RAM (Step 1), open the install
+    /// confirmation (Step 3).
+    pub pending_upgrade: bool,
 }
 
 impl FirmwareBootState {
@@ -73,6 +76,7 @@ impl FirmwareBootState {
             confirm_install: false,
             confirm_restore: false,
             risk_accepted: false,
+            pending_upgrade: false,
         };
         s.refresh_backup_status();
         s

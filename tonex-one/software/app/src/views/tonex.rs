@@ -3,17 +3,20 @@
 //!   - Center Top:   Interactive, freely reorderable 9-block onboard DSP Signal Chain + live meters
 //!   - Center Stack: Card-based Block Inspector for Gate, Comp, Drive, Dual NAM A2-Lite, EQ, Mod, Delay, Reverb
 
+use super::knob_menu;
 use super::midi_menu::{self, Midi};
 use super::widgets::{paint_scrolling_text, section};
 use crate::intent::Intent;
 use crate::theme;
 use crate::tonex::{
-    block_category_title, InspectorFilter, TempoSubdiv, TonexIntent, TonexManager, TonexSelection,
+    block_category_title, TempoSubdiv, TonexIntent, TonexManager, TonexSelection,
 };
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
 use openrig_core::views::audio_panel::{show_dual_rig_panel, AudioPanelLabels};
-use openrig_core::views::eq_panel::{show_multiband_eq_panel, EqPanelMode};
+use openrig_core::views::eq_panel::{cut_sliders, show_multiband_eq_panel, EqPanelMode};
 use openrig_core::widgets::{apply_wheel_f32, apply_wheel_u8, apply_wheel_u8_distinct};
+use openrig_core::mapping::{MappingAction, MappingInfo};
+use openrig_core::rig::{self, card_frame, inline_label, left_label, BlockActions, BlockTile, BlockType, FlowHost, FlowLayout, FlowView, InspectorHost, IoTile, LaneSpec, NodeId, NodeTile, RigEvent};
 use openrig_core::CoreShell;
 use pod_midi::map::Target;
 use pod_midi::tonex::{
@@ -38,9 +41,8 @@ const PALETTE_COLORS: [Color32; 8] = [
 ];
 
 struct DraggedTonexSlot(u8);
-struct DraggedTonexFx(usize);
 
-fn block_meta(blk: usize) -> (&'static str, &'static str, Color32) {
+pub(super) fn block_meta(blk: usize) -> (&'static str, &'static str, Color32) {
     match blk {
         FX_GATE   => ("DYNAMICS", "Noise Gate",     Color32::from_rgb(220, 175, 70)),
         FX_COMP   => ("DYNAMICS", "Compressor",     Color32::from_rgb(220, 175, 70)),
@@ -129,47 +131,6 @@ fn cab_full_name(model: u8) -> &'static str {
     CAB_MODEL_CATALOG.iter().find(|(id, _, _, _)| *id == model).map(|(_, _, f, _)| *f).unwrap_or("Custom .wav IR")
 }
 
-/// Draws a single-line label vertically centered inside the standard control row height so
-/// labels inside `ui.horizontal_wrapped` sit dead-center beside pills, combo boxes, and sliders
-/// without ever expanding vertically inside a `ScrollArea`.
-fn inline_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
-    let widget_text: egui::WidgetText = text.into();
-    let galley = widget_text.into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Body,
-    );
-    let row_h = ui
-        .spacing()
-        .interact_size
-        .y
-        .max(galley.size().y + ui.spacing().button_padding.y * 2.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x, row_h), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let pos = pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
-        ui.painter().galley(pos, galley, ui.visuals().text_color());
-    }
-    resp
-}
-
-/// Fixed-width flush-left label vertically centered to match adjacent sliders/controls.
-fn left_label(ui: &mut egui::Ui, width: f32, text: RichText) {
-    let widget_text: egui::WidgetText = text.into();
-    let galley = widget_text.into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        width,
-        egui::TextStyle::Body,
-    );
-    let row_h = ui.spacing().interact_size.y.max(galley.size().y);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let pos = pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
-        ui.painter().galley(pos, galley, ui.visuals().text_color());
-    }
-}
-
 fn model_picker(
     ui: &mut egui::Ui,
     blk: usize,
@@ -196,6 +157,62 @@ fn model_picker(
 }
 
 /// Modal popup shown the moment ToneX One DSP CPU crosses 90%.
+/// The long-IR question (see `IrPrompt`): before a long IR loads while Cab 2 is on, or before Cab 2
+/// gets an IR or is switched on while Cab 1 plays a long IR.
+pub fn show_ir_prompt(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    use crate::tonex::{Cab2Action, IrPrompt, IrPromptChoice};
+    let Some(prompt) = &tonex.ir_prompt else { return };
+    let file_name = |p: &str| std::path::Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or("This IR").to_string();
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::new("tonex-ir-prompt")).show(ctx, |ui| {
+        ui.set_width(460.0);
+        let mut button = |ui: &mut egui::Ui, text: &str, choice: IrPromptChoice, main: bool| {
+            let t = if main { RichText::new(text).strong() } else { RichText::new(text) };
+            if ui.button(t).clicked() {
+                answer = Some(choice);
+            }
+        };
+        match prompt {
+            IrPrompt::LongIr { cab_unit, path, .. } => {
+                ui.heading("Long IR (2048 samples)");
+                ui.add_space(6.0);
+                ui.label(format!(
+                    "\"{}\" rings on past 1024 samples (21 ms). Long IRs run on Cab 1 and use Cab 2's memory too,                      so Cab 2 has to be off while it's loaded.",
+                    file_name(path)
+                ));
+                ui.add_space(10.0);
+                if *cab_unit == 0 {
+                    button(ui, "Turn off Cab 2 and load the full IR", IrPromptChoice::LoadLong, true);
+                    button(ui, "Load it shortened to 1024 samples", IrPromptChoice::LoadShort, false);
+                } else {
+                    button(ui, "Load the full IR into Cab 1 (Cab 2 turns off)", IrPromptChoice::LoadLong, true);
+                    button(ui, "Load it shortened into Cab 2", IrPromptChoice::LoadShort, false);
+                }
+            }
+            IrPrompt::MemoryFull { then, .. } => {
+                ui.heading("IR memory full");
+                ui.add_space(6.0);
+                let what = match then {
+                    Cab2Action::LoadIr(path) => format!("load \"{}\" into Cab 2", file_name(path)),
+                    Cab2Action::Enable => "switch Cab 2 on".to_string(),
+                };
+                ui.label(format!(
+                    "Cab 1 plays a 2048-sample IR, which uses Cab 2's memory. To {what}, Cab 1's IR has to be shortened to 1024 samples."
+                ));
+                ui.add_space(10.0);
+                button(ui, "Shorten Cab 1's IR and continue", IrPromptChoice::ShortenCab1, true);
+            }
+        }
+        button(ui, "Cancel", IrPromptChoice::Cancel, false);
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(IrPromptChoice::Cancel);
+    }
+    if let Some(a) = answer {
+        out.push(Intent::Tonex(TonexIntent::IrPromptAnswer(a)));
+    }
+}
+
 pub fn show_cpu_warn_popup(ctx: &egui::Context, tonex: &mut TonexManager) {
     if !tonex.cpu_warn_popup {
         return;
@@ -479,20 +496,11 @@ pub fn show_library(
                             }
                         } else {
                             let mut title_right = rect.right() - 8.0;
-                            if let Some(key_lbl) = crate::key_map::label_for(ui.ctx(), &Target::TonexPreset { slot: s_u8 }) {
-                                let kg = painter.layout_no_wrap(
-                                    key_lbl,
-                                    egui::FontId::monospace(9.5),
-                                    theme::OK,
-                                );
-                                let kw = kg.size().x + 8.0;
-                                let kh = 15.0;
-                                let kx = (title_right - kw).max(title_left + 12.0);
-                                let krect = egui::Rect::from_min_size(pos2(kx, top_cy - kh * 0.5), vec2(kw, kh));
-                                painter.rect_filled(krect, CornerRadius::same(3), Color32::from_rgb(28, 42, 34));
-                                painter.rect_stroke(krect, CornerRadius::same(3), Stroke::new(1.0_f32, theme::OK.gamma_multiply(0.65)), egui::StrokeKind::Inside);
-                                painter.galley(pos2(krect.left() + 4.0, top_cy - kg.size().y * 0.5), kg, theme::OK);
-                                title_right = (kx - 6.0).max(title_left);
+                            // Key and MIDI badges, the same shared widget every OpenRig app uses.
+                            let map = midi_menu::info(ui.ctx(), &Target::TonexPreset { slot: s_u8 }, midi);
+                            let used = openrig_core::widgets::paint_mapping_badges(painter, pos2(title_right, top_cy), true, map.key.as_deref(), map.midi.as_deref());
+                            if used > 0.0 {
+                                title_right = (title_right - used - 3.0).max(title_left);
                             }
 
                             let title_rect = egui::Rect::from_min_max(
@@ -699,6 +707,7 @@ pub fn show_workspace(
     midi: Midi,
     out: &mut Vec<Intent>,
 ) {
+    knob_menu::publish(ctx, tonex);
     let connected = tonex.is_connected();
     let audio_st = tonex.audio_status();
     if connected || audio_st.listen_active || audio_st.input_active {
@@ -711,11 +720,7 @@ pub fn show_workspace(
 
     // 1. Sleek single-row hardware bar (Footswitch & Tuner options tucked cleanly into collapsible drawer!)
     let (in_peak, out_peak) = tonex.audio_peaks();
-    egui::Frame::default()
-        .fill(theme::PANEL)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
+    rig::toolbar::toolbar(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 // Master Bypass
                 let byp_lbl = if tonex.bypass { "Bypass: ON (Clean DI)" } else { "Rig Active" };
@@ -851,12 +856,14 @@ pub fn show_workspace(
                     .on_hover_text("Configure physical Footswitch mode, Extended Cycle banks, and Tuner stomp options");
                 if hw_btn.clicked() {
                     tonex.show_hardware_drawer = !tonex.show_hardware_drawer;
+                    if tonex.show_hardware_drawer {
+                        tonex.show_knob_drawer = false;
+                    }
                 }
+                knob_menu::toolbar_button(ui, tonex);
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let cpu_col = if tonex.cpu_pct >= 90 { theme::ERR } else if tonex.cpu_pct >= 75 { theme::WARN } else { theme::OK };
-                    ui.label(RichText::new(format!("DSP {}%", tonex.cpu_pct)).monospace().strong().size(12.0).color(cpu_col))
-                        .on_hover_text("Live ToneX One Cortex-M7 DSP CPU load (safe up to ~90–92%)");
+                rig::toolbar::right_side(ui, |ui| {
+                    rig::toolbar::dsp_badge(ui, tonex.cpu_pct, "Live ToneX One Cortex-M7 DSP CPU load (safe up to ~90–92%)");
                 });
             });
 
@@ -943,189 +950,257 @@ pub fn show_workspace(
                     show_ext_cycle_config(ui, tonex, out);
                 }
             }
+
+            if tonex.show_knob_drawer {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                knob_menu::drawer(ui, tonex, out);
+            }
         });
 
     if tonex.cpu_pct >= 90 {
         ui.add_space(6.0);
-        egui::Frame::default()
-            .fill(Color32::from_rgb(72, 32, 32))
-            .stroke(Stroke::new(1.2_f32, theme::ERR))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "⚠ High DSP CPU ({}%): approaching ToneX One's 1.0 ms real-time budget — audio may crackle/drop out above ~95%. Bypass an effect or disable NAM 2 for more headroom.",
-                            tonex.cpu_pct
-                        ))
-                        .strong()
-                        .size(11.5)
-                        .color(theme::ERR),
-                    );
-                });
-            });
+        rig::toolbar::high_load_banner(
+            ui,
+            &format!(
+                "⚠ High DSP CPU ({}%): approaching ToneX One's 1.0 ms real-time budget — audio may crackle/drop out above ~95%. Bypass an effect or disable NAM 2 for more headroom.",
+                tonex.cpu_pct
+            ),
+        );
     }
 
     ui.add_space(8.0);
 
-    // 2. Responsive Signal Flow (Serial Wrapping OR 2-Path Parallel Split A/B!)
-    ui.horizontal_wrapped(|ui| {
-        let flow_title = if tonex.split.enabled {
-            "Signal Flow · 2-Path Parallel Split (Drag Blocks Across PRE / Path A / Path B / POST)"
-        } else {
-            "Signal Flow (Click IN / FX / OUT to Edit · Drag Blocks to Reorder)"
-        };
-        section(ui, flow_title);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.selectable_value(&mut tonex.inspector_filter, InspectorFilter::All, "All");
-            ui.selectable_value(&mut tonex.inspector_filter, InspectorFilter::ActiveOnly, "Active Only")
-                .on_hover_text("Show only IN, enabled FX blocks, and OUT in the editor list below");
-            ui.selectable_value(&mut tonex.inspector_filter, InspectorFilter::SelectedOnly, "Focused")
-                .on_hover_text("Show only the single clicked tile below");
-            ui.label(RichText::new("View:").size(11.0).color(theme::MUTED));
-            ui.separator();
-            let sp_on = tonex.split.enabled;
-            let sp_btn = ui
-                .add(egui::Button::new(
-                    RichText::new(if sp_on { "Split A/B: ON" } else { "Split A/B" })
-                        .strong()
-                        .size(11.5)
-                        .color(if sp_on { Color32::from_rgb(75, 200, 220) } else { theme::MUTED }),
-                ))
-                .on_hover_text("Toggle 2-Path Parallel Split/Merge routing (run dual amps, dual stereo Cab IRs, or Crossover bi-amp) · right-click: Map Key / MIDI");
-            if sp_btn.clicked() {
-                let mut sp = tonex.split;
-                sp.enabled = !sp.enabled;
-                out.push(Intent::Tonex(TonexIntent::SetSplitCfg(sp)));
-            }
-            midi_menu::attach(&sp_btn, Target::TonexSplitToggle, midi, out);
-        });
+    // 2. Signal flow and 3. inspector stack: the shared OpenRig rig screen (openrig_core::rig).
+    let flow_title = if tonex.split.enabled {
+        "Signal Flow · 2-Path Parallel Split (Drag Blocks Across PRE / Path A / Path B / POST)"
+    } else {
+        "Signal Flow (Click IN / FX / OUT to Edit · Drag Blocks to Reorder)"
+    };
+    let mut filter = tonex.inspector_filter;
+    let split_cfg = tonex.split;
+    rig::flow_title_row(ui, flow_title, |ui| {
+        let sp_on = split_cfg.enabled;
+        let sp_btn = ui
+            .add(egui::Button::new(
+                RichText::new(if sp_on { "Split A/B: ON" } else { "Split A/B" })
+                    .strong()
+                    .size(11.5)
+                    .color(if sp_on { Color32::from_rgb(75, 200, 220) } else { theme::MUTED }),
+            ))
+            .on_hover_text("Toggle 2-Path Parallel Split/Merge routing (run dual amps, dual stereo Cab IRs, or Crossover bi-amp) · right-click: Map Key / MIDI");
+        if sp_btn.clicked() {
+            let mut sp = split_cfg;
+            sp.enabled = !sp.enabled;
+            out.push(Intent::Tonex(TonexIntent::SetSplitCfg(sp)));
+        }
+        midi_menu::attach(&sp_btn, Target::TonexSplitToggle, midi, out);
     });
 
-    let order = tonex.chain_order;
-    if tonex.split.enabled {
-        show_parallel_signal_flow(
-            ui,
-            tonex,
-            &order,
-            in_peak,
-            out_peak,
-            connected || audio_st.input_active,
-            connected || audio_st.listen_active,
-            midi,
-            out,
-        );
-    } else {
-        show_responsive_signal_flow(
-            ui,
-            tonex,
-            &order,
-            in_peak,
-            out_peak,
-            connected || audio_st.input_active,
-            connected || audio_st.listen_active,
-            midi,
-            out,
-        );
-    }
+    let in_active = connected || audio_st.input_active;
+    let out_active = connected || audio_st.listen_active;
+    let view = flow_view(tonex, in_peak, out_peak, in_active, out_active);
+    rig::show_signal_flow(ui, &view, &mut TonexFlow { tonex, midi, out });
 
     ui.add_space(10.0);
+    rig::inspector_view_bar(ui, &mut filter);
+    tonex.inspector_filter = filter;
+    ui.add_space(4.0);
 
-    // 3. Scrollable Inspector Stack (in exact signal order — including Split/Merge cards when Parallel is ON!)
-    let filter = tonex.inspector_filter;
-    let split_on = tonex.split.enabled;
-    let lanes = tonex.block_lane;
-    egui::ScrollArea::vertical().id_salt("tonex_stack").auto_shrink(false).show(ui, |ui| {
-        let show_input = match filter {
-            InspectorFilter::All | InspectorFilter::ActiveOnly => true,
-            InspectorFilter::SelectedOnly => tonex.selected_node == TonexSelection::Input,
-        };
-        if show_input {
-            let resp = input_inspector_card(ui, tonex, in_peak, connected || audio_st.input_active, midi, out);
-            if tonex.selected_node == TonexSelection::Input && tonex.scroll_to_node {
-                resp.scroll_to_me(Some(egui::Align::TOP));
-                tonex.scroll_to_node = false;
+    let mut scroll = std::mem::take(&mut tonex.scroll_to_node);
+    let mut cards = TonexCards { tonex, midi, out, in_peak, out_peak, in_active, out_active };
+    rig::show_inspector_stack(ui, &view, filter, &mut scroll, &mut cards);
+    tonex.scroll_to_node = scroll;
+}
+
+/// ToneX One state as the shared rig screen's [`FlowView`].
+fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool, out_active: bool) -> FlowView {
+    use crate::di_looper::LooperMode;
+    let blocks = tonex
+        .chain_order
+        .iter()
+        .map(|&b| {
+            let blk = b as usize;
+            let fb = tonex.fx[blk];
+            let eff_blk = fx_effective_block(blk, fb.model);
+            let (cat, _, color) = block_meta(eff_blk);
+            let has_capture = match blk {
+                FX_NAM1 => fb.model >= 1 || tonex.nam1_ready,
+                FX_NAM2 => fb.model >= 1 || tonex.nam2_ready,
+                _ => true,
+            };
+            BlockTile {
+                id: blk,
+                lane: tonex.block_lane[blk],
+                category: cat.to_string(),
+                name: block_subtitle(tonex, blk),
+                color,
+                enabled: fb.enabled,
+                lit: fb.enabled && has_capture && !tonex.bypass,
+                toggleable: true,
+                draggable: true,
+                hover: "Click to edit · Drag onto another block to reorder · Click dot to toggle · Right-click: Copy/Paste, Change Type, Map Key/MIDI".into(),
             }
-            ui.add_space(10.0);
+        })
+        .collect();
+
+    let di_mode = tonex.di_looper.snapshot().mode;
+    let in_color = match di_mode {
+        LooperMode::Recording => theme::ERR,
+        LooperMode::Armed => theme::WARN,
+        LooperMode::Playing => theme::OK,
+        LooperMode::Idle => {
+            if tonex.route_mode == 2 { theme::WARN } else { Color32::from_rgb(75, 200, 220) }
         }
+    };
+    let trim_db = if tonex.input_trim_cc <= 64 {
+        (tonex.input_trim_cc as f32 - 64.0) * (15.0 / 64.0)
+    } else {
+        (tonex.input_trim_cc as f32 - 64.0) * (15.0 / 63.0)
+    };
+    let in_title = match di_mode {
+        LooperMode::Recording => "● Rec DI",
+        LooperMode::Armed => "Armed…",
+        LooperMode::Playing => "DI Loop ▶",
+        LooperMode::Idle => if tonex.route_mode == 2 { "Test Riff" } else { "Guitar In" },
+    };
+    let input = IoTile {
+        tag: "INPUT".into(),
+        title: in_title.into(),
+        badge: format!("{trim_db:+.1} dB"),
+        color: in_color,
+        fill: Color32::from_rgb(26, 32, 40),
+        peak: in_peak,
+        active: in_active,
+        hover: "Click to adjust Guitar Input Trim, Test Riff, or record your own Dry DI Riff Loop".into(),
+    };
+    let output = IoTile {
+        tag: "OUTPUT".into(),
+        title: format!("Out · {}", if tonex.route_mode == 1 { "W/D" } else { "Stereo" }),
+        badge: format!("{}%", (tonex.volume as u32 * 100) / 127),
+        color: Color32::from_rgb(75, 215, 130),
+        fill: Color32::from_rgb(24, 34, 30),
+        peak: out_peak,
+        active: out_active,
+        hover: "Click to adjust Master Output Volume, Stereo Wet / L=Wet R=Dry routing, and Headphone Boost".into(),
+    };
 
-        let show_blocks_in = |ui: &mut egui::Ui, tonex: &mut TonexManager, want_lane: Option<u8>, out: &mut Vec<Intent>| {
-            for (pos, &blk_u8) in order.iter().enumerate() {
-                let blk = blk_u8 as usize;
-                if let Some(ln) = want_lane {
-                    if lanes[blk] != ln {
-                        continue;
-                    }
-                }
-                let highlighted = tonex.selected_node == TonexSelection::Block(blk);
-                let show_blk = match filter {
-                    InspectorFilter::All => true,
-                    InspectorFilter::ActiveOnly => tonex.fx[blk].enabled || highlighted,
-                    InspectorFilter::SelectedOnly => highlighted,
-                };
-                if !show_blk {
-                    continue;
-                }
-                let resp = block_inspector_card(ui, tonex, blk, pos, midi, out);
-                if highlighted && tonex.scroll_to_node {
-                    resp.scroll_to_me(Some(egui::Align::TOP));
-                    tonex.scroll_to_node = false;
-                }
-                ui.add_space(10.0);
-            }
-        };
-
-        if !split_on {
-            show_blocks_in(ui, tonex, None, out);
+    let layout = if tonex.split.enabled {
+        let sp = tonex.split;
+        let split_label = if sp.split_type == 1 {
+            let hz = 80.0 * 50.0_f32.powf(sp.xover_cc as f32 / 127.0);
+            format!("SPLIT A/B\nXO {hz:.0}Hz")
         } else {
-            show_blocks_in(ui, tonex, Some(LANE_PRE), out);
-
-            let show_split = match filter {
-                InspectorFilter::All | InspectorFilter::ActiveOnly => true,
-                InspectorFilter::SelectedOnly => tonex.selected_node == TonexSelection::Split,
-            };
-            if show_split {
-                let resp = split_inspector_card(ui, tonex, out);
-                if tonex.selected_node == TonexSelection::Split && tonex.scroll_to_node {
-                    resp.scroll_to_me(Some(egui::Align::TOP));
-                    tonex.scroll_to_node = false;
-                }
-                ui.add_space(10.0);
-            }
-
-            show_blocks_in(ui, tonex, Some(LANE_A), out);
-            show_blocks_in(ui, tonex, Some(LANE_B), out);
-
-            let show_merge = match filter {
-                InspectorFilter::All | InspectorFilter::ActiveOnly => true,
-                InspectorFilter::SelectedOnly => tonex.selected_node == TonexSelection::Merge,
-            };
-            if show_merge {
-                let resp = merge_inspector_card(ui, tonex, midi, out);
-                if tonex.selected_node == TonexSelection::Merge && tonex.scroll_to_node {
-                    resp.scroll_to_me(Some(egui::Align::TOP));
-                    tonex.scroll_to_node = false;
-                }
-                ui.add_space(10.0);
-            }
-
-            show_blocks_in(ui, tonex, Some(LANE_POST), out);
-        }
-
-        let show_output = match filter {
-            InspectorFilter::All | InspectorFilter::ActiveOnly => true,
-            InspectorFilter::SelectedOnly => tonex.selected_node == TonexSelection::Output,
+            "SPLIT A/B\nY-Split".into()
         };
-        if show_output {
-            let resp = output_inspector_card(ui, tonex, out_peak, connected || audio_st.listen_active, midi, out);
-            if tonex.selected_node == TonexSelection::Output && tonex.scroll_to_node {
-                resp.scroll_to_me(Some(egui::Align::TOP));
-                tonex.scroll_to_node = false;
-            }
-            ui.add_space(10.0);
+        let ph = if (sp.flags & 1) != 0 { " Ø" } else { "" };
+        FlowLayout::Parallel {
+            lanes: LaneSpec::standard(LANE_PRE, LANE_A, LANE_B, LANE_POST),
+            split: NodeTile {
+                label: split_label,
+                color: Color32::from_rgb(75, 200, 220),
+                fill: Color32::from_rgb(24, 34, 42),
+                hover: "Click to configure Split Node (Y-Split or Frequency Crossover)".into(),
+            },
+            merge: NodeTile {
+                label: format!("MERGE A+B\nA/B {}%{ph}", (sp.blend_cc as u32 * 100) / 127),
+                color: Color32::from_rgb(235, 175, 75),
+                fill: Color32::from_rgb(38, 32, 24),
+                hover: "Click to configure Merge Level, Pan, Phase 180°, and A/B Blend".into(),
+            },
         }
-    });
+    } else {
+        FlowLayout::Serial
+    };
+
+    FlowView { id_salt: "tonex", input, output, blocks, layout, selected: Some(tonex.selected_node) }
+}
+
+/// Maps the shared rig screen's events onto ToneX One intents.
+struct TonexFlow<'a, 'm> {
+    tonex: &'a TonexManager,
+    midi: Midi<'m>,
+    out: &'a mut Vec<Intent>,
+}
+
+impl FlowHost for TonexFlow<'_, '_> {
+    fn event(&mut self, ev: RigEvent) {
+        let t = self.tonex;
+        let intent = match ev {
+            RigEvent::Select(node) => TonexIntent::SelectNode(node),
+            RigEvent::Toggle(block) => TonexIntent::SetFxEnable { block, enabled: !t.fx[block].enabled },
+            RigEvent::MoveOnto { block, target } => {
+                let Some(pos) = t.chain_order.iter().position(|&b| b as usize == target) else { return };
+                if t.split.enabled {
+                    TonexIntent::MoveBlockToLane { block, lane: t.block_lane[target], target_pos: Some(pos) }
+                } else {
+                    TonexIntent::MoveFxBlockTo { block, to_pos: pos }
+                }
+            }
+            RigEvent::MoveToLane { block, lane } => TonexIntent::SetBlockLane { block, lane },
+            RigEvent::Copy(block) => TonexIntent::CopyFxBlock(block),
+            RigEvent::Paste(block) => TonexIntent::PasteFxBlock(block),
+            RigEvent::ChangeType { block, type_id } => TonexIntent::SetBlockCategory { block, target_cat_block: type_id as usize },
+        };
+        self.out.push(Intent::Tonex(intent));
+    }
+
+    /// Copy / Paste / Change Effect Type, as the ToneX One allows them for this block.
+    fn block_actions(&self, blk: usize) -> BlockActions {
+        let t = self.tonex;
+        let eff_blk = fx_effective_block(blk, t.fx[blk].model);
+        let (_, name, _) = block_meta(eff_blk);
+        BlockActions {
+            copy_name: Some(name.to_string()),
+            paste: t.copied_fx.as_ref().filter(|c| c.can_paste_onto(blk)).map(|c| c.label.clone()),
+            types: if fx_is_assignable(blk) {
+                ASSIGNABLE_FX_CATEGORIES
+                    .iter()
+                    .map(|&c| BlockType { id: c as u32, label: block_category_title(c).to_string(), current: c == eff_blk })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn mapping(&self, ctx: &egui::Context, node: NodeId) -> Option<MappingInfo> {
+        let NodeId::Block(block) = node else { return None };
+        Some(midi_menu::info(ctx, &Target::TonexToggleBlock { block }, self.midi))
+    }
+
+    fn mapping_action(&mut self, node: NodeId, action: MappingAction) {
+        if let NodeId::Block(block) = node {
+            self.out.push(midi_menu::intent(Target::TonexToggleBlock { block }, action));
+        }
+    }
+}
+
+/// Draws ToneX One's inspector cards for the shared stack.
+struct TonexCards<'a, 'm> {
+    tonex: &'a mut TonexManager,
+    midi: Midi<'m>,
+    out: &'a mut Vec<Intent>,
+    in_peak: f32,
+    out_peak: f32,
+    in_active: bool,
+    out_active: bool,
+}
+
+impl InspectorHost for TonexCards<'_, '_> {
+    fn card(&mut self, ui: &mut egui::Ui, node: NodeId) -> egui::Response {
+        match node {
+            NodeId::Input => input_inspector_card(ui, self.tonex, self.in_peak, self.in_active, self.midi, self.out),
+            NodeId::Output => output_inspector_card(ui, self.tonex, self.out_peak, self.out_active, self.midi, self.out),
+            NodeId::Split => split_inspector_card(ui, self.tonex, self.out),
+            NodeId::Merge => merge_inspector_card(ui, self.tonex, self.midi, self.out),
+            NodeId::Block(blk) => {
+                let pos = self.tonex.chain_order.iter().position(|&b| b as usize == blk).unwrap_or(0);
+                block_inspector_card(ui, self.tonex, blk, pos, self.midi, self.out)
+            }
+        }
+    }
 }
 
 fn midi_note_label(note: u8) -> String {
@@ -1398,406 +1473,13 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
     }
 }
 
-/// Compact live VU bar drawn inside the IN / OUT tiles of the signal flow.
-fn paint_inline_vu(painter: &egui::Painter, rect: egui::Rect, peak: f32, active: bool) {
-    painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(18, 20, 26));
-    let db = if peak > 1e-5 { (20.0 * peak.log10()).clamp(-54.0, 0.0) } else { -54.0 };
-    let norm = ((db + 54.0) / 54.0).clamp(0.0, 1.0);
-    if norm > 0.005 {
-        let fill_w = (rect.width() * norm).max(2.0);
-        let fill_rect = egui::Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
-        let col = if !active {
-            Color32::from_rgb(70, 74, 84)
-        } else if db > -3.0 {
-            theme::ERR
-        } else if db > -12.0 {
-            theme::WARN
-        } else {
-            theme::OK
-        };
-        painter.rect_filled(fill_rect, CornerRadius::same(3), col);
-    }
-    painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(0.8_f32, Color32::from_rgb(48, 52, 62)), egui::StrokeKind::Inside);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn show_responsive_signal_flow(
-    ui: &mut egui::Ui,
-    tonex: &TonexManager,
-    order: &[u8],
-    in_peak: f32,
-    out_peak: f32,
-    in_active: bool,
-    out_active: bool,
-    midi: Midi,
-    out: &mut Vec<Intent>,
-) {
-    const CARD_W: f32 = 114.0;
-    const CARD_H: f32 = 68.0;
-    const ARROW_W: f32 = 16.0;
-    const ROW_GAP: f32 = 22.0;
-    const BUS_PAD: f32 = 14.0;
-
-    let total_tiles = order.len() + 2; // IN + 12 FX + OUT = 14
-    let avail_w = ui.available_width().max(CARD_W * 2.0 + ARROW_W + BUS_PAD * 2.0);
-    let cols = (((avail_w - BUS_PAD * 2.0) + ARROW_W) / (CARD_W + ARROW_W))
-        .floor()
-        .clamp(2.0, total_tiles as f32) as usize;
-    let num_rows = (total_tiles + cols - 1) / cols;
-    let total_h = num_rows as f32 * CARD_H + (num_rows.saturating_sub(1)) as f32 * ROW_GAP;
-
-    let (flow_rect, _) = ui.allocate_exact_size(vec2(avail_w, total_h), Sense::hover());
-    let arrow_col = Color32::from_rgb(120, 128, 146);
-    let arrow_stroke = Stroke::new(1.4_f32, arrow_col);
-
-    let tile_rect_for = |idx: usize| -> egui::Rect {
-        let r = idx / cols;
-        let c = idx % cols;
-        let x = flow_rect.left() + BUS_PAD + c as f32 * (CARD_W + ARROW_W);
-        let y = flow_rect.top() + r as f32 * (CARD_H + ROW_GAP);
-        egui::Rect::from_min_size(pos2(x, y), vec2(CARD_W, CARD_H))
-    };
-
-    // Draw connecting arrows & wrap-back row buses behind tiles so lines stay ultra-crisp!
-    {
-        let p = ui.painter();
-        for idx in 0..(total_tiles - 1) {
-            let cur = tile_rect_for(idx);
-            let next = tile_rect_for(idx + 1);
-            if idx / cols == (idx + 1) / cols {
-                // Same-row horizontal arrow
-                let y = cur.center().y;
-                let x0 = cur.right() + 2.0;
-                let x1 = next.left() - 2.0;
-                p.line_segment([pos2(x0, y), pos2(x1, y)], arrow_stroke);
-                p.line_segment([pos2(x1 - 4.0, y - 3.5), pos2(x1, y)], arrow_stroke);
-                p.line_segment([pos2(x1 - 4.0, y + 3.5), pos2(x1, y)], arrow_stroke);
-            } else {
-                // Wrap-back bus arrow: right of last tile -> down -> left below row -> down -> into first tile of next row!
-                let y_r = cur.center().y;
-                let y_bus = cur.bottom() + ROW_GAP * 0.5;
-                let x_right = cur.right() + 9.5;
-                let x_left = flow_rect.left() + BUS_PAD - 9.5;
-                let y_next = next.center().y;
-                let x_next_in = next.left() - 2.0;
-                let pts = [
-                    pos2(cur.right() + 1.5, y_r),
-                    pos2(x_right, y_r),
-                    pos2(x_right, y_bus),
-                    pos2(x_left, y_bus),
-                    pos2(x_left, y_next),
-                    pos2(x_next_in, y_next),
-                ];
-                for seg in pts.windows(2) {
-                    p.line_segment([seg[0], seg[1]], arrow_stroke);
-                }
-                p.line_segment([pos2(x_next_in - 4.0, y_next - 3.5), pos2(x_next_in, y_next)], arrow_stroke);
-                p.line_segment([pos2(x_next_in - 4.0, y_next + 3.5), pos2(x_next_in, y_next)], arrow_stroke);
-            }
-        }
-    }
-
-    // Tile 0: Interactive INPUT tile with live Guitar In VU meter
-    let in_rect = tile_rect_for(0);
-    input_flow_tile(ui, in_rect, tonex, in_peak, in_active, out);
-
-    // Tiles 1..=12: Freely draggable FX block tiles
-    for (pos, &blk_u8) in order.iter().enumerate() {
-        let blk = blk_u8 as usize;
-        let rect = tile_rect_for(pos + 1);
-        signal_card_at(ui, rect, tonex, blk, pos, midi, out);
-    }
-
-    // Tile 15: Interactive OUTPUT tile with live ToneX Out VU meter
-    let out_rect = tile_rect_for(total_tiles - 1);
-    output_flow_tile(ui, out_rect, tonex, out_peak, out_active, out);
-}
-
-/// Visual 2-Path Parallel Signal Flow:
-///   Row 1 (Shared Input):  IN -> [PRE blocks (optional)] -> SPLIT
-///   Row 2 (Path A - Top):  ├─ Path A: [Path A blocks] ─┐
-///   Row 3 (Path B - Bot):  └─ Path B: [Path B blocks] ─┘
-///   Row 4 (Shared Output): MERGE -> [POST blocks (optional)] -> OUT
-/// Every lane accepts drag-and-drop so Split can start right at Guitar IN (empty PRE)
-/// and Merge can rejoin right at OUT (empty POST) or before any Post effects!
-#[allow(clippy::too_many_arguments)]
-fn show_parallel_signal_flow(
-    ui: &mut egui::Ui,
-    tonex: &TonexManager,
-    order: &[u8],
-    in_peak: f32,
-    out_peak: f32,
-    in_active: bool,
-    out_active: bool,
-    midi: Midi,
-    out: &mut Vec<Intent>,
-) {
-    let lane_blocks = |want: u8| -> Vec<(usize, usize)> {
-        order
-            .iter()
-            .enumerate()
-            .filter_map(|(pos, &b)| {
-                let blk = b as usize;
-                (tonex.block_lane[blk] == want).then_some((pos, blk))
-            })
-            .collect()
-    };
-    let pre = lane_blocks(LANE_PRE);
-    let path_a = lane_blocks(LANE_A);
-    let path_b = lane_blocks(LANE_B);
-    let post = lane_blocks(LANE_POST);
-
-    let lane_row = |ui: &mut egui::Ui,
-                    tonex: &TonexManager,
-                    lane_id: u8,
-                    tag: &str,
-                    tag_col: Color32,
-                    blocks: &[(usize, usize)],
-                    lead_in: bool,
-                    lead_split: bool,
-                    tail_split: bool,
-                    tail_merge: bool,
-                    tail_out: bool,
-                    out: &mut Vec<Intent>| {
-        let frame_bg = match lane_id {
-            LANE_A => Color32::from_rgb(24, 30, 38),
-            LANE_B => Color32::from_rgb(32, 26, 36),
-            _ => Color32::from_rgb(22, 24, 30),
-        };
-        let frame = egui::Frame::default()
-            .fill(frame_bg)
-            .stroke(Stroke::new(1.0_f32, tag_col.gamma_multiply(0.45)))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(8, 6));
-        let row_resp = frame
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    ui.add_sized(
-                        [56.0, 68.0],
-                        egui::Label::new(RichText::new(tag).strong().size(10.5).color(tag_col)),
-                    );
-
-                    if lead_in {
-                        let (r, _) = ui.allocate_exact_size(vec2(108.0, 68.0), Sense::hover());
-                        input_flow_tile(ui, r, tonex, in_peak, in_active, out);
-                        draw_small_arrow(ui);
-                    }
-                    if lead_split {
-                        let sp_col = Color32::from_rgb(75, 200, 220);
-                        let sp_sel = tonex.selected_node == TonexSelection::Split;
-                        let sp_lbl = if tonex.split.split_type == 1 {
-                            let hz = 80.0 * 50.0_f32.powf(tonex.split.xover_cc as f32 / 127.0);
-                            format!("SPLIT\nXO {hz:.0}Hz")
-                        } else {
-                            "SPLIT\nY-Split".into()
-                        };
-                        let btn = egui::Button::new(RichText::new(sp_lbl).strong().size(11.0).color(sp_col))
-                            .min_size(vec2(72.0, 68.0))
-                            .fill(Color32::from_rgb(24, 34, 42))
-                            .stroke(Stroke::new(if sp_sel { 2.0_f32 } else { 1.1_f32 }, sp_col));
-                        if ui.add(btn).on_hover_text("Click to configure Split Type (Y-Split / Crossover)").clicked() {
-                            out.push(Intent::Tonex(TonexIntent::SelectNode(TonexSelection::Split)));
-                        }
-                        draw_small_arrow(ui);
-                    }
-
-                    if blocks.is_empty() {
-                        let empty_txt = match lane_id {
-                            LANE_PRE => "(Empty — Split starts at Guitar IN · drop block here)",
-                            LANE_POST => "(Empty — Merge goes straight to OUT · drop block here)",
-                            LANE_A => "(Clean Thru · drop blocks onto Path A)",
-                            _ => "(Clean Thru · drop blocks onto Path B)",
-                        };
-                        let (er, _) = ui.allocate_exact_size(vec2(270.0, 44.0), Sense::hover());
-                        ui.painter().rect_stroke(
-                            er,
-                            CornerRadius::same(6),
-                            Stroke::new(1.0_f32, tag_col.gamma_multiply(0.35)),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            er.center(),
-                            egui::Align2::CENTER_CENTER,
-                            empty_txt,
-                            egui::FontId::proportional(10.5),
-                            theme::MUTED,
-                        );
-                    } else {
-                        for (i, &(pos, blk)) in blocks.iter().enumerate() {
-                            let (r, _) = ui.allocate_exact_size(vec2(110.0, 68.0), Sense::hover());
-                            signal_card_at(ui, r, tonex, blk, pos, midi, out);
-                            if i + 1 < blocks.len() {
-                                draw_small_arrow(ui);
-                            }
-                        }
-                    }
-
-                    if tail_split {
-                        draw_small_arrow(ui);
-                        let sp_col = Color32::from_rgb(75, 200, 220);
-                        let sp_sel = tonex.selected_node == TonexSelection::Split;
-                        let sp_lbl = if tonex.split.split_type == 1 {
-                            let hz = 80.0 * 50.0_f32.powf(tonex.split.xover_cc as f32 / 127.0);
-                            format!("SPLIT A/B\nXO {hz:.0}Hz")
-                        } else {
-                            "SPLIT A/B\nY-Split".into()
-                        };
-                        let btn = egui::Button::new(RichText::new(sp_lbl).strong().size(11.0).color(sp_col))
-                            .min_size(vec2(76.0, 68.0))
-                            .fill(Color32::from_rgb(24, 34, 42))
-                            .stroke(Stroke::new(if sp_sel { 2.0_f32 } else { 1.1_f32 }, sp_col));
-                        if ui.add(btn).on_hover_text("Click to configure Split Node (Y-Split or Frequency Crossover)").clicked() {
-                            out.push(Intent::Tonex(TonexIntent::SelectNode(TonexSelection::Split)));
-                        }
-                    }
-
-                    if tail_merge {
-                        let m_col = Color32::from_rgb(235, 175, 75);
-                        let m_sel = tonex.selected_node == TonexSelection::Merge;
-                        let ph = if (tonex.split.flags & 1) != 0 { " 180°" } else { "" };
-                        let m_lbl = format!("MERGE A+B\nMix{}%", (tonex.split.blend_cc as u32 * 100) / 127);
-                        let btn = egui::Button::new(RichText::new(format!("{m_lbl}{ph}")).strong().size(11.0).color(m_col))
-                            .min_size(vec2(78.0, 68.0))
-                            .fill(Color32::from_rgb(38, 32, 24))
-                            .stroke(Stroke::new(if m_sel { 2.0_f32 } else { 1.1_f32 }, m_col));
-                        if ui.add(btn).on_hover_text("Click to adjust Path A/B Level, Stereo Pan, Phase 180°, and A/B Blend").clicked() {
-                            out.push(Intent::Tonex(TonexIntent::SelectNode(TonexSelection::Merge)));
-                        }
-                        draw_small_arrow(ui);
-                    }
-
-                    if tail_out {
-                        draw_small_arrow(ui);
-                        let (r, _) = ui.allocate_exact_size(vec2(108.0, 68.0), Sense::hover());
-                        output_flow_tile(ui, r, tonex, out_peak, out_active, out);
-                    }
-                });
-            })
-            .response;
-
-        // Whole lane frame accepts dropping any dragged block directly into this lane!
-        if let Some(d) = row_resp.dnd_release_payload::<DraggedTonexFx>() {
-            if tonex.block_lane[d.0] != lane_id {
-                out.push(Intent::Tonex(TonexIntent::SetBlockLane { block: d.0, lane: lane_id }));
-            }
-        }
-        if row_resp.dnd_hover_payload::<DraggedTonexFx>().is_some() {
-            ui.painter().rect_stroke(
-                row_resp.rect,
-                CornerRadius::same(8),
-                Stroke::new(2.0_f32, tag_col),
-                egui::StrokeKind::Inside,
-            );
-        }
-    };
-
-    lane_row(ui, tonex, LANE_PRE, "PRE\n(Shared)", Color32::from_rgb(130, 180, 210), &pre, true, false, true, false, false, out);
-    ui.add_space(4.0);
-    lane_row(ui, tonex, LANE_A, "PATH A\n(Top)", Color32::from_rgb(75, 200, 220), &path_a, false, false, false, false, false, out);
-    ui.add_space(4.0);
-    lane_row(ui, tonex, LANE_B, "PATH B\n(Bottom)", Color32::from_rgb(225, 130, 210), &path_b, false, false, false, false, false, out);
-    ui.add_space(4.0);
-    // POST row starts with MERGE node and ends with OUT tile!
-    {
-        let tag_col = Color32::from_rgb(100, 210, 145);
-        let frame = egui::Frame::default()
-            .fill(Color32::from_rgb(22, 26, 26))
-            .stroke(Stroke::new(1.0_f32, tag_col.gamma_multiply(0.45)))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(8, 6));
-        let row_resp = frame
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    ui.add_sized(
-                        [56.0, 68.0],
-                        egui::Label::new(RichText::new("POST\n(Shared)").strong().size(10.5).color(tag_col)),
-                    );
-
-                    let m_col = Color32::from_rgb(235, 175, 75);
-                    let m_sel = tonex.selected_node == TonexSelection::Merge;
-                    let ph = if (tonex.split.flags & 1) != 0 { " Ø" } else { "" };
-                    let m_lbl = format!("MERGE A+B\nA/B {}%{ph}", (tonex.split.blend_cc as u32 * 100) / 127);
-                    let btn = egui::Button::new(RichText::new(m_lbl).strong().size(11.0).color(m_col))
-                        .min_size(vec2(82.0, 68.0))
-                        .fill(Color32::from_rgb(38, 32, 24))
-                        .stroke(Stroke::new(if m_sel { 2.0_f32 } else { 1.1_f32 }, m_col));
-                    if ui.add(btn).on_hover_text("Click to configure Merge Level, Pan, Phase 180°, and A/B Blend").clicked() {
-                        out.push(Intent::Tonex(TonexIntent::SelectNode(TonexSelection::Merge)));
-                    }
-                    draw_small_arrow(ui);
-
-                    if post.is_empty() {
-                        let (er, _) = ui.allocate_exact_size(vec2(250.0, 44.0), Sense::hover());
-                        ui.painter().rect_stroke(
-                            er,
-                            CornerRadius::same(6),
-                            Stroke::new(1.0_f32, tag_col.gamma_multiply(0.35)),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            er.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "(Empty — Merge goes straight to OUT · drop here)",
-                            egui::FontId::proportional(10.5),
-                            theme::MUTED,
-                        );
-                    } else {
-                        for (i, &(pos, blk)) in post.iter().enumerate() {
-                            let (r, _) = ui.allocate_exact_size(vec2(110.0, 68.0), Sense::hover());
-                            signal_card_at(ui, r, tonex, blk, pos, midi, out);
-                            if i + 1 < post.len() {
-                                draw_small_arrow(ui);
-                            }
-                        }
-                    }
-
-                    draw_small_arrow(ui);
-                    let (r, _) = ui.allocate_exact_size(vec2(108.0, 68.0), Sense::hover());
-                    output_flow_tile(ui, r, tonex, out_peak, out_active, out);
-                });
-            })
-            .response;
-        if let Some(d) = row_resp.dnd_release_payload::<DraggedTonexFx>() {
-            if tonex.block_lane[d.0] != LANE_POST {
-                out.push(Intent::Tonex(TonexIntent::SetBlockLane { block: d.0, lane: LANE_POST }));
-            }
-        }
-        if row_resp.dnd_hover_payload::<DraggedTonexFx>().is_some() {
-            ui.painter().rect_stroke(
-                row_resp.rect,
-                CornerRadius::same(8),
-                Stroke::new(2.0_f32, tag_col),
-                egui::StrokeKind::Inside,
-            );
-        }
-    }
-}
-
-fn draw_small_arrow(ui: &mut egui::Ui) {
-    let (r, _) = ui.allocate_exact_size(vec2(12.0, 68.0), Sense::hover());
-    let p = ui.painter();
-    let y = r.center().y;
-    let st = Stroke::new(1.4_f32, Color32::from_rgb(120, 128, 146));
-    p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], st);
-    p.line_segment([pos2(r.right() - 4.0, y - 3.5), pos2(r.right(), y)], st);
-    p.line_segment([pos2(r.right() - 4.0, y + 3.5), pos2(r.right(), y)], st);
-}
-
 fn split_inspector_card(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) -> egui::Response {
     let color = Color32::from_rgb(75, 200, 220);
     let selected = tonex.selected_node == TonexSelection::Split;
     let mut sp = tonex.split;
     let prev = sp;
 
-    let frame = egui::Frame::default()
-        .fill(theme::PANEL)
-        .corner_radius(CornerRadius::same(12))
-        .stroke(if selected { Stroke::new(1.5_f32, color) } else { Stroke::new(1.0_f32, Color32::from_rgb(45, 48, 56)) })
-        .inner_margin(egui::Margin::symmetric(16, 12));
+    let frame = card_frame(selected, color);
 
     let resp = frame
         .show(ui, |ui| {
@@ -1865,11 +1547,7 @@ fn merge_inspector_card(
         if v == 0 { "Mute".into() } else { format!("{}%", (v as u32 * 100) / 96) }
     };
 
-    let frame = egui::Frame::default()
-        .fill(theme::PANEL)
-        .corner_radius(CornerRadius::same(12))
-        .stroke(if selected { Stroke::new(1.5_f32, color) } else { Stroke::new(1.0_f32, Color32::from_rgb(45, 48, 56)) })
-        .inner_margin(egui::Margin::symmetric(16, 12));
+    let frame = card_frame(selected, color);
 
     let resp = frame
         .show(ui, |ui| {
@@ -1955,111 +1633,6 @@ fn merge_inspector_card(
     resp
 }
 
-fn input_flow_tile(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    tonex: &TonexManager,
-    in_peak: f32,
-    active: bool,
-    out: &mut Vec<Intent>,
-) {
-    let di_mode = tonex.di_looper.snapshot().mode;
-    let color = match di_mode {
-        crate::di_looper::LooperMode::Recording => theme::ERR,
-        crate::di_looper::LooperMode::Armed => theme::WARN,
-        crate::di_looper::LooperMode::Playing => theme::OK,
-        crate::di_looper::LooperMode::Idle => {
-            if tonex.route_mode == 2 { theme::WARN } else { Color32::from_rgb(75, 200, 220) }
-        }
-    };
-    let selected = tonex.selected_node == TonexSelection::Input;
-    let resp = ui.interact(rect, ui.make_persistent_id("tonex_flow_in"), Sense::click());
-    if resp.clicked() {
-        out.push(Intent::Tonex(TonexIntent::SelectNode(TonexSelection::Input)));
-    }
-    let trim_db = if tonex.input_trim_cc <= 64 {
-        (tonex.input_trim_cc as f32 - 64.0) * (15.0 / 64.0)
-    } else {
-        (tonex.input_trim_cc as f32 - 64.0) * (15.0 / 63.0)
-    };
-
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(8), if resp.hovered() { theme::CARD_HOVER } else { Color32::from_rgb(26, 32, 40) });
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(if selected { 2.0_f32 } else { 1.1_f32 }, if selected { color } else { color.gamma_multiply(0.6) }),
-        egui::StrokeKind::Inside,
-    );
-    p.text(pos2(rect.left() + 9.0, rect.top() + 7.0), egui::Align2::LEFT_TOP, "INPUT", egui::FontId::proportional(9.5), color);
-    p.text(
-        pos2(rect.right() - 8.0, rect.top() + 7.0),
-        egui::Align2::RIGHT_TOP,
-        format!("{trim_db:+.1} dB"),
-        egui::FontId::monospace(9.5),
-        theme::MUTED,
-    );
-    let title = match di_mode {
-        crate::di_looper::LooperMode::Recording => "● Rec DI",
-        crate::di_looper::LooperMode::Armed => "Armed…",
-        crate::di_looper::LooperMode::Playing => "DI Loop ▶",
-        crate::di_looper::LooperMode::Idle => if tonex.route_mode == 2 { "Test Riff" } else { "Guitar In" },
-    };
-    p.text(pos2(rect.left() + 9.0, rect.top() + 23.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(12.5), theme::TEXT);
-
-    let vu_rect = egui::Rect::from_min_max(pos2(rect.left() + 9.0, rect.bottom() - 17.0), pos2(rect.right() - 9.0, rect.bottom() - 8.0));
-    paint_inline_vu(p, vu_rect, in_peak, active);
-
-    resp.on_hover_text("Click to adjust Guitar Input Trim, Test Riff, or record your own Dry DI Riff Loop");
-}
-
-fn output_flow_tile(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    tonex: &TonexManager,
-    out_peak: f32,
-    active: bool,
-    out: &mut Vec<Intent>,
-) {
-    let color = Color32::from_rgb(75, 215, 130);
-    let selected = tonex.selected_node == TonexSelection::Output;
-    let resp = ui.interact(rect, ui.make_persistent_id("tonex_flow_out"), Sense::click());
-    if resp.clicked() {
-        out.push(Intent::Tonex(TonexIntent::SelectNode(TonexSelection::Output)));
-    }
-    let vol_pct = (tonex.volume as u32 * 100) / 127;
-    let mode_tag = if tonex.route_mode == 1 { "W/D" } else { "Stereo" };
-
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(8), if resp.hovered() { theme::CARD_HOVER } else { Color32::from_rgb(24, 34, 30) });
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(if selected { 2.0_f32 } else { 1.1_f32 }, if selected { color } else { color.gamma_multiply(0.6) }),
-        egui::StrokeKind::Inside,
-    );
-    p.text(pos2(rect.left() + 9.0, rect.top() + 7.0), egui::Align2::LEFT_TOP, "OUTPUT", egui::FontId::proportional(9.5), color);
-    p.text(
-        pos2(rect.right() - 8.0, rect.top() + 7.0),
-        egui::Align2::RIGHT_TOP,
-        format!("{vol_pct}%"),
-        egui::FontId::monospace(9.5),
-        theme::TEXT,
-    );
-    p.text(
-        pos2(rect.left() + 9.0, rect.top() + 23.0),
-        egui::Align2::LEFT_TOP,
-        format!("Out · {mode_tag}"),
-        egui::FontId::proportional(12.5),
-        theme::TEXT,
-    );
-
-    let vu_rect = egui::Rect::from_min_max(pos2(rect.left() + 9.0, rect.bottom() - 17.0), pos2(rect.right() - 9.0, rect.bottom() - 8.0));
-    paint_inline_vu(p, vu_rect, out_peak, active);
-
-    resp.on_hover_text("Click to adjust Master Output Volume, Stereo Wet / L=Wet R=Dry routing, and Headphone Boost");
-}
-
 fn input_inspector_card(
     ui: &mut egui::Ui,
     tonex: &mut TonexManager,
@@ -2079,11 +1652,7 @@ fn input_inspector_card(
         LooperMode::Idle => if tonex.route_mode == 2 { theme::WARN } else { Color32::from_rgb(75, 200, 220) },
     };
     let selected = tonex.selected_node == TonexSelection::Input;
-    let frame = egui::Frame::default()
-        .fill(theme::PANEL)
-        .corner_radius(CornerRadius::same(12))
-        .stroke(if selected { Stroke::new(1.5_f32, color) } else { Stroke::new(1.0_f32, Color32::from_rgb(45, 48, 56)) })
-        .inner_margin(egui::Margin::symmetric(16, 12));
+    let frame = card_frame(selected, color);
 
     let resp = frame
         .show(ui, |ui| {
@@ -2152,6 +1721,7 @@ fn input_inspector_card(
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(6.0);
+            let has_loop = di.sample_count > 0 || !di.waveform.is_empty();
             ui.horizontal_wrapped(|ui| {
                 inline_label(ui, RichText::new("DI Riff Looper:").strong().size(12.0).color(theme::TEXT));
 
@@ -2218,13 +1788,29 @@ fn input_inspector_card(
                     },
                 );
 
-                if let Some(note) = &di.note {
+                if has_loop {
+                    // Save / clear sit in the toolbar while a loop exists; the status moves to the trim row.
+                    ui.separator();
+                    let name_r = ui.add(
+                        egui::TextEdit::singleline(&mut tonex.di_save_name)
+                            .desired_width(120.0)
+                            .hint_text("Save riff name…"),
+                    );
+                    let enter = name_r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.small_button("Save Riff").clicked() || enter) && !tonex.di_save_name.trim().is_empty() {
+                        let nm = tonex.di_save_name.trim().to_string();
+                        out.push(Intent::Tonex(TonexIntent::DiLoopSaveAs(nm)));
+                    }
+                    if ui.small_button("Clear").on_hover_text("Clear current DI loop buffer").clicked() {
+                        out.push(Intent::Tonex(TonexIntent::DiLoopClear));
+                    }
+                } else if let Some(note) = &di.note {
                     ui.label(RichText::new(note).size(11.0).color(color));
                 }
             });
 
-            // Clean mini-waveform + trim + save row (only shown when a loop is recorded or loaded!)
-            if di.sample_count > 0 || !di.waveform.is_empty() {
+            // Clean mini-waveform + trim row + status (only shown when a loop is recorded or loaded!)
+            if has_loop {
                 ui.add_space(6.0);
                 let wf_w = ui.available_width().max(200.0);
                 let (wf_rect, _) = ui.allocate_exact_size(vec2(wf_w, 38.0), Sense::hover());
@@ -2273,6 +1859,9 @@ fn input_inspector_card(
                     );
                 }
 
+                ui.add_space(4.0);
+                windows_volume_row(ui, di.windows_volume, out);
+
                 let total_secs = di.sample_count as f32 / SAMPLE_RATE as f32;
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -2300,19 +1889,9 @@ fn input_inspector_card(
                         out.push(Intent::Tonex(TonexIntent::DiLoopSetGainDb(g_db)));
                     }
 
-                    ui.separator();
-                    let name_r = ui.add(
-                        egui::TextEdit::singleline(&mut tonex.di_save_name)
-                            .desired_width(120.0)
-                            .hint_text("Save riff name…"),
-                    );
-                    let enter = name_r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.small_button("Save Riff").clicked() || enter) && !tonex.di_save_name.trim().is_empty() {
-                        let nm = tonex.di_save_name.trim().to_string();
-                        out.push(Intent::Tonex(TonexIntent::DiLoopSaveAs(nm)));
-                    }
-                    if ui.small_button("Clear").on_hover_text("Clear current DI loop buffer").clicked() {
-                        out.push(Intent::Tonex(TonexIntent::DiLoopClear));
+                    if let Some(note) = &di.note {
+                        ui.separator();
+                        ui.label(RichText::new(note).size(11.0).color(color));
                     }
                 });
             }
@@ -2325,6 +1904,39 @@ fn input_inspector_card(
     resp
 }
 
+/// Windows' volume slider for Speakers (ToneX One). The loop is played through Windows' mixer,
+/// so anything below 100% makes it quieter than it was recorded; shown here so that is visible.
+fn windows_volume_row(ui: &mut egui::Ui, vol: Option<crate::di_looper::WindowsVolume>, out: &mut Vec<Intent>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Windows volume (Speakers · ToneX One)").size(11.0).color(theme::MUTED));
+        let Some(v) = vol else {
+            ui.label(RichText::new("device not found").size(11.0).color(theme::MUTED));
+            return;
+        };
+        let mut pct = (v.level * 100.0).round();
+        let mut r = ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).show_value(false));
+        apply_wheel_f32(ui, &mut r, &mut pct, 0.0..=100.0, 1.0);
+        if r.changed() {
+            out.push(Intent::Tonex(TonexIntent::DiLoopSetWindowsVolume(pct / 100.0)));
+        }
+        ui.label(RichText::new(format!("{pct:.0}%")).monospace().size(11.0).color(theme::TEXT));
+        let at_full = v.level >= 0.995 && !v.muted;
+        if at_full {
+            ui.label(RichText::new("Loop plays at the level it was recorded").size(11.0).color(theme::MUTED));
+        } else {
+            let msg = if v.muted {
+                "Muted in Windows: the loop is silent".to_string()
+            } else {
+                format!("Loop plays {:.0} dB quieter than recorded", -v.db)
+            };
+            ui.label(RichText::new(msg).size(11.0).color(theme::WARN));
+            if ui.small_button("Set to 100%").clicked() {
+                out.push(Intent::Tonex(TonexIntent::DiLoopSetWindowsVolume(1.0)));
+            }
+        }
+    });
+}
+
 fn output_inspector_card(
     ui: &mut egui::Ui,
     tonex: &TonexManager,
@@ -2335,11 +1947,7 @@ fn output_inspector_card(
 ) -> egui::Response {
     let color = Color32::from_rgb(75, 215, 130);
     let selected = tonex.selected_node == TonexSelection::Output;
-    let frame = egui::Frame::default()
-        .fill(theme::PANEL)
-        .corner_radius(CornerRadius::same(12))
-        .stroke(if selected { Stroke::new(1.5_f32, color) } else { Stroke::new(1.0_f32, Color32::from_rgb(45, 48, 56)) })
-        .inner_margin(egui::Margin::symmetric(16, 12));
+    let frame = card_frame(selected, color);
 
     let resp = frame
         .show(ui, |ui| {
@@ -2457,94 +2065,13 @@ fn output_inspector_card(
     resp
 }
 
-fn signal_card_at(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    tonex: &TonexManager,
-    blk: usize,
-    pos: usize,
-    midi: Midi,
-    out: &mut Vec<Intent>,
-) {
+/// The model / capture name a block tile shows.
+fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
     let fb = tonex.fx[blk];
     let eff_blk = fx_effective_block(blk, fb.model);
     let sub_m = fx_sub_model(blk, fb.model);
-    let (cat, name, color) = block_meta(eff_blk);
-    let has_capture = match blk {
-        FX_NAM1 => fb.model >= 1 || tonex.nam1_ready,
-        FX_NAM2 => fb.model >= 1 || tonex.nam2_ready,
-        _ => true,
-    };
-    let on = fb.enabled && has_capture && !tonex.bypass;
-    let selected = tonex.selected_node == TonexSelection::Block(blk);
-
-    let resp = ui.interact(rect, ui.make_persistent_id(("tonex_fx_card", blk)), Sense::click_and_drag());
-    if resp.clicked() {
-        out.push(Intent::Tonex(TonexIntent::SelectNode(TonexSelection::Block(blk))));
-    }
-    resp.dnd_set_drag_payload(DraggedTonexFx(blk));
-    if let Some(d) = resp.dnd_release_payload::<DraggedTonexFx>() {
-        if d.0 != blk {
-            if tonex.split.enabled {
-                out.push(Intent::Tonex(TonexIntent::MoveBlockToLane {
-                    block: d.0,
-                    lane: tonex.block_lane[blk],
-                    target_pos: Some(pos),
-                }));
-            } else {
-                out.push(Intent::Tonex(TonexIntent::MoveFxBlockTo { block: d.0, to_pos: pos }));
-            }
-        }
-    }
-    let dnd_hover_from = resp
-        .dnd_hover_payload::<DraggedTonexFx>()
-        .filter(|d| d.0 != blk)
-        .and_then(|d| tonex.chain_order.iter().position(|&b| b as usize == d.0));
-
-    // Power LED toggle dot (top right) — registered after card drag so clicking the dot toggles On/Off
-    let power_rect = egui::Rect::from_center_size(pos2(rect.right() - 14.0, rect.top() + 15.0), vec2(18.0, 18.0));
-    let power_resp = ui.interact(power_rect, resp.id.with(("pwr", blk)), Sense::click());
-    if power_resp.clicked() {
-        out.push(Intent::Tonex(TonexIntent::SetFxEnable { block: blk, enabled: !fb.enabled }));
-    }
-
-    let painter = ui.painter();
-    let is_being_dragged = resp.dragged();
-    let border_col = if dnd_hover_from.is_some() {
-        theme::TEXT
-    } else if selected {
-        color
-    } else if on {
-        color.gamma_multiply(0.7)
-    } else {
-        Color32::from_rgb(65, 68, 76)
-    };
-    let card_fill = if is_being_dragged {
-        theme::CARD.gamma_multiply(0.55)
-    } else if resp.hovered() {
-        theme::CARD_HOVER
-    } else {
-        theme::CARD
-    };
-    painter.rect_filled(rect, CornerRadius::same(8), card_fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(if selected || dnd_hover_from.is_some() { 2.0_f32 } else { 1.0_f32 }, border_col),
-        egui::StrokeKind::Inside,
-    );
-    if let Some(from_pos) = dnd_hover_from {
-        // Vertical drop insertion marker showing where the dragged block will land
-        let bar_x = if from_pos < pos { rect.right() + 2.0 } else { rect.left() - 2.0 };
-        painter.line_segment(
-            [pos2(bar_x, rect.top() + 4.0), pos2(bar_x, rect.bottom() - 4.0)],
-            Stroke::new(3.0_f32, color),
-        );
-    }
-
-    // Category label + Title + subtitle
-    painter.text(pos2(rect.left() + 10.0, rect.top() + 8.0), egui::Align2::LEFT_TOP, cat, egui::FontId::proportional(9.5), if on { color } else { theme::MUTED });
-    let sub = match eff_blk {
+    let (_, name, _) = block_meta(eff_blk);
+    match eff_blk {
         FX_GATE => match sub_m {
             1 => "Hard Metal Gate".into(),
             _ => "Noise Gate".into(),
@@ -2649,85 +2176,10 @@ fn signal_card_at(
             _ => "Hall Reverb".into(),
         },
         _ => name.to_string(),
-    };
-    let mut job = egui::text::LayoutJob::simple(sub.clone(), egui::FontId::proportional(12.5), if on { theme::TEXT } else { theme::MUTED }, rect.width() - 18.0);
-    job.wrap.max_rows = 1;
-    job.wrap.overflow_character = Some('…');
-    let galley = ui.fonts(|f| f.layout_job(job));
-    painter.galley(pos2(rect.left() + 10.0, rect.top() + 26.0), galley, theme::TEXT);
-
-    // Subtle drag handle dots at bottom center + optional mapped keycap badge at bottom left
-    painter.text(
-        pos2(rect.center().x, rect.bottom() - 10.0),
-        egui::Align2::CENTER_CENTER,
-        "⋮⋮",
-        egui::FontId::proportional(10.0),
-        if resp.hovered() { theme::TEXT.gamma_multiply(0.6) } else { Color32::from_rgb(70, 74, 84) },
-    );
-    if let Some(key_lbl) = crate::key_map::label_for(ui.ctx(), &Target::TonexToggleBlock { block: blk }) {
-        let kg = painter.layout_no_wrap(key_lbl, egui::FontId::monospace(9.0), theme::OK);
-        let krect = egui::Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 18.0), vec2(kg.size().x + 6.0, 13.0));
-        painter.rect_filled(krect, CornerRadius::same(3), Color32::from_rgb(28, 42, 34));
-        painter.rect_stroke(krect, CornerRadius::same(3), Stroke::new(1.0_f32, theme::OK.gamma_multiply(0.65)), egui::StrokeKind::Inside);
-        painter.galley(pos2(krect.left() + 3.0, krect.center().y - kg.size().y * 0.5), kg, theme::OK);
     }
-
-    // Power LED dot
-    painter.circle_filled(power_rect.center(), 5.5, if on { color } else { theme::BG });
-    painter.circle_stroke(power_rect.center(), 5.5, Stroke::new(1.5_f32, if fb.enabled { color } else { theme::MUTED }));
-
-    if is_being_dragged {
-        if let Some(ptr) = ui.ctx().pointer_interact_pos() {
-            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tonex_fx_drag_ghost"));
-            let gp = ui.ctx().layer_painter(layer);
-            let g = gp.layout_no_wrap(sub, egui::FontId::proportional(12.0), theme::TEXT);
-            let grect = egui::Rect::from_min_size(ptr + vec2(12.0, 10.0), g.size() + vec2(18.0, 10.0));
-            gp.rect_filled(grect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(30, 34, 44, 235));
-            gp.rect_stroke(grect, CornerRadius::same(6), Stroke::new(1.5_f32, color), egui::StrokeKind::Inside);
-            gp.galley(grect.min + vec2(9.0, 5.0), g, theme::TEXT);
-        }
-    }
-
-    let resp = resp.on_hover_text("Click to edit · Drag onto another block to reorder · Click dot to toggle · Right-click: Copy/Paste, Change Type, Map Key/MIDI");
-    let copied_info = tonex
-        .copied_fx
-        .as_ref()
-        .filter(|c| c.can_paste_onto(blk))
-        .map(|c| c.label.clone());
-    midi_menu::attach_with(&resp, Target::TonexToggleBlock { block: blk }, midi, out, |ui, out| {
-        if ui.button(format!("Copy {name} Settings")).clicked() {
-            out.push(Intent::Tonex(TonexIntent::CopyFxBlock(blk)));
-            ui.close_menu();
-        }
-        if let Some(ref lbl) = copied_info {
-            if ui
-                .button(format!("Paste {lbl} Here"))
-                .on_hover_text("Paste the copied block's effect type and all parameters into this slot")
-                .clicked()
-            {
-                out.push(Intent::Tonex(TonexIntent::PasteFxBlock(blk)));
-                ui.close_menu();
-            }
-        }
-        if fx_is_assignable(blk) {
-            ui.menu_button("Change Effect Type ▸", |ui| {
-                ui.set_min_width(190.0);
-                for &cat_blk in &ASSIGNABLE_FX_CATEGORIES {
-                    let is_cur = cat_blk == eff_blk;
-                    if ui.selectable_label(is_cur, block_category_title(cat_blk)).clicked() && !is_cur {
-                        out.push(Intent::Tonex(TonexIntent::SetBlockCategory {
-                            block: blk,
-                            target_cat_block: cat_blk,
-                        }));
-                        ui.close_menu();
-                    }
-                }
-            });
-        }
-        ui.separator();
-    });
 }
 
+/// Right-click menu of a block tile: copy / paste settings, change effect type, map key / MIDI.
 fn block_inspector_card(
     ui: &mut egui::Ui,
     tonex: &mut TonexManager,
@@ -2755,11 +2207,7 @@ fn block_inspector_card(
         .map(|e| (e.name.clone(), e.model, e.p))
         .collect();
 
-    let frame = egui::Frame::default()
-        .fill(theme::PANEL)
-        .corner_radius(CornerRadius::same(12))
-        .stroke(if selected { Stroke::new(1.5_f32, color) } else { Stroke::new(1.0_f32, Color32::from_rgb(45, 48, 56)) })
-        .inner_margin(egui::Margin::symmetric(16, 12));
+    let frame = card_frame(selected, color);
 
     let resp = frame
         .show(ui, |ui| {
@@ -2902,6 +2350,12 @@ fn block_inspector_card(
                     }
                     if has_ir && ui.button("Clear IR").clicked() {
                         out.push(Intent::Tonex(TonexIntent::ClearIr { slot, cab_unit: unit }));
+                    }
+                    if tonex.cab1_long(slot) {
+                        let note = if unit == 0 { "2048-sample IR · Cab 2 off" } else { "Off: Cab 1 plays a 2048-sample IR" };
+                        ui.label(RichText::new(note).size(11.0).color(theme::CYAN)).on_hover_text(
+                            "A long IR runs on Cab 1 and uses Cab 2's memory. Load a 1024-sample IR or a built-in cab in Cab 1 to use Cab 2 again.",
+                        );
                     }
                 }
 
@@ -3235,6 +2689,11 @@ fn block_inspector_card(
                                 fx_slider(ui, blk, 2, "Treble", fb.p[2], pct_fmt, out);
                             }
                             fx_slider(ui, blk, 3, "Presence", fb.p[3], pct_fmt, out);
+                            // The multi-band panels draw these in their footer; same cuts here.
+                            let mut eq_cfg = tonex.eq_ext;
+                            if cut_sliders(ui, &mut eq_cfg) {
+                                out.push(Intent::Tonex(TonexIntent::SetEqExt(eq_cfg)));
+                            }
                         }
                     }
                 }
@@ -3406,24 +2865,23 @@ fn show_cab_dual_mic_studio(
                 let draw_mic = |pos_cc: u8, angle: u8, dist_cc: u8, side: f32, col: Color32, lbl: &str| {
                     let frac = pos_cc as f32 / 127.0;
                     let df = dist_cc as f32 / 127.0;
+                    // Seen from the front: position on the cone stays put, and a mic pulled
+                    // further back from the grille comes towards the viewer, so it draws larger.
+                    let scale = 1.0 + 0.9 * df;
                     let mx = center.x + side * (frac * (r_outer - 8.0));
-                    let my = center.y + (side * 10.0) - (df * 10.0);
+                    let my = center.y + side * 10.0;
                     let ang_rad: f32 = match angle {
                         1 => side * 0.78, // 45 deg
                         2 => side * 1.45, // 90 deg off-axis
                         _ => 0.0,
                     };
-                    let dx = ang_rad.sin() * 14.0;
-                    let dy = ang_rad.cos() * 14.0;
-                    // Distance halo
-                    if df > 0.1 {
-                        p.circle_stroke(pos2(mx, my), 6.0 + df * 10.0, Stroke::new(1.0_f32, col.gamma_multiply(0.35)));
-                    }
+                    let dx = ang_rad.sin() * 14.0 * scale;
+                    let dy = ang_rad.cos() * 14.0 * scale;
                     // Mic body + capsule tip
-                    p.line_segment([pos2(mx, my), pos2(mx + dx, my + dy)], Stroke::new(3.5_f32, col.gamma_multiply(0.8)));
-                    p.circle_filled(pos2(mx, my), 4.5, col);
+                    p.line_segment([pos2(mx, my), pos2(mx + dx, my + dy)], Stroke::new(3.5 * scale, col.gamma_multiply(0.8)));
+                    p.circle_filled(pos2(mx, my), 4.5 * scale, col);
                     p.text(
-                        pos2(mx, my - 9.0),
+                        pos2(mx, my - 4.5 * scale - 4.5),
                         egui::Align2::CENTER_BOTTOM,
                         lbl,
                         egui::FontId::monospace(9.0),
@@ -3584,6 +3042,7 @@ fn fx_slider(
         if r.changed() {
             out.push(Intent::Tonex(TonexIntent::SetFxParam { block, pidx, value: v }));
         }
+        knob_menu::attach(ui, &r, block, pidx, label, out);
     });
 }
 
@@ -3638,6 +3097,7 @@ fn show_pc_audio_section(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
         left_mono_label: "Left (Wet) Centered",
         right_mono_label: "Right (Dry) Centered",
         show_reamp_send: true,
+        show_engine_controls: true,
     };
     let resp = show_dual_rig_panel(
         ui,

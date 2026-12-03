@@ -1,4 +1,5 @@
 #include "dsp.h"
+#include "qspi_ro.h"
 #include "board.h"
 #include "codec.h"
 #include "tuner.h"
@@ -12,19 +13,29 @@ extern int   memcmp(const void *a, const void *b, size_t n);
 
 #define SLOT_VALID_MAGIC 0x4E414D32u
 #define CAP_VALID_MAGIC  0x43415032u
-#define IR_VALID_MAGIC   0x49523130u
+#define IR_VALID_MAGIC   0x49523130u /* "IR10": a 1024-sample IR */
+#define IR_LONG_MAGIC    0x49523230u /* "IR20": first half of a long (2048-sample) CAB 1 IR */
+#define IR_TAIL_MAGIC    0x49523254u /* "IR2T": second half of a long IR */
 
 /* OCRAM2 Pools:
  *   0x20248000: 16 preset metadata slots (~3.0 KB)
+ *   0x20248CC0: 16 per-slot EQ Low Cut / High Cut (16 x 4 B = 64 B -> 0x20248CFF)
+ *   0x20248D00: 16 per-slot knob assignments (16 x 16 B = 256 B -> 0x20248DFF)
  *   0x20248E00: 16 per-slot 10-band Graphic/Parametric EQ configs (16 x 32 B = 512 B -> 0x20248FFF)
  *   0x20249000: 22 shared NAM captures (22 x 7516 B = 165,352 B -> 0x202715E8)
  *   0x20271600: 20 shared 1024-sample Cab IRs (20 x 2080 B = 41,600 B -> 0x2027B880 < 0x2027D000!) */
 static preset_slot_t       * const SLOTS    = (preset_slot_t *)0x20248000u;
+static eq_cut_cfg_t        * const EQ_CUT_SLOTS = (eq_cut_cfg_t *)0x20248CC0u;
+static knob_map_t          * const KNOB_SLOTS = (knob_map_t *)0x20248D00u;
 static eq_ext_cfg_t        * const EQ_SLOTS = (eq_ext_cfg_t *)0x20248E00u;
 static capture_pool_slot_t * const CAP_POOL = (capture_pool_slot_t *)0x20249000u;
 static cab_ir_pool_slot_t  * const IR_POOL  = (cab_ir_pool_slot_t *)0x20271600u;
 
-typedef char slots_eq_overlap_check[(DSP_NUM_SLOTS * sizeof(preset_slot_t) <= 0x0E00u) ? 1 : -1];
+typedef char slots_eq_cut_overlap_check[(DSP_NUM_SLOTS * sizeof(preset_slot_t) <= 0x0CC0u) ? 1 : -1];
+typedef char eq_cut_size_check[(sizeof(eq_cut_cfg_t) == 4u) ? 1 : -1];
+
+static void eq_cut_default(eq_cut_cfg_t *c);
+typedef char knob_map_size_check[(sizeof(knob_map_t) == 16u) ? 1 : -1];
 typedef char eq_ext_size_check[(sizeof(eq_ext_cfg_t) == 32u) ? 1 : -1];
 
 /* TWO hot zero-wait DTCM NAM A2-Lite engines (e.g. NAM 2 = Pedal Capture -> NAM 1 = Amp Capture,
@@ -90,6 +101,9 @@ static uint8_t     g_sw_pending_cab2_ir       __attribute__((section(".dtcm"))) 
 static uint8_t     g_sw_reload_irs            __attribute__((section(".dtcm"))) = 0u;
 static float      g_aud_out_gain             __attribute__((section(".dtcm"))) = 1.0f;
 static float      g_out_gain_slew            __attribute__((section(".dtcm"))) = 1.0f;
+/* Where the preset volume is applied: 0 = all at the output, 1 = before Delay/Reverb (see
+ * volume_before_time_fx). Slewed so moving between the two never changes the level heard. */
+static float      g_vol_split_slew           __attribute__((section(".dtcm"))) = 0.0f;
 static float      g_bypass_slew              __attribute__((section(".dtcm"))) = 0.0f; /* 0=active, 1=bypass */
 
 /* Last active Delay & Reverb parameters for Spillover / Trails */
@@ -550,18 +564,55 @@ static uint8_t alloc_ir_idx(int slot, int cab_unit) {
     return victim;
 }
 
+/* Long (2048-sample) IRs live on CAB 1: the first half in the slot's CAB 1 pool entry
+ * (IR_LONG_MAGIC, name[23] = index of the second half), the second half in the slot's CAB 2 entry
+ * (IR_TAIL_MAGIC, name[23] = index of the first half). The slot's cab2_ir_idx points at the second
+ * half, which reserves it; CAB 2 has no IR of its own then. If the second half was taken over by
+ * another preset's CAB 2 IR, the first half still plays as a 1024-sample IR. */
+static int ir_entry_usable(uint8_t idx) {
+    return idx < CAB_IR_POOL_SIZE && (IR_POOL[idx].valid == IR_VALID_MAGIC || IR_POOL[idx].valid == IR_LONG_MAGIC);
+}
+
+static const int16_t *long_tail_of(uint8_t head) {
+    if (head >= CAB_IR_POOL_SIZE || IR_POOL[head].valid != IR_LONG_MAGIC) return 0;
+    uint8_t t = (uint8_t)IR_POOL[head].name[23];
+    if (t >= CAB_IR_POOL_SIZE || IR_POOL[t].valid != IR_TAIL_MAGIC || (uint8_t)IR_POOL[t].name[23] != head) return 0;
+    return IR_POOL[t].pcm;
+}
+
+/* Loads pool entry `idx` into CAB `unit` (whole long IR when it is one and the second half is there). */
+static void load_ir_entry(int unit, uint8_t idx) {
+    const int16_t *tail = (unit == 0) ? long_tail_of(idx) : 0;
+    if (tail) cab_ir_load_long(IR_POOL[idx].pcm, tail, IR_POOL[idx].scale);
+    else cab_ir_load_i16(unit, IR_POOL[idx].pcm, IR_POOL[idx].scale);
+    if (unit == 0) g_dsp.cab1_ir_long = tail ? 1u : 0u;
+}
+
+/* Frees the second half of the slot's long IR, if it has one (the slot's CAB 2 entry). */
+static void release_long_tail(preset_slot_t *s) {
+    uint8_t h = s->cab1_ir_idx;
+    if (h < CAB_IR_POOL_SIZE && IR_POOL[h].valid == IR_LONG_MAGIC) {
+        uint8_t t = (uint8_t)IR_POOL[h].name[23];
+        if (long_tail_of(h)) IR_POOL[t].valid = 0u;
+        if (s->cab2_ir_idx == t) s->cab2_ir_idx = CAB_IR_NONE;
+        IR_POOL[h].valid = IR_VALID_MAGIC; /* the first half stays a valid 1024-sample IR */
+        IR_POOL[h].name[23] = '\0';
+    }
+}
+
 static void apply_slot_irs_to_engines(uint8_t ir1_idx, uint8_t ir2_idx, const fx_block_t *fx) {
-    if (ir1_idx < CAB_IR_POOL_SIZE && IR_POOL[ir1_idx].valid == IR_VALID_MAGIC) {
+    g_dsp.cab1_ir_long = 0u;
+    if (ir_entry_usable(ir1_idx)) {
         if (fx[FX_CAB1].model == CAB_MODEL_CUSTOM) {
-            cab_ir_load_i16(0, IR_POOL[ir1_idx].pcm, IR_POOL[ir1_idx].scale);
+            load_ir_entry(0, ir1_idx);
         }
         g_dsp.cab1_ir_ready = 1u;
     } else {
         g_dsp.cab1_ir_ready = 0u;
     }
-    if (ir2_idx < CAB_IR_POOL_SIZE && IR_POOL[ir2_idx].valid == IR_VALID_MAGIC) {
+    if (ir_entry_usable(ir2_idx)) {
         if (fx[FX_CAB2].model == CAB_MODEL_CUSTOM) {
-            cab_ir_load_i16(1, IR_POOL[ir2_idx].pcm, IR_POOL[ir2_idx].scale);
+            load_ir_entry(1, ir2_idx);
         }
         g_dsp.cab2_ir_ready = 1u;
     } else {
@@ -576,6 +627,7 @@ int dsp_load_ir_unit_ex(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES
         init_default_slot_params(s, (uint8_t)(slot & 7), "Custom Rig");
         s->valid = SLOT_VALID_MAGIC;
     }
+    if (cab_unit == 0) release_long_tail(s);
     uint8_t ir_idx = alloc_ir_idx(slot, cab_unit);
     cab_ir_pool_slot_t *e = &IR_POOL[ir_idx];
     int unchanged = (e->valid == IR_VALID_MAGIC && e->scale == scale &&
@@ -606,8 +658,17 @@ int dsp_load_ir_unit_ex(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES
     }
 
     if (g_dsp.active_slot == (uint8_t)slot) {
-        if (!unchanged) {
-            cab_ir_load_i16(cab_unit, e->pcm, e->scale);
+        if (!unchanged || (cab_unit == 0 && cab_ir_long_active())) {
+            int was_long = cab_ir_long_active();
+            if (cab_unit == 1 && was_long && ir_entry_usable(s->cab1_ir_idx)) {
+                /* This CAB 2 IR took the long IR's second half: CAB 1 plays its first 1024 samples. */
+                load_ir_entry(0, s->cab1_ir_idx);
+            }
+            load_ir_entry(cab_unit, ir_idx);
+            /* Leaving a long IR gives CAB 2 its memory back: reload its own IR. */
+            if (was_long && cab_unit == 0 && ir_entry_usable(s->cab2_ir_idx) && g_dsp.fx[FX_CAB2].model == CAB_MODEL_CUSTOM) {
+                load_ir_entry(1, s->cab2_ir_idx);
+            }
         }
         if (cab_unit == 0) {
             g_dsp.cab1_ir_ready = 1u;
@@ -626,6 +687,52 @@ int dsp_load_ir_unit_ex(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES
     return unchanged ? 2 : 1;
 }
 
+int dsp_load_ir_long_ex(int slot, const int16_t pcm[CAB_LONG_SAMPLES], float scale, const char *name, int silent) {
+    if (slot < 0 || slot >= DSP_NUM_SLOTS || !is_finite_f32(scale)) return 0;
+    preset_slot_t *s = &SLOTS[slot];
+    if (s->valid != SLOT_VALID_MAGIC) {
+        init_default_slot_params(s, (uint8_t)(slot & 7), "Custom Rig");
+        s->valid = SLOT_VALID_MAGIC;
+    }
+    release_long_tail(s);
+    uint8_t head = alloc_ir_idx(slot, 0);
+    uint8_t tail = alloc_ir_idx(slot, 1); /* the slot's CAB 2 entry: CAB 2 can't run beside a long IR */
+    cab_ir_pool_slot_t *h = &IR_POOL[head];
+    cab_ir_pool_slot_t *t = &IR_POOL[tail];
+    memcpy(h->pcm, pcm, CAB_IR_SAMPLES * sizeof(int16_t));
+    memcpy(t->pcm, pcm + CAB_IR_SAMPLES, CAB_IR_SAMPLES * sizeof(int16_t));
+    h->scale = scale;
+    t->scale = scale;
+    int ni = 0;
+    if (name) {
+        while (ni < 22 && name[ni]) { h->name[ni] = name[ni]; ni++; }
+    }
+    while (ni < 24) h->name[ni++] = '\0';
+    memset(t->name, 0, sizeof(t->name));
+    h->name[23] = (char)tail;
+    t->name[23] = (char)head;
+    h->valid = IR_LONG_MAGIC;
+    t->valid = IR_TAIL_MAGIC;
+    s->cab1_ir_idx = head;
+    s->cab2_ir_idx = tail;
+    if (!silent) {
+        s->fx[FX_CAB1].model   = CAB_MODEL_CUSTOM;
+        s->fx[FX_CAB1].enabled = 1u;
+        s->fx[FX_CAB2].enabled = 0u;
+    }
+    if (g_dsp.active_slot == (uint8_t)slot) {
+        load_ir_entry(0, head);
+        g_dsp.cab1_ir_ready = 1u;
+        g_dsp.cab2_ir_ready = 0u;
+        if (!silent) {
+            g_dsp.fx[FX_CAB1].model   = CAB_MODEL_CUSTOM;
+            g_dsp.fx[FX_CAB1].enabled = 1u;
+            g_dsp.fx[FX_CAB2].enabled = 0u;
+        }
+    }
+    return 1;
+}
+
 int dsp_load_ir_unit(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name) {
     return dsp_load_ir_unit_ex(slot, cab_unit, pcm, scale, name, 0) != 0;
 }
@@ -634,6 +741,7 @@ void dsp_clear_ir_unit(int slot, int cab_unit) {
     if (slot < 0 || slot >= DSP_NUM_SLOTS || (cab_unit != 0 && cab_unit != 1)) return;
     preset_slot_t *s = &SLOTS[slot];
     if (cab_unit == 0) {
+        release_long_tail(s);
         s->cab1_ir_idx = CAB_IR_NONE;
         if (s->fx[FX_CAB1].model == CAB_MODEL_CUSTOM) s->fx[FX_CAB1].model = CAB_MODEL_MESA_412_V30;
         if (g_dsp.active_slot == (uint8_t)slot) {
@@ -811,6 +919,7 @@ static void commit_switch_at_zero(void) {
         cab_ir_set_mic_cfg(0, &g_dsp.cab_mic[0]);
         cab_ir_set_mic_cfg(1, &g_dsp.cab_mic[1]);
         fx_set_eq_ext(&g_dsp.eq_ext);
+        fx_set_eq_cut(g_dsp.eq_cut.lo_cc, g_dsp.eq_cut.hi_cc);
         apply_slot_irs_to_engines(g_sw_pending_cab1_ir, g_sw_pending_cab2_ir, g_dsp.fx);
         g_sw_reload_irs = 0u;
     }
@@ -982,6 +1091,18 @@ int dsp_select_slot(int slot) {
     g_dsp.split       = s->split;
     g_dsp.cab_mic[0]  = s->cab_mic[0];
     g_dsp.cab_mic[1]  = s->cab_mic[1];
+    if (EQ_CUT_SLOTS[slot].magic == EQ_CUT_MAGIC) {
+        g_dsp.eq_cut = EQ_CUT_SLOTS[slot];
+    } else {
+        eq_cut_default(&g_dsp.eq_cut); /* flash saved by older firmware: no cuts */
+        EQ_CUT_SLOTS[slot] = g_dsp.eq_cut;
+    }
+    if (KNOB_SLOTS[slot].magic == KNOB_MAP_MAGIC) {
+        knob_map_from_wire(&g_dsp.knobs, (const uint8_t *)KNOB_SLOTS[slot].t); /* re-validates */
+    } else {
+        knob_map_default(&g_dsp.knobs); /* flash saved by older firmware: built-in jobs */
+        KNOB_SLOTS[slot] = g_dsp.knobs;
+    }
     if ((EQ_SLOTS[slot].flags & EQ_FLAG_VALID) != 0u) {
         g_dsp.eq_ext = EQ_SLOTS[slot];
     } else {
@@ -997,6 +1118,7 @@ int dsp_select_slot(int slot) {
         cab_ir_set_mic_cfg(0, &g_dsp.cab_mic[0]);
         cab_ir_set_mic_cfg(1, &g_dsp.cab_mic[1]);
         fx_set_eq_ext(&g_dsp.eq_ext);
+        fx_set_eq_cut(g_dsp.eq_cut.lo_cc, g_dsp.eq_cut.hi_cc);
         apply_slot_irs_to_engines(s->cab1_ir_idx, s->cab2_ir_idx, g_dsp.fx);
     } else {
         g_sw_pending_cab1_ir = s->cab1_ir_idx;
@@ -1022,6 +1144,8 @@ void dsp_save_params_to_slot(int slot) {
     s->cab_mic[0] = g_dsp.cab_mic[0];
     s->cab_mic[1] = g_dsp.cab_mic[1];
     EQ_SLOTS[slot] = g_dsp.eq_ext;
+    KNOB_SLOTS[slot] = g_dsp.knobs;
+    EQ_CUT_SLOTS[slot] = g_dsp.eq_cut;
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
         s->chain_order[i] = g_dsp.chain_order[i];
         s->block_lane[i]  = g_dsp.block_lane[i];
@@ -1040,6 +1164,8 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     uint8_t prev_cab2_ir  = dst->cab2_ir_idx;
     *dst = *src;
     EQ_SLOTS[dst_slot] = EQ_SLOTS[src_slot];
+    KNOB_SLOTS[dst_slot] = KNOB_SLOTS[src_slot];
+    EQ_CUT_SLOTS[dst_slot] = EQ_CUT_SLOTS[src_slot];
     dst->nam1_cap_idx = DSP_CAP_NONE;
     dst->nam2_cap_idx = prev_nam2_cap;
     dst->cab1_ir_idx  = CAB_IR_NONE;
@@ -1057,12 +1183,26 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     } else {
         dst->nam2_cap_idx = DSP_CAP_NONE;
     }
-    if (src->cab1_ir_idx < CAB_IR_POOL_SIZE && IR_POOL[src->cab1_ir_idx].valid == IR_VALID_MAGIC) {
+    const int16_t *src_tail = long_tail_of(src->cab1_ir_idx);
+    if (ir_entry_usable(src->cab1_ir_idx)) {
         uint8_t ir1 = alloc_ir_idx(dst_slot, 0);
         IR_POOL[ir1] = IR_POOL[src->cab1_ir_idx];
         dst->cab1_ir_idx = ir1;
+        if (src_tail) {
+            /* Long IR: copy the second half into the copy's own CAB 2 entry and re-link the halves. */
+            uint8_t t = alloc_ir_idx(dst_slot, 1);
+            IR_POOL[t] = IR_POOL[(uint8_t)IR_POOL[src->cab1_ir_idx].name[23]];
+            IR_POOL[t].name[23]   = (char)ir1;
+            IR_POOL[ir1].name[23] = (char)t;
+            dst->cab2_ir_idx = t;
+        } else if (IR_POOL[ir1].valid == IR_LONG_MAGIC) {
+            IR_POOL[ir1].valid    = IR_VALID_MAGIC; /* its second half was lost: copy as 1024 */
+            IR_POOL[ir1].name[23] = 0;
+        }
     }
-    if (src->cab2_ir_idx < CAB_IR_POOL_SIZE && IR_POOL[src->cab2_ir_idx].valid == IR_VALID_MAGIC) {
+    if (src_tail) {
+        /* CAB 2 entry already holds the long IR's second half */
+    } else if (src->cab2_ir_idx < CAB_IR_POOL_SIZE && IR_POOL[src->cab2_ir_idx].valid == IR_VALID_MAGIC) {
         uint8_t ir2 = alloc_ir_idx(dst_slot, 1);
         IR_POOL[ir2] = IR_POOL[src->cab2_ir_idx];
         dst->cab2_ir_idx = ir2;
@@ -1159,6 +1299,82 @@ void dsp_set_split_cfg(const split_cfg_t *cfg, const uint8_t lanes[FX_NUM_BLOCKS
     }
 }
 
+int dsp_restore_saved_slot_records(uint8_t *sector0, uint32_t flash_pool_off, int slot) {
+    if (slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
+    const struct { const void *addr; uint32_t len; } recs[4] = {
+        { &SLOTS[slot],        sizeof(preset_slot_t) },
+        { &EQ_CUT_SLOTS[slot], sizeof(eq_cut_cfg_t) },
+        { &KNOB_SLOTS[slot],   sizeof(knob_map_t) },
+        { &EQ_SLOTS[slot],     sizeof(eq_ext_cfg_t) },
+    };
+    for (int i = 0; i < 4; i++) {
+        uint32_t rel = (uint32_t)((uintptr_t)recs[i].addr - 0x20248000u);
+        if (!qspi_ro_read(flash_pool_off + rel, sector0 + rel, recs[i].len)) return 0;
+    }
+    return 1;
+}
+
+static void eq_cut_default(eq_cut_cfg_t *c) {
+    c->magic    = EQ_CUT_MAGIC;
+    c->lo_cc    = EQ_CUT_LO_OFF;
+    c->hi_cc    = EQ_CUT_HI_OFF;
+    c->reserved = 0u;
+}
+
+void dsp_set_eq_cut(int slot_or_live, uint8_t lo_cc, uint8_t hi_cc) {
+    eq_cut_cfg_t c;
+    eq_cut_default(&c);
+    c.lo_cc = lo_cc & 0x7Fu;
+    c.hi_cc = hi_cc & 0x7Fu;
+    int slot = (slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) ? slot_or_live : (int)g_dsp.active_slot;
+    if (slot < DSP_NUM_SLOTS) EQ_CUT_SLOTS[slot] = c;
+    if ((uint8_t)slot == g_dsp.active_slot || slot_or_live < 0 || slot_or_live >= DSP_NUM_SLOTS) {
+        g_dsp.eq_cut = c;
+        fx_set_eq_cut(c.lo_cc, c.hi_cc);
+    }
+}
+
+void knob_map_default(knob_map_t *m) {
+    memset(m, 0, sizeof(*m));
+    m->magic = KNOB_MAP_MAGIC;
+    for (uint32_t l = 0; l < KNOB_LAYERS; l++) {
+        for (uint32_t k = 0; k < KNOB_COUNT; k++) {
+            m->t[l][k].block = KNOB_BUILTIN;
+            m->t[l][k].pidx  = 0u;
+        }
+    }
+}
+
+void knob_map_from_wire(knob_map_t *m, const uint8_t wire[KNOB_MAP_WIRE]) {
+    knob_map_default(m);
+    for (uint32_t i = 0; i < KNOB_LAYERS * KNOB_COUNT; i++) {
+        uint8_t blk = wire[i * 2u] & 0x7Fu;
+        uint8_t pid = wire[i * 2u + 1u] & 0x7Fu;
+        if (blk < FX_NUM_BLOCKS && pid < 4u) {
+            m->t[i / KNOB_COUNT][i % KNOB_COUNT].block = blk;
+            m->t[i / KNOB_COUNT][i % KNOB_COUNT].pidx  = pid;
+        }
+    }
+}
+
+void knob_map_to_wire(const knob_map_t *m, uint8_t wire[KNOB_MAP_WIRE]) {
+    for (uint32_t i = 0; i < KNOB_LAYERS * KNOB_COUNT; i++) {
+        const knob_target_t *t = &m->t[i / KNOB_COUNT][i % KNOB_COUNT];
+        int ok = t->block < FX_NUM_BLOCKS && t->pidx < 4u;
+        wire[i * 2u]      = ok ? t->block : KNOB_BUILTIN;
+        wire[i * 2u + 1u] = ok ? t->pidx : 0u;
+    }
+}
+
+void dsp_set_knob_map(int slot_or_live, const knob_map_t *m) {
+    if (slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
+        KNOB_SLOTS[slot_or_live] = *m;
+        if ((uint8_t)slot_or_live == g_dsp.active_slot) g_dsp.knobs = *m;
+    } else {
+        g_dsp.knobs = *m; /* live edit of the active preset; kept on Save */
+    }
+}
+
 void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *cfg) {
     if (!cfg) return;
     eq_ext_cfg_t clean;
@@ -1236,8 +1452,8 @@ void dsp_set_fx_model(uint8_t block, uint8_t model) {
         preset_slot_t *s = &SLOTS[g_dsp.active_slot];
         int unit = (block == FX_CAB1) ? 0 : 1;
         uint8_t ir_idx = (unit == 0) ? s->cab1_ir_idx : s->cab2_ir_idx;
-        if (ir_idx < CAB_IR_POOL_SIZE && IR_POOL[ir_idx].valid == IR_VALID_MAGIC) {
-            cab_ir_load_i16(unit, IR_POOL[ir_idx].pcm, IR_POOL[ir_idx].scale);
+        if (ir_entry_usable(ir_idx)) {
+            load_ir_entry(unit, ir_idx);
         }
     }
 }
@@ -1278,8 +1494,13 @@ void dsp_init(void) {
     for (int i = 0; i < DSP_NUM_SLOTS; i++) {
         SLOTS[i].valid = 0;
         fx_eq_ext_default(&EQ_SLOTS[i]);
+        knob_map_default(&KNOB_SLOTS[i]);
+        eq_cut_default(&EQ_CUT_SLOTS[i]);
     }
+    eq_cut_default(&g_dsp.eq_cut);
+    fx_set_eq_cut(g_dsp.eq_cut.lo_cc, g_dsp.eq_cut.hi_cc);
     fx_eq_ext_default(&g_dsp.eq_ext);
+    knob_map_default(&g_dsp.knobs);
     for (int i = 0; i < DSP_CAP_POOL_SIZE; i++) CAP_POOL[i].valid = 0;
     for (uint32_t i = 0u; i < CAB_IR_POOL_SIZE; i++) IR_POOL[i].valid = 0;
     fx_init();
@@ -1380,19 +1601,76 @@ static inline float smoothstep_01(float t) {
     return t * t * (3.0f - 2.0f * t);
 }
 
+/* Fixed output gain when the preset volume is applied before Delay/Reverb. master_vol_curve()
+ * peaks at ~1.9, so the gain applied before them stays <= 1 and their buffers never see more
+ * level than they did with the volume at the output. */
+#define VOL_POST_GAIN 2.0f
+
+static inline int cat_is_time_fx(uint8_t cat) {
+    return cat == FXCAT_DELAY || cat == FXCAT_REVERB;
+}
+
+/* Blocks whose sound doesn't depend on input level, so a gain can move across them. */
+static inline int block_is_linear(uint8_t blk, uint8_t cat) {
+    return blk == FX_CAB1 || blk == FX_CAB2 || cat == FXCAT_EQ || cat == FXCAT_MOD || cat == FXCAT_MOD2
+        || cat_is_time_fx(cat);
+}
+
+static void append_lane(uint8_t *seq, int *n, const uint8_t *ord, const uint8_t *lanes, int lane) {
+    for (int step = 0; step < FX_NUM_BLOCKS; step++) {
+        uint8_t blk = ord[step];
+        if (blk < FX_NUM_BLOCKS && (lane < 0 || lanes[blk] == lane)) seq[(*n)++] = blk;
+    }
+}
+
+/* Can the preset volume be applied just before the first Delay/Reverb instead of at the output?
+ * Yes when every enabled block processed from there on is linear: the steady sound is then the
+ * same, and Delay/Reverb tails keep the volume of the preset that made them across a preset
+ * switch (with the volume at the output, a tail took the NEW preset's volume: up to +20 dB).
+ * Processing order is PRE, A, B, POST in split mode (A before B is conservative). */
+static int volume_before_time_fx(const fx_block_t *fx, const uint8_t *ord, const uint8_t *lanes,
+                                 const split_cfg_t *sp) {
+    uint8_t seq[FX_NUM_BLOCKS];
+    int n = 0;
+    if (!sp->enabled) {
+        append_lane(seq, &n, ord, lanes, -1);
+    } else {
+        append_lane(seq, &n, ord, lanes, LANE_PRE);
+        append_lane(seq, &n, ord, lanes, LANE_A);
+        append_lane(seq, &n, ord, lanes, LANE_B);
+        append_lane(seq, &n, ord, lanes, LANE_POST);
+    }
+    int seen_time = 0;
+    for (int i = 0; i < n; i++) {
+        uint8_t blk = seq[i];
+        uint8_t cat = fx_effective_cat(blk, fx[blk].model);
+        if (cat_is_time_fx(cat)) {
+            seen_time = 1;
+        } else if (seen_time && fx[blk].enabled && !block_is_linear(blk, cat)) {
+            return 0;
+        }
+    }
+    return seen_time;
+}
+
+static inline void apply_env(float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE], const float env[DSP_BLOCK_SIZE]) {
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        bl[i] *= env[i];
+        br[i] *= env[i];
+    }
+}
+
 static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
                              const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
-                             int do_pre_fade, const float fade_env[DSP_BLOCK_SIZE], int *pre_faded) {
+                             const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
     uint8_t cat = fx_effective_cat(blk, fb->model);
 
-    /* Apply smooth pre-trails micro-VCA fade RIGHT BEFORE Delay & Reverb so wet trails
-     * stay 100% untouched at full volume and ZERO clicks ever enter Delay/Reverb! */
-    if (do_pre_fade && !(*pre_faded) && (cat == FXCAT_DELAY || cat == FXCAT_REVERB)) {
-        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-            bl[i] *= fade_env[i];
-            br[i] *= fade_env[i];
-        }
-        *pre_faded = 1;
+    /* Pre-trails stage RIGHT BEFORE the first Delay / Reverb: the preset-switch fade (so no click
+     * ever enters Delay/Reverb and their tails ring on untouched) times the preset volume when it
+     * is applied here (volume_before_time_fx). */
+    if (!(*pre_applied) && cat_is_time_fx(cat)) {
+        apply_env(bl, br, pre_env);
+        *pre_applied = 1;
     }
 
     if (!fb->enabled) {
@@ -1494,6 +1772,27 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         if (g_sw_fade_pos >= SW_FADEIN_SAMPLES) g_sw_state = SW_IDLE;
     }
 
+    /* Preset volume, split between the pre-trails stage and the output (product = volume always):
+     *   og[i]   volume, slewed (~2.6 ms);
+     *   pre[i]  part applied before Delay/Reverb (1.0 when the volume stays at the output);
+     *   pre_env = pre * switch fade, applied at the first Delay/Reverb (or at the end if none). */
+    float og_env[DSP_BLOCK_SIZE], pre_gain[DSP_BLOCK_SIZE], pre_env[DSP_BLOCK_SIZE];
+    {
+        float split_tgt = volume_before_time_fx(fx_arr, ord_arr, lane_arr, sp) ? 1.0f : 0.0f;
+        float og = g_out_gain_slew, sp_s = g_vol_split_slew;
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            og += 0.008f * (out_gain_tgt - og);
+            sp_s += 0.002f * (split_tgt - sp_s); /* ~10 ms: only moves when the chain changes */
+            float pre = 1.0f + sp_s * (og * (1.0f / VOL_POST_GAIN) - 1.0f);
+            og_env[i]   = og;
+            pre_gain[i] = pre;
+            pre_env[i]  = do_pre_fade ? pre * fade_env[i] : pre;
+        }
+        g_out_gain_slew  = og;
+        g_vol_split_slew = sp_s;
+        fx_set_time_fx_level(pre_gain[DSP_BLOCK_SIZE - 1]);
+    }
+
     float pk_in = g_dsp.in_peak * 0.92f;
     float blk_in_max = 0.0f;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -1546,7 +1845,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                 uint8_t blk = ord_arr[step];
                 if (blk >= FX_NUM_BLOCKS) continue;
                 run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
-                                 do_pre_fade, fade_env, &pre_faded);
+                                 pre_env, &pre_faded);
             }
         } else {
             /* 2-Path Parallel Split Mode:
@@ -1559,7 +1858,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_PRE) {
                     run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
-                                     do_pre_fade, fade_env, &pre_faded);
+                                     pre_env, &pre_faded);
                 }
             }
 
@@ -1591,25 +1890,31 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                 g_xo_lp1_r = lp1_r; g_xo_lp2_r = lp2_r;
             }
 
+            /* Each path gets the pre-trails stage exactly once: at its own first Delay/Reverb, or at
+             * the end of the path when only the other path has one. */
+            int pf_split = pre_faded;
+
             /* Run Path A (top lane) */
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_A) {
                     run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
-                                     do_pre_fade, fade_env, &pre_faded);
+                                     pre_env, &pre_faded);
                 }
             }
 
             /* Run Path B (bottom lane) */
-            int dummy_pf = pre_faded;
+            int pf_b = pf_split;
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_B) {
                     run_single_block(blk, g_pathb_l, g_pathb_r, &fx_arr[blk], nam1_ok, nam2_ok,
-                                     do_pre_fade, fade_env, &dummy_pf);
+                                     pre_env, &pf_b);
                 }
             }
-            if (dummy_pf) pre_faded = 1;
+            if (pre_faded && !pf_b) apply_env(g_pathb_l, g_pathb_r, pre_env);
+            if (pf_b && !pre_faded) apply_env(g_buf_l, g_buf_r, pre_env);
+            pre_faded = pre_faded || pf_b;
 
             /* Merge node: Level A/B, Stereo Pan A/B, Phase 180 B, and A/B Blend (64 = full A + full B) */
             float ga = (sp->level_a == 0u) ? 0.0f : ((float)sp->level_a * (1.0f / 96.0f));
@@ -1640,20 +1945,16 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_POST) {
                     run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
-                                     do_pre_fade, fade_env, &pre_faded);
+                                     pre_env, &pre_faded);
                 }
             }
         }
-        if (do_pre_fade && !pre_faded) {
-            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-                g_buf_l[i] *= fade_env[i];
-                g_buf_r[i] *= fade_env[i];
-            }
-        }
+        if (!pre_faded) apply_env(g_buf_l, g_buf_r, pre_env);
     } else {
+        /* Fully bypassed: only the tails run here; the output adds the dry signal back. */
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-            g_buf_l[i] = dry_mono[i];
-            g_buf_r[i] = dry_mono[i];
+            g_buf_l[i] = 0.0f;
+            g_buf_r[i] = 0.0f;
         }
         /* Let existing Delay & Reverb tails ring out even when Bypassed (when Trails ON)! */
         if (g_dsp.trails_en) {
@@ -1664,21 +1965,23 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
 
     float pk_out = g_dsp.out_peak * 0.92f;
     float blk_out_max = 0.0f;
-    float og = g_out_gain_slew;
     int   bad_float = 0;
 
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        og += 0.008f * (out_gain_tgt - og);
+        /* Rest of the volume, applied at the output (pre only reaches 0 at volume 0, where the
+         * split is complete and the output gain is exactly VOL_POST_GAIN). */
+        float post = (pre_gain[i] > 1e-6f) ? og_env[i] / pre_gain[i] : VOL_POST_GAIN;
         byp_s += 0.015f * (byp_tgt - byp_s); /* ~5 ms smooth bypass crossfade */
         float yl, yr;
         if (run_rig) {
-            float wl = g_buf_l[i] * og;
-            float wr = g_buf_r[i] * og;
+            float wl = g_buf_l[i] * post;
+            float wr = g_buf_r[i] * post;
             yl = wl * (1.0f - byp_s) + dry_mono[i] * byp_s;
             yr = wr * (1.0f - byp_s) + dry_mono[i] * byp_s;
         } else {
-            yl = g_buf_l[i];
-            yr = g_buf_r[i];
+            /* Tails keep the level they had while the rig was active. */
+            yl = dry_mono[i] + g_buf_l[i] * post;
+            yr = dry_mono[i] + g_buf_r[i] * post;
         }
         if (!is_finite_f32(yl) || !is_finite_f32(yr)) {
             yl = 0.0f;
@@ -1714,7 +2017,6 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         fx_reset_state();
         g_xo_lp1_l = g_xo_lp2_l = g_xo_lp1_r = g_xo_lp2_r = 0.0f;
     }
-    g_out_gain_slew = og;
     g_bypass_slew   = byp_s;
     g_dsp.out_peak = pk_out;
     if (blk_out_max > g_meter_out_hold) g_meter_out_hold = blk_out_max;

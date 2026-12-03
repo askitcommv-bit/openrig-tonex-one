@@ -10,7 +10,9 @@
 //!    Shared monitoring and USB re-amp routing.
 
 pub mod key_map;
+pub mod mapping;
 pub mod meta;
+pub mod rig;
 pub mod shell;
 pub mod single_instance;
 pub mod store;

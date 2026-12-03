@@ -1,8 +1,9 @@
 MEMORY {
   ITCM  (rwx) : ORIGIN = 0x00000000, LENGTH = 0x20000   /* 128 KB ITCM (4 FlexRAM banks) */
   DTCM  (rwx) : ORIGIN = 0x20000000, LENGTH = 0x60000   /* 384 KB DTCM (12 FlexRAM banks!) */
-  OCRAM (rwx) : ORIGIN = 0x20220000, LENGTH = 0x20000   /* 128 KB code + rodata in OCRAM2 (safe above ROM stack) */
-  USBDMA(rwx) : ORIGIN = 0x20240000, LENGTH = 0x08000   /*  32 KB USB1 DMA buffers & dQH/dTD */
+  OCRAM (rwx) : ORIGIN = 0x20220000, LENGTH = 0x21800   /* 134 KB code + rodata in OCRAM2 (safe above ROM stack); the
+                                                           flash slot holding this image is 136 KB (0x3000..0x25000) */
+  USBDMA(rwx) : ORIGIN = 0x20241800, LENGTH = 0x06800   /*  26 KB USB1 DMA buffers & dQH/dTD (~25.1 KB used; dQH 2 KB aligned) */
   SLOTS (rwx) : ORIGIN = 0x20248000, LENGTH = 0x38000   /* 224 KB Preset / Capture / IR Pools */
 }
 

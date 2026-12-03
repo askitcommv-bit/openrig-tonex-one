@@ -2,6 +2,7 @@
 
 pub mod device;
 pub mod map;
+pub mod resample;
 pub mod router;
 pub mod tonex;
 

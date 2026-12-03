@@ -47,8 +47,7 @@ pub fn show(
                 });
 
                 ui.separator();
-                midi_pill(ui, midi, out);
-                keys_pill(ui, out);
+                midi_menu::pills(ui, midi.map(|(name, _)| name), midi.and_then(|(_, r)| r), out);
                 ui.add_space(10.0);
 
                 // Active Preset Name + Unsaved indicator
@@ -136,92 +135,3 @@ pub fn show(
         });
 }
 
-fn midi_pill(ui: &mut egui::Ui, midi: Option<(&str, Midi)>, out: &mut Vec<Intent>) {
-    let label = match midi {
-        Some((name, Some(r))) => format!("MIDI: {name} ({})", r.map().mappings.len()),
-        _ => "MIDI: none".into(),
-    };
-    let color = if midi.is_some() {
-        theme::OK
-    } else {
-        theme::MUTED
-    };
-    ui.menu_button(RichText::new(label).size(12.0).color(color), |ui| {
-        if let Some((_, Some(r))) = midi {
-            if r.map().mappings.is_empty() {
-                ui.label(
-                    RichText::new("Right-click any knob, preset, or block to Learn MIDI…")
-                        .color(theme::MUTED),
-                );
-            } else {
-                for m in &r.map().mappings {
-                    ui.horizontal(|ui| {
-                        ui.label(format!(
-                            "{} -> {}",
-                            midi_menu::describe(m.control),
-                            m.target.label()
-                        ));
-                        if ui.small_button("×").clicked() {
-                            out.push(Intent::MidiForget(m.target.clone()));
-                        }
-                    });
-                }
-                ui.separator();
-                if ui.button("Clear all mappings").clicked() {
-                    out.push(Intent::MidiClear);
-                    ui.close_menu();
-                }
-            }
-            ui.separator();
-            if ui.button("Export mappings…").clicked() {
-                out.push(Intent::MidiExport);
-                ui.close_menu();
-            }
-            if ui.button("Import mappings…").clicked() {
-                out.push(Intent::MidiImport);
-                ui.close_menu();
-            }
-        }
-        if ui.button("Reconnect MIDI controller").clicked() {
-            out.push(Intent::MidiReconnect);
-            ui.close_menu();
-        }
-    });
-}
-
-fn keys_pill(ui: &mut egui::Ui, out: &mut Vec<Intent>) {
-    let km = crate::key_map::current(ui.ctx());
-    let count = km.as_ref().map(|d| d.mappings.len()).unwrap_or(0);
-    let label = if count > 0 {
-        format!("Keys ({count})")
-    } else {
-        "Keys".into()
-    };
-    let color = if count > 0 {
-        Color32::from_rgb(75, 200, 225)
-    } else {
-        theme::MUTED
-    };
-    ui.menu_button(RichText::new(label).size(12.0).color(color), |ui| {
-        if let Some(data) = km.as_ref().filter(|d| !d.mappings.is_empty()) {
-            for m in &data.mappings {
-                ui.horizontal(|ui| {
-                    ui.label(format!("[{}] -> {}", m.binding.label(), m.target.label()));
-                    if ui.small_button("×").clicked() {
-                        out.push(Intent::KeyForget(m.target.clone()));
-                    }
-                });
-            }
-            ui.separator();
-            if ui.button("Clear all key mappings").clicked() {
-                out.push(Intent::KeyClear);
-                ui.close_menu();
-            }
-        } else {
-            ui.label(
-                RichText::new("Right-click any preset, block, or button -> Map Keyboard Key…")
-                    .color(theme::MUTED),
-            );
-        }
-    });
-}

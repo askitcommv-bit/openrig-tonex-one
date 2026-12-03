@@ -14,7 +14,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SECTOR_SIZE: usize = 4096;
-const OPENRIG_IMAGE_SIZE: usize = 0x26000; // 152 KB (38 x 4 KB sectors)
+/// QSPI layout of the installed image: FCB, IVT, boot stub + boot_meta, then the firmware slot and
+/// the default NAM capture. Firmware v1.2.11 grew the slot from 128 KB to 136 KB.
+const FW_SLOT_OFFSET: usize = 0x3000;
+const FW_SLOT_SIZE: usize = 0x2_2000; // 136 KB
+/// Largest firmware binary: the OCRAM code region in link_fw.ld (134 KB from 0x2022_0000) minus
+/// the 64-byte IVT gap before 0x2022_0040, where the binary starts.
+const FW_MAX_LEN: usize = 0x2_1800 - 0x40;
+const NAMB_OFFSET: usize = FW_SLOT_OFFSET + FW_SLOT_SIZE; // 0x2_5000
+const NAMB_MAX_LEN: usize = 12 * 1024;
+const OPENRIG_IMAGE_SIZE: usize = NAMB_OFFSET + NAMB_MAX_LEN; // 160 KB (40 x 4 KB sectors)
 const MAX_SECTOR_RETRIES: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,13 +271,13 @@ fn build_openrig_qspi_image(fcb: &[u8; 512]) -> Result<Vec<u8>, String> {
             BUNDLED_BOOT_STUB.len()
         ));
     }
-    if BUNDLED_FW_BIN.len() > 128 * 1024 {
+    if BUNDLED_FW_BIN.len() > FW_MAX_LEN {
         return Err(format!(
-            "Bundled firmware too large ({} B > 128 KB).",
+            "Bundled firmware too large ({} B > {FW_MAX_LEN} B).",
             BUNDLED_FW_BIN.len()
         ));
     }
-    if BUNDLED_NAMB_BIN.len() > 12 * 1024 {
+    if BUNDLED_NAMB_BIN.len() > NAMB_MAX_LEN {
         return Err(format!(
             "Bundled default NAMB too large ({} B > 12 KB).",
             BUNDLED_NAMB_BIN.len()
@@ -309,10 +318,10 @@ fn build_openrig_qspi_image(fcb: &[u8; 512]) -> Result<Vec<u8>, String> {
     let namb_len_aligned4 = ((BUNDLED_NAMB_BIN.len() + 3) & !3) as u32;
     let boot_meta: [u32; 8] = [
         0x4742_524F, // "ORBG"
-        0x6000_3000,
+        0x6000_0000 + FW_SLOT_OFFSET as u32,
         0x2022_0040,
         fw_len_aligned4,
-        0x6002_3000,
+        0x6000_0000 + NAMB_OFFSET as u32,
         0x2027_D000,
         namb_len_aligned4,
         0x2022_0041,
@@ -322,10 +331,10 @@ fn build_openrig_qspi_image(fcb: &[u8; 512]) -> Result<Vec<u8>, String> {
     }
 
     // 0x3000..: OpenRig firmware binary
-    img[0x3000..0x3000 + BUNDLED_FW_BIN.len()].copy_from_slice(BUNDLED_FW_BIN);
+    img[FW_SLOT_OFFSET..FW_SLOT_OFFSET + BUNDLED_FW_BIN.len()].copy_from_slice(BUNDLED_FW_BIN);
 
-    // 0x23000..: Default NAM A2-Lite weights
-    img[0x23000..0x23000 + BUNDLED_NAMB_BIN.len()].copy_from_slice(BUNDLED_NAMB_BIN);
+    // 0x25000..: Default NAM A2-Lite weights
+    img[NAMB_OFFSET..NAMB_OFFSET + BUNDLED_NAMB_BIN.len()].copy_from_slice(BUNDLED_NAMB_BIN);
 
     Ok(img)
 }
@@ -538,11 +547,11 @@ fn run_install_worker(
     );
     let fcb = fetch_fcb_512(dev, cancel)?;
 
-    // 2. Build 152 KB bootable i.MX RT1061 QSPI image + expected SHA-256
+    // 2. Build 160 KB bootable i.MX RT1061 QSPI image + expected SHA-256
     on_progress(
         0.08,
         &format!("Building OpenRig {BUNDLED_FW_VERSION} boot image…"),
-        "152 KB (FCB + IVT + Boot Stub + FW + Default NAM)",
+        "160 KB (FCB + IVT + Boot Stub + FW + Default NAM)",
     );
     let image = build_openrig_qspi_image(&fcb)?;
     let expected_sha = sha256_bytes(&image);
@@ -550,7 +559,7 @@ fn run_install_worker(
     // 3. Unlock verified flash writer
     begin_flash_write(dev, 0, image.len() as u32, cancel, unlocked)?;
 
-    // 4. Stream all 38 x 4 KB sectors with per-sector CRC32 + verify
+    // 4. Stream all 40 x 4 KB sectors with per-sector CRC32 + verify
     let stats = stream_sectors(
         dev,
         &image,
@@ -731,6 +740,26 @@ fn run_restore_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The installed image: boot_meta points at the firmware and default capture where they are,
+    /// and the bundled firmware fits the 136 KB slot and the RAM code region.
+    #[test]
+    fn install_image_layout_matches_boot_meta() {
+        let fcb = [0u8; 512];
+        let img = build_openrig_qspi_image(&fcb).expect("bundled firmware fits");
+        assert_eq!(img.len(), 0x2_8000);
+        let u32_at = |o: usize| u32::from_le_bytes(img[o..o + 4].try_into().unwrap());
+        assert_eq!(u32_at(0x2080), 0x4742_524F); // "ORBG"
+        assert_eq!(u32_at(0x2084), 0x6000_3000); // firmware in flash
+        assert_eq!(u32_at(0x2088), 0x2022_0040); // firmware in RAM
+        assert_eq!(u32_at(0x208C) as usize, (BUNDLED_FW_BIN.len() + 3) & !3);
+        assert_eq!(u32_at(0x2090), 0x6002_5000); // default capture in flash
+        assert_eq!(&img[FW_SLOT_OFFSET..FW_SLOT_OFFSET + BUNDLED_FW_BIN.len()], BUNDLED_FW_BIN);
+        assert_eq!(&img[NAMB_OFFSET..NAMB_OFFSET + BUNDLED_NAMB_BIN.len()], BUNDLED_NAMB_BIN);
+        assert!(BUNDLED_FW_BIN.len() <= FW_MAX_LEN && FW_MAX_LEN <= FW_SLOT_SIZE);
+        // Nothing of the firmware spills into the capture's sectors.
+        assert!(FW_SLOT_OFFSET + BUNDLED_FW_BIN.len() <= NAMB_OFFSET);
+    }
 
     fn synthetic_stock_dump() -> Vec<u8> {
         let mut data = vec![0xFFu8; 1024 * 1024]; // 1 MB power-of-2 QSPI image

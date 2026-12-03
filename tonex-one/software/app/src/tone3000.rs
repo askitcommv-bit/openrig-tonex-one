@@ -261,7 +261,7 @@ fn run(key: String, jobs: Receiver<Job>, events: Sender<Event>, cancel: Arc<Atom
     for job in jobs {
         let result = (|| -> Result<(), Error> {
             if let Job::Pick(filter) = job {
-                let picked = pod_tone3000::oauth::select_tone(&key, filter, &cancel, |url| send(Event::Waiting(url.to_string())))?;
+                let picked = pod_tone3000::oauth::select_tone_as(crate::app::PRODUCT_NAME, &key, filter, &cancel, |url| send(Event::Waiting(url.to_string())))?;
                 store().save(&picked.tokens)?;
                 client = Some(Client::new(key.clone(), picked.tokens, store()));
                 send(Event::SignedIn);

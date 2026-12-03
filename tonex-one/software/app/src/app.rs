@@ -28,11 +28,14 @@ pub struct TonexOneRig {
     ui: UiState,
 }
 
+/// The app's name as users see it (window title, About, the TONE3000 sign-in page).
+pub const PRODUCT_NAME: &str = "OpenRig for ToneX One";
+
 impl RigModule for TonexOneRig {
     fn meta() -> AppMeta {
         let ver = env!("CARGO_PKG_VERSION");
         AppMeta {
-            product_name: "OpenRig for ToneX One".into(),
+            product_name: PRODUCT_NAME.into(),
             target_subtitle: "for ToneX One".into(),
             version: ver.into(),
             github_repo: "askitcommv-bit/openrig-tonex-one".into(),
@@ -43,7 +46,7 @@ impl RigModule for TonexOneRig {
             } else {
                 "Local\\ToneXOneSoftware_SingleInstance_v1".into()
             },
-            window_title_match: "OpenRig for ToneX One".into(),
+            window_title_match: PRODUCT_NAME.into(),
             data_dir_name: "pod-hd-open".into(),
             window_state_file: "tonex_window_state.json".into(),
             min_window_size: [900.0, 560.0],
@@ -232,6 +235,7 @@ impl RigModule for TonexOneRig {
             });
         views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
         views::tonex::show_cpu_warn_popup(ctx, &mut self.tonex);
+        views::tonex::show_ir_prompt(ctx, &self.tonex, &mut out);
         views::firmware::show(ctx, &self.tonex, &mut self.fw_boot, &mut out);
 
         if self.ui.tone3000.open {

@@ -21,7 +21,7 @@ use windows::Win32::Media::Audio::{
     IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioRenderClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDCLNT_STREAMOPTIONS_RAW, DEVICE_STATE_ACTIVE,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, WAVE_FORMAT_PCM,
 };
@@ -585,7 +585,8 @@ unsafe fn try_open_shared_low_latency(
     })
 }
 
-unsafe fn try_open_shared_standard(device: &IMMDevice) -> anyhow::Result<OpenedClient> {
+/// `extra_flags`: e.g. `AUDCLNT_STREAMFLAGS_LOOPBACK` to capture what a render endpoint plays.
+unsafe fn try_open_shared_standard(device: &IMMDevice, extra_flags: u32) -> anyhow::Result<OpenedClient> {
     let client: IAudioClient = device
         .Activate(CLSCTX_ALL, None)
         .context("Activate IAudioClient (shared) failed")?;
@@ -601,7 +602,7 @@ unsafe fn try_open_shared_standard(device: &IMMDevice) -> anyhow::Result<OpenedC
         client
             .Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | extra_flags,
                 0,
                 0,
                 guard.0,
@@ -619,7 +620,8 @@ unsafe fn try_open_shared_standard(device: &IMMDevice) -> anyhow::Result<OpenedC
         let ext = build_waveformat_ext(fallback_fmt);
         let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+            | extra_flags;
         client
             .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &ext.Format, None)
             .context("WASAPI Shared Initialize (autoconvert) failed")?;
@@ -702,7 +704,7 @@ fn open_client_with_plan(
             match attempt {
                 LatencyMode::Exclusive => try_open_exclusive(&device, buffer),
                 LatencyMode::SharedLowLatency => try_open_shared_low_latency(&device, buffer),
-                LatencyMode::SharedStandard => try_open_shared_standard(&device),
+                LatencyMode::SharedStandard => try_open_shared_standard(&device, 0),
             }
         };
         match res {
@@ -774,6 +776,25 @@ impl CaptureStream {
                 info: opened.info,
                 started: false,
             })
+        }
+    }
+
+    /// Opens a loopback capture of what Windows plays on the render endpoint `render_id`
+    /// (shared mode, that endpoint's mix format). It delivers no packets while nothing plays.
+    pub fn open_loopback(render_id: &str) -> anyhow::Result<Self> {
+        ensure_com();
+        let device = open_imm_device(render_id).with_context(|| format!("Audio endpoint not found ({render_id})"))?;
+        // SAFETY: COM initialized on this thread; client owned here.
+        unsafe {
+            let opened = try_open_shared_standard(&device, AUDCLNT_STREAMFLAGS_LOOPBACK)?;
+            let capture: IAudioCaptureClient = match opened.client.GetService() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = CloseHandle(opened.event);
+                    return Err(e.into());
+                }
+            };
+            Ok(Self { client: opened.client, capture, event: opened.event, info: opened.info, started: false })
         }
     }
 

@@ -43,6 +43,17 @@ pub struct SavedDiRiff {
     pub path: PathBuf,
 }
 
+/// Windows' volume for Speakers (ToneX One) (mirrors `pod_device::wasapi::VolumeState`,
+/// which only exists on Windows).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowsVolume {
+    /// Slider position, 0.0 ..= 1.0.
+    pub level: f32,
+    /// Gain the slider applies, in dB (0.0 at 100%).
+    pub db: f32,
+    pub muted: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct LooperSnapshot {
     pub mode: LooperMode,
@@ -55,6 +66,9 @@ pub struct LooperSnapshot {
     pub active_name: String,
     pub waveform: Vec<f32>,
     pub note: Option<String>,
+    /// Windows' volume for Speakers (ToneX One). The loop is played in shared mode, so it is
+    /// scaled by this. `None` while the device isn't found.
+    pub windows_volume: Option<WindowsVolume>,
 }
 
 struct SharedState {
@@ -70,6 +84,9 @@ struct SharedState {
     note: Option<String>,
     /// Set by worker when max recording length hits 30 s so UI knows to flip to Playing.
     auto_finished_rec: bool,
+    windows_volume: Option<WindowsVolume>,
+    /// Slider position the UI asked for, applied by the worker.
+    set_windows_volume: Option<f32>,
 }
 
 impl Default for SharedState {
@@ -86,6 +103,8 @@ impl Default for SharedState {
             waveform: Vec::new(),
             note: None,
             auto_finished_rec: false,
+            windows_volume: None,
+            set_windows_volume: None,
         }
     }
 }
@@ -159,6 +178,18 @@ impl DiLooper {
             active_name: g.active_name.clone(),
             waveform: g.waveform.clone(),
             note: g.note.clone(),
+            windows_volume: g.windows_volume,
+        }
+    }
+
+    /// Moves Windows' volume slider for Speakers (ToneX One) (0.0 ..= 1.0) and unmutes it.
+    pub fn set_windows_volume(&self, level: f32) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.set_windows_volume = Some(level.clamp(0.0, 1.0));
+            if let Some(v) = g.windows_volume.as_mut() {
+                v.level = level.clamp(0.0, 1.0);
+                v.muted = false;
+            }
         }
     }
 
@@ -493,6 +524,61 @@ fn find_tonex_endpoint(flow: pod_device::wasapi::Flow) -> Option<String> {
         .map(|d| d.id)
 }
 
+/// Keeps `SharedState::windows_volume` in step with Windows' slider for Speakers (ToneX One)
+/// (the user may move it in Windows at any time) and applies slider moves asked for by the UI.
+#[cfg(windows)]
+struct VolumeWatch {
+    endpoint: Option<pod_device::wasapi::EndpointVolume>,
+    next_open: Instant,
+    next_read: Instant,
+}
+
+#[cfg(windows)]
+impl VolumeWatch {
+    const READ_EVERY: Duration = Duration::from_millis(250);
+    const RETRY_EVERY: Duration = Duration::from_secs(2);
+
+    fn new() -> Self {
+        let now = Instant::now();
+        VolumeWatch { endpoint: None, next_open: now, next_read: now }
+    }
+
+    fn poll(&mut self, shared: &Mutex<SharedState>) {
+        use pod_device::wasapi::{EndpointVolume, Flow};
+        let now = Instant::now();
+        if self.endpoint.is_none() && now >= self.next_open {
+            self.next_open = now + Self::RETRY_EVERY;
+            self.endpoint = find_tonex_endpoint(Flow::Playback).and_then(|id| EndpointVolume::open(&id).ok());
+            self.next_read = now;
+        }
+        let pending = shared.lock().ok().and_then(|mut g| g.set_windows_volume.take());
+        let Some(ep) = self.endpoint.as_ref() else {
+            if let Ok(mut g) = shared.lock() {
+                g.windows_volume = None;
+            }
+            return;
+        };
+        if let Some(level) = pending {
+            if ep.set(level).is_err() {
+                self.endpoint = None;
+                return;
+            }
+            self.next_read = now;
+        }
+        if now >= self.next_read {
+            self.next_read = now + Self::READ_EVERY;
+            match ep.get() {
+                Ok(v) => {
+                    if let Ok(mut g) = shared.lock() {
+                        g.windows_volume = Some(WindowsVolume { level: v.level, db: v.db, muted: v.muted });
+                    }
+                }
+                Err(_) => self.endpoint = None,
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
     use pod_device::wasapi::{Capture, Flow, Render};
@@ -504,8 +590,10 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
     let mut ren_scratch: Vec<[f32; 2]> = Vec::with_capacity(1024);
     let mut next_retry = Instant::now();
     let mut last_wf_update = Instant::now();
+    let mut volume = VolumeWatch::new();
 
     while !stop.load(Ordering::Relaxed) {
+        volume.poll(&shared);
         let mode = shared.lock().map(|g| g.mode).unwrap_or(LooperMode::Idle);
 
         match mode {
