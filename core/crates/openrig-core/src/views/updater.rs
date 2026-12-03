@@ -329,6 +329,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                     }
 
                     match &status {
+                        #[cfg(windows)]
                         UpdateStatus::Available(_) => {
                             let dl_btn = egui::Button::new(
                                 RichText::new("Download & Restart")
@@ -339,6 +340,19 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                             .min_size(Vec2::new(148.0, 28.0));
                             if ui.add(dl_btn).clicked() {
                                 action = Some(UpdaterAction::DownloadAndInstall);
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        UpdateStatus::Available(_) => {
+                            let open_btn = egui::Button::new(
+                                RichText::new("Open Release")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(0x19, 0x6f, 0x8a))
+                            .min_size(Vec2::new(124.0, 28.0));
+                            if ui.add(open_btn).clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(&github_url));
                             }
                         }
                         UpdateStatus::Idle
