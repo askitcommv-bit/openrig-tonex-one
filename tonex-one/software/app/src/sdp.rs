@@ -365,7 +365,7 @@ mod macos_hid {
 
     impl HidSdp {
         pub fn open(path: &CStr) -> Result<Self> {
-            let api = hidapi::HidApi::new_without_enumerate().map_err(|e| {
+            let api = hidapi::HidApi::new().map_err(|e| {
                 anyhow!(
                     "Failed to initialize macOS HID API for ToneX One SDP loader: {e}\n\
                      Check System Settings -> Privacy & Security -> Input Monitoring / USB Access \
