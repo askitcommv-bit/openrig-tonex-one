@@ -295,9 +295,11 @@ mod macos_hid {
 
     pub fn find_sdp_device_path() -> Option<CString> {
         let api = hidapi::HidApi::new().ok()?;
-        api.device_list()
+        let found = api
+            .device_list()
             .find(|info| info.vendor_id() == SDP_VID && info.product_id() == SDP_PID)
-            .map(|info| info.path().to_owned())
+            .map(|info| info.path().to_owned());
+        found
     }
 
     pub struct HidSdp {
