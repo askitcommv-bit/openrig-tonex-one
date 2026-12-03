@@ -125,7 +125,13 @@ impl TokenStore {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        std::fs::write(&self.path, sealed).map_err(|e| Error::Other(format!("couldn't save the sign-in: {e}")))
+        std::fs::write(&self.path, sealed).map_err(|e| Error::Other(format!("couldn't save the sign-in: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 
     pub fn clear(&self) {

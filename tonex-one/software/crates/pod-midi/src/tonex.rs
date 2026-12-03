@@ -707,6 +707,11 @@ fn pace_us(us: u64) {
     }
 }
 
+/// Case-insensitive port name match for ToneX One USB MIDI endpoints (Windows WinMM, Linux ALSA, macOS CoreMIDI).
+pub fn matches_port_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains(&PORT_MATCH.to_ascii_lowercase())
+}
+
 impl TonexMidi {
     /// Finds and opens the `"ToneX One NAM A2-Lite"` USB MIDI IN + OUT ports.
     pub fn connect(waker: Waker) -> Result<Self> {
@@ -714,7 +719,7 @@ impl TonexMidi {
         let in_port = midi_in
             .ports()
             .into_iter()
-            .find(|p| midi_in.port_name(p).is_ok_and(|n| n.contains(PORT_MATCH)))
+            .find(|p| midi_in.port_name(p).is_ok_and(|n| matches_port_name(&n)))
             .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI input not found"))?;
         let port_name = midi_in.port_name(&in_port).unwrap_or_else(|_| PORT_MATCH.to_string());
 
@@ -722,7 +727,7 @@ impl TonexMidi {
         let out_port = midi_out
             .ports()
             .into_iter()
-            .find(|p| midi_out.port_name(p).is_ok_and(|n| n.contains(PORT_MATCH)))
+            .find(|p| midi_out.port_name(p).is_ok_and(|n| matches_port_name(&n)))
             .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI output not found"))?;
 
         let (tx, rx) = channel();

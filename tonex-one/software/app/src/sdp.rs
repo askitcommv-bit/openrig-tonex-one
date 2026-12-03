@@ -207,14 +207,19 @@ pub fn is_sdp_present() -> bool {
     linux_hidraw::find_sdp_device_path().is_some()
 }
 
-#[cfg(all(not(windows), not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn is_sdp_present() -> bool {
+    macos_hid::is_sdp_present_cached()
+}
+
+#[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
 pub fn is_sdp_present() -> bool {
     false
 }
 
 /// Opens SDP (waiting up to `timeout`), uploads `a2lite.namb` + IVT-wrapped `fw_bin` to OCRAM,
 /// and jumps to `FW_BASE_ADDR`. Returns the HAB status word (`0x56787856` on open chips).
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn boot_ram_firmware_with_timeout(
     fw_bin: &[u8],
     namb_bin: &[u8],
@@ -225,6 +230,8 @@ pub fn boot_ram_firmware_with_timeout(
     use win as platform_sdp;
     #[cfg(target_os = "linux")]
     use linux_hidraw as platform_sdp;
+    #[cfg(target_os = "macos")]
+    use macos_hid as platform_sdp;
 
     let deadline = Instant::now() + timeout;
     let mut dev = loop {
@@ -275,14 +282,203 @@ pub fn boot_ram_firmware_with_timeout(
     Ok(hab)
 }
 
-#[cfg(all(not(windows), not(target_os = "linux")))]
+#[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
 pub fn boot_ram_firmware_with_timeout(
     _fw_bin: &[u8],
     _namb_bin: &[u8],
     _timeout: Duration,
     _on_progress: &dyn Fn(f32, &str),
 ) -> Result<u32> {
-    bail!("Built-in USB HID SDP loader is currently supported on Windows and Linux only")
+    bail!("Built-in USB HID SDP loader is currently supported on Windows, Linux, and macOS only")
+}
+
+#[cfg(target_os = "macos")]
+mod macos_hid {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    struct PollerState {
+        present: AtomicBool,
+        path: Mutex<Option<CString>>,
+    }
+
+    static POLLER: OnceLock<Arc<PollerState>> = OnceLock::new();
+
+    fn poller() -> &'static Arc<PollerState> {
+        POLLER.get_or_init(|| {
+            let state = Arc::new(PollerState {
+                present: AtomicBool::new(false),
+                path: Mutex::new(None),
+            });
+            let bg = Arc::clone(&state);
+            let _ = std::thread::Builder::new()
+                .name("openrig-macos-sdp-poll".into())
+                .spawn(move || {
+                    // Keep HidApi (and macOS IOHIDManager) bound to this single background
+                    // thread's private CFRunLoop, using full enumeration (0, 0) so
+                    // IOHIDManagerSetDeviceMatching stays NULL across polls.
+                    let mut api = match hidapi::HidApi::new() {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            eprintln!("[openrig-sdp] macOS HidApi::new() failed: {e}");
+                            None
+                        }
+                    };
+                    loop {
+                        if api.is_none() {
+                            api = hidapi::HidApi::new().ok();
+                        }
+                        let found = if let Some(ref mut a) = api {
+                            let _ = a.refresh_devices();
+                            let p = a
+                                .device_list()
+                                .find(|info| {
+                                    info.vendor_id() == SDP_VID && info.product_id() == SDP_PID
+                                })
+                                .map(|info| info.path().to_owned());
+                            p
+                        } else {
+                            None
+                        };
+                        let is_present = found.is_some();
+                        if let Ok(mut guard) = bg.path.lock() {
+                            *guard = found;
+                        }
+                        bg.present.store(is_present, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(600));
+                    }
+                });
+            state
+        })
+    }
+
+    /// Non-blocking SDP presence check safe to call from the macOS UI main thread.
+    pub fn is_sdp_present_cached() -> bool {
+        poller().present.load(Ordering::Relaxed)
+    }
+
+    pub fn find_sdp_device_path() -> Option<CString> {
+        poller().path.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub struct HidSdp {
+        dev: hidapi::HidDevice,
+    }
+
+    impl HidSdp {
+        pub fn open(path: &CStr) -> Result<Self> {
+            let api = hidapi::HidApi::new().map_err(|e| {
+                anyhow!(
+                    "Failed to initialize macOS HID API for ToneX One SDP loader: {e}\n\
+                     Check System Settings -> Privacy & Security -> Input Monitoring / USB Access \
+                     (Systemeinstellungen -> Datenschutz & Sicherheit -> Eingabeueberwachung / USB-Zugriff)."
+                )
+            })?;
+            let dev = api.open_path(path).map_err(|e| {
+                anyhow!(
+                    "Failed to open ToneX One SDP HID device on macOS: {e}\n\
+                     If access was denied, allow this app under System Settings -> Privacy & Security -> \
+                     Input Monitoring / USB Access (Systemeinstellungen -> Datenschutz & Sicherheit -> \
+                     Eingabeueberwachung / USB-Zugriff) and reconnect USB-C."
+                )
+            })?;
+            Ok(Self { dev })
+        }
+
+        fn write_report(&mut self, payload: &[u8]) -> Result<()> {
+            let written = self
+                .dev
+                .write(payload)
+                .map_err(|e| anyhow!("SDP macOS HID write failed: {e}"))?;
+            if written < payload.len() {
+                bail!(
+                    "SDP macOS HID short write ({written} of {} bytes)",
+                    payload.len()
+                );
+            }
+            Ok(())
+        }
+
+        fn read_report(&mut self, timeout_ms: i32) -> Result<Vec<u8>> {
+            let mut buf = vec![0u8; 65];
+            let n = self
+                .dev
+                .read_timeout(&mut buf, timeout_ms)
+                .map_err(|e| anyhow!("SDP macOS HID read failed: {e}"))?;
+            if n == 0 {
+                bail!("SDP macOS HID read timeout");
+            }
+            buf.truncate(n);
+            Ok(buf)
+        }
+
+        fn send_cmd(&mut self, cmd16: [u8; 16]) -> Result<()> {
+            let mut rep = [0u8; 17];
+            rep[0] = 0x01;
+            rep[1..17].copy_from_slice(&cmd16);
+            self.write_report(&rep)
+        }
+
+        pub fn read_status(&mut self) -> Result<u32> {
+            let mut cmd = [0u8; 16];
+            cmd[0] = 0x05;
+            cmd[1] = 0x05;
+            self.send_cmd(cmd)?;
+            let hab = self.read_report(2000)?;
+            let _st = self.read_report(2000)?;
+            if hab.len() < 5 {
+                return Err(anyhow!("Short HAB response from SDP ({} bytes)", hab.len()));
+            }
+            Ok(u32::from_le_bytes([hab[1], hab[2], hab[3], hab[4]]))
+        }
+
+        pub fn write_file(
+            &mut self,
+            addr: u32,
+            data: &[u8],
+            on_sent: impl Fn(usize),
+        ) -> Result<()> {
+            let mut cmd = [0u8; 16];
+            cmd[0] = 0x04;
+            cmd[1] = 0x04;
+            cmd[2..6].copy_from_slice(&addr.to_be_bytes());
+            cmd[6] = 0; // format = 0
+            cmd[7..11].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            self.send_cmd(cmd)?;
+
+            let mut rep = [0u8; 1025];
+            rep[0] = 0x02;
+            let mut sent = 0usize;
+            for chunk in data.chunks(1024) {
+                rep[1..1 + chunk.len()].copy_from_slice(chunk);
+                if chunk.len() < 1024 {
+                    rep[1 + chunk.len()..].fill(0);
+                }
+                self.write_report(&rep)?;
+                sent += chunk.len();
+                if sent % (8 * 1024) == 0 || sent == data.len() {
+                    on_sent(sent);
+                }
+            }
+            let _hab = self.read_report(3000)?;
+            let _st = self.read_report(3000)?;
+            Ok(())
+        }
+
+        pub fn jump_and_run(&mut self, addr: u32) -> Result<()> {
+            let mut cmd = [0u8; 16];
+            cmd[0] = 0x0B;
+            cmd[1] = 0x0B;
+            cmd[2..6].copy_from_slice(&addr.to_be_bytes());
+            self.send_cmd(cmd)?;
+            // NXP SDP JUMP_ADDRESS immediately jumps to the IVT entry and disconnects USB HID
+            // with no reply; never issue a post-jump read that can hang on HID teardown.
+            std::thread::sleep(Duration::from_millis(80));
+            Ok(())
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

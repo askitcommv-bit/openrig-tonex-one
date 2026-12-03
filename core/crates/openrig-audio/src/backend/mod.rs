@@ -81,6 +81,10 @@ impl CaptureStream {
         anyhow::bail!("Low-latency audio backend is currently implemented for Windows (WASAPI)")
     }
 
+    pub fn open_loopback(_endpoint_id: &str) -> anyhow::Result<Self> {
+        anyhow::bail!("Low-latency audio backend is currently implemented for Windows (WASAPI)")
+    }
+
     pub fn info(&self) -> &StreamInfo {
         &self.info
     }

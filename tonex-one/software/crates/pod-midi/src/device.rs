@@ -86,7 +86,7 @@ impl Controller {
         let pick = names
             .iter()
             .find(|n| n.to_ascii_lowercase().contains("apc"))
-            .or_else(|| names.iter().find(|n| !n.contains(crate::tonex::PORT_MATCH)))?;
+            .or_else(|| names.iter().find(|n| !crate::tonex::matches_port_name(n)))?;
         Controller::open(pick, waker).ok()
     }
 

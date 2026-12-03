@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::meta::AppMeta;
 use crate::store;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 const MIN_EXE_BYTES: usize = 512 * 1024;
 #[cfg(windows)]
 const DOWNLOAD_CHUNK_BYTES: usize = 32 * 1024;
@@ -221,6 +222,18 @@ impl Updater {
     /// Downloads the available release `.exe`, verifies its PE header, size, and optional
     /// SHA-256 digest, stages the swap script, and requests clean app exit for relaunch.
     pub fn start_download_and_install(&mut self, ctx: egui::Context) {
+        #[cfg(not(windows))]
+        {
+            if let Ok(mut st) = self.shared.lock() {
+                *st = UpdateStatus::Error(
+                    "Automatic .exe self-update is only available on Windows; download or rebuild from GitHub on macOS/Linux.".into(),
+                );
+            }
+            ctx.request_repaint();
+            return;
+        }
+        #[cfg(windows)]
+        {
         let info = match self.status() {
             UpdateStatus::Available(info) => info,
             _ => return,
@@ -266,6 +279,7 @@ impl Updater {
                 }
             }
         });
+        }
     }
 }
 
@@ -377,6 +391,7 @@ fn parse_release_json(body: &[u8], slug: &str) -> Result<ReleaseInfo, String> {
     })
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_sha256_text(text: &str, asset_name: &str) -> Option<String> {
     let asset_low = asset_name.to_ascii_lowercase();
     let extract_hex = |line: &str| -> Option<String> {
@@ -403,6 +418,7 @@ fn parse_sha256_text(text: &str, asset_name: &str) -> Option<String> {
     None
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn resolve_target_path(
     current_exe: &Path,
     exe_dir_writable: bool,
@@ -428,6 +444,7 @@ fn resolve_target_path(
     (current_exe.to_path_buf(), false)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn run_download_and_install(
     info: &ReleaseInfo,
     user_agent: &str,
@@ -629,6 +646,7 @@ fn spawn_apply_script(
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn spawn_apply_script(
     _staging_path: &Path,
     _target_exe: &Path,
@@ -981,6 +999,7 @@ mod http {
             Ok((status, bytes[..split].to_vec()))
         }
 
+        #[allow(dead_code)]
         pub fn download_to_file(
             _url: &str,
             _user_agent: &str,
@@ -988,7 +1007,7 @@ mod http {
             _expected_size: u64,
             _on_progress: impl FnMut(u64, u64),
         ) -> Result<u64, String> {
-            Err("Automatic .exe self-update is only available on Windows; pull and rebuild from GitHub on Linux.".into())
+            Err("Automatic .exe self-update is only available on Windows; download or rebuild from GitHub on macOS/Linux.".into())
         }
     }
 
@@ -1000,6 +1019,7 @@ mod http {
         win::get_bytes(url, user_agent, accept)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn download_to_file(
         url: &str,
         user_agent: &str,

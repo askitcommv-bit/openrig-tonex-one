@@ -260,10 +260,25 @@ pub fn open_browser(url: &str) -> Result<(), Error> {
             Err(Error::Other("couldn't open the browser".into()))
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = url;
-        Err(Error::Other("opening the browser is only built for Windows so far".into()))
+        let status = std::process::Command::new("open")
+            .arg(url)
+            .status()
+            .map_err(|e| Error::Other(format!("couldn't launch browser via `open`: {e}")))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(Error::Other(format!("`open` exited with {status}")))
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| Error::Other(format!("couldn't launch browser via `xdg-open`: {e}")))
     }
 }
 
