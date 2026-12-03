@@ -86,6 +86,32 @@ Because Linux distributions vary widely, prebuilt Linux binaries are not provide
 - **Included (untested)**: Full `egui` Wayland/X11 editor, ALSA USB-MIDI pedal control (`midir`), `.nam` / `.wav` IR uploads, preset/setlist management, TONE3000 browser & update check (`curl`), Step 1 RAM boot (`/dev/hidraw*`), and Step 2/3 Backup & Install (USB-MIDI SysEx).
 - **Windows-only for now**: Built-in PC Audio Mirroring (`openrig-audio` WASAPI) and PC Dry DI Looper. Once flashed, the ToneX One pedal itself is a class-compliant USB Audio + USB MIDI device and can be routed directly via PipeWire, JACK, or ALSA.
 
+### macOS (Apple Silicon & Intel — Build from Source)
+
+> [!WARNING]
+> **macOS support is experimental.** Always make and safely store a full factory flash backup (Step 2 in the app's Firmware tab) before writing custom firmware to flash.
+
+1. **Install Rust & Xcode Command Line Tools**:
+   ```bash
+   xcode-select --install
+   ```
+2. **Build and run directly**:
+   ```bash
+   cargo build --release --manifest-path tonex-one/software/Cargo.toml -p tonex-one-software
+   ./tonex-one/software/target/release/tonex-one-software
+   ```
+3. **Or package a native `.app` bundle** (`dist/OpenRig for ToneX One.app` with `Info.plist` and `AppIcon.icns`):
+   ```bash
+   ./scripts/package-macos.sh
+   open "dist/OpenRig for ToneX One.app"
+   ```
+4. **macOS Permissions for Firmware Step 1 (NXP SDP RAM boot via USB HID)**:
+   If macOS blocks opening the ToneX One SDP bootloader (`VID 1FC9:PID 0135`), allow `OpenRig for ToneX One` (or your Terminal app) under **System Settings → Privacy & Security → Input Monitoring** (and **USB Accessories / USB Access** if prompted), then reconnect USB-C.
+
+**Current macOS feature notes:**
+- **Included**: Native Cocoa `egui` editor & file dialogs (`rfd`), CoreMIDI USB-MIDI pedal control (`midir`), `.nam` / `.wav` IR uploads, preset/setlist management, TONE3000 OAuth PKCE & community browser (`curl` + `open`), per-user storage in `~/Library/Application Support/OpenRig for ToneX One`, Step 1 RAM boot (`hidapi` IOKit), and Step 2/3 Backup & Install (USB-MIDI SysEx).
+- **Audio (CoreAudio)**: Built-in Windows WASAPI audio mirroring (`openrig-audio`) and PC Dry DI Looper remain Windows-only for now. Once running Open Firmware, the ToneX One pedal enumerates natively as a class-compliant **CoreAudio** USB audio & MIDI device in macOS Audio MIDI Setup and any DAW.
+
 ### Core Unit Tests
 
 ```bash
