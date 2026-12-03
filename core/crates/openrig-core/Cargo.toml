@@ -7,10 +7,13 @@ license.workspace = true
 
 [dependencies]
 openrig-audio.workspace = true
-eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow"] }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["wayland", "x11"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
