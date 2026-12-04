@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "openrig-core"
-version = "1.6.1"
+version = "1.11.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "pod-device"
-version = "1.2.31"
+version = "1.3.9"
 dependencies = [
  "anyhow",
  "serde",
@@ -2256,7 +2256,7 @@ dependencies = [
 
 [[package]]
 name = "pod-midi"
-version = "1.2.31"
+version = "1.3.9"
 dependencies = [
  "anyhow",
  "midir",
@@ -2266,11 +2266,11 @@ dependencies = [
 
 [[package]]
 name = "pod-store"
-version = "1.2.31"
+version = "1.3.9"
 
 [[package]]
 name = "pod-tone3000"
-version = "1.2.31"
+version = "1.3.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -2971,7 +2971,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonex-one-software"
-version = "1.2.31"
+version = "1.3.9"
 dependencies = [
  "anyhow",
  "eframe",

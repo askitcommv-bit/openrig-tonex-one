@@ -12,5 +12,5 @@ pub mod model;
 pub mod toolbar;
 
 pub use flow::{flow_header, flow_title_row, paint_inline_vu, show_signal_flow, small_arrow, DraggedRigBlock, FlowHost};
-pub use inspector::{card_frame, card_header, clicked_inside, inline_label, inspector_view_bar, left_label, note, on_button, show_inspector_stack, InspectorHost};
+pub use inspector::{card_frame, card_header, clicked_inside, inline_label, inspector_view_bar, left_label, note, on_button, show_inspector_stack, typable_f32, typable_u8, InspectorHost};
 pub use model::{BlockActions, BlockId, BlockTile, BlockType, FlowLayout, FlowView, InspectorFilter, IoTile, LaneId, LaneRole, LaneSpec, NodeId, NodeTile, RigEvent};

@@ -22,7 +22,7 @@ pub fn input_names() -> Vec<String> {
 /// Pad LED velocity for a lit pad. Akai APC mini (mk1) uses 1 for green; the mk2 uses a colour
 /// palette where 21 is green; generic controllers use 127. Inferred from Akai's documentation,
 /// to be confirmed on the owner's APC mini.
-fn lit_velocity(name: &str) -> u8 {
+pub fn lit_velocity(name: &str) -> u8 {
     let n = name.to_ascii_lowercase();
     if n.contains("apc mini mk2") {
         21
@@ -39,8 +39,8 @@ pub struct Controller {
     output: Option<MidiOutputConnection>,
     messages: Receiver<Message>,
     lit_velocity: u8,
-    /// Last LED state sent per pad, so only changes go out.
-    leds: HashMap<Control, bool>,
+    /// Last LED value sent per control, so only changes go out.
+    leds: HashMap<Control, u8>,
 }
 
 impl Drop for Controller {
@@ -99,16 +99,24 @@ impl Controller {
     }
 
     /// Sends LED changes for pads (`Note` controls); faders have no LEDs.
-    pub fn show_leds(&mut self, leds: &[(Control, bool)]) {
+    /// The value this controller expects for a lit pad (see [`lit_velocity`]).
+    pub fn lit_velocity(&self) -> u8 {
+        self.lit_velocity
+    }
+
+    /// Sends each control's light value (a note's velocity, or a CC's value), only when it changed.
+    pub fn show_leds(&mut self, leds: &[(Control, u8)]) {
         let Some(out) = self.output.as_mut() else { return };
-        for &(control, lit) in leds {
-            let Control::Note { channel, note } = control else { continue };
-            if self.leds.get(&control) == Some(&lit) {
+        for &(control, value) in leds {
+            if self.leds.get(&control) == Some(&value) {
                 continue;
             }
-            let velocity = if lit { self.lit_velocity } else { 0 };
-            if out.send(&[0x90 | (channel & 0x0f), note, velocity]).is_ok() {
-                self.leds.insert(control, lit);
+            let msg = match control {
+                Control::Note { channel, note } => [0x90 | (channel & 0x0f), note & 0x7f, value & 0x7f],
+                Control::Cc { channel, cc } => [0xB0 | (channel & 0x0f), cc & 0x7f, value & 0x7f],
+            };
+            if out.send(&msg).is_ok() {
+                self.leds.insert(control, value);
             }
         }
     }

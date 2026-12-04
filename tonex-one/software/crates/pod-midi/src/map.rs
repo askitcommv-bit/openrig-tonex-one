@@ -44,6 +44,28 @@ pub enum Target {
 }
 
 impl Target {
+    /// A ToneX One function. The other variants belong to OpenRig for POD HD Pro, which shares the
+    /// controller mapping files: this app keeps them in the file but doesn't show or run them.
+    pub fn is_tonex(&self) -> bool {
+        matches!(
+            self,
+            Target::TonexPreset { .. }
+                | Target::TonexBypass
+                | Target::TonexTuner
+                | Target::TonexTrails
+                | Target::TonexToggleBlock { .. }
+                | Target::TonexSave
+                | Target::TonexStompMode { .. }
+                | Target::TonexAbCompare
+                | Target::TonexTapTempo
+                | Target::TonexSplitToggle
+                | Target::TonexSplitBlend
+                | Target::TonexDiRec
+                | Target::TonexDiPlay
+                | Target::TonexParam { .. }
+        )
+    }
+
     pub fn is_key_mappable(&self) -> bool {
         !matches!(self, Target::Param { .. } | Target::TonexParam { .. } | Target::TonexSplitBlend)
     }
@@ -105,21 +127,52 @@ impl Target {
     }
 }
 
+/// What a mapping sends back to light its control on the controller (pad colour or brightness):
+/// `on` while the mapped function is on, `off` while it is off. `None` on a mapping = automatic
+/// (the controller's usual "lit" value and 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Light {
+    pub on: u8,
+    pub off: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Mapping {
     pub control: Control,
     pub target: Target,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<Light>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MidiMap {
     pub mappings: Vec<Mapping>,
+    /// Light values for mappings without their own (`None` = the controller's usual "lit" value and 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_light: Option<Light>,
 }
 
 impl MidiMap {
     pub fn assign(&mut self, control: Control, target: Target) {
         self.mappings.retain(|m| m.control != control && m.target != target);
-        self.mappings.push(Mapping { control, target });
+        self.mappings.push(Mapping { control, target, light: None });
+    }
+
+    /// The light values `m` uses: its own, else the map's default, else `lit` (the controller's
+    /// usual "lit" value) and 0.
+    pub fn light_for(&self, m: &Mapping, lit: u8) -> Light {
+        m.light.or(self.default_light).unwrap_or(Light { on: lit, off: 0 })
+    }
+
+    /// Sets the light values of the mapping on `control` (`None` = follows the default).
+    pub fn set_light(&mut self, control: Control, light: Option<Light>) -> bool {
+        match self.mappings.iter_mut().find(|m| m.control == control) {
+            Some(m) if m.light != light => {
+                m.light = light;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn forget_target(&mut self, target: &Target) {

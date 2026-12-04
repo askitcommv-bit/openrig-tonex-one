@@ -1,16 +1,24 @@
 //! UI intents & transient window state for OpenRig for ToneX One.
 
-use pod_midi::map::Target;
+use pod_midi::map::{Control, Light, Target};
 
 pub enum Intent {
     Tone3000(crate::tone3000::Request),
     MidiReconnect,
     MidiLearn(Target),
+    /// Learn even though the pedal's MIDI memory is full (the mapping then works only with the app).
+    MidiLearnAnyway(Target),
     MidiCancelLearn,
     MidiForget(Target),
     MidiClear,
     MidiExport,
     MidiImport,
+    /// The light values of the mapping on this control (`None` = automatic).
+    MidiSetLight(Control, Option<Light>),
+    /// The default light of the controller's mappings.
+    MidiSetDefaultLight(Option<Light>),
+    /// Every mapping back to the default light.
+    MidiResetLights,
     KeyLearn(Target),
     KeyCancelLearn,
     KeyForget(Target),
@@ -30,4 +38,6 @@ pub enum Intent {
 #[derive(Default)]
 pub struct UiState {
     pub tone3000: crate::views::tone3000::Draft,
+    /// A MIDI learn waiting on "the pedal's MIDI memory is full".
+    pub midi_full_prompt: Option<Target>,
 }

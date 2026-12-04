@@ -37,35 +37,45 @@ extern void *memset(void *dst, int c, size_t n);
 #define RA0_R (RA0_L + 23u)
 #define RA1_R (RA1_L + 23u)
 
+/* One reverb's memory: shimmer pitch ring + 8 combs + 4 allpasses (~30 KB). A preset can hold
+ * two reverbs (v1.3.3): tank A in DTCM (rev_dtcm_t), tank B in OCRAM (fx_ocram_t). */
 typedef struct {
-    int16_t dly_l[DELAY_MAX_SAMPLES];
+    int16_t shim_buf[SHIM_BUF_LEN];
+    int16_t rc_l0[RC0_L], rc_l1[RC1_L], rc_l2[RC2_L], rc_l3[RC3_L];
+    int16_t rc_r0[RC0_R], rc_r1[RC1_R], rc_r2[RC2_R], rc_r3[RC3_R];
+    int16_t ra_l0[RA0_L], ra_l1[RA1_L];
+    int16_t ra_r0[RA0_R], ra_r1[RA1_R];
+} rev_tank_t;
+
+typedef struct {
+    int16_t dly_l[DELAY_MAX_SAMPLES];  /* shared by up to two delays (see fx_set_delay_count) */
     int16_t dly_r[DELAY_MAX_SAMPLES];
     int16_t mod_l[MOD_BUF_LEN];
     int16_t mod_r[MOD_BUF_LEN];
     int16_t mod2_l[MOD2_BUF_LEN];
     int16_t mod2_r[MOD2_BUF_LEN];
-    int16_t pitch_buf[PITCH_BUF_LEN];
+    int16_t pitch_buf[PITCH_BUF_LEN];  /* pitch A */
+    rev_tank_t rev_b;                  /* reverb B */
 } fx_ocram_t;
 
 typedef char fx_ocram_size_check[(sizeof(fx_ocram_t) <= 0x20000u) ? 1 : -1];
 
 static fx_ocram_t * const FXRAM = (fx_ocram_t *)0x20200000u;
 
-/* Zero-wait-state DTCM Reverb + Shimmer + Dual-Instance Mod buffers (~36 KB total!) */
+/* Zero-wait-state DTCM: reverb A + second Mod 1 / rotary buffers (~36 KB) */
 typedef struct {
-    int16_t shim_buf[SHIM_BUF_LEN];
+    rev_tank_t rev_a;
     int16_t mod_b_l[MOD_BUF_LEN];
     int16_t mod_b_r[MOD_BUF_LEN];
     int16_t mod2_b_l[MOD2_BUF_LEN];
     int16_t mod2_b_r[MOD2_BUF_LEN];
-    int16_t rc_l0[RC0_L], rc_l1[RC1_L], rc_l2[RC2_L], rc_l3[RC3_L];
-    int16_t rc_r0[RC0_R], rc_r1[RC1_R], rc_r2[RC2_R], rc_r3[RC3_R];
-    int16_t ra_l0[RA0_L], ra_l1[RA1_L];
-    int16_t ra_r0[RA0_R], ra_r1[RA1_R];
 } rev_dtcm_t;
 
 static rev_dtcm_t g_rev_ram __attribute__((section(".dtcm")));
 #define REVRAM (&g_rev_ram)
+
+/* Pitch B's ring buffer (8 KB, uninitialised ITCM: fx_reset_state clears it) */
+static int16_t g_pitch_buf_b[PITCH_BUF_LEN] __attribute__((section(".noinit_itcm")));
 
 /* Per-slot independent DSP state for all 10 assignable FX slots (~1.8 KB DTCM total!)
  * Allows stacking multiple Drives, EQs, Compressors, Gates, Filters, Phasers/Trems, and 2x Mod! */
@@ -109,28 +119,47 @@ typedef struct {
     uint8_t dir_up;
 } pitch_voice_t;
 
-/* Pitch / Octave state (single shared 4096-sample ring buffer) */
-static uint32_t      g_pitch_wr;
-static pitch_voice_t g_pitch_v1, g_pitch_v2;
-static float         g_pitch_lp_l, g_pitch_lp_r;
+/* Delay, Reverb and Pitch keep their own memory, so each has a fixed number of instances: two
+ * (v1.3.3, before: one). dsp.c picks the instance of each block (FX_TIME_INSTANCES). */
 
-/* Delay state */
-static uint32_t g_dly_wr, g_dly_mod_ph;
-static float    g_dly_lp_l, g_dly_lp_r;
-static float    g_dly_mix_slew, g_dly_fb_slew;
-static uint32_t g_dly_drain_blocks;
-static uint32_t g_dly_trails_age;
+/* Pitch / Octave: each instance has its own 4096-sample ring buffer */
+typedef struct {
+    int16_t      *buf;
+    uint32_t      wr;
+    pitch_voice_t v1, v2;
+    float         lp_l, lp_r;
+} pitch_inst_t;
+static pitch_inst_t g_pitch[FX_TIME_INSTANCES];
 
-/* Reverb + Shimmer state */
-static uint16_t      g_rc_i[8];
-static float         g_rc_f[8];
-static uint16_t      g_ra_i[4];
-static uint32_t      g_shim_wr;
-static pitch_voice_t g_shim_v;
-static float         g_shim_lp, g_shim_dc_x, g_shim_dc_y;
-static float         g_rev_mix_slew;
-static uint32_t      g_rev_drain_blocks;
-static uint32_t      g_rev_trails_age;
+/* Delay: the two instances share the delay line (435 ms in all). Delay A fills it from the start,
+ * delay B from the end, each using exactly what its own Time needs (fx_delay_need), with the free
+ * gap in between: one delay's Time never moves the other's memory, so turning one never touches
+ * the other. A ring of length `len` sits at `anchor`, and sample i is at anchor + dir * i. */
+typedef struct {
+    int32_t  anchor, dir;    /* A: 0, +1 / B: DELAY_MAX_SAMPLES - 1, -1 */
+    uint32_t len;            /* ring length in samples (0 = not playing) */
+    uint32_t wr, mod_ph;
+    float    lp_l, lp_r;
+    float    mix_slew, fb_slew;
+    uint32_t drain_blocks;
+    uint32_t trails_age;
+} dly_inst_t;
+static dly_inst_t g_dly[FX_TIME_INSTANCES];
+
+/* Reverb + Shimmer: each instance has its own tank */
+typedef struct {
+    rev_tank_t   *t;
+    uint16_t      rc_i[8];
+    float         rc_f[8];
+    uint16_t      ra_i[4];
+    uint32_t      shim_wr;
+    pitch_voice_t shim_v;
+    float         shim_lp, shim_dc_x, shim_dc_y;
+    float         mix_slew;
+    uint32_t      drain_blocks;
+    uint32_t      trails_age;
+} rev_inst_t;
+static rev_inst_t g_rev[FX_TIME_INSTANCES];
 
 static inline fx_slot_state_t *slot_st(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) slot_idx = 0;
@@ -347,24 +376,89 @@ void fx_reset_pre_time_state(void) {
     for (int i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
         fx_reset_slot_state(i);
     }
-    g_pitch_lp_l = g_pitch_lp_r = 0.0f;
-    g_pitch_v1.inited = 0u;
-    g_pitch_v2.inited = 0u;
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        g_pitch[k].lp_l = g_pitch[k].lp_r = 0.0f;
+        g_pitch[k].v1.inited = 0u;
+        g_pitch[k].v2.inited = 0u;
+    }
+}
+
+#define DLY_MARGIN 128u /* ring samples beyond the delay time: modulation swing + interpolation */
+
+static float dly_time_ms(const fx_block_t *b) {
+    return (fx_sub_model(b->model) == 5u)
+        ? (35.0f + ((float)b->p[0] * (115.0f / 127.0f)))  /* Slapback: 35..150 ms */
+        : (40.0f + ((float)b->p[0] * (395.0f / 127.0f))); /* Full: 40..435 ms */
+}
+
+uint32_t fx_delay_need(const fx_block_t *b) {
+    return (uint32_t)(dly_time_ms(b) * 48.0f) + DLY_MARGIN;
+}
+
+/* Clears samples [from, to) of instance k's ring. */
+static void dly_clear(const dly_inst_t *D, uint32_t from, uint32_t to) {
+    if (to <= from) return;
+    int32_t p0 = D->anchor + D->dir * (int32_t)from, p1 = D->anchor + D->dir * (int32_t)(to - 1u);
+    int32_t lo = (p0 < p1) ? p0 : p1;
+    memset(&FXRAM->dly_l[lo], 0, (to - from) * sizeof(int16_t));
+    memset(&FXRAM->dly_r[lo], 0, (to - from) * sizeof(int16_t));
+}
+
+/* Sets instance k's ring length. Growing clears only the added samples (its echoes play on);
+ * shrinking keeps what still fits; starting from nothing begins clean. */
+static void dly_resize(int k, uint32_t len) {
+    dly_inst_t *D = &g_dly[k];
+    if (len == D->len) return;
+    if (len > D->len) {
+        if (D->len == 0u) {
+            D->wr = 0u; D->mod_ph = 0u; D->lp_l = D->lp_r = 0.0f;
+            D->drain_blocks = 0u; D->trails_age = 0u;
+        }
+        dly_clear(D, D->len, len);
+    } else if (len > 0u && D->wr >= len) {
+        D->wr %= len;
+    }
+    D->len = len;
+}
+
+/* What each delay instance needs now (fx_delay_need of its settings; 0 = not playing). When both
+ * together want more than the delay line holds (a controller turned both up), the shorter one
+ * keeps its time and the longer one gets the rest; the app never sets more than fits. */
+void fx_set_delay_needs(uint32_t n0, uint32_t n1) {
+    const uint32_t L = DELAY_MAX_SAMPLES;
+    if (n0 > L) n0 = L;
+    if (n1 > L) n1 = L;
+    uint32_t l0 = n0, l1 = n1;
+    if (n0 && n1 && n0 + n1 > L) {
+        const uint32_t half = L / 2u;
+        if (n0 <= half)      l1 = L - n0;
+        else if (n1 <= half) l0 = L - n1;
+        else                 { l0 = half; l1 = L - half; }
+    }
+    if (l0 < l1) { dly_resize(0, l0); dly_resize(1, l1); } /* shrink before growing: never overlap */
+    else         { dly_resize(1, l1); dly_resize(0, l0); }
+}
+
+static void dly_layout_reset(void) {
+    memset(FXRAM->dly_l, 0, sizeof(FXRAM->dly_l));
+    memset(FXRAM->dly_r, 0, sizeof(FXRAM->dly_r));
+    memset(g_dly, 0, sizeof(g_dly));
+    g_dly[0].anchor = 0;                              g_dly[0].dir = 1;
+    g_dly[1].anchor = (int32_t)DELAY_MAX_SAMPLES - 1; g_dly[1].dir = -1;
 }
 
 void fx_reset_state(void) {
     memset(FXRAM, 0, sizeof(fx_ocram_t));
     memset(REVRAM, 0, sizeof(rev_dtcm_t));
+    memset(g_pitch_buf_b, 0, sizeof(g_pitch_buf_b));
+    memset(g_pitch, 0, sizeof(g_pitch));
+    memset(g_rev, 0, sizeof(g_rev));
+    g_pitch[0].buf = FXRAM->pitch_buf;
+    g_pitch[1].buf = g_pitch_buf_b;
+    g_rev[0].t = &REVRAM->rev_a;
+    g_rev[1].t = &FXRAM->rev_b;
     fx_reset_pre_time_state();
-    g_pitch_wr = 0u;
-    g_dly_wr = 0u; g_dly_mod_ph = 0u; g_dly_lp_l = g_dly_lp_r = 0.0f;
-    g_dly_mix_slew = 0.0f; g_dly_fb_slew = 0.0f;
-    g_dly_drain_blocks = 0u; g_dly_trails_age = 0u;
-    for (int i = 0; i < 8; i++) { g_rc_i[i] = 0; g_rc_f[i] = 0.0f; }
-    for (int i = 0; i < 4; i++) { g_ra_i[i] = 0; }
-    g_shim_wr = 0u; g_shim_v.inited = 0u;
-    g_shim_lp = 0.0f; g_shim_dc_x = 0.0f; g_shim_dc_y = 0.0f;
-    g_rev_mix_slew = 0.0f; g_rev_drain_blocks = 0u; g_rev_trails_age = 0u;
+    dly_layout_reset();
 }
 
 void fx_init(void) {
@@ -462,12 +556,13 @@ void fx_process_comp(int slot_idx, float l[48], float r[48], const fx_block_t *b
  *                    3=Detune Doubler, 4=Whammy Pitch Shift -12..+12 st)
  * ---------------------------------------------------------------------------- */
 __attribute__((section(".itcm")))
-void fx_process_pitch(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+void fx_process_pitch(int slot_idx, int inst, float l[48], float r[48], const fx_block_t *b) {
     (void)slot_idx;
+    pitch_inst_t *P = &g_pitch[inst & (FX_TIME_INSTANCES - 1)];
     uint8_t m = fx_sub_model(b->model);
-    uint32_t wr = g_pitch_wr;
-    float lpl = g_pitch_lp_l;
-    float lpr = g_pitch_lp_r;
+    uint32_t wr = P->wr;
+    float lpl = P->lp_l;
+    float lpr = P->lp_r;
 
     if (m == 2u) {
         /* Organ (-1 Oct + +1 Oct simultaneously!) p0=Sub, p1=OctUp, p2=Dry, p3=Tone */
@@ -477,9 +572,9 @@ void fx_process_pitch(int slot_idx, float l[48], float r[48], const fx_block_t *
         float lp_c  = 0.12f + ((float)b->p[3] * (0.65f / 127.0f));
         for (int i = 0; i < 48; i++) {
             float x = 0.5f * (l[i] + r[i]);
-            FXRAM->pitch_buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
-            float sub = pitch_voice_step(FXRAM->pitch_buf, PITCH_BUF_MASK, wr, &g_pitch_v1, 1440.0f, 0.5f);
-            float up  = pitch_voice_step(FXRAM->pitch_buf, PITCH_BUF_MASK, wr, &g_pitch_v2, 1152.0f, 2.0f);
+            P->buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
+            float sub = pitch_voice_step(P->buf, PITCH_BUF_MASK, wr, &P->v1, 1440.0f, 0.5f);
+            float up  = pitch_voice_step(P->buf, PITCH_BUF_MASK, wr, &P->v2, 1152.0f, 2.0f);
             float wet = sub * sub_g + up * up_g;
             lpl += lp_c * (wet - lpl);
             float out_l = l[i] * dry_g + lpl;
@@ -499,9 +594,9 @@ void fx_process_pitch(int slot_idx, float l[48], float r[48], const fx_block_t *
         float lp_c  = 0.18f + ((float)b->p[3] * (0.75f / 127.0f));
         for (int i = 0; i < 48; i++) {
             float x = 0.5f * (l[i] + r[i]);
-            FXRAM->pitch_buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
-            float wl  = pitch_voice_step(FXRAM->pitch_buf, PITCH_BUF_MASK, wr, &g_pitch_v1, win, r_dn);
-            float wrs = pitch_voice_step(FXRAM->pitch_buf, PITCH_BUF_MASK, wr, &g_pitch_v2, win, r_up);
+            P->buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
+            float wl  = pitch_voice_step(P->buf, PITCH_BUF_MASK, wr, &P->v1, win, r_dn);
+            float wrs = pitch_voice_step(P->buf, PITCH_BUF_MASK, wr, &P->v2, win, r_up);
             lpl += lp_c * (wl - lpl);
             lpr += lp_c * (wrs - lpr);
             l[i] = l[i] * (1.0f - 0.5f * mix) + lpl * mix;
@@ -531,8 +626,8 @@ void fx_process_pitch(int slot_idx, float l[48], float r[48], const fx_block_t *
         }
         for (int i = 0; i < 48; i++) {
             float x = 0.5f * (l[i] + r[i]);
-            FXRAM->pitch_buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
-            float w = pitch_voice_step(FXRAM->pitch_buf, PITCH_BUF_MASK, wr, &g_pitch_v1, win, ratio);
+            P->buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
+            float w = pitch_voice_step(P->buf, PITCH_BUF_MASK, wr, &P->v1, win, ratio);
             lpl += lp_c * (w - lpl);
             l[i] = l[i] * dry_g + lpl * wet_g;
             r[i] = r[i] * dry_g + lpl * wet_g;
@@ -541,9 +636,9 @@ void fx_process_pitch(int slot_idx, float l[48], float r[48], const fx_block_t *
         lpr = lpl;
     }
 
-    g_pitch_wr = wr;
-    g_pitch_lp_l = lpl;
-    g_pitch_lp_r = lpr;
+    P->wr = wr;
+    P->lp_l = lpl;
+    P->lp_r = lpr;
 }
 
 /* ----------------------------------------------------------------------------
@@ -1229,20 +1324,22 @@ void fx_process_mod2(int slot_idx, float l[48], float r[48], const fx_block_t *b
  *           4=Modulated Delay, 5=Slapback
  *    p0=Time, p1=Feedback, p2=Mix, p3=Tone / Mod Depth
  * ---------------------------------------------------------------------------- */
-int fx_delay_has_tail(void) {
-    return (g_dly_drain_blocks > 0u) ? 1 : 0;
+int fx_delay_has_tail(int inst) {
+    return (g_dly[inst & (FX_TIME_INSTANCES - 1)].drain_blocks > 0u) ? 1 : 0;
 }
 
 __attribute__((section(".itcm")))
-void fx_process_delay_trails(float l[48], float r[48], const fx_block_t *b, int input_en) {
-    if (!input_en && g_dly_drain_blocks == 0u) return;
+void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_t *b, int input_en) {
+    dly_inst_t *D = &g_dly[inst & (FX_TIME_INSTANCES - 1)];
+    if (D->len < DLY_MARGIN) return; /* owns no part of the delay line right now */
+    if (!input_en && D->drain_blocks == 0u) return;
+    int16_t *dl = FXRAM->dly_l + D->anchor, *dr = FXRAM->dly_r + D->anchor;
+    const int32_t s = D->dir;
+    const uint32_t len = D->len;
 
     uint8_t mode = fx_sub_model(b->model);
-    float time_ms = (mode == 5u)
-        ? (35.0f + ((float)b->p[0] * (115.0f / 127.0f))) /* Slapback: 35..150 ms */
-        : (40.0f + ((float)b->p[0] * (395.0f / 127.0f))); /* Full: 40..435 ms */
-    uint32_t dly  = (uint32_t)(time_ms * 48.0f);
-    if (dly >= DELAY_MAX_SAMPLES - 64u) dly = DELAY_MAX_SAMPLES - 64u;
+    uint32_t dly  = (uint32_t)(dly_time_ms(b) * 48.0f);
+    if (dly >= len - 64u) dly = len - 64u;
     uint32_t dly_blocks = (dly / 48u) + 32u;
 
     float fb_tgt  = (float)b->p[1] * ((mode == 5u ? 0.35f : 0.85f) / 127.0f);
@@ -1255,11 +1352,11 @@ void fx_process_delay_trails(float l[48], float r[48], const fx_block_t *b, int 
                                  : (0.22f + p3 * 0.45f);
     float mod_span = (mode == 4u) ? (12.0f + p3 * 42.0f) : ((mode == 0u) ? (4.0f * p3) : 0.0f);
 
-    uint32_t wr = g_dly_wr;
-    uint32_t mph = g_dly_mod_ph;
-    float lp_l = g_dly_lp_l, lp_r = g_dly_lp_r;
-    float mix = g_dly_mix_slew;
-    float fb  = g_dly_fb_slew;
+    uint32_t wr = D->wr;
+    uint32_t mph = D->mod_ph;
+    float lp_l = D->lp_l, lp_r = D->lp_r;
+    float mix = D->mix_slew;
+    float fb  = D->fb_slew;
     float in_pk = 0.0f, wet_pk = 0.0f;
 
     for (int i = 0; i < 48; i++) {
@@ -1272,15 +1369,15 @@ void fx_process_delay_trails(float l[48], float r[48], const fx_block_t *b, int 
             if (dm < 4.0f) dm = 4.0f;
             uint32_t id = (uint32_t)dm;
             float fr = dm - (float)id;
-            uint32_t r0 = (wr >= id) ? (wr - id) : (wr + DELAY_MAX_SAMPLES - id);
-            uint32_t r1 = (r0 == 0u) ? (DELAY_MAX_SAMPLES - 1u) : (r0 - 1u);
-            tap_l = q15_to_f(FXRAM->dly_l[r0]) * (1.0f - fr) + q15_to_f(FXRAM->dly_l[r1]) * fr;
-            tap_r = q15_to_f(FXRAM->dly_r[r0]) * (1.0f - fr) + q15_to_f(FXRAM->dly_r[r1]) * fr;
+            uint32_t r0 = (wr >= id) ? (wr - id) : (wr + len - id);
+            uint32_t r1 = (r0 == 0u) ? (len - 1u) : (r0 - 1u);
+            tap_l = q15_to_f(dl[s * (int32_t)r0]) * (1.0f - fr) + q15_to_f(dl[s * (int32_t)r1]) * fr;
+            tap_r = q15_to_f(dr[s * (int32_t)r0]) * (1.0f - fr) + q15_to_f(dr[s * (int32_t)r1]) * fr;
             mph += 65000u; /* ~0.72 Hz lush tape/mod wow */
         } else {
-            uint32_t rd = (wr >= dly) ? (wr - dly) : (wr + DELAY_MAX_SAMPLES - dly);
-            tap_l = q15_to_f(FXRAM->dly_l[rd]);
-            tap_r = q15_to_f(FXRAM->dly_r[rd]);
+            uint32_t rd = (wr >= dly) ? (wr - dly) : (wr + len - dly);
+            tap_l = q15_to_f(dl[s * (int32_t)rd]);
+            tap_r = q15_to_f(dr[s * (int32_t)rd]);
         }
 
         lp_l += lp_c * (tap_l - lp_l);
@@ -1305,40 +1402,40 @@ void fx_process_delay_trails(float l[48], float r[48], const fx_block_t *b, int 
         }
 
         if (pingpong) {
-            FXRAM->dly_l[wr] = f_to_q15(0.5f * (feed_l + feed_r) + lp_r * fb);
-            FXRAM->dly_r[wr] = f_to_q15(lp_l * fb);
+            dl[s * (int32_t)wr] = f_to_q15(0.5f * (feed_l + feed_r) + lp_r * fb);
+            dr[s * (int32_t)wr] = f_to_q15(lp_l * fb);
         } else {
-            FXRAM->dly_l[wr] = f_to_q15(feed_l + lp_l * fb);
-            FXRAM->dly_r[wr] = f_to_q15(feed_r + lp_r * fb);
+            dl[s * (int32_t)wr] = f_to_q15(feed_l + lp_l * fb);
+            dr[s * (int32_t)wr] = f_to_q15(feed_r + lp_r * fb);
         }
 
         l[i] = dry_l + lp_l * mix;
         r[i] = dry_r + lp_r * mix;
 
         wr++;
-        if (wr >= DELAY_MAX_SAMPLES) wr = 0u;
+        if (wr >= len) wr = 0u;
     }
-    g_dly_wr = wr;
-    g_dly_mod_ph = mph;
-    g_dly_lp_l = lp_l;
-    g_dly_lp_r = lp_r;
-    g_dly_mix_slew = mix;
-    g_dly_fb_slew  = fb;
+    D->wr = wr;
+    D->mod_ph = mph;
+    D->lp_l = lp_l;
+    D->lp_r = lp_r;
+    D->mix_slew = mix;
+    D->fb_slew  = fb;
 
     if (input_en) {
-        g_dly_trails_age = 0u;
-        if (in_pk > 0.0005f * g_time_lvl || wet_pk > 0.0004f * g_time_lvl) g_dly_drain_blocks = dly_blocks;
-        else if (g_dly_drain_blocks > 0u)        g_dly_drain_blocks--;
+        D->trails_age = 0u;
+        if (in_pk > 0.0005f * g_time_lvl || wet_pk > 0.0004f * g_time_lvl) D->drain_blocks = dly_blocks;
+        else if (D->drain_blocks > 0u)        D->drain_blocks--;
     } else {
-        g_dly_trails_age++;
-        if (g_dly_trails_age > 10000u)      g_dly_drain_blocks = 0u;
-        else if (wet_pk > 0.0004f * g_time_lvl) g_dly_drain_blocks = dly_blocks;
-        else if (g_dly_drain_blocks > 0u)   g_dly_drain_blocks--;
+        D->trails_age++;
+        if (D->trails_age > 10000u)      D->drain_blocks = 0u;
+        else if (wet_pk > 0.0004f * g_time_lvl) D->drain_blocks = dly_blocks;
+        else if (D->drain_blocks > 0u)   D->drain_blocks--;
     }
 }
 
-void fx_process_delay(float l[48], float r[48], const fx_block_t *b) {
-    fx_process_delay_trails(l, r, b, 1);
+void fx_process_delay(int inst, float l[48], float r[48], const fx_block_t *b) {
+    fx_process_delay_trails(inst, l, r, b, 1);
 }
 
 /* ----------------------------------------------------------------------------
@@ -1372,13 +1469,15 @@ static inline float rev_allpass(int16_t *buf, uint16_t len, uint16_t *idx, float
     return out;
 }
 
-int fx_reverb_has_tail(void) {
-    return (g_rev_drain_blocks > 0u) ? 1 : 0;
+int fx_reverb_has_tail(int inst) {
+    return (g_rev[inst & (FX_TIME_INSTANCES - 1)].drain_blocks > 0u) ? 1 : 0;
 }
 
 __attribute__((section(".itcm")))
-void fx_process_reverb_trails(float l[48], float r[48], const fx_block_t *b, int input_en) {
-    if (!input_en && g_rev_drain_blocks == 0u) return;
+void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block_t *b, int input_en) {
+    rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
+    rev_tank_t *T = R->t;
+    if (!input_en && R->drain_blocks == 0u) return;
 
     uint8_t mode = fx_sub_model(b->model);
     /* Effective comb lengths & diffusion differ cleanly per reverb architecture */
@@ -1413,9 +1512,9 @@ void fx_process_reverb_trails(float l[48], float r[48], const fx_block_t *b, int
     float width   = (mode == 4u) ? 0.90f : (0.5f + p3 * 0.5f);
     float shim_amt = (mode == 4u) ? (0.12f + p3 * 0.42f) : 0.0f;
 
-    float mix = g_rev_mix_slew;
-    uint32_t swr = g_shim_wr;
-    float slp = g_shim_lp, sdx = g_shim_dc_x, sdy = g_shim_dc_y;
+    float mix = R->mix_slew;
+    uint32_t swr = R->shim_wr;
+    float slp = R->shim_lp, sdx = R->shim_dc_x, sdy = R->shim_dc_y;
     float in_pk = 0.0f, wet_pk = 0.0f;
 
     for (int i = 0; i < 48; i++) {
@@ -1431,7 +1530,7 @@ void fx_process_reverb_trails(float l[48], float r[48], const fx_block_t *b, int
         float oct_out = 0.0f;
         if (mode == 4u) {
             /* Pitch-shift normalized reverb tail +1 Octave (SOLA phase-locked), DC-block + warm LPF */
-            float raw_oct = pitch_voice_step(REVRAM->shim_buf, SHIM_BUF_MASK, swr, &g_shim_v, 1024.0f, 2.0f);
+            float raw_oct = pitch_voice_step(T->shim_buf, SHIM_BUF_MASK, swr, &R->shim_v, 1024.0f, 2.0f);
             float hp = 0.985f * (sdy + raw_oct - sdx);
             sdx = raw_oct; sdy = hp;
             slp += 0.36f * (hp - slp);
@@ -1440,24 +1539,24 @@ void fx_process_reverb_trails(float l[48], float r[48], const fx_block_t *b, int
         }
 
         float out_l = 0.0f;
-        out_l += rev_comb(REVRAM->rc_l0, c0l, &g_rc_i[0], &g_rc_f[0], in, fb, damp1, damp2);
-        out_l += rev_comb(REVRAM->rc_l1, c1l, &g_rc_i[1], &g_rc_f[1], in, fb, damp1, damp2);
-        out_l += rev_comb(REVRAM->rc_l2, c2l, &g_rc_i[2], &g_rc_f[2], in, fb, damp1, damp2);
-        out_l += rev_comb(REVRAM->rc_l3, c3l, &g_rc_i[3], &g_rc_f[3], in, fb, damp1, damp2);
-        out_l = rev_allpass(REVRAM->ra_l0, RA0_L, &g_ra_i[0], out_l, ap_c);
-        out_l = rev_allpass(REVRAM->ra_l1, RA1_L, &g_ra_i[1], out_l, ap_c);
+        out_l += rev_comb(T->rc_l0, c0l, &R->rc_i[0], &R->rc_f[0], in, fb, damp1, damp2);
+        out_l += rev_comb(T->rc_l1, c1l, &R->rc_i[1], &R->rc_f[1], in, fb, damp1, damp2);
+        out_l += rev_comb(T->rc_l2, c2l, &R->rc_i[2], &R->rc_f[2], in, fb, damp1, damp2);
+        out_l += rev_comb(T->rc_l3, c3l, &R->rc_i[3], &R->rc_f[3], in, fb, damp1, damp2);
+        out_l = rev_allpass(T->ra_l0, RA0_L, &R->ra_i[0], out_l, ap_c);
+        out_l = rev_allpass(T->ra_l1, RA1_L, &R->ra_i[1], out_l, ap_c);
 
         float out_r = 0.0f;
-        out_r += rev_comb(REVRAM->rc_r0, c0r, &g_rc_i[4], &g_rc_f[4], in, fb, damp1, damp2);
-        out_r += rev_comb(REVRAM->rc_r1, c1r, &g_rc_i[5], &g_rc_f[5], in, fb, damp1, damp2);
-        out_r += rev_comb(REVRAM->rc_r2, c2r, &g_rc_i[6], &g_rc_f[6], in, fb, damp1, damp2);
-        out_r += rev_comb(REVRAM->rc_r3, c3r, &g_rc_i[7], &g_rc_f[7], in, fb, damp1, damp2);
-        out_r = rev_allpass(REVRAM->ra_r0, RA0_R, &g_ra_i[2], out_r, ap_c);
-        out_r = rev_allpass(REVRAM->ra_r1, RA1_R, &g_ra_i[3], out_r, ap_c);
+        out_r += rev_comb(T->rc_r0, c0r, &R->rc_i[4], &R->rc_f[4], in, fb, damp1, damp2);
+        out_r += rev_comb(T->rc_r1, c1r, &R->rc_i[5], &R->rc_f[5], in, fb, damp1, damp2);
+        out_r += rev_comb(T->rc_r2, c2r, &R->rc_i[6], &R->rc_f[6], in, fb, damp1, damp2);
+        out_r += rev_comb(T->rc_r3, c3r, &R->rc_i[7], &R->rc_f[7], in, fb, damp1, damp2);
+        out_r = rev_allpass(T->ra_r0, RA0_R, &R->ra_i[2], out_r, ap_c);
+        out_r = rev_allpass(T->ra_r1, RA1_R, &R->ra_i[3], out_r, ap_c);
 
         if (mode == 4u) {
             /* Normalize 4-comb sum (0.20x) before storing into shimmer pitch ring! */
-            REVRAM->shim_buf[swr & SHIM_BUF_MASK] = f_to_q15(0.20f * (out_l + out_r));
+            T->shim_buf[swr & SHIM_BUF_MASK] = f_to_q15(0.20f * (out_l + out_r));
             swr++;
         }
 
@@ -1470,22 +1569,22 @@ void fx_process_reverb_trails(float l[48], float r[48], const fx_block_t *b, int
         l[i] = l[i] + wl;
         r[i] = r[i] + wr;
     }
-    g_rev_mix_slew = mix;
-    g_shim_wr = swr;
-    g_shim_lp = slp; g_shim_dc_x = sdx; g_shim_dc_y = sdy;
+    R->mix_slew = mix;
+    R->shim_wr = swr;
+    R->shim_lp = slp; R->shim_dc_x = sdx; R->shim_dc_y = sdy;
 
     if (input_en) {
-        g_rev_trails_age = 0u;
-        if (in_pk > 0.0003f * g_time_lvl || wet_pk > 0.0003f * g_time_lvl) g_rev_drain_blocks = 180u;
-        else if (g_rev_drain_blocks > 0u)        g_rev_drain_blocks--;
+        R->trails_age = 0u;
+        if (in_pk > 0.0003f * g_time_lvl || wet_pk > 0.0003f * g_time_lvl) R->drain_blocks = 180u;
+        else if (R->drain_blocks > 0u)        R->drain_blocks--;
     } else {
-        g_rev_trails_age++;
-        if (g_rev_trails_age > 10000u)    g_rev_drain_blocks = 0u;
-        else if (wet_pk > 0.0003f * g_time_lvl) g_rev_drain_blocks = 150u;
-        else if (g_rev_drain_blocks > 0u) g_rev_drain_blocks--;
+        R->trails_age++;
+        if (R->trails_age > 10000u)    R->drain_blocks = 0u;
+        else if (wet_pk > 0.0003f * g_time_lvl) R->drain_blocks = 150u;
+        else if (R->drain_blocks > 0u) R->drain_blocks--;
     }
 }
 
-void fx_process_reverb(float l[48], float r[48], const fx_block_t *b) {
-    fx_process_reverb_trails(l, r, b, 1);
+void fx_process_reverb(int inst, float l[48], float r[48], const fx_block_t *b) {
+    fx_process_reverb_trails(inst, l, r, b, 1);
 }

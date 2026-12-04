@@ -93,12 +93,12 @@ pub fn flow_header(ui: &mut egui::Ui, title: &str, filter: &mut InspectorFilter,
     ui.horizontal_wrapped(|ui| {
         section(ui, title);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.selectable_value(filter, InspectorFilter::All, "All");
-            ui.selectable_value(filter, InspectorFilter::ActiveOnly, "Active Only")
+            crate::widgets::choice(ui, filter, InspectorFilter::All, "All");
+            crate::widgets::choice(ui, filter, InspectorFilter::ActiveOnly, "Active Only")
                 .on_hover_text("Show only IN, enabled blocks, and OUT in the editor list below");
-            ui.selectable_value(filter, InspectorFilter::SelectedOnly, "Focused")
+            crate::widgets::choice(ui, filter, InspectorFilter::SelectedOnly, "Focused")
                 .on_hover_text("Show only the single clicked tile below");
-            ui.label(RichText::new("View:").size(11.0).color(theme::MUTED));
+            crate::widgets::choice_label(ui, "View:");
             ui.separator();
             extra(ui);
         });

@@ -29,6 +29,14 @@ SECTIONS {
   } > ITCM AT > OCRAM
   __itcm_lma = LOADADDR(.itcm);
 
+  /* Uninitialised buffers in the free part of ITCM (zero-wait for the CPU, not in the image;
+   * their owners clear them, e.g. fx_reset_state). */
+  .noinit_itcm (NOLOAD) : {
+    . = ALIGN(4);
+    *(.noinit_itcm*)
+    . = ALIGN(4);
+  } > ITCM
+
   .data : {
     __data_start = .;
     *(.data*)

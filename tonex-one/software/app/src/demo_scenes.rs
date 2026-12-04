@@ -212,6 +212,8 @@ pub fn apply(
             fw_boot.confirm_install = true;
             fw_boot.risk_accepted = false;
         }
+        "footswitch-cycle" => footswitch_cycle(tonex),
+        "fx-limit" => fx_limit(tonex),
         "tuner" => {
             tonex.tuner_active = true;
             tonex.tuner_locked = true;
@@ -343,6 +345,8 @@ pub fn maintain(tonex: &mut TonexManager) {
             tonex.tuner_note = 40; // E2
             tonex.tuner_cents = 2;
         }
+        "footswitch-cycle" => footswitch_cycle(tonex),
+        "fx-limit" => fx_limit(tonex),
         "fx-favorites" => {
             tonex.fx[FX_DELAY].enabled = true;
         }
@@ -369,5 +373,31 @@ pub fn maintain(tonex: &mut TonexManager) {
             tonex.selected_node = TonexSelection::Split;
         }
         _ => {}
+    }
+}
+
+/// "footswitch-cycle": the footswitch drawer open on a 5-step Extended Cycle (5 per bank, E = all four).
+fn footswitch_cycle(tonex: &mut TonexManager) {
+    tonex.show_hardware_drawer = true;
+    tonex.show_knob_drawer = false;
+    tonex.stomp_mode = 2;
+    tonex.ext_count = 5;
+    tonex.ext_led_mode = 2;
+    tonex.ext_bank_colors = [0, 1, 3, 4];
+    tonex.ext_slots[..5].copy_from_slice(&[0, 1, 2, 3, 3]);
+}
+
+/// "fx-limit": a preset with two delays (Delay and Mod 2 slots), and the message for a third.
+fn fx_limit(tonex: &mut TonexManager) {
+    use pod_midi::tonex::{fx_encode_model, FX_MOD2, FX_REVERB};
+    tonex.fx[FX_DELAY].enabled = true;
+    tonex.fx[FX_MOD2].model = fx_encode_model(FX_MOD2, FX_DELAY, 2);
+    tonex.fx[FX_MOD2].enabled = true;
+    tonex.fx[FX_DELAY].p[0] = 84; /* 301 ms */
+    tonex.fx[FX_MOD2].p[0] = 19;  /* 99 ms: leaves the Delay slot up to ~334 ms */
+    tonex.selected_node = crate::tonex::TonexSelection::Block(FX_DELAY);
+    tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+    if std::env::var_os("OPENRIG_SHOT_NO_MODAL").is_none() && tonex.limit_prompt.is_none() {
+        tonex.limit_prompt = tonex.fx_limit_reason(FX_REVERB, FX_DELAY, 0);
     }
 }

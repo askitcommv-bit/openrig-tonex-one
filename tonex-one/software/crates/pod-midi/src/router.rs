@@ -1,6 +1,6 @@
 //! Incoming MIDI -> ToneX One actions, MIDI Learn, and pad LED feedback.
 
-use crate::map::{Control, MidiMap, Target};
+use crate::map::{Control, Light, Mapping, MidiMap, Target};
 use crate::Message;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,16 +103,51 @@ impl Router {
         }
     }
 
-    pub fn tonex_leds(&self, active_slot: u8, bypass: bool) -> Vec<(Control, bool)> {
+    /// Light value for every mapping whose function has an on/off state (see
+    /// [`crate::tonex::target_is_on`]), the same as the pedal sends when the controller is plugged
+    /// into it. `lit` = the controller's usual "lit" value, for mappings without their own light.
+    pub fn tonex_leds(&self, state: &crate::tonex::TonexLedState, lit: u8) -> Vec<(Control, u8)> {
         self.map
             .mappings
             .iter()
-            .filter(|m| matches!(m.control, Control::Note { .. }))
-            .filter_map(|m| match &m.target {
-                Target::TonexPreset { slot } => Some((m.control, *slot == active_slot)),
-                Target::TonexBypass => Some((m.control, !bypass)),
-                _ => None,
+            .filter_map(|m| {
+                let on = crate::tonex::target_is_on(&m.target, state)?;
+                let l = self.map.light_for(m, lit);
+                Some((m.control, if on { l.on } else { l.off }))
             })
             .collect()
+    }
+
+    /// Sets the default light (for mappings without their own values).
+    pub fn set_default_light(&mut self, light: Option<Light>) {
+        if self.map.default_light != light {
+            self.map.default_light = light;
+            self.changed = true;
+        }
+    }
+
+    /// Every mapping goes back to the default light.
+    pub fn reset_lights(&mut self) {
+        for m in &mut self.map.mappings {
+            if m.light.take().is_some() {
+                self.changed = true;
+            }
+        }
+    }
+
+    pub fn set_light(&mut self, control: Control, light: Option<Light>) {
+        if self.map.set_light(control, light) {
+            self.changed = true;
+        }
+    }
+
+    /// Takes in mappings made on the pedal itself (ALT + controller button): each replaces whatever
+    /// its control or target did before, like learning it here.
+    pub fn import(&mut self, mappings: &[Mapping]) {
+        for m in mappings {
+            self.map.assign(m.control, m.target.clone());
+            self.map.set_light(m.control, m.light);
+            self.changed = true;
+        }
     }
 }

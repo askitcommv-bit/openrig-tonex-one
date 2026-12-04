@@ -73,6 +73,15 @@ static inline const rom_bootloader_tree_t *rom_tree(void) {
     return *(const rom_bootloader_tree_t *const *)0x0020001Cu;
 }
 
+void rom_enter_serial_downloader(void) {
+    const rom_bootloader_tree_t *tree = rom_tree();
+    if (!tree || !tree->runBootloader) return;
+    /* run_bootloader_ctx_t: tag 0xEB, boot mode 1 = serial downloader, interface 1 = USB */
+    static uint32_t arg;
+    arg = 0xEB110000u;
+    tree->runBootloader(&arg);
+}
+
 #define LUT_CMD_SDR   0x01u
 #define LUT_READ_SDR  0x09u
 #define LUT_STOP      0x00u

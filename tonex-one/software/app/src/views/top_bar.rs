@@ -11,7 +11,7 @@ use pod_midi::map::Target;
 pub fn show(
     ctx: &egui::Context,
     shell: &mut CoreShell,
-    midi: Option<(&str, Midi)>,
+    midi: Option<(&str, Midi, Option<pod_midi::map::Control>)>,
     tonex: &TonexManager,
     sdp_present: bool,
     out: &mut Vec<Intent>,
@@ -47,7 +47,7 @@ pub fn show(
                 });
 
                 ui.separator();
-                midi_menu::pills(ui, midi.map(|(name, _)| name), midi.and_then(|(_, r)| r), out);
+                midi_menu::pills(ui, midi.map(|(name, _, _)| name), midi.and_then(|(_, r, _)| r), midi.and_then(|(_, _, p)| p), tonex.is_connected(), out);
                 ui.add_space(10.0);
 
                 // Active Preset Name + Unsaved indicator
@@ -87,7 +87,7 @@ pub fn show(
                     midi_menu::attach(
                         &save_btn,
                         Target::TonexSave,
-                        midi.and_then(|(_, m)| m),
+                        midi.and_then(|(_, m, _)| m),
                         out,
                     );
                     if dirty {

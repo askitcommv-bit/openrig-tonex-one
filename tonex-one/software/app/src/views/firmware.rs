@@ -135,7 +135,8 @@ pub fn show(
 
     let connected = tonex.is_connected();
     let fw_ready_v24 = connected && tonex.is_fw_current();
-    let needs_v24_update = connected && !tonex.is_fw_current();
+    let fw_newer = connected && tonex.fw_newer_than_bundled();
+    let needs_v24_update = connected && !tonex.is_fw_current() && !fw_newer;
     let prog = fw.snapshot();
     let reconnecting = !connected
         && prog
@@ -199,6 +200,12 @@ pub fn show(
                     .fw_version_label()
                     .unwrap_or_else(|| BUNDLED_FW_VERSION.into());
                 (theme::OK, format!("Ready · OpenRig {ver} connected{source}"))
+            } else if fw_newer {
+                let ver = tonex.fw_version_label().unwrap_or_default();
+                (
+                    theme::OK,
+                    format!("Connected · OpenRig {ver}{source} · newer than this app's {BUNDLED_FW_VERSION}: nothing to update"),
+                )
             } else if needs_v24_update && tonex.fw_update_available() {
                 let ver = tonex
                     .fw_version_label()
@@ -260,6 +267,8 @@ pub fn show(
                         theme::TEXT,
                         if fw_ready_v24 {
                             "READY"
+                        } else if fw_newer {
+                            "NEWER ON PEDAL"
                         } else if needs_v24_update {
                             "UPDATE NEEDED"
                         } else {
@@ -291,6 +300,8 @@ pub fn show(
                         format!("Booting {BUNDLED_FW_VERSION} to RAM…")
                     } else if reconnecting {
                         "Connecting over USB…".to_string()
+                    } else if fw_newer {
+                        format!("Load this app's older {BUNDLED_FW_VERSION} in RAM")
                     } else if needs_v24_update {
                         format!("Load {BUNDLED_FW_VERSION} in RAM (Required First)")
                     } else if fw_ready_v24 {

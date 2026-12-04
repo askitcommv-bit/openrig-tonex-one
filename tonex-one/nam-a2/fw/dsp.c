@@ -4,6 +4,7 @@
 #include "codec.h"
 #include "tuner.h"
 #include "../deps/tone3000-embedded/engines/cortex-m7/a2lite/nam_a2lite.h"
+#include "nam_loader.h"
 #include "../deps/tone3000-embedded/namb/namb_reader.h"
 #include <stddef.h>
 
@@ -107,8 +108,39 @@ static float      g_vol_split_slew           __attribute__((section(".dtcm"))) =
 static float      g_bypass_slew              __attribute__((section(".dtcm"))) = 0.0f; /* 0=active, 1=bypass */
 
 /* Last active Delay & Reverb parameters for Spillover / Trails */
-static fx_block_t g_last_dly_cfg __attribute__((section(".dtcm")));
-static fx_block_t g_last_rev_cfg __attribute__((section(".dtcm")));
+static fx_block_t g_last_dly_cfg[FX_TIME_INSTANCES] __attribute__((section(".dtcm")));
+static fx_block_t g_last_rev_cfg[FX_TIME_INSTANCES] __attribute__((section(".dtcm")));
+
+/* Which Delay / Reverb / Pitch instance each block runs on in the current block (0, 1, or
+ * TIME_INST_NONE for a third one, which is skipped: the app never makes one). By slot order,
+ * so a block keeps its instance (and its tail) when the chain is reordered or a preset with its
+ * delay in another slot comes in. */
+#define TIME_INST_NONE 0xFFu
+static uint8_t g_time_inst[FX_NUM_BLOCKS];
+static const uint8_t SLOT_BLOCKS[FX_ASSIGNABLE_SLOTS] = {
+    FX_GATE, FX_COMP, FX_DRIVE, FX_EQ, FX_MOD, FX_DELAY, FX_REVERB, FX_PITCH, FX_FILTER, FX_MOD2
+};
+
+static void assign_time_fx_instances(const fx_block_t *fx) {
+    uint8_t n_dly = 0u, n_rev = 0u, n_pitch = 0u;
+    uint32_t dly_need[FX_TIME_INSTANCES] = { 0u, 0u };
+    for (int b = 0; b < FX_NUM_BLOCKS; b++) g_time_inst[b] = TIME_INST_NONE;
+    for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+        uint8_t blk = SLOT_BLOCKS[s];
+        uint8_t cat = fx_effective_cat(blk, fx[blk].model);
+        uint8_t *n = (cat == FXCAT_DELAY) ? &n_dly : (cat == FXCAT_REVERB) ? &n_rev : (cat == FXCAT_PITCH) ? &n_pitch : NULL;
+        if (!n) continue;
+        if (*n < FX_TIME_INSTANCES) {
+            g_time_inst[blk] = *n;
+            if (cat == FXCAT_DELAY) {
+                if (fx[blk].enabled)              dly_need[*n] = fx_delay_need(&fx[blk]);
+                else if (fx_delay_has_tail(*n))   dly_need[*n] = fx_delay_need(&g_last_dly_cfg[*n]); /* ringing out */
+            }
+        }
+        (*n)++;
+    }
+    fx_set_delay_needs(dly_need[0], dly_need[1]); /* a delay that is off and silent frees its memory */
+}
 
 static dsp_state_t g_dsp __attribute__((section(".dtcm")));
 static float g_meter_in_hold  = 0.0f;
@@ -884,7 +916,7 @@ static int load_nam_unit_fast_nowarm(uint8_t eng, uint8_t cap_idx, uint32_t h) {
     if (eng > 1u || cap_idx >= DSP_CAP_POOL_SIZE) return 0;
     capture_pool_slot_t *cap = &CAP_POOL[cap_idx];
     if (cap->valid != CAP_VALID_MAGIC) return 0;
-    if (nam_a2lite_load_weights(&g_w[eng], cap->weights, DSP_A2LITE_WEIGHTS) != 0) return 0;
+    if (nam_loader_load(&g_w[eng], cap->weights, DSP_A2LITE_WEIGHTS) != 0) return 0;
     nam_a2lite_init(&g_inst[eng], &g_w[eng], &g_st[eng]);
     g_eng_valid[eng] = 1u;
     g_eng_cap[eng]   = cap_idx;
@@ -940,7 +972,7 @@ static int load_nam_unit_sync(uint8_t eng, uint8_t cap_idx, uint32_t h, int full
     if (eng > 1u || cap_idx >= DSP_CAP_POOL_SIZE) return 0;
     capture_pool_slot_t *cap = &CAP_POOL[cap_idx];
     if (cap->valid != CAP_VALID_MAGIC) return 0;
-    if (nam_a2lite_load_weights(&g_w[eng], cap->weights, DSP_A2LITE_WEIGHTS) != 0) return 0;
+    if (nam_loader_load(&g_w[eng], cap->weights, DSP_A2LITE_WEIGHTS) != 0) return 0;
     nam_a2lite_init(&g_inst[eng], &g_w[eng], &g_st[eng]);
     if (full_prewarm) {
         nam_a2lite_prewarm(&g_inst[eng]);
@@ -1034,7 +1066,7 @@ int dsp_select_slot(int slot) {
             /* Different NAM capture -> background prewarm in spare DTCM engine while OLD preset plays smoothly,
              * then 8 ms fade-out -> swap at 0.0 -> 10 ms fade-in! */
             uint8_t bg = g_nam1_eng ^ 1u;
-            if (nam_a2lite_load_weights(&g_w[bg], CAP_POOL[s->nam1_cap_idx].weights, DSP_A2LITE_WEIGHTS) == 0) {
+            if (nam_loader_load(&g_w[bg], CAP_POOL[s->nam1_cap_idx].weights, DSP_A2LITE_WEIGHTS) == 0) {
                 nam_a2lite_init(&g_inst[bg], &g_w[bg], &g_st[bg]);
                 g_eng_valid[bg]  = 0u;
                 g_sw_bg_eng      = bg;
@@ -1540,8 +1572,10 @@ void dsp_init(void) {
     g_sw_fade_pos   = 0u;
     g_out_gain_slew = 1.0f;
     g_bypass_slew   = 0.0f;
-    g_last_dly_cfg = (fx_block_t){ 0, 1, { 84, 46, 36, 72 } };
-    g_last_rev_cfg = (fx_block_t){ 0, 0, { 62, 54, 34, 96 } };
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        g_last_dly_cfg[k] = (fx_block_t){ 0, 1, { 84, 46, 36, 72 } };
+        g_last_rev_cfg[k] = (fx_block_t){ 0, 0, { 62, 54, 34, 96 } };
+    }
 
     /* Load default official a2lite.namb into Slot 0 (embedded at 0x2027D000 by build_and_boot.py) */
     if (dsp_load_namb_to_slot(0, (const void *)DEFAULT_NAMB_ADDR, DEFAULT_NAMB_SIZE, "Factory A2-Lite")) {
@@ -1673,13 +1707,18 @@ static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP
         *pre_applied = 1;
     }
 
+    uint8_t inst = (blk < FX_NUM_BLOCKS) ? g_time_inst[blk] : TIME_INST_NONE;
+    if (cat_is_time_fx(cat) || cat == FXCAT_PITCH) {
+        if (inst == TIME_INST_NONE) return; /* a third Delay / Reverb / Pitch: no memory for it */
+    }
+
     if (!fb->enabled) {
         /* True Delay & Reverb Spillover / Trails: let previous preset's tails ring out naturally! */
         if (g_dsp.trails_en) {
-            if (cat == FXCAT_DELAY && fx_delay_has_tail()) {
-                fx_process_delay_trails(bl, br, &g_last_dly_cfg, 0);
-            } else if (cat == FXCAT_REVERB && fx_reverb_has_tail()) {
-                fx_process_reverb_trails(bl, br, &g_last_rev_cfg, 0);
+            if (cat == FXCAT_DELAY && fx_delay_has_tail(inst)) {
+                fx_process_delay_trails(inst, bl, br, &g_last_dly_cfg[inst], 0);
+            } else if (cat == FXCAT_REVERB && fx_reverb_has_tail(inst)) {
+                fx_process_reverb_trails(inst, bl, br, &g_last_rev_cfg[inst], 0);
             }
         }
         return;
@@ -1708,19 +1747,19 @@ static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP
     switch (cat) {
     case FXCAT_GATE:   fx_process_gate(sidx, bl, br, fb); break;
     case FXCAT_COMP:   fx_process_comp(sidx, bl, br, fb); break;
-    case FXCAT_PITCH:  fx_process_pitch(sidx, bl, br, fb); break;
+    case FXCAT_PITCH:  fx_process_pitch(sidx, inst, bl, br, fb); break;
     case FXCAT_FILTER: fx_process_filter(sidx, bl, br, fb); break;
     case FXCAT_DRIVE:  fx_process_drive(sidx, bl, br, fb); break;
     case FXCAT_EQ:     fx_process_eq(sidx, bl, br, fb); break;
     case FXCAT_MOD:    fx_process_mod(sidx, bl, br, fb); break;
     case FXCAT_MOD2:   fx_process_mod2(sidx, bl, br, fb); break;
     case FXCAT_DELAY:
-        g_last_dly_cfg = *fb;
-        fx_process_delay_trails(bl, br, fb, g_dsp.bypass ? 0 : 1);
+        g_last_dly_cfg[inst] = *fb;
+        fx_process_delay_trails(inst, bl, br, fb, g_dsp.bypass ? 0 : 1);
         break;
     case FXCAT_REVERB:
-        g_last_rev_cfg = *fb;
-        fx_process_reverb_trails(bl, br, fb, g_dsp.bypass ? 0 : 1);
+        g_last_rev_cfg[inst] = *fb;
+        fx_process_reverb_trails(inst, bl, br, fb, g_dsp.bypass ? 0 : 1);
         break;
     default: break;
     }
@@ -1837,6 +1876,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     int run_rig   = (!g_dsp.bypass || byp_s < 0.999f);
     int pre_faded = 0;
 
+    assign_time_fx_instances(fx_arr);
     if (run_rig) {
         fx_begin_block();
         if (!sp->enabled) {
@@ -1958,8 +1998,10 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         }
         /* Let existing Delay & Reverb tails ring out even when Bypassed (when Trails ON)! */
         if (g_dsp.trails_en) {
-            if (fx_delay_has_tail())  fx_process_delay_trails(g_buf_l, g_buf_r, &g_last_dly_cfg, 0);
-            if (fx_reverb_has_tail()) fx_process_reverb_trails(g_buf_l, g_buf_r, &g_last_rev_cfg, 0);
+            for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+                if (fx_delay_has_tail(k))  fx_process_delay_trails(k, g_buf_l, g_buf_r, &g_last_dly_cfg[k], 0);
+                if (fx_reverb_has_tail(k)) fx_process_reverb_trails(k, g_buf_l, g_buf_r, &g_last_rev_cfg[k], 0);
+            }
         }
     }
 

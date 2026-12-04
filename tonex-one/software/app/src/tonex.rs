@@ -556,6 +556,8 @@ pub enum TonexIntent {
     SetKnobMode(KnobMode),
     /// Answer to the pending [`IrPrompt`].
     IrPromptAnswer(IrPromptChoice),
+    /// Answer to the "two delays on: each up to 217 ms" prompt: true = shorten and go ahead.
+    DelayCapAnswer(bool),
     SetBlockLane { block: usize, lane: u8 },
     MoveBlockToLane { block: usize, lane: u8, target_pos: Option<usize> },
     ApplyFxPreset { block: usize, model: u8, p: [u8; 4] },
@@ -599,6 +601,23 @@ pub enum TonexIntent {
 }
 
 /// Human-readable title for a canonical FX block category.
+/// What waits on the "two delays on: each up to 217 ms" prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelayCapPending {
+    /// turn this block on
+    Enable(usize),
+    /// turn this block into a delay
+    Category { block: usize },
+}
+
+/// Two delays on wouldn't fit in the pedal's 435 ms of delay memory: these would be shortened
+/// (block, set time in ms, new Time p0). Asked first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DelayCapPrompt {
+    pub pending: DelayCapPending,
+    pub long: Vec<(usize, f32, u8)>,
+}
+
 pub fn block_category_title(eff_blk: usize) -> &'static str {
     match eff_blk {
         FX_GATE => "Noise Gate",
@@ -715,6 +734,22 @@ pub struct AbCompareState {
     pub listening_b: bool,
 }
 
+/// Progress of reading the pedal's MIDI table back (see [`TonexManager::check_pedal_map`]).
+struct MapReadback {
+    next: u8,
+    count: Option<u8>,
+    learned: Vec<tonex::PedalMapEntry>,
+    asked: Instant,
+    done: bool,
+}
+
+pub enum PedalMapCheck {
+    /// Still reading: don't sync yet.
+    Wait,
+    /// Mappings made on the pedal, to take into the app before syncing (often none).
+    Ready(Vec<pod_midi::map::Mapping>),
+}
+
 pub struct TonexManager {
     ctx: egui::Context,
     device: Option<TonexMidi>,
@@ -814,8 +849,18 @@ pub struct TonexManager {
     pub mod1_sync: TempoSubdiv,
     pub mod2_sync: TempoSubdiv,
     pub cpu_warn_popup: bool,
+    /// "Can't add another …": shown as a modal (title, explanation) instead of changing anything.
+    pub limit_prompt: Option<(String, String)>,
+    /// "Two delays on: each up to 217 ms": asked before an action that would shorten a delay.
+    pub delay_cap_prompt: Option<DelayCapPrompt>,
     cpu_warn_armed: bool,
     pub midi_map_synced: bool,
+    /// The MIDI map sent to the pedal still has to be saved to its flash (Firmware v1.2.15+).
+    midi_map_save_pending: bool,
+    /// Reading the pedal's MIDI table back before the first sync after connecting (Firmware
+    /// v1.3.0+), so mappings made on the pedal (ALT + controller button) are taken in, not erased.
+    map_readback: Option<MapReadback>,
+    connected_at: Instant,
     synced_after_connect: bool,
     baseline: Option<SavedSnapshot>,
     /// Per-slot unsaved edits kept in memory when switching presets (not written to ToneX One
@@ -953,8 +998,13 @@ impl TonexManager {
             mod1_sync: TempoSubdiv::Free,
             mod2_sync: TempoSubdiv::Free,
             cpu_warn_popup: false,
+            limit_prompt: None,
+            delay_cap_prompt: None,
             cpu_warn_armed: true,
             midi_map_synced: false,
+            midi_map_save_pending: false,
+            map_readback: None,
+            connected_at: Instant::now(),
             synced_after_connect: false,
             baseline: None,
             unsaved_drafts: [const { None }; NUM_SLOTS],
@@ -1246,6 +1296,8 @@ impl TonexManager {
         self.device = Some(dev);
         self.synced_after_connect = false;
         self.midi_map_synced = false;
+        self.map_readback = None;
+        self.connected_at = Instant::now();
         self.baseline = None;
         self.unsaved_drafts = [const { None }; NUM_SLOTS];
         self.error = None;
@@ -1314,6 +1366,12 @@ impl TonexManager {
             Some(v) => v < crate::sdp::BUNDLED_FW_VER,
             None => false,
         }
+    }
+
+    /// The pedal runs newer OpenRig firmware than the one bundled with this app (installed by a newer
+    /// OpenRig, or a developer build): nothing to update from here.
+    pub fn fw_newer_than_bundled(&self) -> bool {
+        matches!(self.fw_ver, Some(v) if v.0 == 1 && v > crate::sdp::BUNDLED_FW_VER)
     }
 
     pub fn is_fw_current(&self) -> bool {
@@ -1506,6 +1564,7 @@ impl TonexManager {
                     self.hw_out_peak = 0.0;
                     self.synced_after_connect = false;
                     self.midi_map_synced = false;
+                    self.map_readback = None;
                     self.last_probe = Instant::now();
                 }
             } else if job.is_running() {
@@ -1547,6 +1606,13 @@ impl TonexManager {
             match ev {
                 TonexEvent::Telemetry(t) => self.apply_telemetry(t),
                 TonexEvent::InstalledFirmware(i) => self.fw_installed = Some(i),
+                TonexEvent::MidiMapSaved(tonex::MidiMapSave::Saved) => {
+                    self.status = Some("MIDI mappings saved on the pedal".into());
+                }
+                TonexEvent::MidiMapEntry { index, count, entry } => self.on_pedal_map_entry(index, count, entry),
+                TonexEvent::MidiMapSaved(tonex::MidiMapSave::Failed) => {
+                    self.error = Some("Couldn't save the MIDI mappings on the pedal's flash. They still work until it's unplugged; saving a preset saves them too.".into());
+                }
                 TonexEvent::FxState(fx) => self.apply_fx_state(fx),
                 TonexEvent::Meters { in_db7, out_db7 } => {
                     let db7_to_lin = |v: u8| -> f32 {
@@ -1638,6 +1704,7 @@ impl TonexManager {
             }
             _ => {}
         }
+        self.save_midi_map_if_due();
         let new_slot = t.active_slot.min((NUM_SLOTS - 1) as u8);
         if new_slot != self.active_slot {
             self.stash_active_if_dirty();
@@ -1796,13 +1863,94 @@ impl TonexManager {
         }
     }
 
-    pub fn sync_midi_map_to_device(&mut self, map: &pod_midi::map::MidiMap) {
+    /// What the controller's lights show (the same as the pedal sends to a controller plugged into it).
+    pub fn led_state(&self) -> tonex::TonexLedState {
+        tonex::TonexLedState {
+            active_slot: self.active_slot,
+            bypass: self.bypass,
+            tuner: self.tuner_active,
+            trails: self.trails_enabled,
+            fx_enabled: std::array::from_fn(|i| self.fx[i].enabled),
+            stomp_mode: self.stomp_mode,
+            split: self.split.enabled,
+        }
+    }
+
+    /// Before the first sync after connecting: reads the pedal's MIDI table (Firmware v1.3.0+) and
+    /// returns the mappings made on the pedal since OpenRig last synced (ALT + controller button),
+    /// for the app to take in; the sync would otherwise erase them. `Wait` while it reads.
+    pub fn check_pedal_map(&mut self) -> PedalMapCheck {
+        match self.fw_ver {
+            None if self.connected_at.elapsed() < Duration::from_secs(2) => return PedalMapCheck::Wait,
+            Some(v) if v >= (1, 3, 0) => {}
+            _ => return PedalMapCheck::Ready(Vec::new()),
+        }
+        let Some(rb) = self.map_readback.as_mut() else {
+            if let Some(dev) = self.device.as_mut() {
+                let _ = dev.request_midi_map_entry(0);
+            }
+            self.map_readback = Some(MapReadback { next: 0, count: None, learned: Vec::new(), asked: Instant::now(), done: false });
+            return PedalMapCheck::Wait;
+        };
+        if rb.done {
+            return PedalMapCheck::Ready(Vec::new());
+        }
+        let finished = rb.count.is_some_and(|c| rb.next >= c);
+        if !finished && rb.asked.elapsed() < Duration::from_millis(800) {
+            return PedalMapCheck::Wait;
+        }
+        rb.done = true; /* read, or no answer: sync anyway */
+        PedalMapCheck::Ready(rb.learned.iter().filter_map(tonex::pedal_entry_mapping).collect())
+    }
+
+    fn on_pedal_map_entry(&mut self, index: u8, count: u8, entry: Option<tonex::PedalMapEntry>) {
+        let Some(rb) = self.map_readback.as_mut().filter(|rb| !rb.done && rb.next == index) else { return };
+        rb.count = Some(count);
+        if let Some(e) = entry.filter(|e| e.learned_on_pedal()) {
+            rb.learned.push(e);
+        }
+        rb.next = index + 1;
+        if rb.next < count {
+            rb.asked = Instant::now();
+            if let Some(dev) = self.device.as_mut() {
+                let _ = dev.request_midi_map_entry(rb.next);
+            }
+        }
+    }
+
+    /// Replaces the pedal's MIDI table with `map`; `lit` = the controller's usual "lit" value, for
+    /// the pad lights of mappings without their own (Firmware v1.3.0+).
+    pub fn sync_midi_map_to_device(&mut self, map: &pod_midi::map::MidiMap, lit: u8) {
+        let lights = self.fw_ver >= Some((1, 3, 0));
         if let Some(dev) = self.device.as_mut() {
-            if let Ok(n) = dev.sync_midi_map(map) {
+            if let Ok(n) = dev.sync_midi_map(map, lights, lit) {
                 self.midi_map_synced = true;
+                self.midi_map_save_pending = true;
                 if n > 0 {
                     self.status = Some(format!("Synced {n} MIDI mapping(s) to ToneX One onboard memory"));
                 }
+            }
+        }
+        self.save_midi_map_if_due();
+    }
+
+    /// Can the running firmware put the pedal into SDP mode by itself? A reset only does when the
+    /// pedal was powered up in SDP mode (RAM boot); started from flash, it takes Firmware v1.2.16+
+    /// (enters the boot ROM's serial downloader).
+    pub fn can_reboot_to_sdp(&self) -> bool {
+        self.fw_from_flash == Some(false) || self.fw_ver >= Some((1, 2, 16))
+    }
+
+    /// Saves the synced MIDI map to the pedal's flash, so it survives a power cycle without a
+    /// preset save. Only on firmware started from flash (never over an install from a RAM test);
+    /// the pedal writes only when the table changed.
+    fn save_midi_map_if_due(&mut self) {
+        if !self.midi_map_save_pending || self.fw_from_flash != Some(true) || self.fw_ver < Some((1, 2, 15)) {
+            return;
+        }
+        if let Some(dev) = self.device.as_mut() {
+            if dev.save_midi_map().is_ok() {
+                self.midi_map_save_pending = false;
             }
         }
     }
@@ -1820,8 +1968,10 @@ impl TonexManager {
                 self.apply(TonexIntent::SetCc { cc: CC_TRAILS, value: v });
             }
             TonexAction::ToggleBlock(block) => {
+                // From a controller mid-song: no dialog. With two delays on, the pedal plays both at
+                // up to 217 ms and the Time knob's note says so.
                 if block < FX_NUM_BLOCKS {
-                    self.apply(TonexIntent::SetFxEnable { block, enabled: !self.fx[block].enabled });
+                    self.set_fx_enable(block, !self.fx[block].enabled);
                 }
             }
             TonexAction::SaveSlot => self.apply(TonexIntent::SaveSlot(self.active_slot)),
@@ -2607,15 +2757,40 @@ impl TonexManager {
             }
             TonexIntent::SetFxEnable { block, enabled } => {
                 if block < FX_NUM_BLOCKS {
-                    self.fx[block].enabled = enabled;
-                    if let Some(dev) = self.device.as_mut() {
-                        let _ = dev.set_fx_enable(block as u8, enabled);
+                    if enabled && !self.fx[block].enabled {
+                        let mut after = self.fx;
+                        after[block].enabled = true;
+                        let long = self.delay_fit_plan(&after, block);
+                        if !long.is_empty() {
+                            self.delay_cap_prompt = Some(DelayCapPrompt { pending: DelayCapPending::Enable(block), long });
+                            return;
+                        }
+                    }
+                    self.set_fx_enable(block, enabled);
+                }
+            }
+            TonexIntent::DelayCapAnswer(go) => {
+                if let Some(p) = self.delay_cap_prompt.take() {
+                    if go {
+                        for &(b, _, p0) in &p.long {
+                            self.apply(TonexIntent::SetFxParam { block: b, pidx: 0, value: p0 });
+                        }
+                        match p.pending {
+                            DelayCapPending::Enable(b) => self.set_fx_enable(b, true),
+                            DelayCapPending::Category { block } => self.set_block_category(block, FX_DELAY, true),
+                        }
                     }
                 }
             }
             TonexIntent::SetFxModel { block, model } => {
                 if block < FX_NUM_BLOCKS {
                     let m = model & 0x7F;
+                    if fx_is_assignable(block) {
+                        if let Some(why) = self.fx_limit_reason(block, fx_effective_block(block, m), fx_sub_model(block, m)) {
+                            self.limit_prompt = Some(why);
+                            return;
+                        }
+                    }
                     let prev_m = self.fx[block].model;
                     self.fx[block].model = m;
                     // Cab 1 back on its long IR: it takes Cab 2's memory again, so Cab 2 goes off.
@@ -3401,9 +3576,7 @@ impl TonexManager {
                                 }
                                 self.status = Some(format!("Pasted {} ({note})", copied.label));
                             }
-                            Err(msg) => {
-                                self.error = Some(msg);
-                            }
+                            Err(why) => self.limit_prompt = Some(why),
                         }
                     }
                 }
@@ -3411,40 +3584,154 @@ impl TonexManager {
             TonexIntent::SetBlockCategory {
                 block,
                 target_cat_block,
-            } => {
-                if !fx_is_assignable(block) || !fx_is_assignable(target_cat_block) {
-                    return;
-                }
-                let cur_eff = fx_effective_block(block, self.fx[block].model);
-                if cur_eff == target_cat_block {
-                    return;
-                }
-                let (def_sub, def_p) = default_fx_params_for_category(target_cat_block);
-                let keep_enabled = self.fx[block].enabled;
-                match self.assign_fx_slot_category(
-                    block,
-                    target_cat_block,
-                    def_sub,
-                    def_p,
-                    keep_enabled,
-                ) {
-                    Ok(note) => {
-                        self.error = None;
-                        self.status = Some(note);
-                    }
-                    Err(msg) => {
-                        self.error = Some(msg);
-                    }
-                }
-            }
+            } => self.set_block_category(block, target_cat_block, false),
         }
     }
 
-    /// Assigns `block` to effect category `target_cat_block` with `(sub_model, params, enabled)`,
-    /// enforcing ToneX One hardware buffer limits:
-    /// - Delay / Reverb / Pitch (1 hardware buffer each): automatically swaps with the slot currently holding it.
-    /// - Mod 1 (2 hardware buffers): allows up to 2 simultaneous instances.
-    /// - Gate / Comp / Drive / EQ / Filter / Mod 2: unlimited (up to all 10 slots).
+    fn set_fx_enable(&mut self, block: usize, enabled: bool) {
+        self.fx[block].enabled = enabled;
+        if let Some(dev) = self.device.as_mut() {
+            let _ = dev.set_fx_enable(block as u8, enabled);
+        }
+    }
+
+    /// The delay that is on in `fx` besides `block`, if any.
+    fn other_delay_on(fx: &[TonexFxBlock; FX_NUM_BLOCKS], block: usize) -> Option<usize> {
+        (0..FX_NUM_BLOCKS).find(|&b| b != block && fx_is_assignable(b) && fx[b].enabled && fx_effective_block(b, fx[b].model) == FX_DELAY)
+    }
+
+    fn delay_need(fx: &[TonexFxBlock; FX_NUM_BLOCKS], b: usize) -> u32 {
+        pod_midi::tonex::delay_need_samples(fx_sub_model(b, fx[b].model), fx[b].p[0])
+    }
+
+    /// How far `block`'s delay Time can go while another delay is on: (largest Time p0, the other
+    /// delay's block). `None` when no other delay is on (the whole 435 ms is free).
+    pub fn delay_time_limit(&self, block: usize) -> Option<(u8, usize)> {
+        let other = Self::other_delay_on(&self.fx, block)?;
+        let avail = pod_midi::tonex::DELAY_LINE_SAMPLES.saturating_sub(Self::delay_need(&self.fx, other));
+        let max = pod_midi::tonex::delay_max_p0(fx_sub_model(block, self.fx[block].model), avail).unwrap_or(0);
+        Some((max, other))
+    }
+
+    /// With `newcomer` on as in `fx`: the delays to shorten so both fit in the delay memory
+    /// (block, set time, new Time), the newcomer first. Empty when they fit.
+    fn delay_fit_plan(&self, fx: &[TonexFxBlock; FX_NUM_BLOCKS], newcomer: usize) -> Vec<(usize, f32, u8)> {
+        use pod_midi::tonex::{delay_max_p0, delay_need_samples, delay_time_ms, DELAY_LINE_SAMPLES};
+        let Some(other) = Self::other_delay_on(fx, newcomer) else { return Vec::new() };
+        if !(fx[newcomer].enabled && fx_effective_block(newcomer, fx[newcomer].model) == FX_DELAY) {
+            return Vec::new();
+        }
+        let (sn, so) = (fx_sub_model(newcomer, fx[newcomer].model), fx_sub_model(other, fx[other].model));
+        let (pn, po) = (fx[newcomer].p[0], fx[other].p[0]);
+        if delay_need_samples(sn, pn) + delay_need_samples(so, po) <= DELAY_LINE_SAMPLES {
+            return Vec::new();
+        }
+        if let Some(p) = delay_max_p0(sn, DELAY_LINE_SAMPLES.saturating_sub(delay_need_samples(so, po))) {
+            return vec![(newcomer, delay_time_ms(sn, pn), p)];
+        }
+        /* the other one uses (nearly) all of it: newcomer at its shortest, the other gets the rest */
+        let po_new = delay_max_p0(so, DELAY_LINE_SAMPLES - delay_need_samples(sn, 0)).unwrap_or(0);
+        let mut plan = vec![(other, delay_time_ms(so, po), po_new)];
+        if pn != 0 {
+            plan.insert(0, (newcomer, delay_time_ms(sn, pn), 0));
+        }
+        plan
+    }
+
+    /// Turns `block` into `target_cat_block` with its default settings. A slot that becomes the
+    /// second delay starts within the delay memory the other one leaves; if even its shortest Time
+    /// doesn't fit, asks first (unless `confirmed`).
+    fn set_block_category(&mut self, block: usize, target_cat_block: usize, confirmed: bool) {
+        if !fx_is_assignable(block) || !fx_is_assignable(target_cat_block) {
+            return;
+        }
+        let cur_eff = fx_effective_block(block, self.fx[block].model);
+        if cur_eff == target_cat_block {
+            return;
+        }
+        let (def_sub, mut def_p) = default_fx_params_for_category(target_cat_block);
+        let keep_enabled = self.fx[block].enabled;
+        if target_cat_block == FX_DELAY {
+            if let Some(why) = self.fx_limit_reason(block, target_cat_block, def_sub) {
+                self.limit_prompt = Some(why);
+                return;
+            }
+            let mut after = self.fx;
+            after[block] = TonexFxBlock { enabled: keep_enabled, model: fx_encode_model(block, FX_DELAY, def_sub), p: def_p };
+            if let Some(other) = Self::other_delay_on(&after, block) {
+                /* new: no setting of the user's to lose, so it starts within what's left */
+                let avail = pod_midi::tonex::DELAY_LINE_SAMPLES.saturating_sub(Self::delay_need(&after, other));
+                if let Some(p) = pod_midi::tonex::delay_max_p0(def_sub, avail) {
+                    def_p[0] = def_p[0].min(p);
+                    after[block].p = def_p;
+                }
+            }
+            let long = self.delay_fit_plan(&after, block);
+            if !long.is_empty() && !confirmed {
+                self.delay_cap_prompt = Some(DelayCapPrompt { pending: DelayCapPending::Category { block }, long });
+                return;
+            }
+        }
+        match self.assign_fx_slot_category(block, target_cat_block, def_sub, def_p, keep_enabled) {
+            Ok(note) => {
+                self.error = None;
+                self.status = Some(note);
+            }
+            Err(why) => self.limit_prompt = Some(why),
+        }
+    }
+
+    /// Slots (other than `except`) whose effect is `cat_block`, and among them how many use `model`.
+    fn count_category(&self, cat_block: usize, except: usize, model: Option<u8>) -> usize {
+        (0..FX_NUM_BLOCKS)
+            .filter(|&b| {
+                b != except
+                    && fx_is_assignable(b)
+                    && fx_effective_block(b, self.fx[b].model) == cat_block
+                    && model.is_none_or(|m| fx_sub_model(b, self.fx[b].model) == m)
+            })
+            .count()
+    }
+
+    /// Why `block` can't become `cat_block` (model `sub_model`): the preset already holds as many of
+    /// that effect as the pedal has memory for. (title, explanation) for the modal, or `None`.
+    pub fn fx_limit_reason(&self, block: usize, cat_block: usize, sub_model: u8) -> Option<(String, String)> {
+        let cur_eff = fx_effective_block(block, self.fx[block].model);
+        if let Some(limit) = pod_midi::tonex::fx_category_limit(cat_block) {
+            if cur_eff != cat_block && self.count_category(cat_block, block, None) >= limit {
+                let (name, extra) = match cat_block {
+                    FX_DELAY => ("delays", " While both are on they share the pedal's delay line, so each goes up to 217 ms (one delay alone: 435 ms)."),
+                    FX_REVERB => ("reverbs", ""),
+                    FX_PITCH => ("pitch / octave effects", ""),
+                    _ => ("Mod 1 effects (chorus, flanger, vibrato)", ""),
+                };
+                return Some((
+                    format!("This preset already has {limit} {name}"),
+                    format!(
+                        "The pedal has memory for {limit} {name} per preset, and this one already uses both.{extra}\n\n\
+                         To add another here, first change one of the others to a different effect."
+                    ),
+                ));
+            }
+        }
+        if cat_block == FX_MOD2 && sub_model == pod_midi::tonex::MOD2_ROTARY_MODEL {
+            let here_rotary = cur_eff == FX_MOD2 && fx_sub_model(block, self.fx[block].model) == sub_model;
+            if !here_rotary && self.count_category(FX_MOD2, block, Some(sub_model)) >= pod_midi::tonex::ROTARY_LIMIT {
+                return Some((
+                    "This preset already has 2 rotary speakers".into(),
+                    "The pedal has memory for 2 Rotary Speakers per preset (other Mod 2 effects have no limit).\n\n\
+                     To add another here, first change one of the others to a different Mod 2 effect."
+                        .into(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Assigns `block` to effect category `target_cat_block` with `(sub_model, params, enabled)`.
+    /// Never changes another slot: when the preset already holds as many of that effect as the
+    /// pedal has memory for ([`pod_midi::tonex::fx_category_limit`], rotary speakers), nothing
+    /// changes and the (title, explanation) for the "can't add" modal comes back.
     fn assign_fx_slot_category(
         &mut self,
         block: usize,
@@ -3452,45 +3739,9 @@ impl TonexManager {
         sub_model: u8,
         params: [u8; 4],
         enabled: bool,
-    ) -> Result<String, String> {
-        let prev_eff = fx_effective_block(block, self.fx[block].model);
-        let single_instance = matches!(target_cat_block, FX_DELAY | FX_REVERB | FX_PITCH);
-        let mut swapped_with: Option<usize> = None;
-
-        if single_instance {
-            if let Some(other) = (0..FX_NUM_BLOCKS).find(|&b| {
-                b != block
-                    && fx_is_assignable(b)
-                    && fx_effective_block(b, self.fx[b].model) == target_cat_block
-            }) {
-                let (sw_sub, sw_p) = default_fx_params_for_category(prev_eff);
-                let sw_model = fx_encode_model(other, prev_eff, sw_sub);
-                self.fx[other].model = sw_model;
-                self.fx[other].p = sw_p;
-                self.fx[other].enabled = false;
-                if let Some(dev) = self.device.as_mut() {
-                    let _ = dev.set_fx_enable(other as u8, false);
-                    let _ = dev.set_fx_model(other as u8, sw_model);
-                    for (pidx, &val) in sw_p.iter().enumerate() {
-                        let _ = dev.set_fx_param(other as u8, pidx as u8, val & 0x7F);
-                    }
-                }
-                swapped_with = Some(other);
-            }
-        } else if target_cat_block == FX_MOD && prev_eff != FX_MOD {
-            let count = (0..FX_NUM_BLOCKS)
-                .filter(|&b| {
-                    b != block
-                        && fx_is_assignable(b)
-                        && fx_effective_block(b, self.fx[b].model) == FX_MOD
-                })
-                .count();
-            if count >= 2 {
-                return Err(
-                    "ToneX One supports up to 2 simultaneous Mod 1 (Chorus/Flanger/Vibrato) blocks."
-                        .into(),
-                );
-            }
+    ) -> Result<String, (String, String)> {
+        if let Some(why) = self.fx_limit_reason(block, target_cat_block, sub_model) {
+            return Err(why);
         }
 
         let encoded = fx_encode_model(block, target_cat_block, sub_model);
@@ -3510,15 +3761,7 @@ impl TonexManager {
             }
         }
 
-        let new_title = block_category_title(target_cat_block);
-        if swapped_with.is_some() {
-            Ok(format!(
-                "Moved {new_title} here (single hardware buffer; swapped previous slot to {})",
-                block_category_title(prev_eff)
-            ))
-        } else {
-            Ok(format!("Changed block to {new_title}"))
-        }
+        Ok(format!("Changed block to {}", block_category_title(target_cat_block)))
     }
 
     fn set_di_reamp(&mut self, playing: bool) {

@@ -177,7 +177,7 @@ pub fn show_ir_prompt(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<I
                 ui.heading("Long IR (2048 samples)");
                 ui.add_space(6.0);
                 ui.label(format!(
-                    "\"{}\" rings on past 1024 samples (21 ms). Long IRs run on Cab 1 and use Cab 2's memory too,                      so Cab 2 has to be off while it's loaded.",
+                    "\"{}\" rings on past 1024 samples (21 ms). Long IRs run on Cab 1 and use Cab 2's memory too, so Cab 2 has to be off while it's loaded.",
                     file_name(path)
                 ));
                 ui.add_space(10.0);
@@ -210,6 +210,66 @@ pub fn show_ir_prompt(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<I
     }
     if let Some(a) = answer {
         out.push(Intent::Tonex(TonexIntent::IrPromptAnswer(a)));
+    }
+}
+
+/// "This preset already has 2 delays" (or reverbs, pitch, Mod 1, rotary): why an effect couldn't
+/// be added; nothing was changed.
+pub fn show_limit_popup(ctx: &egui::Context, tonex: &mut TonexManager) {
+    let Some((title, body)) = tonex.limit_prompt.clone() else { return };
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::new("tonex-fx-limit-popup")).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.heading(RichText::new(title).color(theme::WARN));
+        ui.add_space(6.0);
+        ui.label(body);
+        ui.add_space(10.0);
+        if ui.button(RichText::new("OK").strong()).clicked() {
+            close = true;
+        }
+    });
+    if close || modal.should_close() {
+        tonex.limit_prompt = None;
+    }
+}
+
+/// "Two delays on: each up to 217 ms": before an action that would shorten a delay. Shorten (to
+/// 217 ms, then go ahead) or Cancel (nothing changes).
+pub fn show_delay_cap_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    let Some(p) = tonex.delay_cap_prompt.as_ref() else { return };
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::new("tonex-delay-cap-popup")).show(ctx, |ui| {
+        ui.set_width(470.0);
+        ui.heading(RichText::new("Two delays on: 435 ms of delay memory in all").color(theme::WARN));
+        ui.add_space(6.0);
+        ui.label("The two delays share the pedal's 435 ms of delay memory, and together they're set longer. To fit:");
+        ui.add_space(4.0);
+        for &(b, ms, p0) in &p.long {
+            let sub = fx_sub_model(b, tonex.fx[b].model);
+            let to = pod_midi::tonex::delay_time_ms(sub, p0);
+            ui.label(RichText::new(format!("  •  the delay in the {} slot: {ms:.0} ms → {to:.0} ms", block_category_title(b))).strong());
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Shorten sets these times and goes ahead. Cancel changes nothing, so you can set the times yourself first.")
+                .size(11.5)
+                .color(theme::MUTED),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button(RichText::new("Shorten").strong()).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    if let Some(a) = answer {
+        out.push(Intent::Tonex(TonexIntent::DelayCapAnswer(a)));
     }
 }
 
@@ -876,18 +936,28 @@ pub fn show_workspace(
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(4.0);
+                for line in [
+                    "On the pedal: hold ALT and tap the stomp switch to change the footswitch mode. The white light shows the mode, like the dots below.",
+                    "With a controller plugged into the pedal, holding ALT also binds the controller button you press to the current preset.",
+                ] {
+                    ui.label(RichText::new(line).size(11.0).color(theme::MUTED));
+                }
+                ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Footswitch:").size(12.0).color(theme::MUTED));
+                    openrig_core::widgets::choice_label(ui, "Footswitch:");
                     let mut mode = tonex.stomp_mode;
                     let m_prev = mode;
-                    let ab_r = ui.selectable_value(&mut mode, 0, "A/B Dual")
-                        .on_hover_text("Short press toggles Slot A <-> Slot B · Hold 0.6s = Bypass · right-click: Map Key");
+                    footswitch_mode_dots(ui, 0);
+                    let ab_r = openrig_core::widgets::choice(ui, &mut mode, 0, "A/B Dual")
+                        .on_hover_text("Tap: Slot A <-> Slot B · hold 0.6 s and let go: bypass · right-click: Map Key");
                     midi_menu::attach(&ab_r, Target::TonexStompMode { mode: 0 }, midi, out);
-                    let st_r = ui.selectable_value(&mut mode, 1, "Stomp Bypass")
-                        .on_hover_text("Short press toggles Bypass · Hold 0.6s = Next loaded preset · right-click: Map Key");
+                    footswitch_mode_dots(ui, 1);
+                    let st_r = openrig_core::widgets::choice(ui, &mut mode, 1, "Stomp Bypass")
+                        .on_hover_text("Tap: bypass · hold 0.6 s and let go: next preset (previous while ALT blinks) · right-click: Map Key");
                     midi_menu::attach(&st_r, Target::TonexStompMode { mode: 1 }, midi, out);
-                    let ex_r = ui.selectable_value(&mut mode, 2, "Extended Cycle (A/B/C…)")
-                        .on_hover_text("2..16 preset cycle with 4-LED bank indicator · Hold 0.6s = Bypass · right-click: Map Key");
+                    footswitch_mode_dots(ui, 2);
+                    let ex_r = openrig_core::widgets::choice(ui, &mut mode, 2, "Extended Cycle (A/B/C…)")
+                        .on_hover_text("Tap: next step of a 2..16 preset cycle, with 4-LED bank indicator · hold 0.6 s and let go: bypass · right-click: Map Key");
                     midi_menu::attach(&ex_r, Target::TonexStompMode { mode: 2 }, midi, out);
                     if mode != m_prev {
                         let cc_val = match mode { 0 => 0, 1 => 64, _ => 127 };
@@ -1271,11 +1341,13 @@ fn slot_pedal_led_color(tonex: &TonexManager, slot: u8) -> (Color32, Option<(usi
         }
         return (Color32::from_rgb(72, 76, 86), None);
     }
-    let ci = tonex
-        .presets()
-        .get(slot as usize)
-        .map(|p| (p.color_idx as usize) & 7)
-        .unwrap_or(0);
+    // The active slot shows the colour the pedal is lighting now (the live preset, edits included);
+    // the others show the setlist's copy, which is what Push -> Pedal / Save put there.
+    let ci = if slot == tonex.active_slot {
+        (tonex.color_idx as usize) & 7
+    } else {
+        tonex.presets().get(slot as usize).map(|p| (p.color_idx as usize) & 7).unwrap_or(0)
+    };
     (PALETTE_COLORS[ci], None)
 }
 
@@ -1303,6 +1375,24 @@ fn ext_step_leds(step: usize, led_mode: u8, bank_colors: &[u8; 4]) -> (u8, Color
     }
 }
 
+/// The pedal's Bass · Mid · Treble lights with the one for footswitch mode `mode` lit white: what the
+/// pedal shows while ALT is held (Bass = A/B Dual, Mid = Stomp Bypass, Treble = Extended Cycle).
+fn footswitch_mode_dots(ui: &mut egui::Ui, mode: usize) {
+    let h = ui.spacing().interact_size.y;
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, h), Sense::hover());
+    let p = ui.painter();
+    for i in 0..3 {
+        let c = pos2(rect.left() + 5.0 + i as f32 * 8.0, rect.center().y);
+        if i == mode {
+            p.circle_filled(c, 3.2, Color32::WHITE);
+        } else {
+            p.circle_filled(c, 2.6, Color32::from_rgb(66, 70, 82));
+        }
+    }
+    let led = ["Bass", "Mid", "Treble"][mode.min(2)];
+    resp.on_hover_text(format!("On the pedal, hold ALT: the {led} light is white in this mode. Tap the stomp switch (ALT still held) to change mode."));
+}
+
 fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
     let mut count = tonex.ext_count.clamp(2, NUM_SLOTS as u8);
     let mut led_mode = tonex.ext_led_mode.min(3);
@@ -1316,19 +1406,19 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Cycle Steps:").size(11.5).color(theme::MUTED));
+                openrig_core::widgets::choice_label(ui, "Cycle Steps:");
                 if ui.add_enabled(count > 2, egui::Button::new("−").min_size(vec2(22.0, 20.0))).clicked() {
                     count -= 1;
                     changed = true;
                 }
-                ui.label(RichText::new(format!("{count}")).monospace().strong().size(12.5));
+                ui.label(RichText::new(format!("{count}")).monospace().strong().size(12.0));
                 if ui.add_enabled(count < NUM_SLOTS as u8, egui::Button::new("+").min_size(vec2(22.0, 20.0))).clicked() {
                     count += 1;
                     changed = true;
                 }
 
                 ui.separator();
-                ui.label(RichText::new("4-LED Indicator:").size(11.5).color(theme::MUTED));
+                openrig_core::widgets::choice_label(ui, "4-LED Indicator:");
                 let led_mode_name = |m: u8| match m {
                     0 => "Off (Level Meter)",
                     1 => "1-of-4 + Bank Color (4/bank)",
@@ -1361,7 +1451,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                             2 => format!("B{} ({}–{}):", b + 1, (b'A' + (b * 5) as u8) as char, (b'A' + ((b * 5 + 4).min(count as usize - 1)) as u8) as char),
                             _ => if b == 0 { "1–15:".into() } else { "16:".into() },
                         };
-                        ui.label(RichText::new(range_lbl).size(11.0).color(theme::MUTED));
+                        openrig_core::widgets::choice_label(ui, &range_lbl);
                         let cur_ci = (bank_colors[b] as usize) & 7;
                         egui::ComboBox::from_id_salt(("tonex_bank_col", b))
                             .selected_text(RichText::new(PALETTE_NAMES[cur_ci]).color(PALETTE_COLORS[cur_ci]))
@@ -1391,10 +1481,16 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
             let per_row = if led_mode == 1 { 4usize } else { 5usize };
             let total = count as usize;
             let num_rows = (total + per_row - 1) / per_row;
+            // Every step card gets the same width (the row split evenly), so rows line up whatever
+            // the preset names; the dropdown fills the rest of its card and truncates long names.
+            let gap = ui.spacing().item_spacing.x;
+            let card_w = ((ui.available_width() - gap * (per_row as f32 - 1.0)) / per_row as f32).floor().max(150.0);
+            let card_inner_w = card_w - 2.0 * 6.0 - 2.0; /* inner margin + stroke */
+            let card_inner_h = ui.spacing().interact_size.y + 4.0; /* one height for every card: top edges line up */
             for row_idx in 0..num_rows {
                 let start = row_idx * per_row;
                 let end = (start + per_row).min(total);
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     for step in start..end {
                         let letter = (b'A' + step as u8) as char;
                         let target_slot = slots[step];
@@ -1416,7 +1512,9 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(egui::Margin::symmetric(6, 3))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
+                                ui.set_width(card_inner_w);
+                                ui.set_height(card_inner_h);
+                                ui.horizontal_centered(|ui| {
                                     let step_tip = if slot_loaded {
                                         format!("Click to jump to Step {letter} (Slot {:02})", target_slot + 1)
                                     } else {
@@ -1432,19 +1530,20 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                                     }
                                     if led_mode != 0 {
                                         // Live 4-LED preview (Bass, Mid, Treble, Alt)
-                                        let (rect, _) = ui.allocate_exact_size(vec2(38.0, 12.0), Sense::hover());
+                                        let (rect, _) = ui.allocate_exact_size(vec2(38.0, ui.spacing().interact_size.y), Sense::hover());
                                         let p = ui.painter();
                                         for l in 0..4 {
                                             let cx = rect.left() + 5.0 + l as f32 * 9.0;
                                             let cy = rect.center().y;
                                             let on = (mask & (1u8 << l)) != 0;
                                             let r = if l == 3 { 4.2 } else { 3.1 };
-                                            p.circle_filled(pos2(cx, cy), r, if on { col } else { Color32::from_rgb(45, 48, 56) });
+                                            p.circle_filled(pos2(cx, cy), r, if on { col } else { Color32::from_rgb(66, 70, 82) });
                                         }
                                     }
-                                    egui::ComboBox::from_id_salt(("tonex_ext_step", step))
+                                    let combo = egui::ComboBox::from_id_salt(("tonex_ext_step", step))
                                         .selected_text(slot_short(slots[step]))
-                                        .width(86.0)
+                                        .width(ui.available_width())
+                                        .truncate()
                                         .show_ui(ui, |ui| {
                                             for s in 0..NUM_SLOTS as u8 {
                                                 if ui.selectable_label(slots[step] == s, slot_short(s)).clicked() {
@@ -1453,6 +1552,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                                                 }
                                             }
                                         });
+                                    combo.response.on_hover_text(slot_short(slots[step]));
                                 });
                             });
                     }
@@ -1502,12 +1602,11 @@ fn split_inspector_card(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<I
             });
             if sp.split_type == 1 {
                 ui.add_space(4.0);
-                let hz = 80.0 * 50.0_f32.powf(sp.xover_cc as f32 / 127.0);
                 ui.horizontal(|ui| {
                     left_label(ui, 128.0, RichText::new("Crossover Freq").size(12.0));
                     let mut r = ui.add(egui::Slider::new(&mut sp.xover_cc, 0..=127).show_value(false));
                     apply_wheel_u8(ui, &mut r, &mut sp.xover_cc, 0..=127, 1);
-                    left_label(ui, 64.0, RichText::new(format!("{hz:.0} Hz")).monospace().size(11.5).color(theme::MUTED));
+                    rig::typable_u8(ui, "xover", 64.0, &mut sp.xover_cc, 0..=127, |v| format!("{:.0} Hz", 80.0 * 50.0_f32.powf(v as f32 / 127.0)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
                 });
             }
         })
@@ -1593,33 +1692,32 @@ fn merge_inspector_card(
                     .add(egui::Slider::new(&mut sp.blend_cc, 0..=127).show_value(false))
                     .on_hover_text("0 = 100% Path A · 50% = Full A + Full B · 100% = 100% Path B · right-click: Map MIDI / Expression");
                 apply_wheel_u8_distinct(ui, &mut br, &mut sp.blend_cc, 0..=127, blend_fmt);
-                let b_txt = blend_fmt(sp.blend_cc);
-                left_label(ui, 76.0, RichText::new(b_txt).monospace().size(11.5).color(theme::MUTED));
+                rig::typable_u8(ui, "blend", 76.0, &mut sp.blend_cc, 0..=127, blend_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
                 midi_menu::attach(&br, Target::TonexSplitBlend, midi, out);
             });
             ui.horizontal(|ui| {
                 left_label(ui, 128.0, RichText::new("Path A Level").size(12.0));
                 let mut r = ui.add(egui::Slider::new(&mut sp.level_a, 0..=127).show_value(false));
                 apply_wheel_u8_distinct(ui, &mut r, &mut sp.level_a, 0..=127, lvl_fmt);
-                left_label(ui, 64.0, RichText::new(lvl_fmt(sp.level_a)).monospace().size(11.5).color(theme::MUTED));
+                rig::typable_u8(ui, "level_a", 64.0, &mut sp.level_a, 0..=127, lvl_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
             });
             ui.horizontal(|ui| {
                 left_label(ui, 128.0, RichText::new("Path A Pan").size(12.0));
                 let mut r = ui.add(egui::Slider::new(&mut sp.pan_a, 0..=127).show_value(false));
                 apply_wheel_u8_distinct(ui, &mut r, &mut sp.pan_a, 0..=127, pan_fmt);
-                left_label(ui, 64.0, RichText::new(pan_fmt(sp.pan_a)).monospace().size(11.5).color(theme::MUTED));
+                rig::typable_u8(ui, "pan_a", 64.0, &mut sp.pan_a, 0..=127, pan_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
             });
             ui.horizontal(|ui| {
                 left_label(ui, 128.0, RichText::new("Path B Level").size(12.0));
                 let mut r = ui.add(egui::Slider::new(&mut sp.level_b, 0..=127).show_value(false));
                 apply_wheel_u8_distinct(ui, &mut r, &mut sp.level_b, 0..=127, lvl_fmt);
-                left_label(ui, 64.0, RichText::new(lvl_fmt(sp.level_b)).monospace().size(11.5).color(theme::MUTED));
+                rig::typable_u8(ui, "level_b", 64.0, &mut sp.level_b, 0..=127, lvl_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
             });
             ui.horizontal(|ui| {
                 left_label(ui, 128.0, RichText::new("Path B Pan").size(12.0));
                 let mut r = ui.add(egui::Slider::new(&mut sp.pan_b, 0..=127).show_value(false));
                 apply_wheel_u8_distinct(ui, &mut r, &mut sp.pan_b, 0..=127, pan_fmt);
-                left_label(ui, 64.0, RichText::new(pan_fmt(sp.pan_b)).monospace().size(11.5).color(theme::MUTED));
+                rig::typable_u8(ui, "pan_b", 64.0, &mut sp.pan_b, 0..=127, pan_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
             });
         })
         .response;
@@ -1701,7 +1799,11 @@ fn input_inspector_card(
                     .add(egui::Slider::new(&mut trim_cc, 0..=127).show_value(false))
                     .on_hover_text("Global Guitar Input Trim (-15.0 to +15.0 dB · uses AK4619VN analog preamp -6..+9 dB before ADC + fine digital trim)");
                 apply_wheel_u8(ui, &mut trim_r, &mut trim_cc, 0..=127, 1);
-                left_label(ui, 64.0, RichText::new(format!("{trim_db:+.1} dB")).monospace().size(11.5).color(theme::TEXT));
+                let trim_fmt = |cc: u8| {
+                    let db = if cc <= 64 { (cc as f32 - 64.0) * (15.0 / 64.0) } else { (cc as f32 - 64.0) * (15.0 / 63.0) };
+                    format!("{db:+.1} dB")
+                };
+                rig::typable_u8(ui, "input_trim", 64.0, &mut trim_cc, 0..=127, trim_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::TEXT));
                 if trim_cc != 64 && ui.small_button("0 dB").on_hover_text("Reset Input Trim to 0.0 dB").clicked() {
                     trim_cc = 64;
                 }
@@ -1916,10 +2018,14 @@ fn windows_volume_row(ui: &mut egui::Ui, vol: Option<crate::di_looper::WindowsVo
         let mut pct = (v.level * 100.0).round();
         let mut r = ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).show_value(false));
         apply_wheel_f32(ui, &mut r, &mut pct, 0.0..=100.0, 1.0);
+        if rig::typable_f32(ui, "win_vol", 44.0, &mut pct, 0.0..=100.0, |p| format!("{p:.0}%"), |n| n as f32, |t: String| {
+            RichText::new(t).monospace().size(11.0).color(theme::TEXT)
+        }) {
+            r.mark_changed();
+        }
         if r.changed() {
             out.push(Intent::Tonex(TonexIntent::DiLoopSetWindowsVolume(pct / 100.0)));
         }
-        ui.label(RichText::new(format!("{pct:.0}%")).monospace().size(11.0).color(theme::TEXT));
         let at_full = v.level >= 0.995 && !v.muted;
         if at_full {
             ui.label(RichText::new("Loop plays at the level it was recorded").size(11.0).color(theme::MUTED));
@@ -2020,7 +2126,7 @@ fn output_inspector_card(
                                 .add(egui::Slider::new(&mut boost_cc, 0..=127).show_value(false))
                                 .on_hover_text("AK4619VN hardware DAC output boost (0.0 to +12.0 dB on 1/4\" stereo headphones · scroll wheel: ±0.5 dB · CC 24)");
                             apply_wheel_u8_distinct(ui, &mut br, &mut boost_cc, 0..=127, boost_fmt);
-                            left_label(ui, 64.0, RichText::new(boost_fmt(boost_cc)).monospace().size(11.5).color(theme::MUTED));
+                            rig::typable_u8(ui, "hp_boost", 64.0, &mut boost_cc, 0..=127, boost_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
                             if boost_cc != b_prev {
                                 out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_HP_BOOST, value: boost_cc }));
                             }
@@ -2742,10 +2848,33 @@ fn block_inspector_card(
                         out,
                     );
                     tempo_sync_row(ui, blk, delay_sync, bpm, out);
-                    if sub_m == 5 {
-                        fx_slider(ui, blk, 0, "Time", fb.p[0], |v| format!("{:.0} ms", 35.0 + v as f32 * (115.0 / 127.0)), out);
-                    } else {
-                        fx_slider(ui, blk, 0, "Time", fb.p[0], |v| format!("{:.0} ms", 40.0 + v as f32 * (395.0 / 127.0)), out);
+                    // Two delays that are on share the pedal's 435 ms of delay memory: the knob keeps its
+                    // full scale but stops at what the other one leaves (the mark), and says why.
+                    let ms = move |v: u8| pod_midi::tonex::delay_time_ms(sub_m, v);
+                    let limit = tonex.delay_time_limit(blk);
+                    fx_slider_limited(ui, blk, 0, "Time", fb.p[0], limit.map_or(127, |(m, _)| m), move |v| format!("{:.0} ms", ms(v)), out);
+                    if let Some((max, other)) = limit.filter(|&(m, _)| m < 127) {
+                        use pod_midi::tonex::{delay_need_samples, delay_plays_ms, delay_split};
+                        let o_sub = fx_sub_model(other, tonex.fx[other].model);
+                        let o_ms = pod_midi::tonex::delay_time_ms(o_sub, tonex.fx[other].p[0]);
+                        let (len, _) = delay_split(delay_need_samples(sub_m, fb.p[0]), delay_need_samples(o_sub, tonex.fx[other].p[0]));
+                        let plays = delay_plays_ms(sub_m, fb.p[0], len);
+                        let slot = block_category_title(other);
+                        let text = if fb.p[0] > max && plays + 0.5 < ms(fb.p[0]) {
+                            format!(
+                                "Plays at {plays:.0} ms (set to {:.0} ms): the delay in the {slot} slot uses {o_ms:.0} ms of the pedal's 435 ms of delay memory.",
+                                ms(fb.p[0])
+                            )
+                        } else {
+                            format!(
+                                "Up to {:.0} ms here: the delay in the {slot} slot uses {o_ms:.0} ms of the pedal's 435 ms of delay memory. Shorten it to free more.",
+                                ms(max)
+                            )
+                        };
+                        ui.horizontal(|ui| {
+                            ui.add_space(132.0);
+                            ui.label(RichText::new(text).size(11.0).color(theme::MUTED));
+                        });
                     }
                     fx_slider(ui, blk, 1, "Feedback", fb.p[1], |v| format!("{:.0}%", v as f32 * (85.0 / 127.0)), out);
                     fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
@@ -2917,11 +3046,11 @@ fn show_cab_dual_mic_studio(
                         inline_label(ui, RichText::new("Pos:").size(11.0).color(theme::MUTED));
                         let mut r = ui.add(egui::Slider::new(&mut cfg.mic1_pos, 0..=127).show_value(false));
                         apply_wheel_u8(ui, &mut r, &mut cfg.mic1_pos, 0..=127, 1);
-                        left_label(ui, 74.0, RichText::new(pos_fmt(cfg.mic1_pos)).monospace().size(10.5).color(theme::MUTED));
+                        rig::typable_u8(ui, ("mic1_pos", unit), 74.0, &mut cfg.mic1_pos, 0..=127, pos_fmt, |t: String| RichText::new(t).monospace().size(10.5).color(theme::MUTED));
                         inline_label(ui, RichText::new("Dist:").size(11.0).color(theme::MUTED));
                         let mut r = ui.add(egui::Slider::new(&mut cfg.mic1_dist, 0..=127).show_value(false));
                         apply_wheel_u8(ui, &mut r, &mut cfg.mic1_dist, 0..=127, 1);
-                        left_label(ui, 68.0, RichText::new(dist_fmt(cfg.mic1_dist)).monospace().size(10.5).color(theme::MUTED));
+                        rig::typable_u8(ui, ("mic1_dist", unit), 68.0, &mut cfg.mic1_dist, 0..=127, dist_fmt, |t: String| RichText::new(t).monospace().size(10.5).color(theme::MUTED));
                     });
 
                     ui.add_space(4.0);
@@ -2954,11 +3083,11 @@ fn show_cab_dual_mic_studio(
                             inline_label(ui, RichText::new("Pos:").size(11.0).color(theme::MUTED));
                             let mut r = ui.add(egui::Slider::new(&mut cfg.mic2_pos, 0..=127).show_value(false));
                             apply_wheel_u8(ui, &mut r, &mut cfg.mic2_pos, 0..=127, 1);
-                            left_label(ui, 74.0, RichText::new(pos_fmt(cfg.mic2_pos)).monospace().size(10.5).color(theme::MUTED));
+                            rig::typable_u8(ui, ("mic2_pos", unit), 74.0, &mut cfg.mic2_pos, 0..=127, pos_fmt, |t: String| RichText::new(t).monospace().size(10.5).color(theme::MUTED));
                             inline_label(ui, RichText::new("Dist:").size(11.0).color(theme::MUTED));
                             let mut r = ui.add(egui::Slider::new(&mut cfg.mic2_dist, 0..=127).show_value(false));
                             apply_wheel_u8(ui, &mut r, &mut cfg.mic2_dist, 0..=127, 1);
-                            left_label(ui, 68.0, RichText::new(dist_fmt(cfg.mic2_dist)).monospace().size(10.5).color(theme::MUTED));
+                            rig::typable_u8(ui, ("mic2_dist", unit), 68.0, &mut cfg.mic2_dist, 0..=127, dist_fmt, |t: String| RichText::new(t).monospace().size(10.5).color(theme::MUTED));
                         });
                         ui.horizontal_wrapped(|ui| {
                             inline_label(ui, RichText::new("Mic 1↔2 Blend:").size(11.0).color(theme::MUTED));
@@ -2969,7 +3098,7 @@ fn show_cab_dual_mic_studio(
                                 format!("{b1}% / {b2}%")
                             };
                             apply_wheel_u8_distinct(ui, &mut r, &mut cfg.mic_blend, 0..=127, mic_blend_fmt);
-                            inline_label(ui, RichText::new(mic_blend_fmt(cfg.mic_blend)).monospace().size(10.5).color(theme::MUTED));
+                            rig::typable_u8(ui, ("mic_blend", unit), 84.0, &mut cfg.mic_blend, 0..=127, mic_blend_fmt, |t: String| RichText::new(t).monospace().size(10.5).color(theme::MUTED));
                             let mut inv = cfg.mic2_phase != 0;
                             if ui.checkbox(&mut inv, RichText::new("Phase 180°").size(11.0).color(theme::MUTED)).changed() {
                                 cfg.mic2_phase = if inv { 1 } else { 0 };
@@ -2982,7 +3111,7 @@ fn show_cab_dual_mic_studio(
                         inline_label(ui, RichText::new("Room Ambience:").size(11.0).color(theme::MUTED));
                         let mut r = ui.add(egui::Slider::new(&mut cfg.room_mix, 0..=127).show_value(false));
                         apply_wheel_u8_distinct(ui, &mut r, &mut cfg.room_mix, 0..=127, pct_fmt);
-                        inline_label(ui, RichText::new(pct_fmt(cfg.room_mix)).monospace().size(10.5).color(theme::MUTED));
+                        rig::typable_u8(ui, ("room_mix", unit), 48.0, &mut cfg.room_mix, 0..=127, pct_fmt, |t: String| RichText::new(t).monospace().size(10.5).color(theme::MUTED));
                     });
                 });
             });
@@ -3033,12 +3162,47 @@ fn fx_slider(
     fmt: impl Fn(u8) -> String,
     out: &mut Vec<Intent>,
 ) {
+    fx_slider_limited(ui, block, pidx, label, value, 127, fmt, out);
+}
+
+/// [`fx_slider`] on its full scale that can't go past `limit` (e.g. a delay's Time while another
+/// delay uses part of the delay memory): a mark on the slider shows where it stops, and the part
+/// beyond is dimmed.
+#[allow(clippy::too_many_arguments)]
+fn fx_slider_limited(
+    ui: &mut egui::Ui,
+    block: usize,
+    pidx: usize,
+    label: &str,
+    value: u8,
+    limit: u8,
+    fmt: impl Fn(u8) -> String,
+    out: &mut Vec<Intent>,
+) {
     let mut v = value;
     ui.horizontal(|ui| {
         left_label(ui, 128.0, RichText::new(label).size(12.0));
         let mut r = ui.add(egui::Slider::new(&mut v, 0..=127).show_value(false));
         apply_wheel_u8_distinct(ui, &mut r, &mut v, 0..=127, &fmt);
-        left_label(ui, 64.0, RichText::new(fmt(v)).monospace().size(11.5).color(theme::MUTED));
+        if limit < 127 {
+            if r.changed() && v > limit {
+                v = limit;
+            }
+            let rect = r.rect;
+            let hr = rect.height() / 2.5; /* egui's slider handle radius: the rail ends this far in */
+            let x = egui::lerp((rect.left() + hr)..=(rect.right() - hr), limit as f32 / 127.0);
+            let p = ui.painter();
+            p.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(x, rect.center().y - 3.0), egui::pos2(rect.right() - hr, rect.center().y + 3.0)),
+                2.0,
+                theme::BG.gamma_multiply(0.85),
+            );
+            p.line_segment([egui::pos2(x, rect.top() + 1.0), egui::pos2(x, rect.bottom() - 1.0)], egui::Stroke::new(2.0_f32, theme::WARN));
+            r = r.on_hover_text(format!("Stops at {}: the delay memory the other delay leaves free", fmt(limit)));
+        }
+        if rig::typable_u8(ui, ("fx", block, pidx), 64.0, &mut v, 0..=limit, &fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED)) {
+            r.mark_changed();
+        }
         if r.changed() {
             out.push(Intent::Tonex(TonexIntent::SetFxParam { block, pidx, value: v }));
         }
@@ -3052,7 +3216,9 @@ fn cc_slider(ui: &mut egui::Ui, label: &str, cc: u8, value: u8, midi: Midi, out:
         left_label(ui, 128.0, RichText::new(label).size(12.0));
         let mut r = ui.add(egui::Slider::new(&mut v, 0..=127).show_value(false));
         apply_wheel_u8_distinct(ui, &mut r, &mut v, 0..=127, pct_fmt);
-        left_label(ui, 64.0, RichText::new(pct_fmt(v)).monospace().size(11.5).color(theme::MUTED));
+        if rig::typable_u8(ui, ("cc", cc), 64.0, &mut v, 0..=127, pct_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED)) {
+            r.mark_changed();
+        }
         if r.changed() {
             out.push(Intent::Tonex(TonexIntent::SetCc { cc, value: v }));
         }

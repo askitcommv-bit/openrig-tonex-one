@@ -4,6 +4,7 @@
 #include "board.h"
 #include "codec.h"
 #include "usb_dev.h"
+#include "usb_role.h"
 #include "dsp.h"
 #include "tuner.h"
 #include "qspi_ro.h"
@@ -112,6 +113,18 @@ typedef struct {
 static midi_map_entry_t g_midi_map[MIDI_MAP_MAX] __attribute__((section(".dtcm")));
 static uint8_t          g_midi_map_count = 0u;
 
+/* Per mapping: LED feedback to a controller plugged into the pedal (v1.3.0). Index-aligned with
+ * g_midi_map. When the mapped function is on (the preset is active, the effect is on...), the
+ * controller gets the mapping's note / CC back with value `on`, otherwise `off` (pad colours on
+ * boards like the APC mini). Stored after the header in the header flash sector (see persist). */
+#define MM_FB_SEND    0x01u /* send LED feedback for this mapping */
+#define MM_FB_LEARNED 0x02u /* made on the pedal (ALT + controller button) */
+typedef struct {
+    uint8_t flags, on, off;
+} midi_fb_t;
+static midi_fb_t g_midi_fb[MIDI_MAP_MAX];
+static void controller_feedback_invalidate(void);
+
 /* Visual flash timers (in ~10ms control loop ticks) */
 static uint8_t  g_flash_ticks[4];
 static uint8_t  g_silent_active_dirty = 0u; /* Set if silent upload changed weights on active_slot; applied once on cmd 0x35 */
@@ -210,7 +223,7 @@ static void send_ping_reply(void) {
     if (cpu_pct > 127u) cpu_pct = 127u;
     uint8_t msg[24] = {
         0xF0, 0x7D, 0x4E, 0x32, 0x41,
-        1, 2,                                  /* firmware v1.2.5 (unified with OpenRig version; patch in byte 21) */
+        1, 3,                                  /* firmware v1.3 (unified with OpenRig version; patch in byte 21) */
         DSP_NUM_SLOTS,
         st->active_slot & 0x7Fu,
         cpu_pct,
@@ -225,7 +238,7 @@ static void send_ping_reply(void) {
         st->bypass & 1u,
         st->route_mode & 0x7Fu,
         st->color_idx & 7u,
-        14,                                    /* patch = 14 -> v1.2.14 */
+        5,                                     /* patch = 5 -> v1.3.5 */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
         0xF7
     };
@@ -566,6 +579,36 @@ typedef struct {
     uint32_t         hdr_crc32;          /* CRC32 over all bytes before hdr_crc32 */
 } openrig_persist_hdr_t;
 
+/* v1.3.0: LED feedback of the mappings, right after the header in the header sector. The header
+ * format is unchanged, so older firmware still reads it (and a header save by older firmware
+ * erases this block: the mappings then simply have no LED feedback). */
+#define PERSIST_EXT_MAGIC 0x31584D4Fu /* "OMX1" */
+typedef struct {
+    uint32_t  magic;
+    uint8_t   count;                     /* mappings covered (= midi_map_count when saved) */
+    uint8_t   reserved[3];
+    midi_fb_t fb[MIDI_MAP_MAX];
+    uint32_t  crc32;                     /* CRC32 over all bytes before crc32 */
+} openrig_persist_ext_t;
+
+typedef struct {
+    openrig_persist_hdr_t hdr;
+    openrig_persist_ext_t ext;
+} openrig_persist_sector_t;
+
+static void persist_ext_fill(openrig_persist_ext_t *x, uint8_t mc) {
+    memset(x, 0, sizeof(*x));
+    x->magic = PERSIST_EXT_MAGIC;
+    x->count = mc;
+    memcpy(x->fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t));
+    x->crc32 = qspi_crc32((const uint8_t *)x, (uint32_t)offsetof(openrig_persist_ext_t, crc32));
+}
+
+static int persist_ext_valid(const openrig_persist_ext_t *x, uint8_t mc) {
+    return x->magic == PERSIST_EXT_MAGIC && x->count == mc &&
+           x->crc32 == qspi_crc32((const uint8_t *)x, (uint32_t)offsetof(openrig_persist_ext_t, crc32));
+}
+
 #define COLD_FLASH_FLAG_ADDR  0x2027FFE0u
 #define COLD_FLASH_FLAG_MAGIC 0x464C5348u /* "FLSH" stamped by boot_stub.c on cold QSPI boot */
 
@@ -617,6 +660,12 @@ static void persist_load_from_flash(void) {
     if (mc > 0u) {
         memcpy(g_midi_map, hdr.midi_map, (size_t)mc * sizeof(midi_map_entry_t));
     }
+    {
+        openrig_persist_ext_t ext;
+        memcpy(&ext, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, ext)), sizeof(ext));
+        memset(g_midi_fb, 0, sizeof(g_midi_fb));
+        if (persist_ext_valid(&ext, mc)) memcpy(g_midi_fb, ext.fb, (size_t)mc * sizeof(midi_fb_t));
+    }
 
     uint8_t target = hdr.active_slot & 0x0Fu;
     if (!dsp_select_slot((int)target)) {
@@ -649,13 +698,25 @@ static int persist_flash_pool_valid(void) {
     return h.magic == PERSIST_HDR_MAGIC && h.version == PERSIST_HDR_VERSION && h.pool_size == QSPI_PERSIST_POOL_LEN;
 }
 
-static int persist_save_to_flash(void) {
-    /* Preserve SD_B1_10/11 mux/pad so AK4619VN bit-banged I2C stays intact after QSPI access */
-    uint32_t saved_mux10 = IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10;
-    uint32_t saved_pad10 = IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10;
-    uint32_t saved_mux11 = IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11;
-    uint32_t saved_pad11 = IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11;
+/* SD_B1_10/11 mux/pad, shared by the QSPI and the AK4619VN bit-banged I2C: saved before a flash
+ * write and put back after it, so the codec keeps working. */
+typedef struct { uint32_t mux10, pad10, mux11, pad11; } codec_pins_t;
 
+static codec_pins_t codec_pins_save(void) {
+    codec_pins_t c = { IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10, IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10,
+                       IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11, IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 };
+    return c;
+}
+
+static void codec_pins_restore(codec_pins_t c) {
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 = c.mux10;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10 = c.pad10;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 = c.mux11;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 = c.pad11;
+}
+
+static int persist_save_to_flash(void) {
+    codec_pins_t pins = codec_pins_save();
     int ok = 0;
     if (qspi_ensure_ready() && qspi_is_openrig_installed() == 1) {
         /* CRITICAL SAFETY RULE: only reaches here when "ORBG" magic is confirmed in QSPI flash! */
@@ -693,45 +754,79 @@ static int persist_save_to_flash(void) {
 
         if (ok) {
             const dsp_state_t *st = dsp_state();
-            openrig_persist_hdr_t hdr;
-            memset(&hdr, 0, sizeof(hdr));
-            hdr.magic           = PERSIST_HDR_MAGIC;
-            hdr.version         = PERSIST_HDR_VERSION;
-            hdr.pool_size       = QSPI_PERSIST_POOL_LEN;
-            hdr.pool_crc32      = pool_crc;
-            hdr.active_slot     = st->active_slot;
-            hdr.stomp_mode      = st->stomp_mode;
-            hdr.ab_slot_a       = st->ab_slot_a;
-            hdr.ab_slot_b       = st->ab_slot_b;
-            hdr.ext_count       = st->ext_count;
-            hdr.ext_led_mode    = st->ext_led_mode;
-            memcpy(hdr.ext_bank_colors, st->ext_bank_colors, 4u);
-            memcpy(hdr.ext_slots, st->ext_slots, 16u);
-            hdr.vol_follow_knob = st->vol_follow_knob;
-            hdr.hp_boost_cc     = st->hp_boost_cc;
-            hdr.input_trim_cc   = st->input_trim_cc;
-            hdr.trails_en       = st->trails_en;
-            hdr.tuner_hold_en   = st->tuner_hold_en;
-            hdr.tuner_mute      = st->tuner_mute;
+            openrig_persist_sector_t sec;
+            memset(&sec, 0, sizeof(sec));
+            sec.hdr.magic           = PERSIST_HDR_MAGIC;
+            sec.hdr.version         = PERSIST_HDR_VERSION;
+            sec.hdr.pool_size       = QSPI_PERSIST_POOL_LEN;
+            sec.hdr.pool_crc32      = pool_crc;
+            sec.hdr.active_slot     = st->active_slot;
+            sec.hdr.stomp_mode      = st->stomp_mode;
+            sec.hdr.ab_slot_a       = st->ab_slot_a;
+            sec.hdr.ab_slot_b       = st->ab_slot_b;
+            sec.hdr.ext_count       = st->ext_count;
+            sec.hdr.ext_led_mode    = st->ext_led_mode;
+            memcpy(sec.hdr.ext_bank_colors, st->ext_bank_colors, 4u);
+            memcpy(sec.hdr.ext_slots, st->ext_slots, 16u);
+            sec.hdr.vol_follow_knob = st->vol_follow_knob;
+            sec.hdr.hp_boost_cc     = st->hp_boost_cc;
+            sec.hdr.input_trim_cc   = st->input_trim_cc;
+            sec.hdr.trails_en       = st->trails_en;
+            sec.hdr.tuner_hold_en   = st->tuner_hold_en;
+            sec.hdr.tuner_mute      = st->tuner_mute;
             uint8_t mc = (g_midi_map_count <= MIDI_MAP_MAX) ? g_midi_map_count : (uint8_t)MIDI_MAP_MAX;
-            hdr.midi_map_count  = mc;
+            sec.hdr.midi_map_count  = mc;
             if (mc > 0u) {
-                memcpy(hdr.midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t));
+                memcpy(sec.hdr.midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t));
             }
-            hdr.hdr_crc32 = qspi_crc32((const uint8_t *)&hdr,
+            sec.hdr.hdr_crc32 = qspi_crc32((const uint8_t *)&sec.hdr,
                                        (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
-            if (qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)&hdr,
-                                           (uint32_t)sizeof(hdr)) == 0) {
+            persist_ext_fill(&sec.ext, mc);
+            if (qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)&sec,
+                                           (uint32_t)sizeof(sec)) == 0) {
                 ok = 0;
             }
         }
     }
 
-    IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 = saved_mux10;
-    IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10 = saved_pad10;
-    IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 = saved_mux11;
-    IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 = saved_pad11;
+    codec_pins_restore(pins);
     return ok;
+}
+
+/* Saves the MIDI mapping table, its LED feedback and the footswitch mode to flash (rewrites the
+ * header sector, presets untouched), so learned mappings and a mode changed on the pedal (ALT +
+ * stomp) survive a power cycle without a preset save. Only for
+ * firmware started from flash with a saved header (never a RAM test over an install). Writes
+ * only when something changed.
+ * Returns 0 saved, 1 unchanged, 2 not possible here (RAM boot / nothing saved yet), 3 write failed. */
+static uint8_t persist_save_header_settings(void) {
+    if (!g_booted_from_flash) return 2u;
+    codec_pins_t pins = codec_pins_save();
+    uint8_t res = 2u;
+    openrig_persist_sector_t sec;
+    openrig_persist_hdr_t *hdr = &sec.hdr;
+    if (qspi_ensure_ready() && qspi_is_openrig_installed() == 1 &&
+        qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)&sec, (uint32_t)sizeof(sec)) &&
+        hdr->magic == PERSIST_HDR_MAGIC && hdr->version == PERSIST_HDR_VERSION &&
+        hdr->pool_size == QSPI_PERSIST_POOL_LEN &&
+        hdr->hdr_crc32 == qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32))) {
+        uint8_t mc = (g_midi_map_count <= MIDI_MAP_MAX) ? g_midi_map_count : (uint8_t)MIDI_MAP_MAX;
+        if (hdr->stomp_mode == dsp_state()->stomp_mode &&
+            hdr->midi_map_count == mc && memcmp(hdr->midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t)) == 0 &&
+            persist_ext_valid(&sec.ext, mc) && memcmp(sec.ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0) {
+            res = 1u;
+        } else {
+            hdr->stomp_mode = dsp_state()->stomp_mode;
+            hdr->midi_map_count = mc;
+            memset(hdr->midi_map, 0, sizeof(hdr->midi_map));
+            memcpy(hdr->midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t));
+            hdr->hdr_crc32 = qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
+            persist_ext_fill(&sec.ext, mc);
+            res = qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)&sec, (uint32_t)sizeof(sec)) ? 0u : 3u;
+        }
+    }
+    codec_pins_restore(pins);
+    return res;
 }
 
 static void send_flash_chunk_reply(uint32_t offset, uint32_t len) {
@@ -1029,10 +1124,54 @@ static void handle_sysex(const uint8_t *buf, int len) {
         /* MIDI_MAP_SET: onboard 64-entry standalone MIDI mapping table!
          *   subcmd 0: clear all
          *   subcmd 1: add/replace <type 1..3> <ch 0..15|127> <num> <action> <arg0> <arg1>
-         *   subcmd 2: query count */
+         *   subcmd 2: query count
+         *   subcmd 3: save the table to flash (v1.2.15) -> ack carries a 4th byte, see persist_save_midi_map
+         *   subcmd 4: LED feedback (v1.3.0) <type> <ch> <num> <flags> <on> <off> for that mapping
+         *             -> ack carries a 4th byte: 1 = mapping found
+         *   subcmd 5: read entry (v1.3.0) <index> -> 0x76 5 <index> <count> [<type> <ch> <num> <action>
+         *             <arg0> <arg1> <flags> <on> <off>] (no entry bytes when index >= count) */
         uint8_t sub = p[0] & 0x07u;
+        if (sub == 3u) {
+            uint8_t res = persist_save_header_settings();
+            uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, g_midi_map_count & 0x7Fu, res, 0xF7 };
+            usb_midi_send_sysex(ack, sizeof(ack));
+            return;
+        }
+        if (sub == 4u && plen >= 7) {
+            uint8_t found = 0u;
+            for (uint8_t i = 0; i < g_midi_map_count; i++) {
+                if (g_midi_map[i].msg_type == (p[1] & 0x07u) && g_midi_map[i].channel == (p[2] & 0x7Fu) &&
+                    g_midi_map[i].number == (p[3] & 0x7Fu)) {
+                    g_midi_fb[i].flags = (uint8_t)((g_midi_fb[i].flags & MM_FB_LEARNED) | (p[4] & MM_FB_SEND));
+                    g_midi_fb[i].on = p[5] & 0x7Fu;
+                    g_midi_fb[i].off = p[6] & 0x7Fu;
+                    found = 1u;
+                    break;
+                }
+            }
+            controller_feedback_invalidate();
+            uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, g_midi_map_count & 0x7Fu, found, 0xF7 };
+            usb_midi_send_sysex(ack, sizeof(ack));
+            return;
+        }
+        if (sub == 5u && plen >= 2) {
+            uint8_t i = p[1] & 0x7Fu;
+            uint8_t r[18] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, i, g_midi_map_count & 0x7Fu };
+            int n = 8;
+            if (i < g_midi_map_count) {
+                const midi_map_entry_t *e = &g_midi_map[i];
+                r[n++] = e->msg_type; r[n++] = e->channel; r[n++] = e->number;
+                r[n++] = e->action; r[n++] = e->arg0; r[n++] = e->arg1;
+                r[n++] = g_midi_fb[i].flags & 0x7Fu; r[n++] = g_midi_fb[i].on; r[n++] = g_midi_fb[i].off;
+            }
+            r[n++] = 0xF7;
+            usb_midi_send_sysex(r, n);
+            return;
+        }
         if (sub == 0u) {
             g_midi_map_count = 0u;
+            memset(g_midi_fb, 0, sizeof(g_midi_fb));
+            controller_feedback_invalidate();
         } else if (sub == 1u && plen >= 7) {
             midi_map_entry_t e;
             e.msg_type = p[1] & 0x07u;
@@ -1051,13 +1190,24 @@ static void handle_sysex(const uint8_t *buf, int len) {
                 }
             }
             if (found >= 0) {
-                g_midi_map[found] = e;
+                g_midi_map[found] = e; /* keeps its LED feedback */
             } else if (g_midi_map_count < MIDI_MAP_MAX) {
+                memset(&g_midi_fb[g_midi_map_count], 0, sizeof(midi_fb_t));
                 g_midi_map[g_midi_map_count++] = e;
             }
+            controller_feedback_invalidate();
         }
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, g_midi_map_count & 0x7Fu, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
+    } else if (cmd == 0x3Au) {
+        /* USB_HOST_INFO (v1.3.0) -> 0x7A <7-bit packed usb_host_info_t>: what the pedal saw on its
+         * USB port while it was a host (controllers, hubs, counters, last controller's name). */
+        uint8_t r[8 + sizeof(usb_host_info_t) + sizeof(usb_host_info_t) / 7u + 2u];
+        int n = 0;
+        r[n++] = 0xF0; r[n++] = 0x7D; r[n++] = 0x4E; r[n++] = 0x32; r[n++] = 0x7A;
+        n += pack7_bytes((const uint8_t *)usb_host_info(), (int)sizeof(usb_host_info_t), r + n);
+        r[n++] = 0xF7;
+        usb_midi_send_sysex(r, n);
     } else if (cmd == 0x37u && plen >= 2) { /* FX_SET_MODEL: <block 0..13> <model 0..127> */
         dsp_set_fx_model(p[0] & 0x0Fu, p[1] & 0x7Fu);
     } else if (cmd == 0x39u && plen >= 13) { /* CAB_SET_MIC_CFG: <unit 0|1> <12 mic bytes> */
@@ -1671,6 +1821,164 @@ static void on_midi_rx(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
     }
 }
 
+/* ── Controller plugged into the pedal (USB host mode, v1.3.0) ── */
+
+static volatile uint8_t g_alt_held;    /* physical ALT button, updated by the 100 Hz loop */
+static volatile uint8_t g_alt_learned; /* a controller button was bound during this ALT hold */
+static uint8_t  g_fb_sent[MIDI_MAP_MAX]; /* LED value last sent per mapping, 0xFF = send again */
+static uint32_t g_fb_generation;
+
+static void controller_feedback_invalidate(void) { memset(g_fb_sent, 0xFF, sizeof(g_fb_sent)); }
+
+static void led_confirm(uint8_t color_idx) {
+    g_led_override_color  = color_idx;
+    g_led_override_ticks  = 50u; /* 500 ms */
+    g_led_override_active = 1u;
+}
+
+/* 1 while a controller plugged into the pedal is ready. */
+static int controller_ready(void) {
+    return usb_role_is_host() && usb_host_info()->midi_now > 0u;
+}
+
+/* Pedal LED cues, drawn over the normal LEDs at 100 Hz:
+ *  - ALT blinks blue three times when a controller is ready;
+ *  - while ALT is held with a controller ready: Bass / Mid / Treble flash green (learn mode, until a
+ *    pad is bound, which shows the solid green confirmation instead);
+ *  - while ALT is held after a stomp press (or with no controller): the footswitch mode in white,
+ *    Bass A/B Dual, Mid Stomp Bypass, Treble Extended Cycle;
+ *  - while the stomp switch is held: what releasing it will do (chase = next preset, all blinking =
+ *    bypass, steady cyan = tuner). */
+static uint8_t  g_ready_blink;
+static uint32_t g_ready_generation;
+static uint8_t  g_alt_learn_mode;
+static uint8_t  g_alt_show_mode;    /* ALT held: Bass / Mid / Treble show the footswitch mode */
+/* While the stomp switch is held: what releasing it will do (v1.3.1, actions run on release). */
+enum { STOMP_CUE_NONE = 0, STOMP_CUE_NEXT, STOMP_CUE_PREV, STOMP_CUE_BYPASS, STOMP_CUE_TUNER };
+static uint8_t  g_stomp_cue;
+static uint8_t  g_alt_mode_changed; /* the mode changed during this ALT hold: save on release */
+static uint32_t g_cue_ticks;
+static void pedal_led_cues_tick(void) {
+    g_cue_ticks++;
+    uint32_t gen = usb_host_midi_generation();
+    if (gen != g_ready_generation) {
+        g_ready_generation = gen;
+        g_ready_blink = 90u; /* 3 x (150 ms blue + 150 ms off) */
+    }
+    if (g_backup_led_mode != 0u || g_led_override_active) return;
+    if (g_stomp_cue != STOMP_CUE_NONE) {
+        /* stomp switch held: release now = chase Bass->Treble -> next preset, Treble->Bass -> previous,
+         * blink -> bypass, cyan -> tuner */
+        for (int l = LED_BASS; l <= LED_TREB; l++) {
+            uint8_t c = 7u;
+            if (g_stomp_cue == STOMP_CUE_NEXT)        c = ((int)((g_cue_ticks / 8u) % 3u) == l) ? 6u : 7u;
+            else if (g_stomp_cue == STOMP_CUE_PREV)   c = ((int)(2u - (g_cue_ticks / 8u) % 3u) == l) ? 6u : 7u;
+            else if (g_stomp_cue == STOMP_CUE_BYPASS) c = ((g_cue_ticks / 12u) & 1u) ? 6u : 7u;
+            else                                      c = 4u; /* cyan */
+            board_led_color_idx(l, c);
+        }
+    } else if (g_alt_learn_mode) {
+        uint8_t c = ((g_cue_ticks / 12u) & 1u) ? 0u /* green */ : 7u /* off */;
+        board_led_color_idx(LED_BASS, c);
+        board_led_color_idx(LED_MID, c);
+        board_led_color_idx(LED_TREB, c);
+    } else if (g_alt_show_mode) {
+        /* white = footswitch mode: Bass A/B Dual, Mid Stomp Bypass, Treble Extended Cycle */
+        uint8_t mode_led = (dsp_state()->stomp_mode <= 2u) ? dsp_state()->stomp_mode : 0u;
+        for (int l = LED_BASS; l <= LED_TREB; l++) board_led_color_idx(l, (l == mode_led) ? 6u /* white */ : 7u);
+    }
+    if (g_ready_blink) {
+        g_ready_blink--;
+        board_led_color_idx(LED_ALT, ((g_ready_blink / 15u) & 1u) ? 1u /* blue */ : 7u /* off */);
+    }
+}
+
+/* What a mapping's LED shows: 1 on, 0 off, -1 nothing (momentary or continuous functions).
+ * Bypass is "on" while the pedal plays, lit like a stompbox LED. OpenRig's target_is_on()
+ * (pod-midi) answers the same when the controller is plugged into the computer. */
+static int mapping_state(const midi_map_entry_t *e) {
+    dsp_state_t *st = dsp_state();
+    switch (e->action) {
+    case MM_ACT_SELECT_SLOT:   return st->active_slot == (e->arg0 & 0x0Fu);
+    case MM_ACT_TOGGLE_BYPASS: return st->bypass == 0u;
+    case MM_ACT_TOGGLE_TUNER:  return tuner_state()->active != 0;
+    case MM_ACT_TOGGLE_TRAILS: return st->trails_en != 0u;
+    case MM_ACT_TOGGLE_FX:     return (e->arg0 < FX_NUM_BLOCKS) ? (st->fx[e->arg0].enabled != 0u) : -1;
+    case MM_ACT_SET_STOMP:     return st->stomp_mode == e->arg0;
+    case MM_ACT_TOGGLE_SPLIT:  return st->split.enabled != 0u;
+    default:                   return -1;
+    }
+}
+
+/* 100 Hz: sends a mapping's LED value (its note / CC back, value = colour) whenever it changes,
+ * and everything again when a controller is (re)connected. */
+static void controller_feedback_tick(void) {
+    if (!usb_role_is_host()) return;
+    uint32_t gen = usb_host_midi_generation();
+    if (gen != g_fb_generation) {
+        g_fb_generation = gen;
+        controller_feedback_invalidate();
+    }
+    for (uint8_t i = 0; i < g_midi_map_count; i++) {
+        const midi_map_entry_t *e = &g_midi_map[i];
+        if (!(g_midi_fb[i].flags & MM_FB_SEND) || (e->msg_type != MM_TYPE_NOTE && e->msg_type != MM_TYPE_CC)) continue;
+        int on = mapping_state(e);
+        if (on < 0) continue;
+        uint8_t v = on ? g_midi_fb[i].on : g_midi_fb[i].off;
+        if (g_fb_sent[i] == v) continue;
+        uint8_t ch = (e->channel == 127u) ? 0u : (e->channel & 0x0Fu);
+        int ok = (e->msg_type == MM_TYPE_NOTE) ? usb_host_midi_send(0x09u, (uint8_t)(0x90u | ch), e->number, v)
+                                               : usb_host_midi_send(0x0Bu, (uint8_t)(0xB0u | ch), e->number, v);
+        if (!ok) return; /* no controller with LEDs, or its queue is full: next tick */
+        g_fb_sent[i] = v;
+    }
+}
+
+/* ALT held + a controller button: that button now selects the current preset (stored on the pedal,
+ * with LED feedback). A button already mapped is moved to the current preset. Returns 1 when the
+ * message belongs to the gesture (it then does nothing else). */
+static int controller_learn(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
+    if (!g_alt_held) return 0;
+    uint8_t type;
+    if (cin == 0x09u && b2 != 0u)      type = MM_TYPE_NOTE;
+    else if (cin == 0x0Bu && b2 >= 64u) type = MM_TYPE_CC;
+    else if (cin == 0x0Cu)              type = MM_TYPE_PC;
+    else return 1; /* releases and fader moves while ALT is held */
+    uint8_t ch = b0 & 0x0Fu, num = b1 & 0x7Fu;
+    int idx = -1;
+    for (uint8_t i = 0; i < g_midi_map_count; i++) {
+        const midi_map_entry_t *e = &g_midi_map[i];
+        if (e->msg_type == type && e->number == num && (e->channel == ch || e->channel == 127u)) { idx = (int)i; break; }
+    }
+    g_alt_learned = 1u;
+    if (idx < 0) {
+        if (g_midi_map_count >= MIDI_MAP_MAX) { led_confirm(2u /* red: memory full */); return 1; }
+        idx = (int)g_midi_map_count++;
+        g_midi_map[idx].msg_type = type;
+        g_midi_map[idx].channel  = ch;
+        g_midi_map[idx].number   = num;
+        memset(&g_midi_fb[idx], 0, sizeof(midi_fb_t));
+    }
+    g_midi_map[idx].action = MM_ACT_SELECT_SLOT;
+    g_midi_map[idx].arg0   = dsp_state()->active_slot & 0x0Fu;
+    g_midi_map[idx].arg1   = 0u;
+    if (!(g_midi_fb[idx].flags & MM_FB_SEND)) { g_midi_fb[idx].on = 127u; g_midi_fb[idx].off = 0u; }
+    g_midi_fb[idx].flags |= (uint8_t)(MM_FB_SEND | MM_FB_LEARNED);
+    (void)persist_save_header_settings(); /* only firmware started from flash writes */
+    controller_feedback_invalidate();
+    led_confirm(0u /* green */);
+    return 1;
+}
+
+/* Messages from a controller plugged into the pedal: handled exactly like MIDI from the computer
+ * (onboard map, built-in CCs, program changes), but channel messages only: a controller never
+ * reaches the SysEx command set (saves, firmware, SDP). */
+static void on_controller_midi(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
+    if (cin < 0x08u || cin > 0x0Eu) return;
+    if (controller_learn(cin, b0, b1, b2)) return;
+    on_midi_rx(cin, b0, b1, b2);
+}
+
 /* Early startup: enable FPU + configure FlexRAM (256KB ITCM + 256KB DTCM) before entering C! */
 __attribute__((section(".text.startup"), naked))
 void _start(void) {
@@ -1730,8 +2038,9 @@ void fw_main(void) {
      * On RAM-only SDP boot, this returns immediately without touching FlexSPI! */
     persist_load_from_flash();
 
-    /* Bring up USB Composite Audio (48kHz stereo full-duplex) + USB MIDI 1.0 first (60 ms detach delay) */
-    usb_dev_init(dsp_on_usb_audio_rx, dsp_on_usb_audio_tx, on_midi_rx);
+    /* Bring up USB Composite Audio (48kHz stereo full-duplex) + USB MIDI 1.0 first (60 ms detach delay);
+     * from then on usb_role switches the port to host mode when a controller is plugged in instead. */
+    usb_role_init(dsp_on_usb_audio_rx, dsp_on_usb_audio_tx, on_midi_rx, on_controller_midi);
 
     /* Init onboard AKM AK4619VN audio codec + SAI1 48 kHz full-duplex right before main loop (0 initial underrun!) */
     codec_init();
@@ -1754,10 +2063,8 @@ void fw_main(void) {
     uint8_t knob_active[4] = { 0u, 0u, 0u, 0u };
     int prev_stomp = prev_ctrl.stomp_pressed;
     uint32_t stomp_hold_ticks = 0;
-    int stomp_long_fired = 0;
-    int stomp_tuner_fired = 0;
-    uint8_t stomp_pre_hold_bypass = 0;
-    uint8_t stomp_pre_hold_slot = 0;
+
+    int stomp_mode_press = 0; /* this press changed the footswitch mode (ALT held): no other action */
     int prev_alt = prev_ctrl.alt_pressed;
     uint32_t alt_hold_ticks = 0;
     int alt_long_fired = 0;
@@ -1767,7 +2074,7 @@ void fw_main(void) {
 
     for (;;) {
         /* Pump USB continuously (0-latency Audio Isochronous + MIDI Bulk) + ~2.3 kHz RGB LED PWM */
-        usb_dev_poll();
+        usb_role_poll();
         board_led_pwm_tick();
         fw_compare_step();
 
@@ -1787,6 +2094,7 @@ void fw_main(void) {
             tick_count++;
 
             board_read_controls(&cur_ctrl);
+            controller_feedback_tick();
             {
                 uint32_t cur_psr[5] = { GPIO1_PSR, GPIO2_PSR, GPIO3_PSR, GPIO4_PSR, GPIO5_PSR };
                 if (!g_gpio_latch_init) {
@@ -1803,30 +2111,41 @@ void fw_main(void) {
 
             /* Physical ALT button (GPIO_SD_B1_04, active-LOW):
              *   Short tap (<1.2s): Toggle Main knobs <-> ALT knobs (Gain / Gate / Delay / Reverb), blinking ALT LED!
-             *   Long hold (1.2s):  Toggle Stomp Mode A/B Dual (Green flash) <-> Stomp Bypass (Yellow flash) like Stock! */
+             *   Held + stomp press: next footswitch mode (A/B Dual -> Stomp Bypass -> Extended Cycle), shown
+             *         in white on Bass / Mid / Treble; saved when ALT is released (v1.3.1, replaces the 1.2 s
+             *         hold A/B <-> Stomp toggle). Without a controller, holding ALT shows the current mode.
+             *   Held + a button on a controller plugged into the pedal: that button selects this preset (v1.3.0;
+             *         Bass / Mid / Treble flash green while a controller is ready). */
+            g_alt_held = (uint8_t)(cur_ctrl.alt_pressed ? 1u : 0u);
             if (cur_ctrl.alt_pressed) {
                 if (!prev_alt) {
                     alt_hold_ticks = 0;
                     alt_long_fired = 0;
+                    g_alt_learned = 0u;
+                    g_alt_mode_changed = 0u;
                 } else {
+                    if (g_alt_learned || g_alt_mode_changed) alt_long_fired = 1; /* used for a gesture: not a tap */
                     alt_hold_ticks++;
-                    if (alt_hold_ticks == 120u && !alt_long_fired) {
-                        alt_long_fired = 1;
-                        st->alt_layer = 0u;
-                        st->stomp_mode = (st->stomp_mode == 1u) ? 0u : 1u; /* toggle A/B Dual <-> Stomp Bypass */
-                        send_midi_cc(26, (st->stomp_mode == 0u) ? 0u : 64u);
-                        g_led_override_color  = (st->stomp_mode == 0u) ? 0u : 3u; /* 0=Green (A/B), 3=Yellow (Stomp) */
-                        g_led_override_ticks  = 50u; /* 500 ms confirmation flash */
-                        g_led_override_active = 1u;
-                        prev_ctrl = cur_ctrl; /* anti-jump */
-                        knob_active[0] = knob_active[1] = knob_active[2] = knob_active[3] = 0u;
-                    }
                 }
-            } else if (prev_alt && !alt_long_fired && alt_hold_ticks >= 2u) {
-                st->alt_layer ^= 1u;
-                prev_ctrl = cur_ctrl; /* anti-jump when switching knob layer */
-                knob_active[0] = knob_active[1] = knob_active[2] = knob_active[3] = 0u;
-                g_flash_ticks[LED_ALT] = 10;
+            } else if (prev_alt) {
+                if (!alt_long_fired && alt_hold_ticks >= 2u && alt_hold_ticks < 120u) {
+                    st->alt_layer ^= 1u;
+                    prev_ctrl = cur_ctrl; /* anti-jump when switching knob layer */
+                    knob_active[0] = knob_active[1] = knob_active[2] = knob_active[3] = 0u;
+                    g_flash_ticks[LED_ALT] = 10;
+                }
+                if (g_alt_mode_changed) {
+                    g_alt_mode_changed = 0u;
+                    (void)persist_save_header_settings(); /* the new footswitch mode survives power-off */
+                }
+            }
+            {
+                /* ALT held: learn mode while a controller is ready (green), until a stomp press switches
+                 * the mode (white = the new mode); without a controller, white shows the current mode. */
+                int held = cur_ctrl.alt_pressed && alt_hold_ticks >= 15u;
+                int ready = controller_ready();
+                g_alt_learn_mode = (uint8_t)(held && ready && !g_alt_learned && !g_alt_mode_changed);
+                g_alt_show_mode = (uint8_t)(cur_ctrl.alt_pressed && (g_alt_mode_changed || (held && !ready)));
             }
             prev_alt = cur_ctrl.alt_pressed;
 
@@ -1858,87 +2177,91 @@ void fw_main(void) {
                 g_flash_ticks[LED_ALT] = 10;
             }
 
-            /* Configurable Stomp Footswitch (CC 26, or long-hold ALT):
-             *   Mode 0 (A/B Dual - Stock default): Short = Slot A <-> Slot B, Hold 0.6s = Bypass, Hold 3.0s = TUNER
-             *   Mode 1 (Stomp Bypass):             Short = Bypass toggle,     Hold 0.6s = Next,   Hold 3.0s = TUNER
-             *   Mode 2 (Extended Cycle A/B/C...):  Short = Next cycle step,   Hold 0.6s = Bypass, Hold 3.0s = TUNER
-             *   While in TUNER: short tap Stomp exits TUNER cleanly! */
+            /* Configurable Stomp Footswitch (CC 26, or ALT + stomp on the pedal):
+             *   Mode 0 (A/B Dual - Stock default): Tap = Slot A <-> Slot B, Hold 0.6s = Bypass, Hold 3.0s = TUNER
+             *   Mode 1 (Stomp Bypass):             Tap = Bypass toggle,     Hold 0.6s = Next,   Hold 3.0s = TUNER
+             *   Mode 2 (Extended Cycle A/B/C...):  Tap = Next cycle step,   Hold 0.6s = Bypass, Hold 3.0s = TUNER
+             *   v1.3.1: nothing happens while the switch is held; the action runs on release, chosen by how
+             *   long it was held. While held, Bass / Mid / Treble show what releasing will do (stomp_cue):
+             *   a chase Bass->Treble = next preset (Treble->Bass = previous, when ALT is blinking: knobs on
+             *   the ALT layer), all three blinking = bypass, steady cyan = tuner.
+             *   While in TUNER: releasing the switch (any length) exits the tuner.
+             *   With ALT held: a press steps the footswitch mode (A/B -> Stomp -> Cycle) and does nothing else. */
             if (cur_ctrl.stomp_pressed) {
                 if (!prev_stomp) {
                     stomp_hold_ticks = 0;
-                    stomp_long_fired = 0;
-                    stomp_tuner_fired = 0;
-                    stomp_pre_hold_bypass = st->bypass;
-                    stomp_pre_hold_slot   = st->active_slot;
-                } else {
-                    stomp_hold_ticks++;
-                    if (stomp_hold_ticks == 60u && !stomp_long_fired && !tuner_state()->active) {
-                        stomp_long_fired = 1;
-                        if (st->stomp_mode == 1u) {
-                            select_next_valid_slot();
-                        } else {
-                            st->bypass ^= 1u;
-                            send_midi_cc(19, st->bypass ? 127u : 0u);
-                        }
-                    } else if (st->tuner_hold_en && stomp_hold_ticks == 300u && !stomp_tuner_fired) {
-                        /* 3.0s hold -> toggle Chromatic Tuner! Restore pre-hold bypass/slot if 0.6s action fired */
-                        stomp_tuner_fired = 1;
-                        int next_on = tuner_state()->active ? 0 : 1;
-                        if (next_on && stomp_long_fired) {
-                            if (st->stomp_mode == 1u) {
-                                if (st->active_slot != stomp_pre_hold_slot) {
-                                    select_slot_and_notify((int)stomp_pre_hold_slot);
-                                }
-                            } else if (st->bypass != stomp_pre_hold_bypass) {
-                                st->bypass = stomp_pre_hold_bypass;
-                                send_midi_cc(19, st->bypass ? 127u : 0u);
-                            }
-                        }
-                        tuner_set_active(next_on);
-                        send_midi_cc(30, next_on ? 127u : 0u);
-                        send_tuner_sysex();
+                    stomp_mode_press = 0;
+                    if (cur_ctrl.alt_pressed) { /* ALT + stomp: next footswitch mode (v1.3.1) */
+                        stomp_mode_press = 1;
+                        st->stomp_mode = (uint8_t)((st->stomp_mode + 1u) % 3u);
+                        send_midi_cc(26, (st->stomp_mode == 0u) ? 0u : ((st->stomp_mode == 1u) ? 64u : 127u));
+                        g_alt_mode_changed = 1u;
                     }
+                } else if (!stomp_mode_press && stomp_hold_ticks < 0xFFFFu) {
+                    stomp_hold_ticks++;
                 }
-            } else if (prev_stomp && !stomp_long_fired && !stomp_tuner_fired && stomp_hold_ticks >= 1u) {
-                if (tuner_state()->active) {
-                    /* Tap stomp while in Tuner -> exit Tuner cleanly! */
+                g_stomp_cue = STOMP_CUE_NONE;
+                if (!stomp_mode_press && !tuner_state()->active) {
+                    if (st->tuner_hold_en && stomp_hold_ticks >= 300u)  g_stomp_cue = STOMP_CUE_TUNER;
+                    else if (stomp_hold_ticks >= 60u)
+                        g_stomp_cue = (st->stomp_mode != 1u) ? STOMP_CUE_BYPASS : (st->alt_layer ? STOMP_CUE_PREV : STOMP_CUE_NEXT);
+                }
+            } else if (prev_stomp) {
+                g_stomp_cue = STOMP_CUE_NONE;
+                if (stomp_mode_press) {
+                    /* the press changed the footswitch mode: nothing else */
+                } else if (tuner_state()->active) {
                     tuner_set_active(0);
                     send_midi_cc(30, 0u);
                     send_tuner_sysex();
-                } else if (st->stomp_mode == 1u) {
-                    st->bypass ^= 1u;
-                    send_midi_cc(19, st->bypass ? 127u : 0u);
-                } else if (st->stomp_mode == 2u) { /* Extended Cycle (A/B/C... up to 16 steps!) */
-                    if (st->bypass) {
-                        st->bypass = 0u;
-                        send_midi_cc(19, 0u);
+                } else if (st->tuner_hold_en && stomp_hold_ticks >= 300u) {
+                    tuner_set_active(1);
+                    send_midi_cc(30, 127u);
+                    send_tuner_sysex();
+                } else if (stomp_hold_ticks >= 60u) { /* hold action */
+                    if (st->stomp_mode == 1u) {
+                        if (st->alt_layer) select_prev_valid_slot(); /* ALT blinking: back up the list */
+                        else select_next_valid_slot();
                     } else {
-                        uint16_t mask = dsp_valid_slot_mask();
-                        uint8_t cnt = (st->ext_count >= 2u && st->ext_count <= 16u) ? st->ext_count : 4u;
-                        int switched = 0;
-                        for (uint8_t step = 1u; step <= cnt; step++) {
-                            uint8_t idx = (uint8_t)((st->ext_step + step) % cnt);
-                            uint8_t cand = st->ext_slots[idx] & 0x0Fu;
-                            if (mask & (1u << cand)) {
-                                st->ext_step = idx;
-                                select_slot_and_notify((int)cand);
-                                switched = 1;
-                                break;
-                            }
-                        }
-                        if (!switched) select_next_valid_slot();
+                        st->bypass ^= 1u;
+                        send_midi_cc(19, st->bypass ? 127u : 0u);
                     }
-                } else { /* Mode 0: A/B Dual */
-                    if (st->bypass) {
-                        st->bypass = 0u;
-                        send_midi_cc(19, 0u);
-                    } else {
-                        uint16_t mask = dsp_valid_slot_mask();
-                        uint8_t target = (st->active_slot == st->ab_slot_a) ? st->ab_slot_b : st->ab_slot_a;
-                        if (mask & (1u << target)) {
-                            select_slot_and_notify((int)target);
+                } else { /* tap action */
+                    if (st->stomp_mode == 1u) {
+                        st->bypass ^= 1u;
+                        send_midi_cc(19, st->bypass ? 127u : 0u);
+                    } else if (st->stomp_mode == 2u) { /* Extended Cycle (A/B/C... up to 16 steps!) */
+                        if (st->bypass) {
+                            st->bypass = 0u;
+                            send_midi_cc(19, 0u);
                         } else {
-                            select_next_valid_slot();
+                            uint16_t mask = dsp_valid_slot_mask();
+                            uint8_t cnt = (st->ext_count >= 2u && st->ext_count <= 16u) ? st->ext_count : 4u;
+                            int switched = 0;
+                            for (uint8_t step = 1u; step <= cnt; step++) {
+                                uint8_t idx = (uint8_t)((st->ext_step + step) % cnt);
+                                uint8_t cand = st->ext_slots[idx] & 0x0Fu;
+                                if (mask & (1u << cand)) {
+                                    st->ext_step = idx;
+                                    select_slot_and_notify((int)cand);
+                                    switched = 1;
+                                    break;
+                                }
+                            }
+                            if (!switched) select_next_valid_slot();
+                        }
+                    } else { /* Mode 0: A/B Dual */
+                        if (st->bypass) {
+                            st->bypass = 0u;
+                            send_midi_cc(19, 0u);
+                        } else {
+                            uint16_t mask = dsp_valid_slot_mask();
+                            uint8_t target = (st->active_slot == st->ab_slot_a) ? st->ab_slot_b : st->ab_slot_a;
+                            if (mask & (1u << target)) {
+                                select_slot_and_notify((int)target);
+                            } else {
+                                select_next_valid_slot();
+                            }
                         }
                     }
                 }
@@ -2088,6 +2411,7 @@ void fw_main(void) {
                 if (g_flash_ticks[LED_TREB]) board_led_set(LED_TREB, 0, 1, 1);
                 else board_led_set(LED_TREB, (st->out_peak > 0.85f) ? 1 : 0, 0, 0);
             }
+            pedal_led_cues_tick();
         }
     }
 }

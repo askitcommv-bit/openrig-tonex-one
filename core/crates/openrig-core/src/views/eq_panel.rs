@@ -887,14 +887,7 @@ fn show_parametric_ui(
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Freq", sel + 1)).size(12.0).color(bcol));
         let mut r = ui.add(egui::Slider::new(&mut cfg.bands[sel].freq_cc, 0..=127).show_value(false));
         apply_wheel_u8(ui, &mut r, &mut cfg.bands[sel].freq_cc, 0..=127, 1);
-        eq_left_label(
-            ui,
-            72.0,
-            RichText::new(fmt_freq_hz(freq_cc_to_hz(cfg.bands[sel].freq_cc)))
-                .monospace()
-                .size(11.5)
-                .color(theme::MUTED),
-        );
+        crate::rig::typable_u8(ui, ("eq_freq", sel), 72.0, &mut cfg.bands[sel].freq_cc, 0..=127, |v| fmt_freq_hz(freq_cc_to_hz(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
     });
     ui.horizontal(|ui| {
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Gain", sel + 1)).size(12.0));
@@ -906,27 +899,13 @@ fn show_parametric_ui(
         apply_wheel_u8_distinct(ui, &mut r, &mut cfg.bands[sel].gain_cc, 0..=127, |v| {
             fmt_db(gain_cc_to_db(v))
         });
-        eq_left_label(
-            ui,
-            72.0,
-            RichText::new(fmt_db(gain_cc_to_db(cfg.bands[sel].gain_cc)))
-                .monospace()
-                .size(11.5)
-                .color(theme::MUTED),
-        );
+        crate::rig::typable_u8(ui, ("eq_gain", sel), 72.0, &mut cfg.bands[sel].gain_cc, 0..=127, |v| fmt_db(gain_cc_to_db(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
     });
     ui.horizontal(|ui| {
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Q (Width)", sel + 1)).size(12.0));
         let mut r = ui.add(egui::Slider::new(&mut cfg.bands[sel].q_cc, 0..=127).show_value(false));
         apply_wheel_u8(ui, &mut r, &mut cfg.bands[sel].q_cc, 0..=127, 1);
-        eq_left_label(
-            ui,
-            72.0,
-            RichText::new(format!("{:.2}", q_cc_to_q(cfg.bands[sel].q_cc)))
-                .monospace()
-                .size(11.5)
-                .color(theme::MUTED),
-        );
+        crate::rig::typable_u8(ui, ("eq_q", sel), 72.0, &mut cfg.bands[sel].q_cc, 0..=127, |v| format!("{:.2}", q_cc_to_q(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
     });
 
     ui.add_space(4.0);
@@ -957,7 +936,7 @@ pub fn cut_sliders(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg) -> bool {
                 r.mark_changed();
             }
             apply_wheel_u8_distinct(ui, &mut r, value, 0..=127, |v| cut_label(fmt(v)));
-            eq_left_label(ui, 72.0, RichText::new(cut_label(fmt(*value))).monospace().size(11.5).color(theme::MUTED));
+            crate::rig::typable_u8(ui, ("eq_cut", label), 72.0, value, 0..=127, |v| cut_label(fmt(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
         });
     }
     prev != (cfg.low_cut_cc, cfg.high_cut_cc)
@@ -975,14 +954,7 @@ fn show_eq_footer_controls(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, _accent:
         apply_wheel_u8_distinct(ui, &mut r, &mut cfg.level_cc, 0..=127, |v| {
             fmt_db(gain_cc_to_db(v))
         });
-        eq_left_label(
-            ui,
-            72.0,
-            RichText::new(fmt_db(gain_cc_to_db(cfg.level_cc)))
-                .monospace()
-                .size(11.5)
-                .color(theme::MUTED),
-        );
+        crate::rig::typable_u8(ui, "eq_level", 72.0, &mut cfg.level_cc, 0..=127, |v| fmt_db(gain_cc_to_db(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
         if ui
             .small_button("Flat All")
             .on_hover_text("Reset all band gains and output level to 0.0 dB")

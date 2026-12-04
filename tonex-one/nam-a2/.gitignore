@@ -4,3 +4,4 @@ fw/__pycache__/
 *.elf
 *.bin
 *.pyc
+fw/build_*/

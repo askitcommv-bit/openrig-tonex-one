@@ -18,11 +18,17 @@ typedef struct {
     uint32_t last_aud_out_len;
     uint32_t last_aud_out_tok;
     uint32_t aud_out_reheals;
+    uint32_t bus_resets;     /* since boot: a PC is (or was) driving the bus */
 } usb_stats_t;
 
 void usb_dev_init(usb_audio_rx_cb_t on_audio_rx,
                   usb_audio_tx_cb_t on_audio_tx,
                   usb_midi_rx_cb_t  on_midi_rx);
+
+/* Role switching (usb_role.c): stop = D+ pull-up off and every queue dropped; restart = back to
+ * device mode after host mode (no detach delay). */
+void usb_dev_stop(void);
+void usb_dev_restart(void);
 
 /* Poll USB events (call continuously in main loop — zero IRQ re-entrancy issues with DSP!) */
 void usb_dev_poll(void);

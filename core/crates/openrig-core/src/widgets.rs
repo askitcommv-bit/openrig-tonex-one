@@ -13,6 +13,26 @@ pub fn section(ui: &mut egui::Ui, title: &str) {
     );
 }
 
+/// Text size of choice rows ([`choice_label`] + [`choice`]), the same in every app and panel.
+const CHOICE_TEXT: f32 = 12.0;
+
+/// Label in front of a row of exclusive choices, e.g. "View:" or "Footswitch:".
+pub fn choice_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    // Centred on the height of the controls next to it, so its text lines up with theirs.
+    let text_h = ui.fonts(|f| f.row_height(&egui::FontId::proportional(CHOICE_TEXT)));
+    let h = (text_h + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(vec2(0.0, h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.label(RichText::new(text).size(CHOICE_TEXT).color(theme::MUTED))
+    })
+    .inner
+}
+
+/// One exclusive choice in such a row ("Focused · Active Only · All", "A/B Dual · Stomp Bypass ·
+/// Extended Cycle"): one size and look everywhere, so rows in different panels line up.
+pub fn choice<V: PartialEq>(ui: &mut egui::Ui, current: &mut V, value: V, text: &str) -> egui::Response {
+    ui.selectable_value(current, value, RichText::new(text).size(CHOICE_TEXT))
+}
+
 /// Framed card container with a fixed outer width and inner padding.
 pub fn card(
     ui: &mut egui::Ui,

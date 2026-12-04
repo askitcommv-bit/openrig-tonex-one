@@ -144,15 +144,11 @@ pub fn show_dual_rig_panel(
         } else if slider_resp.changed() {
             resp.config_changed = true;
         }
-        ui.add_sized(
-            [58.0, 18.0],
-            egui::Label::new(
-                RichText::new(format!("{:+.1} dB", cfg.monitor_gain_db))
-                    .monospace()
-                    .size(11.5)
-                    .color(theme::TEXT),
-            ),
-        );
+        if crate::rig::typable_f32(ui, "monitor_gain", 58.0, &mut cfg.monitor_gain_db, -24.0..=24.0, |db| format!("{db:+.1} dB"), |n| n as f32, |t: String| {
+            RichText::new(t).monospace().size(11.5).color(theme::TEXT)
+        }) {
+            resp.config_changed = true;
+        }
         if telemetry.monitor.active {
             let (slot, _) = ui.allocate_exact_size(egui::vec2(64.0, 18.0), egui::Sense::hover());
             let mrect = egui::Rect::from_center_size(slot.center(), egui::vec2(slot.width(), 8.0));

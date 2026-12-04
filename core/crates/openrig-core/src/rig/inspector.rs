@@ -15,12 +15,11 @@ pub trait InspectorHost {
 /// above [`show_inspector_stack`], the thing it filters.
 pub fn inspector_view_bar(ui: &mut egui::Ui, filter: &mut InspectorFilter) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("View:").size(11.0).color(theme::MUTED));
-        ui.selectable_value(filter, InspectorFilter::SelectedOnly, "Focused")
-            .on_hover_text("Show only the clicked tile below");
-        ui.selectable_value(filter, InspectorFilter::ActiveOnly, "Active Only")
+        crate::widgets::choice_label(ui, "View:");
+        crate::widgets::choice(ui, filter, InspectorFilter::SelectedOnly, "Focused").on_hover_text("Show only the clicked tile below");
+        crate::widgets::choice(ui, filter, InspectorFilter::ActiveOnly, "Active Only")
             .on_hover_text("Show only IN, enabled blocks, and OUT below");
-        ui.selectable_value(filter, InspectorFilter::All, "All");
+        crate::widgets::choice(ui, filter, InspectorFilter::All, "All");
     });
 }
 
@@ -151,6 +150,166 @@ pub fn left_label(ui: &mut egui::Ui, width: f32, text: RichText) {
     if ui.is_rect_visible(rect) {
         let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(pos, galley, ui.visuals().text_color());
+    }
+}
+
+/// The first number in a value readout ("217 ms" -> 217, "+3.0 dB" -> 3, "L 30" -> 30) and the
+/// letters before it ("l"), lower-cased.
+fn readout_number(s: &str) -> Option<(String, f64)> {
+    let b = s.as_bytes();
+    let start = b.iter().position(|c| c.is_ascii_digit())?;
+    let mut i = start;
+    while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+        i += 1;
+    }
+    let mut v: f64 = s[start..i].parse().ok()?;
+    let head = s[..start].trim_end();
+    if head.ends_with('-') || head.ends_with('\u{2212}') {
+        v = -v;
+    }
+    let letters: String = head.chars().filter(|c| c.is_alphabetic()).collect::<String>().to_lowercase();
+    Some((letters, v))
+}
+
+/// The value in `range` whose readout best matches what was typed: the same text, else the
+/// nearest number (with the same leading letters, e.g. "L" / "R", when typed).
+fn value_for_typed(typed: &str, range: std::ops::RangeInclusive<u8>, fmt: &dyn Fn(u8) -> String) -> Option<u8> {
+    let t = typed.trim().to_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(v) = range.clone().find(|&v| fmt(v).trim().to_lowercase() == t) {
+        return Some(v);
+    }
+    let (t_letters, t_num) = readout_number(&t)?;
+    range
+        .filter_map(|v| readout_number(&fmt(v).to_lowercase()).map(|(l, n)| (v, l, n)))
+        .min_by(|a, b| {
+            let cost = |(_, l, n): &(u8, String, f64)| {
+                (n - t_num).abs() + if !t_letters.is_empty() && *l != t_letters { 1e6 } else { 0.0 }
+            };
+            cost(a).total_cmp(&cost(b))
+        })
+        .map(|(v, _, _)| v)
+}
+
+/// Draws a value readout that can be clicked to type into (shared by [`typable_u8`] and
+/// [`typable_f32`]). Returns the text being typed when in edit mode, plus whether Enter committed.
+fn typable_readout(ui: &mut egui::Ui, id: egui::Id, width: f32, shown: String, style: &dyn Fn(String) -> RichText) -> Option<String> {
+    let row_h = ui.spacing().interact_size.y;
+    let editing: Option<String> = ui.data(|d| d.get_temp(id));
+    let Some(mut text) = editing else {
+        let widget_text: egui::WidgetText = style(shown.clone()).into();
+        let galley = widget_text.into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body);
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h.max(galley.size().y)), Sense::click());
+        if ui.is_rect_visible(rect) {
+            let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+            if resp.hovered() {
+                let r = egui::Rect::from_min_size(pos, galley.size()).expand(2.0);
+                let stroke = egui::Stroke::new(1.0_f32, ui.visuals().widgets.hovered.bg_stroke.color);
+                ui.painter().rect_stroke(r, 3.0, stroke, egui::StrokeKind::Outside);
+            }
+            ui.painter().galley(pos, galley, ui.visuals().text_color());
+        }
+        let resp = resp.on_hover_cursor(egui::CursorIcon::Text).on_hover_text("Click to type a value");
+        if resp.clicked() {
+            let start = readout_number(&shown).map(|(_, n)| {
+                let n = (n * 100.0).round() / 100.0;
+                if n.fract() == 0.0 { format!("{n:.0}") } else { format!("{n}") }
+            });
+            ui.data_mut(|d| {
+                d.insert_temp(id, start.unwrap_or(shown));
+                d.insert_temp(id.with("focus"), true);
+            });
+        }
+        return None;
+    };
+    let resp = ui.add_sized(vec2(width, row_h), egui::TextEdit::singleline(&mut text).font(egui::TextStyle::Monospace));
+    if ui.data_mut(|d| d.remove_temp::<bool>(id.with("focus")).unwrap_or(false)) {
+        resp.request_focus();
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+            let n = text.chars().count();
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n));
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), resp.id);
+        }
+    }
+    if resp.lost_focus() {
+        ui.data_mut(|d| d.remove_temp::<String>(id));
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            return Some(text); /* committed */
+        }
+        return None; /* Esc or clicked away: cancelled */
+    }
+    ui.data_mut(|d| d.insert_temp(id, text));
+    None
+}
+
+/// [`left_label`] for a slider's value that can also be typed: click it, type a number in the
+/// unit it shows ("300" for 300 ms, "-6" for -6.0 dB, "L 20" for a pan), Enter sets the nearest
+/// step, Esc or clicking away cancels. Returns true when the value changed. `style` styles the
+/// readout text like the label it replaces.
+pub fn typable_u8(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+    fmt: impl Fn(u8) -> String,
+    style: impl Fn(String) -> RichText,
+) -> bool {
+    let id = ui.id().with(id_salt).with("typable");
+    let Some(typed) = typable_readout(ui, id, width, fmt(*value), &style) else { return false };
+    match value_for_typed(&typed, range, &fmt) {
+        Some(v) if v != *value => {
+            *value = v;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// [`typable_u8`] for a continuous value: `to_value` turns the typed number (in the shown unit)
+/// into the value, which is then clamped to `range`.
+#[allow(clippy::too_many_arguments)]
+pub fn typable_f32(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    fmt: impl Fn(f32) -> String,
+    to_value: impl Fn(f64) -> f32,
+    style: impl Fn(String) -> RichText,
+) -> bool {
+    let id = ui.id().with(id_salt).with("typable");
+    let Some(typed) = typable_readout(ui, id, width, fmt(*value), &style) else { return false };
+    let Some((_, n)) = readout_number(&typed.replace(',', ".")) else { return false };
+    let v = to_value(n).clamp(*range.start(), *range.end());
+    let changed = v != *value;
+    *value = v;
+    changed
+}
+
+#[cfg(test)]
+mod typable_tests {
+    use super::*;
+
+    #[test]
+    fn typed_values_map_back_through_the_readout() {
+        let ms = |v: u8| format!("{:.0} ms", 40.0 + v as f32 * (395.0 / 127.0));
+        assert_eq!(value_for_typed("300", 0..=127, &ms), Some(84));
+        assert_eq!(value_for_typed("300 ms", 0..=127, &ms), Some(84));
+        let db = |v: u8| format!("{:+.1} dB", (v as f32 - 64.0) * 12.0 / 64.0);
+        assert_eq!(db(value_for_typed("-6", 0..=127, &db).unwrap()), "-6.0 dB");
+        assert_eq!(db(value_for_typed("4.5", 0..=127, &db).unwrap()), "+4.5 dB");
+        let pan = |v: u8| if v == 64 { "C".to_string() } else if v < 64 { format!("L {}", 64 - v) } else { format!("R {}", v - 64) };
+        assert_eq!(value_for_typed("r 10", 0..=127, &pan), Some(74));
+        assert_eq!(value_for_typed("L10", 0..=127, &pan), Some(54));
+        assert_eq!(value_for_typed("c", 0..=127, &pan), Some(64));
+        assert_eq!(value_for_typed("", 0..=127, &ms), None);
+        assert_eq!(value_for_typed("abc", 0..=127, &ms), None);
+        assert_eq!(value_for_typed("9999", 0..=56, &ms), Some(56), "clamps to the slider's range");
     }
 }
 

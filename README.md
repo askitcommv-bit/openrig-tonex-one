@@ -16,8 +16,8 @@ Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite
 
 Download the latest Windows executable and checksum from **[Releases](https://github.com/askitcommv-bit/openrig-tonex-one/releases/latest)**:
 
-- `OpenRig-for-ToneX-One-v1.2.31.exe`
-- `OpenRig-for-ToneX-One-v1.2.31.exe.sha256`
+- `OpenRig-for-ToneX-One-v1.3.9.exe`
+- `OpenRig-for-ToneX-One-v1.3.9.exe.sha256`
 
 The Windows app also includes a built-in GitHub updater that checks `askitcommv-bit/openrig-tonex-one` releases and verifies SHA-256 checksums before updating.
 
@@ -34,7 +34,7 @@ The Windows app also includes a built-in GitHub updater that checks `askitcommv-
 ## Repository Layout
 
 - [`tonex-one/software/`](tonex-one/software/) — Rust / `egui` desktop editor (`OpenRig for ToneX One`)
-- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) — Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.2.14`)
+- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) — Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.3.5`)
 - [`core/`](core/) — Shared hardware-agnostic Rust crates (`openrig-core` and `openrig-audio`)
 
 ## Build from Source

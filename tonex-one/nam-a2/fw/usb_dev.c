@@ -321,23 +321,19 @@ static void handle_setup(void) {
     ep0_stall();
 }
 
-void usb_dev_init(usb_audio_rx_cb_t on_audio_rx,
-                  usb_audio_tx_cb_t on_audio_tx,
-                  usb_midi_rx_cb_t  on_midi_rx) {
-    g_cb_aud_rx = on_audio_rx;
-    g_cb_aud_tx = on_audio_tx;
-    g_cb_mid_rx = on_midi_rx;
+static int g_running = 0;
+
+/* Controller + PHY reset, device mode, EP0, D+ pull-up on. */
+static void dev_hw_start(void) {
+    uint32_t resets = g_stats.bus_resets;
     memset(&g_stats, 0, sizeof(g_stats));
+    g_stats.bus_resets = resets;
     memset(g_dqh, 0, sizeof(g_dqh));
-
-    /* Enable USB1 480 MHz PLL3 */
-    CCM_ANALOG_PLL_USB1_CLR = CCM_ANALOG_PLL_USB1_BYPASS;
-    CCM_ANALOG_PLL_USB1_SET = CCM_ANALOG_PLL_USB1_ENABLE | CCM_ANALOG_PLL_USB1_POWER | CCM_ANALOG_PLL_USB1_EN_USB_CLKS;
-    while (!(CCM_ANALOG_PLL_USB1 & CCM_ANALOG_PLL_USB1_LOCK)) {}
-
-    /* Detach cleanly from ROM SDP so Windows drops 1FC9:0135 and enumerates our new device */
-    USB1_USBCMD &= ~USB_USBCMD_RS;
-    board_delay_ms(60);
+    g_alt_if1 = 0;
+    g_alt_if2 = 0;
+    g_mid_tx_busy = 0;
+    g_mid_tx_head = 0;
+    g_mid_tx_tail = 0;
 
     /* Reset USB1 controller */
     USB1_USBCMD = USB_USBCMD_RST;
@@ -366,12 +362,50 @@ void usb_dev_init(usb_audio_rx_cb_t on_audio_rx,
 
     /* Connect D+ pull-up! */
     USB1_USBCMD |= USB_USBCMD_RS;
+    g_running = 1;
+}
+
+void usb_dev_init(usb_audio_rx_cb_t on_audio_rx,
+                  usb_audio_tx_cb_t on_audio_tx,
+                  usb_midi_rx_cb_t  on_midi_rx) {
+    g_cb_aud_rx = on_audio_rx;
+    g_cb_aud_tx = on_audio_tx;
+    g_cb_mid_rx = on_midi_rx;
+
+    /* Enable USB1 480 MHz PLL3 */
+    CCM_ANALOG_PLL_USB1_CLR = CCM_ANALOG_PLL_USB1_BYPASS;
+    CCM_ANALOG_PLL_USB1_SET = CCM_ANALOG_PLL_USB1_ENABLE | CCM_ANALOG_PLL_USB1_POWER | CCM_ANALOG_PLL_USB1_EN_USB_CLKS;
+    while (!(CCM_ANALOG_PLL_USB1 & CCM_ANALOG_PLL_USB1_LOCK)) {}
+
+    /* Detach cleanly from ROM SDP so Windows drops 1FC9:0135 and enumerates our new device */
+    USB1_USBCMD &= ~USB_USBCMD_RS;
+    board_delay_ms(60);
+
+    dev_hw_start();
+}
+
+void usb_dev_restart(void) {
+    /* Coming from host mode: the D+ pull-up was off, so no detach delay is needed. */
+    dev_hw_start();
+}
+
+void usb_dev_stop(void) {
+    USB1_USBCMD &= ~USB_USBCMD_RS; /* D+ pull-up off: the PC sees an unplug */
+    g_running = 0;
+    g_stats.configured = 0;
+    g_stats.audio_out_active = 0;
+    g_stats.audio_in_active = 0;
+    g_mid_tx_busy = 0;
+    g_mid_tx_head = 0;
+    g_mid_tx_tail = 0;
 }
 
 void usb_dev_poll(void) {
+    if (!g_running) return;
     uint32_t sts = USB1_USBSTS;
     if (sts & (1u << 6)) { /* URI: USB Bus Reset */
         USB1_USBSTS = (1u << 6);
+        g_stats.bus_resets++;
         handle_bus_reset();
     }
     if (sts & (1u << 2)) { /* PCI: Port Change */

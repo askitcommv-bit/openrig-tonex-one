@@ -16,8 +16,8 @@ pub const SDP_PID: u16 = 0x0135;
 
 pub const FW_BASE_ADDR: u32 = 0x2022_0000;
 pub const NAMB_ADDR: u32 = 0x2027_D000;
-pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 2, 14);
-pub const BUNDLED_FW_VERSION: &str = "v1.2.14";
+pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 3, 5);
+pub const BUNDLED_FW_VERSION: &str = "v1.3.5";
 
 /// Compiled ToneX One Open Firmware binary (`nam-a2/fw/build/tonex_nam_a2.bin`) bundled in RAM.
 pub const BUNDLED_FW_BIN: &[u8] = include_bytes!("../../assets/firmware/tonex_nam_a2.bin");
@@ -107,6 +107,17 @@ impl FirmwareBootState {
         if self.last_sdp_check.elapsed() >= interval {
             self.last_sdp_check = Instant::now();
             self.sdp_present = is_sdp_present();
+        }
+    }
+
+    /// Shows `msg` as Step 1's error without starting a boot.
+    pub fn fail(&self, msg: impl Into<String>) {
+        if let Ok(mut p) = self.progress.lock() {
+            p.running = false;
+            p.fraction = 0.0;
+            p.message.clear();
+            p.last_err = Some(msg.into());
+            p.finished_ok_at = None;
         }
     }
 
@@ -238,7 +249,7 @@ pub fn boot_ram_firmware_with_timeout(
         if Instant::now() >= deadline {
             bail!(
                 "ToneX One not detected in SDP Loader mode (VID 1FC9:0135).\n\
-                 Unplug USB-C, press and hold the stomp footswitch, plug USB-C back in, then try again."
+                 Unplug USB-C, press and hold the stomp footswitch, plug USB-C back in, release the footswitch once the ALT light turns blue, then try again."
             );
         }
         std::thread::sleep(Duration::from_millis(120));

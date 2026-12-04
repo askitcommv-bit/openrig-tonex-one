@@ -28,6 +28,10 @@ typedef struct {
 /* Initializes FlexSPI1 using NXP Boot ROM API. Returns 1 on success, 0 on failure. */
 int qspi_ro_init(qspi_ro_info_t *out_info);
 
+/* Enters the boot ROM's USB serial downloader (SDP, 1FC9:0135) through the ROM API, whatever the
+ * boot pins said at power-up. Does not return when the ROM takes over. */
+void rom_enter_serial_downloader(void);
+
 /* Returns cached info (valid if info->ready == 1). */
 const qspi_ro_info_t *qspi_ro_get_info(void);
 

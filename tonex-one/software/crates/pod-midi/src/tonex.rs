@@ -66,6 +66,72 @@ pub const fn fx_is_assignable(blk: usize) -> bool {
     !matches!(blk, FX_NAM1 | FX_NAM2 | FX_CAB1 | FX_CAB2) && blk < FX_NUM_BLOCKS
 }
 
+/// How many copies of an effect type one preset can hold, when limited: Delay, Reverb, Pitch and
+/// Mod 1 keep their own memory on the pedal, two of each (Firmware v1.3.3; before it, one Delay,
+/// Reverb and Pitch). The others any number.
+pub const fn fx_category_limit(cat_block: usize) -> Option<usize> {
+    match cat_block {
+        FX_DELAY | FX_REVERB | FX_PITCH | FX_MOD => Some(2),
+        _ => None,
+    }
+}
+
+/// Rotary Speaker (Mod 2 model 5) needs one of two buffers: at most two per preset.
+pub const MOD2_ROTARY_MODEL: u8 = 5;
+pub const ROTARY_LIMIT: usize = 2;
+
+/// The pedal's delay line, in samples at 48 kHz (21,000 x 2 channels x 16 bit = 84 KB: 437.5 ms).
+/// Two delays share it (Firmware v1.3.5): delay A from the start, delay B from the end, each
+/// using what its own Time needs, so together they get up to 435 ms.
+pub const DELAY_LINE_SAMPLES: u32 = 21000;
+const DELAY_MARGIN: u32 = 128;
+
+/// The delay Time a model's `p0` stands for, in ms (Slapback: 35..150 ms; the others 40..435 ms).
+pub fn delay_time_ms(sub_model: u8, p0: u8) -> f32 {
+    if sub_model == 5 {
+        35.0 + p0 as f32 * (115.0 / 127.0)
+    } else {
+        40.0 + p0 as f32 * (395.0 / 127.0)
+    }
+}
+
+/// Delay line samples a delay with this model and Time needs, counted like the firmware
+/// (`fx_delay_need`: its time + a margin for modulation and interpolation).
+pub fn delay_need_samples(sub_model: u8, p0: u8) -> u32 {
+    (delay_time_ms(sub_model, p0) * 48.0) as u32 + DELAY_MARGIN
+}
+
+/// The largest Time (`p0`) that fits in `avail` samples, or `None` when not even the shortest does.
+pub fn delay_max_p0(sub_model: u8, avail: u32) -> Option<u8> {
+    (0..=127u8).rev().find(|&p| delay_need_samples(sub_model, p) <= avail)
+}
+
+/// How the firmware splits the delay line when two delays together need more than it holds (a
+/// controller turned both up): the shorter keeps its time, the longer gets the rest (both half
+/// when both are long). Returns each one's ring length, mirroring `fx_set_delay_needs`.
+pub fn delay_split(n0: u32, n1: u32) -> (u32, u32) {
+    let l = DELAY_LINE_SAMPLES;
+    let (n0, n1) = (n0.min(l), n1.min(l));
+    if n0 == 0 || n1 == 0 || n0 + n1 <= l {
+        return (n0, n1);
+    }
+    let half = l / 2;
+    if n0 <= half {
+        (n0, l - n0)
+    } else if n1 <= half {
+        (l - n1, n1)
+    } else {
+        (half, l - half)
+    }
+}
+
+/// The time a delay set to `need` samples actually plays when its ring is `len` samples long.
+pub fn delay_plays_ms(sub_model: u8, p0: u8, len: u32) -> f32 {
+    let dly = (delay_time_ms(sub_model, p0) * 48.0) as u32;
+    let max = len.saturating_sub(64);
+    dly.min(max) as f32 / 48.0
+}
+
 /// Maps a canonical FX block ID to its `FXCAT_*` code (`None` for NAM/CAB).
 #[inline]
 pub const fn fx_block_to_cat(blk: usize) -> Option<u8> {
@@ -536,6 +602,46 @@ pub enum TonexEvent {
     FlashWriteEndAck { ok: bool, sha256: [u8; 32] },
     /// Answer to [`TonexMidi::request_installed_match`] (Firmware v1.2.14+).
     InstalledFirmware(InstalledFirmware),
+    /// Answer to [`TonexMidi::save_midi_map`] (Firmware v1.2.15+).
+    MidiMapSaved(MidiMapSave),
+    /// Answer to [`TonexMidi::request_midi_map_entry`] (Firmware v1.3.0+): the pedal's table has
+    /// `count` mappings; `entry` is `None` when `index` is past the end.
+    MidiMapEntry { index: u8, count: u8, entry: Option<PedalMapEntry> },
+}
+
+/// One mapping of the pedal's own table, as the pedal reports it (Firmware v1.3.0+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PedalMapEntry {
+    /// 1 note, 2 CC, 3 program change
+    pub msg_type: u8,
+    /// 0..15, or 127 = any channel
+    pub channel: u8,
+    pub number: u8,
+    pub action: u8,
+    pub arg0: u8,
+    pub arg1: u8,
+    /// bit 0: sends its light value to the controller; bit 1: made on the pedal (ALT + button)
+    pub flags: u8,
+    pub on: u8,
+    pub off: u8,
+}
+
+impl PedalMapEntry {
+    /// Made on the pedal (ALT + controller button) since OpenRig last synced the table.
+    pub fn learned_on_pedal(&self) -> bool {
+        self.flags & 2 != 0
+    }
+}
+
+/// Outcome of saving the pedal's MIDI mapping table to flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiMapSave {
+    Saved,
+    /// Flash already held this table.
+    Unchanged,
+    /// Not possible: firmware loaded into RAM, or no presets saved on the pedal yet.
+    NotHere,
+    Failed,
 }
 
 /// How the OpenRig firmware installed in flash compares with the running one.
@@ -1010,40 +1116,46 @@ impl TonexMidi {
 
     /// Uploads all ToneX One MIDI mappings into the ToneX One's onboard 64-entry standalone table
     /// (`cmd 0x36`) so a plugged-in USB-MIDI controller controls the pedal without a PC!
-    pub fn sync_midi_map(&mut self, map: &crate::map::MidiMap) -> Result<usize> {
-        // Clear existing table first
+    /// Replaces the pedal's MIDI mapping table with the mappings of `map` it can run itself
+    /// ([`pedal_map_entry`]), the first [`PEDAL_MIDI_MAP_MAX`] of them. Returns how many were sent.
+    ///
+    /// `lights` (Firmware v1.3.0+): also send each mapping's light values, so a controller plugged
+    /// into the pedal lights its pads like it does on the computer; `lit` = the value for mappings
+    /// without their own (the controller's usual "lit" value).
+    pub fn sync_midi_map(&mut self, map: &crate::map::MidiMap, lights: bool, lit: u8) -> Result<usize> {
         self.output
             .send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x00, 0xF7])
             .map_err(|e| anyhow!("{e}"))?;
         let mut count = 0usize;
-        for m in &map.mappings {
-            if count >= 64 {
-                break;
-            }
+        for (m, stored) in map.mappings.iter().zip(pedal_stored(map)) {
+            let Some((action, arg0, arg1)) = stored.then(|| pedal_map_entry(&m.target)).flatten() else { continue };
             let (msg_type, ch, num) = match m.control {
                 crate::map::Control::Note { channel, note } => (1u8, channel & 0x0F, note & 0x7F),
                 crate::map::Control::Cc { channel, cc } => (2u8, channel & 0x0F, cc & 0x7F),
             };
-            let Some((action, arg0, arg1)) = (match &m.target {
-                crate::map::Target::TonexPreset { slot } => Some((1u8, slot & 0x0F, 0u8)),
-                crate::map::Target::TonexBypass => Some((2u8, 0, 0)),
-                crate::map::Target::TonexTuner => Some((3u8, 0, 0)),
-                crate::map::Target::TonexTrails => Some((4u8, 0, 0)),
-                crate::map::Target::TonexToggleBlock { block } => Some((5u8, (*block as u8) & 0x0F, 0)),
-                crate::map::Target::TonexParam { cc } => Some((7u8, cc & 0x7F, 0)),
-                crate::map::Target::TonexStompMode { mode } => Some((8u8, mode & 3, 0)),
-                crate::map::Target::TonexSave => Some((11u8, 0, 0)),
-                crate::map::Target::TonexSplitBlend => Some((12u8, 0, 0)),
-                crate::map::Target::TonexSplitToggle => Some((13u8, 0, 0)),
-                _ => None,
-            }) else {
-                continue;
-            };
             let pkt = [0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x01, msg_type, ch, num, action, arg0, arg1, 0xF7];
             self.output.send(&pkt).map_err(|e| anyhow!("{e}"))?;
+            if lights && target_has_state(&m.target) {
+                let l = map.light_for(m, lit);
+                let pkt = [0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x04, msg_type, ch, num, 1, l.on & 0x7F, l.off & 0x7F, 0xF7];
+                self.output.send(&pkt).map_err(|e| anyhow!("{e}"))?;
+            }
             count += 1;
         }
         Ok(count)
+    }
+
+    /// Asks for entry `index` of the pedal's MIDI mapping table (Firmware v1.3.0+; answered by
+    /// [`TonexEvent::MidiMapEntry`]).
+    pub fn request_midi_map_entry(&mut self, index: u8) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x05, index & 0x7F, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Saves the pedal's MIDI mapping table to flash, presets untouched (Firmware v1.2.15+;
+    /// answered by [`TonexEvent::MidiMapSaved`]). The pedal only does it when it was started from
+    /// flash, and only writes when the table changed.
+    pub fn save_midi_map(&mut self) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x03, 0xF7]).map_err(|e| anyhow!("{e}"))
     }
 
     pub fn set_fx_order(&mut self, order: &[u8; FX_NUM_BLOCKS]) -> Result<()> {
@@ -1550,6 +1662,28 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     _ => InstalledFirmware::Unknown,
                 }));
             }
+            0x76 if bytes.len() >= 9 && bytes[5] == 5 => {
+                let entry = (bytes.len() >= 18).then(|| PedalMapEntry {
+                    msg_type: bytes[8],
+                    channel: bytes[9],
+                    number: bytes[10],
+                    action: bytes[11],
+                    arg0: bytes[12],
+                    arg1: bytes[13],
+                    flags: bytes[14],
+                    on: bytes[15],
+                    off: bytes[16],
+                });
+                return Some(TonexEvent::MidiMapEntry { index: bytes[6], count: bytes[7], entry });
+            }
+            0x76 if bytes.len() >= 9 && bytes[5] == 3 => {
+                return Some(TonexEvent::MidiMapSaved(match bytes[7] {
+                    0 => MidiMapSave::Saved,
+                    1 => MidiMapSave::Unchanged,
+                    2 => MidiMapSave::NotHere,
+                    _ => MidiMapSave::Failed,
+                }));
+            }
             0x42 if bytes.len() >= 8 => {
                 return Some(TonexEvent::Meters {
                     in_db7: bytes[5] & 0x7F,
@@ -1826,6 +1960,110 @@ pub fn extract_a2lite_weights(path: &Path) -> Result<(String, Vec<f32>)> {
     Ok((e.name, e.weights))
 }
 
+/// How many MIDI mappings the pedal holds and runs without the app.
+pub const PEDAL_MIDI_MAP_MAX: usize = 64;
+
+/// The pedal's table entry (action, arg0, arg1) for a mapping to `target`, or `None` when only the
+/// app can do it.
+pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
+    use crate::map::Target;
+    match target {
+        Target::TonexPreset { slot } => Some((1, slot & 0x0F, 0)),
+        Target::TonexBypass => Some((2, 0, 0)),
+        Target::TonexTuner => Some((3, 0, 0)),
+        Target::TonexTrails => Some((4, 0, 0)),
+        Target::TonexToggleBlock { block } => Some((5, (*block as u8) & 0x0F, 0)),
+        Target::TonexParam { cc } => Some((7, cc & 0x7F, 0)),
+        Target::TonexStompMode { mode } => Some((8, mode & 3, 0)),
+        Target::TonexSave => Some((11, 0, 0)),
+        Target::TonexSplitBlend => Some((12, 0, 0)),
+        Target::TonexSplitToggle => Some((13, 0, 0)),
+        _ => None,
+    }
+}
+
+/// For each mapping of `map`, in order: is it in the pedal's table? The first
+/// The app mapping for an entry of the pedal's table (inverse of [`pedal_map_entry`]), or `None`
+/// for what the app can't express (program change triggers, unknown actions).
+pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
+    use crate::map::{Control, Light, Mapping, Target};
+    let channel = if e.channel == 127 { 0 } else { e.channel & 0x0F };
+    let control = match e.msg_type {
+        1 => Control::Note { channel, note: e.number & 0x7F },
+        2 => Control::Cc { channel, cc: e.number & 0x7F },
+        _ => return None,
+    };
+    let target = match e.action {
+        1 => Target::TonexPreset { slot: e.arg0 & 0x0F },
+        2 => Target::TonexBypass,
+        3 => Target::TonexTuner,
+        4 => Target::TonexTrails,
+        5 => Target::TonexToggleBlock { block: (e.arg0 & 0x0F) as usize },
+        7 => Target::TonexParam { cc: e.arg0 & 0x7F },
+        8 => Target::TonexStompMode { mode: e.arg0 & 3 },
+        11 => Target::TonexSave,
+        12 => Target::TonexSplitBlend,
+        13 => Target::TonexSplitToggle,
+        _ => return None,
+    };
+    let light = (e.flags & 1 != 0).then_some(Light { on: e.on & 0x7F, off: e.off & 0x7F });
+    Some(Mapping { control, target, light })
+}
+
+/// What a controller's light shows for a mapped function.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TonexLedState {
+    pub active_slot: u8,
+    pub bypass: bool,
+    pub tuner: bool,
+    pub trails: bool,
+    pub fx_enabled: [bool; FX_NUM_BLOCKS],
+    pub stomp_mode: u8,
+    pub split: bool,
+}
+
+/// Is the function of `target` on? `None` when it has no on/off state (continuous values,
+/// momentary actions). Bypass is "on" while the pedal plays (lit like a stompbox LED). The pedal's
+/// firmware (v1.3.0, `mapping_state`) answers the same for a controller plugged into it.
+pub fn target_is_on(target: &crate::map::Target, s: &TonexLedState) -> Option<bool> {
+    use crate::map::Target;
+    Some(match target {
+        Target::TonexPreset { slot } => *slot == s.active_slot,
+        Target::TonexBypass => !s.bypass,
+        Target::TonexTuner => s.tuner,
+        Target::TonexTrails => s.trails,
+        Target::TonexToggleBlock { block } => *s.fx_enabled.get(*block)?,
+        Target::TonexStompMode { mode } => *mode == s.stomp_mode,
+        Target::TonexSplitToggle => s.split,
+        _ => return None,
+    })
+}
+
+/// Does `target` have an on/off state a controller light can show?
+pub fn target_has_state(target: &crate::map::Target) -> bool {
+    target_is_on(target, &TonexLedState::default()).is_some()
+}
+
+/// [`PEDAL_MIDI_MAP_MAX`] mappings the pedal can run are; the rest work only while the app runs.
+pub fn pedal_stored(map: &crate::map::MidiMap) -> Vec<bool> {
+    let mut n = 0usize;
+    map.mappings
+        .iter()
+        .map(|m| {
+            let fits = pedal_map_entry(&m.target).is_some() && n < PEDAL_MIDI_MAP_MAX;
+            n += fits as usize;
+            fits
+        })
+        .collect()
+}
+
+/// Would learning a mapping for `target` find the pedal's table full? (Re-learning a target that
+/// already has a mapping replaces it, so that never counts.)
+pub fn pedal_map_full_for(map: &crate::map::MidiMap, target: &crate::map::Target) -> bool {
+    pedal_map_entry(target).is_some()
+        && map.mappings.iter().filter(|m| &m.target != target && pedal_map_entry(&m.target).is_some()).count() >= PEDAL_MIDI_MAP_MAX
+}
+
 /// Long cab IR length (Firmware v1.2.11+: CAB 1 only, using CAB 2's memory).
 pub const CAB_IR_LONG_SAMPLES: usize = 2048;
 /// An IR counts as long when cutting it at 1024 samples would drop more than this much of its energy.
@@ -1998,6 +2236,40 @@ fn find_a2lite_in_json(v: &Value) -> Option<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pedal_midi_map_holds_the_first_64_pedal_mappings() {
+        use crate::map::{Control, MidiMap, Target};
+        let mut map = MidiMap::default();
+        map.assign(Control::Cc { channel: 0, cc: 1 }, Target::TonexTapTempo); // app only
+        for i in 0..70u8 {
+            map.assign(Control::Cc { channel: 1, cc: i }, Target::TonexParam { cc: i });
+        }
+        let stored = pedal_stored(&map);
+        assert!(!stored[0], "tap tempo is not something the pedal does");
+        assert_eq!(stored.iter().filter(|&&b| b).count(), PEDAL_MIDI_MAP_MAX);
+        assert!(stored[1..65].iter().all(|&b| b) && stored[65..].iter().all(|&b| !b));
+        assert!(pedal_map_full_for(&map, &Target::TonexBypass));
+        assert!(!pedal_map_full_for(&map, &Target::TonexTapTempo), "app-only targets never fill it");
+        assert!(pedal_map_full_for(&map, &Target::TonexParam { cc: 69 }), "#70 was already past the limit");
+        // Re-learning a stored target replaces it.
+        let mut small = MidiMap::default();
+        for i in 0..64u8 {
+            small.assign(Control::Cc { channel: 1, cc: i }, Target::TonexParam { cc: i });
+        }
+        assert!(!pedal_map_full_for(&small, &Target::TonexParam { cc: 5 }));
+        assert!(pedal_map_full_for(&small, &Target::TonexBypass));
+    }
+
+    #[test]
+    fn parses_midi_map_save_reply() {
+        let reply = |r: u8| parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 3, 12, r, 0xF7]);
+        assert!(matches!(reply(0), Some(TonexEvent::MidiMapSaved(MidiMapSave::Saved))));
+        assert!(matches!(reply(1), Some(TonexEvent::MidiMapSaved(MidiMapSave::Unchanged))));
+        assert!(matches!(reply(2), Some(TonexEvent::MidiMapSaved(MidiMapSave::NotHere))));
+        assert!(matches!(reply(3), Some(TonexEvent::MidiMapSaved(MidiMapSave::Failed))));
+        assert!(parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 1, 12, 0xF7]).is_none(), "add/replace acks stay ignored");
+    }
 
     #[test]
     fn knob_map_wire_round_trip_and_one_knob_per_setting() {
@@ -2224,5 +2496,110 @@ mod tests {
         assert_eq!(pcm.len(), CAB_IR_LONG_SAMPLES);
         assert!(scale > 0.0);
         assert!(pcm[1500] != 0, "the second half carries the tail");
+    }
+
+    #[test]
+    fn pedal_map_entry_reply_parses() {
+        let r = parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5, 3, 4, 1, 0, 62, 1, 2, 0, 3, 127, 0, 0xF7]);
+        assert_eq!(
+            r,
+            Some(TonexEvent::MidiMapEntry {
+                index: 3,
+                count: 4,
+                entry: Some(PedalMapEntry { msg_type: 1, channel: 0, number: 62, action: 1, arg0: 2, arg1: 0, flags: 3, on: 127, off: 0 })
+            })
+        );
+        assert!(matches!(&r, Some(TonexEvent::MidiMapEntry { entry: Some(e), .. }) if e.learned_on_pedal()));
+        let past_end = parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5, 9, 4, 0xF7]);
+        assert_eq!(past_end, Some(TonexEvent::MidiMapEntry { index: 9, count: 4, entry: None }));
+    }
+
+    #[test]
+    fn every_pedal_target_survives_the_pedal_table() {
+        use crate::map::{Control, Light, Target};
+        let targets = [
+            Target::TonexPreset { slot: 7 },
+            Target::TonexBypass,
+            Target::TonexTuner,
+            Target::TonexTrails,
+            Target::TonexToggleBlock { block: FX_REVERB },
+            Target::TonexParam { cc: CC_GAIN },
+            Target::TonexStompMode { mode: 2 },
+            Target::TonexSave,
+            Target::TonexSplitBlend,
+            Target::TonexSplitToggle,
+        ];
+        for (i, t) in targets.iter().enumerate() {
+            let (action, arg0, arg1) = pedal_map_entry(t).expect("the pedal can store it");
+            let e = PedalMapEntry { msg_type: 2, channel: 4, number: i as u8, action, arg0, arg1, flags: 1, on: 5, off: 3 };
+            let m = pedal_entry_mapping(&e).expect("back to an app mapping");
+            assert_eq!(&m.target, t);
+            assert_eq!(m.control, Control::Cc { channel: 4, cc: i as u8 });
+            assert_eq!(m.light, Some(Light { on: 5, off: 3 }));
+        }
+        let pc = PedalMapEntry { msg_type: 3, channel: 0, number: 1, action: 1, arg0: 0, arg1: 0, flags: 0, on: 0, off: 0 };
+        assert!(pedal_entry_mapping(&pc).is_none(), "program change triggers have no app control");
+    }
+
+    #[test]
+    fn lights_follow_the_pedal_state_like_the_firmware() {
+        use crate::map::Target;
+        let mut s = TonexLedState { active_slot: 2, ..Default::default() };
+        assert_eq!(target_is_on(&Target::TonexPreset { slot: 2 }, &s), Some(true));
+        assert_eq!(target_is_on(&Target::TonexPreset { slot: 3 }, &s), Some(false));
+        assert_eq!(target_is_on(&Target::TonexBypass, &s), Some(true), "lit while the pedal plays");
+        s.bypass = true;
+        assert_eq!(target_is_on(&Target::TonexBypass, &s), Some(false));
+        s.fx_enabled[FX_DELAY] = true;
+        assert_eq!(target_is_on(&Target::TonexToggleBlock { block: FX_DELAY }, &s), Some(true));
+        assert_eq!(target_is_on(&Target::TonexStompMode { mode: 0 }, &s), Some(true));
+        assert_eq!(target_is_on(&Target::TonexParam { cc: CC_GAIN }, &s), None, "continuous: no light");
+        assert!(!target_has_state(&Target::TonexSave));
+    }
+
+    #[test]
+    fn mapping_files_without_lights_still_load() {
+        use crate::map::{Light, MidiMap};
+        let old = r#"{"mappings":[{"control":{"Note":{"channel":0,"note":56}},"target":"TonexBypass"}]}"#;
+        let mut map = MidiMap::from_json(old).expect("old file loads");
+        assert_eq!(map.mappings[0].light, None);
+        assert!(!map.to_json().contains("light"), "no light written when automatic");
+        let c = map.mappings[0].control;
+        assert!(map.set_light(c, Some(Light { on: 1, off: 3 })));
+        let again = MidiMap::from_json(&map.to_json()).unwrap();
+        assert_eq!(again.mappings[0].light, Some(Light { on: 1, off: 3 }));
+    }
+
+    #[test]
+    fn default_light_applies_to_mappings_without_their_own() {
+        use crate::map::{Control, Light, MidiMap, Target};
+        let mut map = MidiMap::default();
+        map.assign(Control::Note { channel: 0, note: 1 }, Target::TonexPreset { slot: 0 });
+        map.assign(Control::Note { channel: 0, note: 2 }, Target::TonexBypass);
+        assert_eq!(map.light_for(&map.mappings[0], 1), Light { on: 1, off: 0 }, "controller's lit value when nothing is set");
+        map.default_light = Some(Light { on: 2, off: 3 });
+        map.mappings[1].light = Some(Light { on: 5, off: 0 });
+        assert_eq!(map.light_for(&map.mappings[0], 1), Light { on: 2, off: 3 });
+        assert_eq!(map.light_for(&map.mappings[1], 1), Light { on: 5, off: 0 }, "its own values win");
+        let again = MidiMap::from_json(&map.to_json()).unwrap();
+        assert_eq!(again.default_light, Some(Light { on: 2, off: 3 }));
+        assert!(MidiMap::from_json(r#"{"mappings":[]}"#).unwrap().default_light.is_none(), "old files load");
+    }
+
+    #[test]
+    fn two_delays_share_the_delay_memory_like_the_firmware() {
+        // 100 ms + 330 ms fit together; the Time knob of the first stops where the second leaves off
+        let (n100, n330) = (delay_need_samples(0, 19), delay_need_samples(0, 93));
+        assert!(n100 + n330 <= DELAY_LINE_SAMPLES);
+        let max = delay_max_p0(0, DELAY_LINE_SAMPLES - n100).unwrap();
+        assert!(delay_need_samples(0, max) + n100 <= DELAY_LINE_SAMPLES);
+        assert!(max == 127 || delay_need_samples(0, max + 1) + n100 > DELAY_LINE_SAMPLES);
+        assert!((delay_time_ms(0, max) - 332.0).abs() < 4.0);
+        // both pushed to the max: the shorter keeps its time, the longer gets the rest
+        let full = delay_need_samples(0, 127);
+        assert_eq!(delay_split(n100, full), (n100, DELAY_LINE_SAMPLES - n100));
+        assert_eq!(delay_split(full, full), (DELAY_LINE_SAMPLES / 2, DELAY_LINE_SAMPLES / 2));
+        assert_eq!(delay_split(full, 0), (DELAY_LINE_SAMPLES, 0), "alone: all of it (clamped to the line)");
+        assert!(delay_plays_ms(0, 127, DELAY_LINE_SAMPLES - n100) < 336.0);
     }
 }

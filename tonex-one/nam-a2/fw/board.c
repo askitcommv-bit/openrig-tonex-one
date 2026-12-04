@@ -1,5 +1,6 @@
 #include "board.h"
 #include "codec.h"
+#include "qspi_ro.h"
 #include "../deps/imxrt.h"
 
 typedef struct {
@@ -240,11 +241,23 @@ void board_fault_isr(void)      { board_halt_with_color(0u, 0u, 63u); }  /* Hard
 void board_unexpected_isr(void) { board_halt_with_color(63u, 0u, 63u); } /* IRQ with no handler: magenta */
 
 void board_reboot_to_sdp(void) {
-    /* Cleanly stop SAI1 IRQ and restore QSPI pins before detaching USB & resetting */
+    /* Cleanly stop SAI1 IRQ and restore QSPI pins before detaching USB */
     codec_shutdown();
     /* Detach USB cleanly so Windows drops the audio/MIDI device before SDP re-enumerates */
     USB1_USBCMD &= ~USB_USBCMD_RS;
     board_delay_ms(60);
+    /* A reset alone only lands in SDP when the pedal was powered up in SDP mode (stomp held): the
+     * boot pins are latched at power-up, so a pedal started from flash would boot OpenRig again.
+     * Hand over to the ROM's serial downloader instead, with every interrupt masked (it runs polled). */
+    for (uint32_t i = 0; i < 8u; i++) {
+        ((volatile uint32_t *)0xE000E180u)[i] = 0xFFFFFFFFu; /* NVIC_ICER */
+        ((volatile uint32_t *)0xE000E280u)[i] = 0xFFFFFFFFu; /* NVIC_ICPR */
+    }
+    *(volatile uint32_t *)0xE000E010u = 0u;           /* SysTick off */
+    *(volatile uint32_t *)0xE000ED08u = 0x00200000u;  /* VTOR -> ROM vectors */
+    __asm__ volatile("dsb\nisb" ::: "memory");
+    rom_enter_serial_downloader();
+    /* ROM API missing: plain reset as before */
     __asm__ volatile("dsb" ::: "memory");
     SCB_AIRCR = 0x05FA0004u;
     __asm__ volatile("dsb\nisb" ::: "memory");

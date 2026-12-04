@@ -42,6 +42,9 @@ enum {
 };
 
 #define FX_ASSIGNABLE_SLOTS 10
+/* Delay, Reverb and Pitch keep their own memory: a preset can hold this many of each (v1.3.3).
+ * Instance 0 = the one in the lower slot (fx_slot_index order), 1 = the other. */
+#define FX_TIME_INSTANCES   2
 
 /* Extended 10-band Graphic / 3-band & 10-band Parametric EQ configuration (32 bytes, 7-bit clean!)
  * Matches openrig_core::views::eq_panel::MultiBandEqCfg byte-for-byte. */
@@ -142,19 +145,24 @@ void fx_set_eq_ext(const eq_ext_cfg_t *cfg);
 /* Individual 48-sample stereo block processors (run in ITCM/OCRAM @ 48 kHz) */
 void fx_process_gate(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_comp(int slot_idx, float l[48], float r[48], const fx_block_t *b);
-void fx_process_pitch(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_pitch(int slot_idx, int inst, float l[48], float r[48], const fx_block_t *b);
 void fx_process_filter(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_mod(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_mod2(int slot_idx, float l[48], float r[48], const fx_block_t *b);
-void fx_process_delay(float l[48], float r[48], const fx_block_t *b);
-void fx_process_reverb(float l[48], float r[48], const fx_block_t *b);
+void fx_process_delay(int inst, float l[48], float r[48], const fx_block_t *b);
+void fx_process_reverb(int inst, float l[48], float r[48], const fx_block_t *b);
+/* Delay line memory a delay with these settings needs (its time + margin), in samples. */
+uint32_t fx_delay_need(const fx_block_t *b);
+/* What each delay instance needs now (0 = not playing): they share the delay line, A from the
+ * start and B from the end, so together they get up to 435 ms. */
+void fx_set_delay_needs(uint32_t n0, uint32_t n1);
 
 /* Spillover / Trails variants: input_en=1 feeds guitar into FX, input_en=0 lets existing tail ring out! */
-void fx_process_delay_trails(float l[48], float r[48], const fx_block_t *b, int input_en);
-void fx_process_reverb_trails(float l[48], float r[48], const fx_block_t *b, int input_en);
-int  fx_delay_has_tail(void);
-int  fx_reverb_has_tail(void);
+void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_t *b, int input_en);
+void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block_t *b, int input_en);
+int  fx_delay_has_tail(int inst);
+int  fx_reverb_has_tail(int inst);
 
 #endif /* TONEX_FX_H */

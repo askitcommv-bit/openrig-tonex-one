@@ -9,6 +9,8 @@ pub struct MidiSurface {
     controller: Controller,
     router: Router,
     map_path: PathBuf,
+    /// The control last pressed or moved on the controller, and when.
+    last_pressed: Option<(pod_midi::map::Control, std::time::Instant)>,
 }
 
 impl MidiSurface {
@@ -16,7 +18,7 @@ impl MidiSurface {
         let controller = Controller::open_preferred(waker)?;
         let map_path = pod_store::midi_map_path(&pod_store::data_dir(), controller.name());
         let map = pod_store::read_text(&map_path).and_then(|t| MidiMap::from_json(&t)).unwrap_or_default();
-        Some(MidiSurface { controller, router: Router::new(map), map_path })
+        Some(MidiSurface { controller, router: Router::new(map), map_path, last_pressed: None })
     }
 
     pub fn name(&self) -> &str {
@@ -25,6 +27,16 @@ impl MidiSurface {
 
     pub fn router(&self) -> &Router {
         &self.router
+    }
+
+    /// The control pressed or moved on the controller within the last 2 seconds.
+    pub fn just_pressed(&self) -> Option<pod_midi::map::Control> {
+        self.last_pressed.filter(|(_, t)| t.elapsed() < std::time::Duration::from_secs(2)).map(|(c, _)| c)
+    }
+
+    /// The value this controller expects for a lit pad.
+    pub fn lit_velocity(&self) -> u8 {
+        self.controller.lit_velocity()
     }
 
     pub fn export(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -43,16 +55,24 @@ impl MidiSurface {
         self.save_if_changed();
     }
 
-    pub fn pump(&mut self, tonex_state: Option<(u8, bool)>) -> Vec<TonexAction> {
+    /// Reads the controller and lights its pads from `tonex_state` (when the pedal is connected).
+    pub fn pump(&mut self, tonex_state: Option<&pod_midi::tonex::TonexLedState>) -> Vec<TonexAction> {
         let mut actions = Vec::new();
         while let Some(msg) = self.controller.poll() {
+            let pressed = match msg {
+                pod_midi::Message::Note { velocity, .. } => velocity > 0,
+                pod_midi::Message::Cc { .. } => true,
+            };
+            if pressed {
+                self.last_pressed = Some((msg.control(), std::time::Instant::now()));
+            }
             if let Some(act) = self.router.handle_tonex(msg, true) {
                 actions.push(act);
             }
         }
         self.save_if_changed();
-        if let Some((active_slot, bypass)) = tonex_state {
-            let leds = self.router.tonex_leds(active_slot, bypass);
+        if let Some(state) = tonex_state {
+            let leds = self.router.tonex_leds(state, self.controller.lit_velocity());
             if !leds.is_empty() {
                 self.controller.show_leds(&leds);
             }

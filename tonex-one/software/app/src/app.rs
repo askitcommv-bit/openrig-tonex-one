@@ -150,19 +150,44 @@ impl RigModule for TonexOneRig {
         ctx.request_repaint_after(Duration::from_millis(500));
 
         if let Some(m) = self.midi.as_mut() {
-            let tonex_state = self
-                .tonex
-                .is_connected()
-                .then_some((self.tonex.active_slot, self.tonex.bypass));
-            for act in m.pump(tonex_state) {
+            let led_state = self.tonex.is_connected().then(|| self.tonex.led_state());
+            for act in m.pump(led_state.as_ref()) {
                 self.tonex.apply_midi_action(act);
             }
             if self.tonex.is_connected() {
+                let ready = if self.tonex.midi_map_synced {
+                    true
+                } else {
+                    match self.tonex.check_pedal_map() {
+                        crate::tonex::PedalMapCheck::Wait => false,
+                        crate::tonex::PedalMapCheck::Ready(learned) => {
+                            if !learned.is_empty() {
+                                // 127 / 0 is the firmware's default for a button bound on the pedal (it can't
+                                // tell which controller it is): use this controller's own "lit" value instead.
+                                let learned: Vec<_> = learned
+                                    .into_iter()
+                                    .map(|mut mp| {
+                                        if mp.light == Some(pod_midi::map::Light { on: 127, off: 0 }) {
+                                            mp.light = None;
+                                        }
+                                        mp
+                                    })
+                                    .collect();
+                                m.edit(|r| r.import(&learned));
+                                shell.notice = Some(format!(
+                                    "Took in {} MIDI mapping(s) made on the pedal (ALT + controller button).",
+                                    learned.len()
+                                ));
+                            }
+                            true
+                        }
+                    }
+                };
                 let cur_map = m.router().map();
-                if !self.tonex.midi_map_synced
-                    || self.last_synced_midi_map.as_ref() != Some(cur_map)
+                if ready
+                    && (!self.tonex.midi_map_synced || self.last_synced_midi_map.as_ref() != Some(cur_map))
                 {
-                    self.tonex.sync_midi_map_to_device(cur_map);
+                    self.tonex.sync_midi_map_to_device(cur_map, m.lit_velocity());
                     self.last_synced_midi_map = Some(cur_map.clone());
                 }
             }
@@ -212,7 +237,7 @@ impl RigModule for TonexOneRig {
             }
         }
 
-        let midi_for_bar = self.midi.as_ref().map(|m| (m.name(), Some(m.router())));
+        let midi_for_bar = self.midi.as_ref().map(|m| (m.name(), Some(m.router()), m.just_pressed()));
         views::top_bar::show(
             ctx,
             shell,
@@ -235,7 +260,10 @@ impl RigModule for TonexOneRig {
             });
         views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
         views::tonex::show_cpu_warn_popup(ctx, &mut self.tonex);
+        views::tonex::show_limit_popup(ctx, &mut self.tonex);
+        views::tonex::show_delay_cap_popup(ctx, &self.tonex, &mut out);
         views::tonex::show_ir_prompt(ctx, &self.tonex, &mut out);
+        views::midi_menu::memory_full_prompt(ctx, &mut self.ui.midi_full_prompt, router, &mut out);
         views::firmware::show(ctx, &self.tonex, &mut self.fw_boot, &mut out);
 
         if self.ui.tone3000.open {
@@ -279,7 +307,23 @@ impl TonexOneRig {
             .pick_file()
         {
             match m.import(&path) {
-                Ok(()) => shell.notice = Some("MIDI mappings loaded.".into()),
+                Ok(()) => {
+                    let map = m.router().map();
+                    let app_only = map
+                        .mappings
+                        .iter()
+                        .zip(pod_midi::tonex::pedal_stored(map))
+                        .filter(|(mp, stored)| !stored && pod_midi::tonex::pedal_map_entry(&mp.target).is_some())
+                        .count();
+                    shell.notice = Some(if app_only == 0 {
+                        "MIDI mappings loaded.".into()
+                    } else {
+                        format!(
+                            "MIDI mappings loaded. {app_only} of them don't fit in the pedal's memory ({} mappings) and work only while OpenRig is running.",
+                            pod_midi::tonex::PEDAL_MIDI_MAP_MAX
+                        )
+                    });
+                }
                 Err(e) => shell.error = Some(e),
             }
         }
@@ -295,10 +339,21 @@ impl TonexOneRig {
         match intent {
             Intent::Tone3000(r) => self.tone3000.request(r),
             Intent::MidiReconnect => self.connect_midi(),
-            Intent::MidiLearn(t) => self.edit_midi(|r| r.learn(t)),
+            Intent::MidiLearn(t) => {
+                let router = self.midi.as_ref().map(MidiSurface::router);
+                if self.tonex.is_connected() && views::midi_menu::pedal_full_for(router, &t) {
+                    self.ui.midi_full_prompt = Some(t);
+                } else {
+                    self.edit_midi(|r| r.learn(t));
+                }
+            }
+            Intent::MidiLearnAnyway(t) => self.edit_midi(|r| r.learn(t)),
             Intent::MidiCancelLearn => self.edit_midi(|r| r.cancel_learn()),
             Intent::MidiForget(t) => self.edit_midi(|r| r.forget(&t)),
             Intent::MidiClear => self.edit_midi(|r| r.clear()),
+            Intent::MidiSetLight(c, l) => self.edit_midi(|r| r.set_light(c, l)),
+            Intent::MidiSetDefaultLight(l) => self.edit_midi(|r| r.set_default_light(l)),
+            Intent::MidiResetLights => self.edit_midi(|r| r.reset_lights()),
             Intent::MidiExport => self.export_midi(shell),
             Intent::MidiImport => self.import_midi(shell),
             Intent::KeyLearn(t) => {
@@ -337,10 +392,17 @@ impl TonexOneRig {
                 self.fw_boot.confirm_install = false;
                 self.fw_boot.confirm_restore = false;
                 let was_connected = self.tonex.is_connected();
-                if was_connected {
-                    self.tonex.apply(crate::tonex::TonexIntent::RebootToSdp);
+                if was_connected && !self.tonex.can_reboot_to_sdp() {
+                    let ver = self.tonex.fw_version_label().unwrap_or_else(|| "OpenRig".into());
+                    self.fw_boot.fail(format!(
+                        "The installed {ver} can't switch the pedal to SDP mode by itself (v1.2.16 and later can). Unplug USB-C, press and hold the stomp footswitch, plug USB-C back in, release the footswitch once the ALT light turns blue, then click Step 1 again."
+                    ));
+                } else {
+                    if was_connected {
+                        self.tonex.apply(crate::tonex::TonexIntent::RebootToSdp);
+                    }
+                    self.fw_boot.start_ram_boot(self.ctx.clone(), was_connected);
                 }
-                self.fw_boot.start_ram_boot(self.ctx.clone(), was_connected);
             }
             Intent::FirmwareBackupStock => {
                 self.fw_boot.confirm_install = false;
