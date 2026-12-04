@@ -2,6 +2,8 @@
 
 Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite** firmware for the **IK Multimedia TONEX ONE** pedal, by **[askit.fun](https://askit.fun)**.
 
+**❤️ [Support OpenRig](https://askit.fun/openrig/support/)**: OpenRig is free, with no ads and no tracking. If it's useful to you, a contribution keeps the app and the firmware going.
+
 > [!CAUTION]
 > **USE ENTIRELY AT YOUR OWN RISK — NO WARRANTY, NO LIABILITY**
 >
