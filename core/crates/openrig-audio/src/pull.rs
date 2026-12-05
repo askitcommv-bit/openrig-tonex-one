@@ -9,7 +9,7 @@
 //! A source that goes quiet (a loopback delivers nothing while Windows plays nothing) is noticed
 //! and the route starts afresh when sound returns, so latency never creeps up across pauses.
 
-use crate::backend::{boost_audio_thread, ensure_com, list_endpoints, CaptureStream, StreamInfo, WaitOutcome};
+use crate::backend::{ensure_com, list_endpoints, CaptureStream, StreamInfo, WaitOutcome};
 use crate::resampler::AdaptiveResampler;
 use crate::ringbuf::{spsc_ring, RingConsumer};
 use crate::router::compute_target_fill_frames;
@@ -101,7 +101,7 @@ impl PullCapture {
         let max_burst = src_rate as usize / 20;
         let thread = thread::Builder::new().name("openrig-pull-cap".into()).spawn(move || {
             ensure_com();
-            let _mmcss = boost_audio_thread();
+            let _rt = cap.realtime_guard();
             let mut scratch: Vec<[f32; 2]> = Vec::with_capacity(4096);
             while !t_stop.load(Ordering::Acquire) {
                 match cap.wait(100) {

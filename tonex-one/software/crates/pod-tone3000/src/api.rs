@@ -104,7 +104,8 @@ pub fn provenance(file: &Path) -> Option<Provenance> {
     serde_json::from_slice(&std::fs::read(provenance_path(file)).ok()?).ok()
 }
 
-/// Keeps the sign-in (encrypted for this Windows user) in one file.
+/// Keeps the sign-in in one file, readable only by this user (DPAPI on Windows; on macOS the
+/// file only points at a login-Keychain item).
 pub struct TokenStore {
     path: PathBuf,
 }
@@ -112,6 +113,13 @@ pub struct TokenStore {
 impl TokenStore {
     pub fn new(path: PathBuf) -> TokenStore {
         TokenStore { path }
+    }
+
+    /// Whether a sign-in is saved, answered without unlocking it where unlocking could prompt
+    /// the user (the macOS Keychain); elsewhere it is unlocked and parsed, as `load` does.
+    pub fn is_saved(&self) -> bool {
+        let Ok(sealed) = std::fs::read(&self.path) else { return false };
+        crypto::saved_without_unlocking(&sealed).unwrap_or_else(|| self.load().is_some())
     }
 
     pub fn load(&self) -> Option<Tokens> {
@@ -130,6 +138,7 @@ impl TokenStore {
 
     pub fn clear(&self) {
         let _ = std::fs::remove_file(&self.path);
+        crypto::forget();
     }
 }
 

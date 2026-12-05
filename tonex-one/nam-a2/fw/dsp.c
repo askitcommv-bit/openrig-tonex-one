@@ -12,6 +12,8 @@ extern void *memcpy(void *dst, const void *src, size_t n);
 extern void *memset(void *dst, int c, size_t n);
 extern int   memcmp(const void *a, const void *b, size_t n);
 
+static void apply_output_hold(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]);
+
 #define SLOT_VALID_MAGIC 0x4E414D32u
 #define CAP_VALID_MAGIC  0x43415032u
 #define IR_VALID_MAGIC   0x49523130u /* "IR10": a 1024-sample IR */
@@ -1185,6 +1187,41 @@ void dsp_save_params_to_slot(int slot) {
     }
 }
 
+void dsp_save_edits_to_slot(int slot) {
+    if (slot < 0 || slot >= DSP_NUM_SLOTS) return;
+    uint8_t saved_bypass = SLOTS[slot].bypass;
+    dsp_save_params_to_slot(slot);
+    SLOTS[slot].bypass = saved_bypass;
+}
+
+int dsp_slot_view(int slot, dsp_state_t *out) {
+    if (slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
+    const preset_slot_t *s = &SLOTS[slot];
+    if (s->valid != SLOT_VALID_MAGIC) return 0;
+    *out = g_dsp;
+    out->active_slot = (uint8_t)slot;
+    out->gain        = s->gain;
+    out->bass        = s->bass;
+    out->mid         = s->mid;
+    out->treble      = s->treble;
+    out->volume      = s->volume;
+    out->color_idx   = s->color_idx;
+    out->bypass      = s->bypass;
+    out->route_mode  = s->route_mode;
+    out->split       = s->split;
+    out->cab_mic[0]  = s->cab_mic[0];
+    out->cab_mic[1]  = s->cab_mic[1];
+    if ((EQ_SLOTS[slot].flags & EQ_FLAG_VALID) != 0u) out->eq_ext = EQ_SLOTS[slot];
+    if (EQ_CUT_SLOTS[slot].magic == EQ_CUT_MAGIC)     out->eq_cut = EQ_CUT_SLOTS[slot];
+    if (KNOB_SLOTS[slot].magic == KNOB_MAP_MAGIC)     out->knobs  = KNOB_SLOTS[slot];
+    for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+        out->chain_order[i] = s->chain_order[i];
+        out->block_lane[i]  = s->block_lane[i];
+        out->fx[i]          = s->fx[i];
+    }
+    return 1;
+}
+
 int dsp_clone_slot(int src_slot, int dst_slot) {
     if (src_slot < 0 || src_slot >= DSP_NUM_SLOTS || dst_slot < 0 || dst_slot >= DSP_NUM_SLOTS) return 0;
     preset_slot_t *src = &SLOTS[src_slot];
@@ -1405,6 +1442,53 @@ void dsp_set_knob_map(int slot_or_live, const knob_map_t *m) {
     } else {
         g_dsp.knobs = *m; /* live edit of the active preset; kept on Save */
     }
+}
+
+/* Pedal Bass / Mid / Treble on a multi-band EQ (v1.3.7): the 3-band parametric's knob sets its band's
+ * gain (fully left -12 dB, noon 0 dB, fully right +12 dB); on the 10-band graphic / parametric each knob
+ * moves its group of bands (lowest 3, middle 4, highest 3 by frequency) together from where they were
+ * when the turn started, so the curve keeps its shape. */
+int dsp_eq_knob(uint8_t knob, float pos, int fresh) {
+    uint8_t m = fx_sub_model(g_dsp.fx[FX_EQ].model);
+    if (m < 4u || m > 6u || knob > 2u) return 0;
+    eq_ext_cfg_t cfg = g_dsp.eq_ext;
+    int n = (m == 4u) ? 3 : EQ_EXT_MAX_BANDS;
+
+    /* Band indices by frequency (the graphic EQ's bands are fixed and already in order). */
+    uint8_t idx[EQ_EXT_MAX_BANDS];
+    for (int i = 0; i < n; i++) idx[i] = (uint8_t)i;
+    if (m != 5u) {
+        for (int i = 1; i < n; i++) {
+            uint8_t v = idx[i];
+            int j = i - 1;
+            while (j >= 0 && cfg.bands[idx[j]].freq_cc > cfg.bands[v].freq_cc) { idx[j + 1] = idx[j]; j--; }
+            idx[j + 1] = v;
+        }
+    }
+
+    if (m == 4u) {
+        cfg.bands[idx[knob]].gain_cc = f_to_u7(pos);
+    } else {
+        static const uint8_t first[3] = { 0u, 3u, 7u }, count[3] = { 3u, 4u, 3u };
+        static uint8_t grab_ok[3], grab_mode[3];
+        static float   grab_pos[3];
+        static uint8_t grab_gain[3][EQ_EXT_MAX_BANDS];
+        if (fresh || !grab_ok[knob] || grab_mode[knob] != m) {
+            grab_ok[knob] = 1u;
+            grab_mode[knob] = m;
+            grab_pos[knob] = pos;
+            for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) grab_gain[knob][i] = cfg.bands[i].gain_cc;
+        }
+        float d = (pos - grab_pos[knob]) * 127.0f;
+        int delta = (int)(d >= 0.0f ? d + 0.5f : d - 0.5f);
+        for (int k = 0; k < count[knob]; k++) {
+            uint8_t b = idx[first[knob] + k];
+            int g = (int)grab_gain[knob][b] + delta;
+            cfg.bands[b].gain_cc = (uint8_t)(g < 0 ? 0 : (g > 127 ? 127 : g));
+        }
+    }
+    dsp_set_eq_ext(0x7F, &cfg);
+    return 1;
 }
 
 void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *cfg) {
@@ -2164,7 +2248,36 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
             out_r[i] = limit_clean(out_r[i] + usb_r_blk[i]);
         }
     }
+    apply_output_hold(out_l, out_r);
 }
+
+/* Output hold (v1.3.6): a linear 8 ms fade of everything the pedal plays, so a flash write (which
+ * stops audio while it runs) starts and ends in silence instead of with a click. */
+#define OUT_HOLD_STEP (1.0f / 384.0f) /* 8 ms @ 48 kHz */
+static volatile uint8_t g_out_hold_req = 0u;
+static float            g_out_hold_gain = 1.0f;
+
+static void apply_output_hold(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
+    float g = g_out_hold_gain;
+    float tgt = g_out_hold_req ? 0.0f : 1.0f;
+    if (g == tgt) {
+        if (g == 0.0f) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) { out_l[i] = 0.0f; out_r[i] = 0.0f; }
+        }
+        return;
+    }
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        if (g < tgt) { g += OUT_HOLD_STEP; if (g > tgt) g = tgt; }
+        else         { g -= OUT_HOLD_STEP; if (g < tgt) g = tgt; }
+        out_l[i] *= g;
+        out_r[i] *= g;
+    }
+    g_out_hold_gain = g;
+}
+
+void dsp_set_output_hold(int hold) { g_out_hold_req = hold ? 1u : 0u; }
+
+int dsp_output_silent(void) { return g_out_hold_req && g_out_hold_gain == 0.0f; }
 
 void dsp_on_usb_audio_rx(const int16_t *stereo_in, int num_frames) {
     static const float I16_TO_F = 1.0f / 32768.0f;

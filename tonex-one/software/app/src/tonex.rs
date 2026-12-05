@@ -396,6 +396,28 @@ pub struct DuplicateDraft {
     pub name: String,
 }
 
+/// What the active preset changed compared with its saved copy, per part of the rig: drives the
+/// unsaved markers on the rig screen (red names with `*`, red setting labels, saved ticks).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnsavedChanges {
+    /// Per block: the saved block, when its on/off, type or a setting differs.
+    pub fx: [Option<TonexFxBlock>; FX_NUM_BLOCKS],
+    /// Per block: moved to another place in the chain or another lane.
+    pub moved: [bool; FX_NUM_BLOCKS],
+    /// Saved master volume, when it differs (and the volume doesn't follow the knob).
+    pub volume: Option<u8>,
+    pub color_idx: Option<u8>,
+    pub route_mode: Option<u8>,
+    /// Saved split / merge settings, when they differ.
+    pub split: Option<TonexSplitCfg>,
+    /// Per cab block (Cab 1, Cab 2): mic setup differs.
+    pub cab_mics: [bool; 2],
+    /// The multi-band EQ's bands or cuts differ.
+    pub eq_ext: bool,
+    /// The pedal-knob assignments (or their Factory / Global / Custom mode) differ.
+    pub knobs: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SavedSnapshot {
     slot: u8,
@@ -530,6 +552,8 @@ pub enum TonexIntent {
     RenameSlot { slot: u8, name: String },
     SaveSlot(u8),
     RevertSlot(u8),
+    /// Auto-save of edits made on the pedal on / off (Firmware v1.3.6+).
+    SetAutosave(bool),
     OpenDuplicateModal(u8),
     DuplicateSlot { src_slot: u8, dst_setlist: usize, dst_slot: u8, name: String },
     SwapSlots { a: u8, b: u8 },
@@ -580,8 +604,8 @@ pub enum TonexIntent {
     DiLoopSetAutoStart(bool),
     DiLoopSetTrim { start: f32, end: f32 },
     DiLoopSetGainDb(f32),
-    /// Windows' volume slider for Speakers (ToneX One), 0.0 ..= 1.0 (also unmutes).
-    DiLoopSetWindowsVolume(f32),
+    /// The OS volume slider of the ToneX One's output, 0.0 ..= 1.0 (also unmutes).
+    DiLoopSetOsVolume(f32),
     DiLoopSaveAs(String),
     DiLoopLoadPath(PathBuf),
     DiLoopImportWav,
@@ -860,6 +884,13 @@ pub struct TonexManager {
     /// Reading the pedal's MIDI table back before the first sync after connecting (Firmware
     /// v1.3.0+), so mappings made on the pedal (ALT + controller button) are taken in, not erased.
     map_readback: Option<MapReadback>,
+    /// The pedal's auto-save of edits made on it (Firmware v1.3.6+); `None` until the pedal
+    /// answers (older firmware never does, and the switch stays hidden).
+    pub autosave: Option<tonex::AutosaveState>,
+    /// Presets the pedal saved on its own that are being read back (bit n = slot n).
+    autosave_reading: u16,
+    /// Slots taken in from the pedal during the current read-back, for the status line.
+    autosave_taken: Vec<u8>,
     connected_at: Instant,
     synced_after_connect: bool,
     baseline: Option<SavedSnapshot>,
@@ -872,6 +903,8 @@ pub struct TonexManager {
     last_eq_tx: Instant,
     hw_in_peak: f32,
     hw_out_peak: f32,
+    /// Compressor meters per assignable slot (fx_slot_index order), with meter ballistics.
+    comp_meter: [pod_midi::tonex_comp::CompMeter; 10],
     pub backup_job: Option<crate::flash_backup::StockBackupJob>,
     pub flash_op_job: Option<crate::flash_ops::FlashOpJob>,
     pub demo_connected: bool,
@@ -982,7 +1015,8 @@ impl TonexManager {
             fx: default_fx_blocks(),
             selected_node: TonexSelection::Block(FX_NAM1),
             scroll_to_node: false,
-            inspector_filter: InspectorFilter::All,
+            // Focused: the clicked block's settings get the whole inspector (short screens).
+            inspector_filter: InspectorFilter::SelectedOnly,
             show_hardware_drawer: false,
             show_pc_audio: false,
             di_looper: crate::di_looper::DiLooper::start(),
@@ -1004,6 +1038,9 @@ impl TonexManager {
             midi_map_synced: false,
             midi_map_save_pending: false,
             map_readback: None,
+            autosave: None,
+            autosave_reading: 0,
+            autosave_taken: Vec::new(),
             connected_at: Instant::now(),
             synced_after_connect: false,
             baseline: None,
@@ -1014,6 +1051,7 @@ impl TonexManager {
             last_eq_tx: Instant::now() - Duration::from_secs(1),
             hw_in_peak: 0.0,
             hw_out_peak: 0.0,
+            comp_meter: Default::default(),
             backup_job: None,
             flash_op_job: None,
             demo_connected: false,
@@ -1085,6 +1123,32 @@ impl TonexManager {
             || base.knobs != cur.knobs
             || base.knob_mode != cur.knob_mode
             || base.fx != cur.fx
+    }
+
+    /// What differs from the saved preset, or `None` when nothing does (or the saved copy isn't known).
+    pub fn unsaved_changes(&self) -> Option<UnsavedChanges> {
+        let base = self.baseline.as_ref().filter(|b| b.slot == self.active_slot)?;
+        if !self.is_dirty() {
+            return None;
+        }
+        let cur = self.live_snapshot();
+        let mut c = UnsavedChanges::default();
+        let pos = |order: &[u8; FX_NUM_BLOCKS], b: usize| order.iter().position(|&x| x as usize == b);
+        for b in 0..FX_NUM_BLOCKS {
+            if base.fx[b] != cur.fx[b] {
+                c.fx[b] = Some(base.fx[b]);
+            }
+            c.moved[b] = pos(&base.chain_order, b) != pos(&cur.chain_order, b)
+                || (cur.split.enabled && base.block_lane[b] != cur.block_lane[b]);
+        }
+        c.volume = (!self.vol_follow_knob && base.volume != cur.volume).then_some(base.volume);
+        c.color_idx = (base.color_idx != cur.color_idx).then_some(base.color_idx);
+        c.route_mode = (base.route_mode != cur.route_mode).then_some(base.route_mode);
+        c.split = (base.split != cur.split).then_some(base.split);
+        c.cab_mics = [base.cab_mics[0] != cur.cab_mics[0], base.cab_mics[1] != cur.cab_mics[1]];
+        c.eq_ext = base.eq_ext != cur.eq_ext;
+        c.knobs = base.knobs != cur.knobs || base.knob_mode != cur.knob_mode;
+        Some(c)
     }
 
     pub fn is_slot_dirty(&self, slot: u8) -> bool {
@@ -1249,6 +1313,11 @@ impl TonexManager {
         self.audio_bridge.telemetry()
     }
 
+    /// Live meters of the compressor in block `blk` (neutral when it isn't one or is idle).
+    pub fn comp_meter(&self, blk: usize) -> pod_midi::tonex_comp::CompMeter {
+        pod_midi::tonex::fx_slot_index(blk).map_or_else(Default::default, |i| self.comp_meter[i])
+    }
+
     pub fn audio_peaks(&self) -> (f32, f32) {
         let (w_in, _w_out) = self.audio_bridge.peaks();
         // Keep ToneX Out reflecting the pedal's own hardware DSP output level — never mix in the
@@ -1293,7 +1362,11 @@ impl TonexManager {
         let _ = dev.set_cc(CC_TUNER_MUTE, if self.tuner_mute { 127 } else { 0 });
         let _ = dev.set_cc(CC_USB_REAMP, if self.audio.input_send_enabled { 127 } else { 0 });
         let _ = dev.request_fx_state();
+        let _ = dev.request_autosave_state();
         self.device = Some(dev);
+        self.autosave = None;
+        self.autosave_reading = 0;
+        self.autosave_taken.clear();
         self.synced_after_connect = false;
         self.midi_map_synced = false;
         self.map_readback = None;
@@ -1322,6 +1395,7 @@ impl TonexManager {
                 self.last_probe = Instant::now();
                 self.hw_in_peak = 0.0;
                 self.hw_out_peak = 0.0;
+                self.comp_meter = Default::default();
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
@@ -1562,6 +1636,7 @@ impl TonexManager {
                     self.fw_installed_asked = false;
                     self.hw_in_peak = 0.0;
                     self.hw_out_peak = 0.0;
+                    self.comp_meter = Default::default();
                     self.synced_after_connect = false;
                     self.midi_map_synced = false;
                     self.map_readback = None;
@@ -1614,7 +1689,12 @@ impl TonexManager {
                     self.error = Some("Couldn't save the MIDI mappings on the pedal's flash. They still work until it's unplugged; saving a preset saves them too.".into());
                 }
                 TonexEvent::FxState(fx) => self.apply_fx_state(fx),
-                TonexEvent::Meters { in_db7, out_db7 } => {
+                TonexEvent::AutosaveState(a) => self.on_autosave_state(a),
+                TonexEvent::SlotState { slot, state } => self.on_stored_preset(slot, state.as_deref()),
+                TonexEvent::Meters { in_db7, out_db7, comp } => {
+                    for (m, &[g, i, o]) in self.comp_meter.iter_mut().zip(comp.iter()) {
+                        m.follow(&pod_midi::tonex_comp::CompMeter::from_wire(g, i, o));
+                    }
                     let db7_to_lin = |v: u8| -> f32 {
                         if v == 0 { 0.0 } else { 10.0_f32.powf((v as f32 * 0.5 - 63.5) / 20.0) }
                     };
@@ -1762,6 +1842,74 @@ impl TonexManager {
                     self.setlists[self.active_setlist].name
                 ));
             }
+        }
+    }
+
+    /// The pedal's auto-save setting. Presets it saved on its own (auto-save, or a controller's
+    /// Save button) while OpenRig wasn't connected are read back and taken in.
+    fn on_autosave_state(&mut self, a: tonex::AutosaveState) {
+        self.autosave = Some(a);
+        let new = a.saved_mask & !self.autosave_reading;
+        if new == 0 {
+            return;
+        }
+        self.autosave_reading |= new;
+        if let Some(dev) = self.device.as_mut() {
+            for slot in (0..NUM_SLOTS as u8).filter(|s| new & (1 << s) != 0) {
+                let _ = dev.request_slot_state(slot);
+            }
+        }
+    }
+
+    /// A preset as stored on the pedal, asked for by [`Self::on_autosave_state`]: its sound
+    /// replaces the app's copy (so Revert, restores and duplicates keep what the pedal saved), then
+    /// the pedal is told it was taken in.
+    fn on_stored_preset(&mut self, slot: u8, stored: Option<&tonex::StoredPreset>) {
+        let slot = slot & 0x0F;
+        let bit = 1u16 << slot;
+        if self.autosave_reading & bit == 0 {
+            return;
+        }
+        self.autosave_reading &= !bit;
+        let idx = slot as usize;
+        if let Some(sp) = stored {
+            if let Some(p) = self.presets_mut().get_mut(idx) {
+                p.gain = sp.gain;
+                p.bass = sp.bass;
+                p.mid = sp.mid;
+                p.treble = sp.treble;
+                p.volume = sp.volume;
+                p.color_idx = sp.color_idx;
+                p.route_mode = sp.route_mode;
+                p.chain_order = sp.fx.order;
+                p.block_lane = sp.fx.lanes;
+                p.split = sp.fx.split;
+                p.fx = sp.fx.blocks;
+            }
+            self.unsaved_drafts[idx] = None;
+            self.draft_on_pedal &= !bit;
+            self.autosave_taken.push(slot);
+        }
+        if let Some(dev) = self.device.as_mut() {
+            let _ = dev.autosave_taken(bit);
+        }
+        if self.autosave_reading == 0 && !self.autosave_taken.is_empty() {
+            self.save_bank();
+            let names: Vec<String> = self
+                .autosave_taken
+                .iter()
+                .map(|&s| {
+                    let name = self.presets()[s as usize].name.trim();
+                    if name.is_empty() { format!("slot {}", s + 1) } else { format!("{} {}", s + 1, name) }
+                })
+                .collect();
+            let n = names.len();
+            self.status = Some(format!(
+                "Took in {} saved on the pedal: {}",
+                if n == 1 { "1 preset".to_string() } else { format!("{n} presets") },
+                names.join(", ")
+            ));
+            self.autosave_taken.clear();
         }
     }
 
@@ -2305,6 +2453,19 @@ impl TonexManager {
                 }
                 self.status = Some(format!("Saved preset & FX chain to slot {}", slot + 1));
             }
+            TonexIntent::SetAutosave(on) => {
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.set_autosave(on); // the pedal answers with its new state
+                }
+                if let Some(a) = self.autosave.as_mut() {
+                    a.enabled = on;
+                }
+                self.status = Some(if on {
+                    "Auto-save on: edits made on the pedal are saved once you stop playing".into()
+                } else {
+                    "Auto-save off".into()
+                });
+            }
             TonexIntent::RevertSlot(slot) => {
                 let slot = slot & 0x0F;
                 let idx = (slot as usize).min(NUM_SLOTS - 1);
@@ -2826,6 +2987,20 @@ impl TonexManager {
                             }
                         }
                     }
+                    // A different compressor model: its knobs mean different things (Ratio, Speed,
+                    // Attack...), so it starts from that model's own settings.
+                    if fx_effective_block(block, m) == FX_COMP
+                        && fx_effective_block(block, prev_m) == FX_COMP
+                        && fx_sub_model(block, m) != fx_sub_model(block, prev_m)
+                    {
+                        let d = pod_midi::tonex_comp::comp_model(fx_sub_model(block, m)).defaults;
+                        self.fx[block].p = d;
+                        if let Some(dev) = self.device.as_mut() {
+                            for (pidx, &v) in d.iter().enumerate() {
+                                let _ = dev.set_fx_param(block as u8, pidx as u8, v);
+                            }
+                        }
+                    }
                     if let Some(dev) = self.device.as_mut() {
                         let _ = dev.set_fx_model(block as u8, m);
                     }
@@ -3079,8 +3254,8 @@ impl TonexManager {
             TonexIntent::DiLoopSetGainDb(db) => {
                 self.di_looper.set_gain_db(db);
             }
-            TonexIntent::DiLoopSetWindowsVolume(level) => {
-                self.di_looper.set_windows_volume(level);
+            TonexIntent::DiLoopSetOsVolume(level) => {
+                self.di_looper.set_os_volume(level);
             }
             TonexIntent::DiLoopSaveAs(name) => match self.di_looper.save_current_as(&name) {
                 Ok(_) => {
@@ -4047,6 +4222,9 @@ impl TonexManager {
 
     fn handle_disconnect(&mut self) {
         self.device = None;
+        self.autosave = None;
+        self.autosave_reading = 0;
+        self.autosave_taken.clear();
         self.pending_mic_send = [None, None];
         self.pending_eq_send = None;
         self.hw_in_peak = 0.0;

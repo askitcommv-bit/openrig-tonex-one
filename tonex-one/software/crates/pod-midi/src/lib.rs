@@ -5,6 +5,23 @@ pub mod map;
 pub mod resample;
 pub mod router;
 pub mod tonex;
+pub mod tonex_comp;
+
+/// Call once from the UI (main) thread before any MIDI port is opened elsewhere.
+///
+/// macOS: CoreMIDI delivers device add/remove notices to the run loop of the thread where the
+/// process's first MIDI client was created; a worker thread has no running run loop, so its port
+/// list would never refresh after a hot-plug. Creating that first client here, on the main
+/// thread whose run loop the window keeps running, keeps the ToneX One's ports appearing and
+/// disappearing live. Creating a client doesn't block. Elsewhere this does nothing.
+pub fn init_os_midi() {
+    #[cfg(target_os = "macos")]
+    thread_local! {
+        static FIRST_CLIENT: Option<midir::MidiInput> = midir::MidiInput::new("openrig-device-watch").ok();
+    }
+    #[cfg(target_os = "macos")]
+    FIRST_CLIENT.with(|_| {});
+}
 
 /// One decoded MIDI message from an external controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

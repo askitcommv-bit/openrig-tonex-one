@@ -7,7 +7,7 @@
 //! two clocks never click, drop or repeat samples. The ring target adapts to the producer's real
 //! burst size and the output's period, exactly as for capture → render routes.
 
-use crate::backend::{boost_audio_thread, ensure_com, RenderStream, StreamInfo, WaitOutcome};
+use crate::backend::{ensure_com, RenderStream, StreamInfo, WaitOutcome};
 use crate::convert::db_to_linear;
 use crate::resampler::AdaptiveResampler;
 use crate::ringbuf::{spsc_ring, RingProducer};
@@ -97,7 +97,7 @@ impl PushRender {
         ren.start()?;
         let thread = thread::Builder::new().name("openrig-push-ren".into()).spawn(move || {
             ensure_com();
-            let _mmcss = boost_audio_thread();
+            let _rt = ren.realtime_guard();
             let initial = compute_target_fill_frames(t_live.burst.load(Ordering::Relaxed), ren_period_in_src);
             let mut resampler = AdaptiveResampler::new(src_rate, ren_rate, initial);
             let mut scratch: Vec<[f32; 2]> = Vec::with_capacity(2048);

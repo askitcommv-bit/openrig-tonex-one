@@ -33,21 +33,31 @@ impl KeyBinding {
         }
     }
 
+    /// Shown the way the platform writes shortcuts: `Ctrl+Shift+S` on Windows, `⇧⌘S` on macOS.
     pub fn label(&self) -> String {
-        let mut s = String::new();
-        if self.ctrl {
-            s.push_str("Ctrl+");
-        }
-        if self.alt {
-            s.push_str("Alt+");
-        }
-        if self.shift {
-            s.push_str("Shift+");
-        }
         let nice = self.key.strip_prefix("Num").unwrap_or(&self.key);
+        let mut s = String::new();
+        if cfg!(target_os = "macos") {
+            for (on, glyph) in [(self.alt, "⌥"), (self.shift, "⇧"), (self.ctrl, "⌘")] {
+                if on {
+                    s.push_str(glyph);
+                }
+            }
+        } else {
+            for (on, name) in [(self.ctrl, "Ctrl+"), (self.alt, "Alt+"), (self.shift, "Shift+")] {
+                if on {
+                    s.push_str(name);
+                }
+            }
+        }
         s.push_str(nice);
         s
     }
+}
+
+/// A Command/Ctrl shortcut as this platform writes it (`Ctrl+S` / `⌘S`), for hints in the UI.
+pub fn command_shortcut_label(key: &str) -> String {
+    KeyBinding { key: key.to_string(), ctrl: true, alt: false, shift: false }.label()
 }
 
 /// One persisted binding -> hardware target pair.

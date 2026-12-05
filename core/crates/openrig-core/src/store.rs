@@ -3,7 +3,19 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Returns `<APPDATA | XDG_DATA_HOME | ~/.local/share>/<app_dir_name>`.
+/// Returns `<APPDATA | XDG_DATA_HOME | ~/.local/share>/<app_dir_name>`, or
+/// `~/Library/Application Support/<app_dir_name>` on macOS.
+#[cfg(target_os = "macos")]
+pub fn data_dir_for(app_dir_name: &str) -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Application Support"))
+        .unwrap_or_else(std::env::temp_dir)
+        .join(app_dir_name)
+}
+
+/// Returns `<APPDATA | XDG_DATA_HOME | ~/.local/share>/<app_dir_name>`, or
+/// `~/Library/Application Support/<app_dir_name>` on macOS.
+#[cfg(not(target_os = "macos"))]
 pub fn data_dir_for(app_dir_name: &str) -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))

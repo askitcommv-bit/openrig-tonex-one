@@ -1,14 +1,18 @@
 //! PC-side Dry DI Riff Looper for ToneX One:
-//!   - Captures pure pre-amp dry guitar DI from `Line (ToneX One)` Right channel (while ToneX is
-//!     briefly in `L=Wet / R=Dry`), with optional Auto-Start on Strum + 25 ms pre-roll so pick
-//!     attacks are never clipped.
+//!   - Captures pure pre-amp dry guitar DI from the ToneX One's input (`Line (ToneX One)` on
+//!     Windows) Right channel (while ToneX is briefly in `L=Wet / R=Dry`), with optional
+//!     Auto-Start on Strum + 25 ms pre-roll so pick attacks are never clipped.
 //!   - Loops `[trim_start .. trim_end]` seamlessly with a 15 ms cosine crossfade directly into
-//!     `Speakers (ToneX One)` (`USB Re-Amp` ON) so you can put your guitar down and tweak NAM
+//!     the ToneX One's output (`USB Re-Amp` ON) so you can put your guitar down and tweak NAM
 //!     captures, Cab IRs, Split/Merge, and FX hands-free!
 //!   - Saves & loads custom `.wav` DI riffs in `pod_store::data_dir()/di_loops/`.
 
+mod io;
+
+/// How the UI names the OS volume control and its muted state on this platform.
+pub use io::{MUTED_NOTE as OS_VOLUME_MUTED_NOTE, VOLUME_LABEL as OS_VOLUME_LABEL};
+
 use anyhow::{anyhow, bail, Context, Result};
-#[cfg(windows)]
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,15 +22,10 @@ use std::time::{Duration, Instant};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 const MAX_RECORD_SAMPLES: usize = (SAMPLE_RATE as usize) * 30; // 30 seconds max
-#[cfg(windows)]
 const PREROLL_SAMPLES: usize = (SAMPLE_RATE as usize) / 40;    // 25 ms pre-roll
-#[cfg(windows)]
 const STRUM_THRESH: f32 = 0.015;                               // ~-36 dBFS strum trigger
-#[cfg(windows)]
 const XFADE_SAMPLES: usize = 720;                              // 15 ms smooth loop crossfade
 const WAVEFORM_BINS: usize = 160;
-#[cfg(windows)]
-const TONEX_NAME_NEEDLE: &str = "ToneX One";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LooperMode {
@@ -43,10 +42,10 @@ pub struct SavedDiRiff {
     pub path: PathBuf,
 }
 
-/// Windows' volume for Speakers (ToneX One) (mirrors `pod_device::wasapi::VolumeState`,
-/// which only exists on Windows).
+/// The OS volume control of the ToneX One's output (Windows' slider for Speakers (ToneX One);
+/// on macOS the device's own control, which the ToneX One doesn't have).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct WindowsVolume {
+pub struct OsVolume {
     /// Slider position, 0.0 ..= 1.0.
     pub level: f32,
     /// Gain the slider applies, in dB (0.0 at 100%).
@@ -66,9 +65,11 @@ pub struct LooperSnapshot {
     pub active_name: String,
     pub waveform: Vec<f32>,
     pub note: Option<String>,
-    /// Windows' volume for Speakers (ToneX One). The loop is played in shared mode, so it is
-    /// scaled by this. `None` while the device isn't found.
-    pub windows_volume: Option<WindowsVolume>,
+    /// The OS volume of the ToneX One's output. The loop is played in shared mode, so it is
+    /// scaled by this. `None` while the device isn't found, or when it has no such control.
+    pub os_volume: Option<OsVolume>,
+    /// Why there is no volume control to show, where that is normal (macOS).
+    pub os_volume_absent_note: Option<&'static str>,
 }
 
 struct SharedState {
@@ -84,9 +85,9 @@ struct SharedState {
     note: Option<String>,
     /// Set by worker when max recording length hits 30 s so UI knows to flip to Playing.
     auto_finished_rec: bool,
-    windows_volume: Option<WindowsVolume>,
+    os_volume: Option<OsVolume>,
     /// Slider position the UI asked for, applied by the worker.
-    set_windows_volume: Option<f32>,
+    set_os_volume: Option<f32>,
 }
 
 impl Default for SharedState {
@@ -103,8 +104,8 @@ impl Default for SharedState {
             waveform: Vec::new(),
             note: None,
             auto_finished_rec: false,
-            windows_volume: None,
-            set_windows_volume: None,
+            os_volume: None,
+            set_os_volume: None,
         }
     }
 }
@@ -178,15 +179,16 @@ impl DiLooper {
             active_name: g.active_name.clone(),
             waveform: g.waveform.clone(),
             note: g.note.clone(),
-            windows_volume: g.windows_volume,
+            os_volume: g.os_volume,
+            os_volume_absent_note: io::NO_CONTROL_NOTE,
         }
     }
 
-    /// Moves Windows' volume slider for Speakers (ToneX One) (0.0 ..= 1.0) and unmutes it.
-    pub fn set_windows_volume(&self, level: f32) {
+    /// Moves the OS volume slider of the ToneX One's output (0.0 ..= 1.0) and unmutes it.
+    pub fn set_os_volume(&self, level: f32) {
         if let Ok(mut g) = self.shared.lock() {
-            g.set_windows_volume = Some(level.clamp(0.0, 1.0));
-            if let Some(v) = g.windows_volume.as_mut() {
+            g.set_os_volume = Some(level.clamp(0.0, 1.0));
+            if let Some(v) = g.os_volume.as_mut() {
                 v.level = level.clamp(0.0, 1.0);
                 v.muted = false;
             }
@@ -515,25 +517,14 @@ fn read_wav_mono_48k(path: &Path) -> Result<(String, Vec<f32>)> {
     Ok((name, out))
 }
 
-#[cfg(windows)]
-fn find_tonex_endpoint(flow: pod_device::wasapi::Flow) -> Option<String> {
-    pod_device::wasapi::devices(flow)
-        .ok()?
-        .into_iter()
-        .find(|d| d.name.contains(TONEX_NAME_NEEDLE))
-        .map(|d| d.id)
-}
-
-/// Keeps `SharedState::windows_volume` in step with Windows' slider for Speakers (ToneX One)
-/// (the user may move it in Windows at any time) and applies slider moves asked for by the UI.
-#[cfg(windows)]
+/// Keeps `SharedState::os_volume` in step with the OS volume slider of the ToneX One's output
+/// (the user may move it in the OS at any time) and applies slider moves asked for by the UI.
 struct VolumeWatch {
-    endpoint: Option<pod_device::wasapi::EndpointVolume>,
+    endpoint: Option<io::EndpointVolume>,
     next_open: Instant,
     next_read: Instant,
 }
 
-#[cfg(windows)]
 impl VolumeWatch {
     const READ_EVERY: Duration = Duration::from_millis(250);
     const RETRY_EVERY: Duration = Duration::from_secs(2);
@@ -544,17 +535,17 @@ impl VolumeWatch {
     }
 
     fn poll(&mut self, shared: &Mutex<SharedState>) {
-        use pod_device::wasapi::{EndpointVolume, Flow};
+        use io::{find_tonex_endpoint, EndpointVolume, Flow};
         let now = Instant::now();
         if self.endpoint.is_none() && now >= self.next_open {
             self.next_open = now + Self::RETRY_EVERY;
             self.endpoint = find_tonex_endpoint(Flow::Playback).and_then(|id| EndpointVolume::open(&id).ok());
             self.next_read = now;
         }
-        let pending = shared.lock().ok().and_then(|mut g| g.set_windows_volume.take());
+        let pending = shared.lock().ok().and_then(|mut g| g.set_os_volume.take());
         let Some(ep) = self.endpoint.as_ref() else {
             if let Ok(mut g) = shared.lock() {
-                g.windows_volume = None;
+                g.os_volume = None;
             }
             return;
         };
@@ -570,7 +561,7 @@ impl VolumeWatch {
             match ep.get() {
                 Ok(v) => {
                     if let Ok(mut g) = shared.lock() {
-                        g.windows_volume = Some(WindowsVolume { level: v.level, db: v.db, muted: v.muted });
+                        g.os_volume = Some(OsVolume { level: v.level, db: v.db, muted: v.muted });
                     }
                 }
                 Err(_) => self.endpoint = None,
@@ -579,9 +570,8 @@ impl VolumeWatch {
     }
 }
 
-#[cfg(windows)]
 fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
-    use pod_device::wasapi::{Capture, Flow, Render};
+    use io::{find_tonex_endpoint, Capture, Flow, Render};
 
     let mut cap: Option<Capture> = None;
     let mut ren: Option<Render> = None;
@@ -624,7 +614,7 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
                             }
                         } else {
                             if let Ok(mut g) = shared.lock() {
-                                g.note = Some("Waiting for Line (ToneX One) audio device…".into());
+                                g.note = Some(format!("Waiting for {} audio device…", io::CAPTURE_NAME));
                             }
                             next_retry = Instant::now() + Duration::from_millis(800);
                         }
@@ -689,7 +679,7 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
                             }
                         } else {
                             if let Ok(mut g) = shared.lock() {
-                                g.note = Some("Waiting for Speakers (ToneX One) audio device…".into());
+                                g.note = Some(format!("Waiting for {} audio device…", io::PLAYBACK_NAME));
                             }
                             next_retry = Instant::now() + Duration::from_millis(800);
                         }
@@ -702,7 +692,7 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
                             next_retry = Instant::now() + Duration::from_millis(800);
                         }
                         Ok(queued) => {
-                            // Keep ~18 ms (864 frames) queued in WASAPI for glitch-free low-latency looping
+                            // Keep ~20 ms (960 frames) queued in the OS for glitch-free low-latency looping
                             let target = 960usize;
                             if queued < target {
                                 let need = (target - queued).min(512);
@@ -748,12 +738,5 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
                 thread::sleep(Duration::from_millis(3));
             }
         }
-    }
-}
-
-#[cfg(not(windows))]
-fn run_worker(stop: Arc<AtomicBool>, _shared: Arc<Mutex<SharedState>>) {
-    while !stop.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(100));
     }
 }

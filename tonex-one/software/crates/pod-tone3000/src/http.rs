@@ -200,7 +200,43 @@ mod platform {
 mod platform {
     use super::{Response, Url};
     use std::io::Write;
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
+
+    /// Request headers in a file only this user can read, removed when dropped.
+    struct HeaderFile {
+        path: PathBuf,
+    }
+
+    impl HeaderFile {
+        fn write(headers: &[(&str, &str)]) -> Result<HeaderFile, String> {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let name = format!("openrig-http-{}-{}.txt", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            let path = std::env::temp_dir().join(name);
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| format!("couldn't prepare the request: {e}"))?;
+            let file = HeaderFile { path };
+            for &(k, v) in headers {
+                if k.contains(char::is_control) || v.contains(char::is_control) {
+                    return Err("invalid header".into());
+                }
+                writeln!(f, "{k}: {v}").map_err(|e| format!("couldn't prepare the request: {e}"))?;
+            }
+            Ok(file)
+        }
+    }
+
+    impl Drop for HeaderFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 
     pub fn send(method: &str, url: &Url, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, String> {
         let scheme = if url.secure { "https" } else { "http" };
@@ -226,9 +262,10 @@ mod platform {
             "-w",
             "\n%{http_code}",
         ]);
-        for &(k, v) in headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
+        // Headers (the bearer token among them) go through a private file, not the command
+        // line, where any local process could read them.
+        let header_file = HeaderFile::write(headers)?;
+        cmd.arg("-H").arg(format!("@{}", header_file.path.display()));
         if !body.is_empty() {
             cmd.args(["--data-binary", "@-"]);
             cmd.stdin(Stdio::piped());

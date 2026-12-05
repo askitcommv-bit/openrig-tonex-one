@@ -181,11 +181,7 @@ pub fn show_dual_rig_panel(
             .selected_text(cfg.latency_mode.label())
             .width(185.0)
             .show_ui(ui, |ui| {
-                for candidate in [
-                    LatencyMode::SharedLowLatency,
-                    LatencyMode::Exclusive,
-                    LatencyMode::SharedStandard,
-                ] {
+                for &candidate in LatencyMode::available() {
                     ui.selectable_value(&mut cfg.latency_mode, candidate, candidate.label());
                 }
             });

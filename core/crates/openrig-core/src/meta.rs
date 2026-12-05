@@ -152,4 +152,10 @@ impl AppMeta {
     pub fn window_state_path(&self) -> PathBuf {
         self.data_dir().join(&self.window_state_file)
     }
+
+    /// Path to the remembered UI choices (zoom, chain / settings divider, folded panels), next
+    /// to the window geometry and named after it (`x.json` → `x.ui.json`).
+    pub fn ui_prefs_path(&self) -> PathBuf {
+        self.window_state_path().with_extension("ui.json")
+    }
 }

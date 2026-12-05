@@ -260,10 +260,18 @@ pub fn open_browser(url: &str) -> Result<(), Error> {
             Err(Error::Other("couldn't open the browser".into()))
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // `open` hands the URL to Launch Services, i.e. the user's default browser.
+        match std::process::Command::new("/usr/bin/open").arg(url).status() {
+            Ok(s) if s.success() => Ok(()),
+            _ => Err(Error::Other("couldn't open the browser".into())),
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = url;
-        Err(Error::Other("opening the browser is only built for Windows so far".into()))
+        Err(Error::Other("opening the browser is only built for Windows and macOS so far".into()))
     }
 }
 

@@ -563,3 +563,49 @@ pub fn paint_mapping_badges(painter: &egui::Painter, anchor: Pos2, align_right: 
     }
     used
 }
+
+/// A left side panel the user can fold away to a thin strip, to give the rig the full width
+/// (remembered in [`crate::ui_prefs`] under `key`). `panel` is the app's configured panel (width,
+/// frame…); `label` runs up the folded strip, which unfolds it on click.
+pub fn foldable_left_panel(ctx: &egui::Context, key: &str, label: &str, panel: egui::SidePanel, add_contents: impl FnOnce(&mut egui::Ui)) {
+    if crate::ui_prefs::panel_folded(ctx, key) {
+        egui::SidePanel::left(egui::Id::new((key, "folded")))
+            .exact_width(28.0)
+            .resizable(false)
+            .frame(egui::Frame::default().fill(theme::PANEL))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let resp = ui.interact(rect, ui.id().with("unfold"), Sense::click()).on_hover_text(format!("Show {label}"));
+                let col = if resp.hovered() { theme::TEXT } else { theme::MUTED };
+                let p = ui.painter();
+                if resp.hovered() {
+                    p.rect_filled(rect, CornerRadius::ZERO, theme::CARD_HOVER);
+                }
+                p.text(pos2(rect.center().x, rect.top() + 18.0), egui::Align2::CENTER_CENTER, "»", egui::FontId::proportional(16.0), col);
+                // The label reads bottom to top, starting under the arrow.
+                let g = p.layout_no_wrap(label.to_uppercase(), egui::FontId::proportional(10.5), col);
+                let origin = pos2(rect.center().x - g.size().y * 0.5, rect.top() + 36.0 + g.size().x);
+                p.add(egui::epaint::TextShape::new(origin, g, col).with_angle(-std::f32::consts::FRAC_PI_2));
+                if resp.clicked() {
+                    crate::ui_prefs::set_panel_folded(ctx, key, false);
+                }
+            });
+    } else {
+        panel.show(ctx, |ui| {
+            let r = ui.max_rect();
+            add_contents(ui);
+            // Hit-test and paint only: allocating space here would widen the panel a little every
+            // frame (a resizable panel takes the width its content used).
+            let at = egui::Rect::from_min_size(pos2(r.right() - 20.0, r.top() - 6.0), vec2(20.0, 20.0));
+            let fold = ui.interact(at, ui.id().with((key, "fold")), Sense::click()).on_hover_text(format!("Hide {label} (more room for the rig)"));
+            let col = if fold.hovered() { theme::TEXT } else { theme::MUTED };
+            if fold.hovered() {
+                ui.painter().rect_filled(at, CornerRadius::same(4), theme::CARD_HOVER);
+            }
+            ui.painter().text(at.center(), egui::Align2::CENTER_CENTER, "«", egui::FontId::proportional(16.0), col);
+            if fold.clicked() {
+                crate::ui_prefs::set_panel_folded(ctx, key, true);
+            }
+        });
+    }
+}

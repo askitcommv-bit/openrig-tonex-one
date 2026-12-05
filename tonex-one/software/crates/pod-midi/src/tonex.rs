@@ -66,6 +66,24 @@ pub const fn fx_is_assignable(blk: usize) -> bool {
     !matches!(blk, FX_NAM1 | FX_NAM2 | FX_CAB1 | FX_CAB2) && blk < FX_NUM_BLOCKS
 }
 
+/// The firmware's dense index of an assignable slot (`fx_slot_index` in fx.h): the order of its
+/// per-slot state and of per-slot telemetry such as the compressor meters. `None` for Amp / Cab.
+pub const fn fx_slot_index(blk: usize) -> Option<usize> {
+    match blk {
+        FX_GATE => Some(0),
+        FX_COMP => Some(1),
+        FX_DRIVE => Some(2),
+        FX_EQ => Some(3),
+        FX_MOD => Some(4),
+        FX_DELAY => Some(5),
+        FX_REVERB => Some(6),
+        FX_PITCH => Some(7),
+        FX_FILTER => Some(8),
+        FX_MOD2 => Some(9),
+        _ => None,
+    }
+}
+
 /// How many copies of an effect type one preset can hold, when limited: Delay, Reverb, Pitch and
 /// Mod 1 keep their own memory on the pedal, two of each (Firmware v1.3.3; before it, one Delay,
 /// Reverb and Pitch). The others any number.
@@ -212,7 +230,7 @@ pub const fn fx_encode_model(blk: usize, eff_blk: usize, sub_model: u8) -> u8 {
 pub const fn default_fx_params_for_category(eff_blk: usize) -> (u8, [u8; 4]) {
     match eff_blk {
         FX_GATE => (0, [38, 32, 24, 0]),
-        FX_COMP => (0, [52, 46, 20, 52]),
+        FX_COMP => (0, crate::tonex_comp::COMP_MODELS[0].defaults),
         FX_PITCH => (1, [62, 112, 98, 44]),   // Musical 12-string / Octave Up default
         FX_FILTER => (0, [68, 76, 68, 96]),
         FX_DRIVE => (0, [48, 72, 82, 0]),
@@ -583,7 +601,11 @@ impl TonexFlashInfo {
 pub enum TonexEvent {
     Telemetry(TonexTelemetry),
     FxState(TonexFxState),
-    Meters { in_db7: u8, out_db7: u8 },
+    /// Live levels, 25 times a second. `comp`: the compressor meters of each assignable slot
+    /// (fx_slot_index order: Gate, Comp, Drive, EQ, Mod, Delay, Reverb, Pitch, Filter, Mod 2
+    /// slots) as sent: `[gain, in, out]`, decoded by `tonex_comp::CompMeter::from_wire`; all
+    /// neutral (`[64, 0, 0]`) from firmware before v1.3.8.
+    Meters { in_db7: u8, out_db7: u8, comp: [[u8; 3]; 10] },
     Tuner { active: bool, note: u8, cents: i8, locked: bool },
     Cc { cc: u8, value: u8 },
     ProgramChange(u8),
@@ -607,6 +629,37 @@ pub enum TonexEvent {
     /// Answer to [`TonexMidi::request_midi_map_entry`] (Firmware v1.3.0+): the pedal's table has
     /// `count` mappings; `entry` is `None` when `index` is past the end.
     MidiMapEntry { index: u8, count: u8, entry: Option<PedalMapEntry> },
+    /// The pedal's auto-save setting (Firmware v1.3.6+): answer to [`TonexMidi::request_autosave_state`],
+    /// [`TonexMidi::set_autosave`] and [`TonexMidi::autosave_taken`], and sent when it is switched on
+    /// the pedal (5 taps on ALT) or a write changed the auto-saved list.
+    AutosaveState(AutosaveState),
+    /// A preset as stored on the pedal (answer to [`TonexMidi::request_slot_state`]); `None` when
+    /// the slot holds no preset.
+    SlotState { slot: u8, state: Option<Box<StoredPreset>> },
+}
+
+/// The pedal's auto-save setting (Firmware v1.3.6+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutosaveState {
+    pub enabled: bool,
+    /// Presets the pedal saved on its own (auto-save, or a controller's Save button) since OpenRig
+    /// last took them in (bit n = slot n).
+    pub saved_mask: u16,
+    /// The firmware runs from flash (installed), so auto-save can write; a RAM test never does.
+    pub writable: bool,
+}
+
+/// A preset as stored on the pedal: its state dump plus the scalar settings (Firmware v1.3.6+).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPreset {
+    pub gain: u8,
+    pub bass: u8,
+    pub mid: u8,
+    pub treble: u8,
+    pub volume: u8,
+    pub color_idx: u8,
+    pub route_mode: u8,
+    pub fx: TonexFxState,
 }
 
 /// One mapping of the pedal's own table, as the pedal reports it (Firmware v1.3.0+).
@@ -1158,6 +1211,28 @@ impl TonexMidi {
         self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x03, 0xF7]).map_err(|e| anyhow!("{e}"))
     }
 
+    /// Asks for the auto-save setting (Firmware v1.3.6+; answered by [`TonexEvent::AutosaveState`],
+    /// older firmware doesn't answer).
+    pub fn request_autosave_state(&mut self) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x22, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Turns auto-save of edits made on the pedal on or off; kept in the pedal's flash.
+    pub fn set_autosave(&mut self, enabled: bool) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x23, enabled as u8, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Tells the pedal OpenRig took in the presets of `mask` it saved on its own.
+    pub fn autosave_taken(&mut self, mask: u16) -> Result<()> {
+        let m = [(mask & 0x7F) as u8, ((mask >> 7) & 0x7F) as u8, ((mask >> 14) & 0x03) as u8];
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x24, m[0], m[1], m[2], 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Asks for slot `slot`'s preset as stored on the pedal (answered by [`TonexEvent::SlotState`]).
+    pub fn request_slot_state(&mut self, slot: u8) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x25, slot & 0x0F, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
     pub fn set_fx_order(&mut self, order: &[u8; FX_NUM_BLOCKS]) -> Result<()> {
         let mut msg = [0u8; 6 + FX_NUM_BLOCKS];
         msg[0] = 0xF0;
@@ -1618,6 +1693,120 @@ pub fn pack_7bit_into(raw: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// The state dump of a preset (0x73: the live one; 0x63: a stored one, Firmware v1.3.6+, with 7
+/// scalar bytes after it). Same layout for both, from the slot byte on.
+fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
+    if !(bytes.len() >= 9 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + 1 && bytes[8] as usize == FX_NUM_BLOCKS) {
+        return None;
+    }
+    let mut order = DEFAULT_CHAIN_ORDER;
+    for i in 0..FX_NUM_BLOCKS {
+        order[i] = bytes[9 + i].min((FX_NUM_BLOCKS - 1) as u8);
+    }
+    let mut blocks = default_fx_blocks();
+    let base = 9 + FX_NUM_BLOCKS;
+    for i in 0..FX_NUM_BLOCKS {
+        let o = base + i * 6;
+        blocks[i] = TonexFxBlock {
+            enabled: bytes[o] != 0,
+            model: bytes[o + 1] & 0x7F,
+            p: [bytes[o + 2] & 0x7F, bytes[o + 3] & 0x7F, bytes[o + 4] & 0x7F, bytes[o + 5] & 0x7F],
+        };
+    }
+    let mut lanes = default_block_lanes();
+    let mut split = TonexSplitCfg::default();
+    let mut cab_mics = default_cab_mics();
+    let mut cab1_ir_ready = false;
+    let mut cab2_ir_ready = false;
+    let ext_off = base + FX_NUM_BLOCKS * 6;
+    if bytes.len() >= ext_off + FX_NUM_BLOCKS + 9 + 2 + 1 {
+        for i in 0..FX_NUM_BLOCKS {
+            lanes[i] = bytes[ext_off + i] & 3;
+        }
+        let so = ext_off + FX_NUM_BLOCKS;
+        split = TonexSplitCfg {
+            enabled: bytes[so] != 0,
+            split_type: bytes[so + 1] & 1,
+            xover_cc: bytes[so + 2] & 0x7F,
+            level_a: bytes[so + 3] & 0x7F,
+            level_b: bytes[so + 4] & 0x7F,
+            pan_a: bytes[so + 5] & 0x7F,
+            pan_b: bytes[so + 6] & 0x7F,
+            flags: bytes[so + 7] & 0x7F,
+            blend_cc: bytes[so + 8] & 0x7F,
+        };
+        cab1_ir_ready = bytes[so + 9] != 0;
+        cab2_ir_ready = bytes[so + 10] != 0;
+        let mo = so + 11;
+        let mut eq_ext_parsed = None;
+        let mut knobs_parsed = None;
+        let mut cuts_parsed = None;
+        if bytes.len() >= mo + 24 + 1 {
+            for u in 0..2 {
+                let b = mo + u * 12;
+                cab_mics[u] = TonexCabMicCfg {
+                    mic1_type: bytes[b] & 7,
+                    mic1_pos: bytes[b + 1] & 0x7F,
+                    mic1_angle: (bytes[b + 2] & 3).min(2),
+                    mic1_dist: bytes[b + 3] & 0x7F,
+                    mic2_type: (bytes[b + 4] & 0x0F).min(8),
+                    mic2_pos: bytes[b + 5] & 0x7F,
+                    mic2_angle: (bytes[b + 6] & 3).min(2),
+                    mic2_dist: bytes[b + 7] & 0x7F,
+                    mic_blend: bytes[b + 8] & 0x7F,
+                    mic2_phase: bytes[b + 9] & 1,
+                    room_mix: bytes[b + 10] & 0x7F,
+                };
+            }
+            let eo = mo + 24;
+            if bytes.len() >= eo + 32 + 1 {
+                let mut raw = [0u8; 32];
+                raw.copy_from_slice(&bytes[eo..eo + 32]);
+                eq_ext_parsed = Some(raw);
+                let ko = eo + 32;
+                if bytes.len() >= ko + 12 + 1 {
+                    let mut k = [0u8; 12];
+                    k.copy_from_slice(&bytes[ko..ko + 12]);
+                    knobs_parsed = Some(k);
+                    if bytes.len() >= ko + 12 + 2 + 1 {
+                        cuts_parsed = Some([bytes[ko + 12] & 0x7F, bytes[ko + 13] & 0x7F]);
+                    }
+                }
+            }
+        }
+        return Some(TonexFxState {
+            slot: bytes[5] & 0x0F,
+            nam1_ready: bytes[6] != 0,
+            nam2_ready: bytes[7] != 0,
+            cab1_ir_ready,
+            cab2_ir_ready,
+            order,
+            lanes,
+            split,
+            cab_mics,
+            eq_ext: eq_ext_parsed,
+            knobs: knobs_parsed,
+            eq_cuts: cuts_parsed,
+            blocks,
+        });
+    }
+    return Some(TonexFxState {
+        slot: bytes[5] & 0x0F,
+        nam1_ready: bytes[6] != 0,
+        nam2_ready: bytes[7] != 0,
+        cab1_ir_ready,
+        cab2_ir_ready,
+        order,
+        lanes,
+        split,
+        cab_mics,
+        eq_ext: None,
+        knobs: None,
+        eq_cuts: None,
+        blocks,
+    });
+}
+
 fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
     if bytes.len() >= 3 && (bytes[0] & 0xF0) == 0xB0 {
         return Some(TonexEvent::Cc { cc: bytes[1] & 0x7F, value: bytes[2] & 0x7F });
@@ -1685,9 +1874,16 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                 }));
             }
             0x42 if bytes.len() >= 8 => {
+                let mut comp = [[64u8, 0, 0]; 10];
+                if bytes.len() >= 38 {
+                    for (i, m) in comp.iter_mut().enumerate() {
+                        *m = [bytes[7 + i] & 0x7F, bytes[17 + i] & 0x7F, bytes[27 + i] & 0x7F];
+                    }
+                }
                 return Some(TonexEvent::Meters {
                     in_db7: bytes[5] & 0x7F,
                     out_db7: bytes[6] & 0x7F,
+                    comp,
                 });
             }
             0x49 if bytes.len() >= 10 => {
@@ -1771,113 +1967,40 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                 return Some(TonexEvent::FlashFcbPart { part, data });
             }
             0x74 if bytes.len() >= 7 => return Some(TonexEvent::ExtStompAck),
-            0x73 if bytes.len() >= 9 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + 1 && bytes[8] as usize == FX_NUM_BLOCKS => {
-                let mut order = DEFAULT_CHAIN_ORDER;
-                for i in 0..FX_NUM_BLOCKS {
-                    order[i] = bytes[9 + i].min((FX_NUM_BLOCKS - 1) as u8);
+            0x73 => {
+                if let Some(st) = parse_fx_state(bytes) {
+                    return Some(TonexEvent::FxState(st));
                 }
-                let mut blocks = default_fx_blocks();
-                let base = 9 + FX_NUM_BLOCKS;
-                for i in 0..FX_NUM_BLOCKS {
-                    let o = base + i * 6;
-                    blocks[i] = TonexFxBlock {
-                        enabled: bytes[o] != 0,
-                        model: bytes[o + 1] & 0x7F,
-                        p: [bytes[o + 2] & 0x7F, bytes[o + 3] & 0x7F, bytes[o + 4] & 0x7F, bytes[o + 5] & 0x7F],
-                    };
-                }
-                let mut lanes = default_block_lanes();
-                let mut split = TonexSplitCfg::default();
-                let mut cab_mics = default_cab_mics();
-                let mut cab1_ir_ready = false;
-                let mut cab2_ir_ready = false;
-                let ext_off = base + FX_NUM_BLOCKS * 6;
-                if bytes.len() >= ext_off + FX_NUM_BLOCKS + 9 + 2 + 1 {
-                    for i in 0..FX_NUM_BLOCKS {
-                        lanes[i] = bytes[ext_off + i] & 3;
-                    }
-                    let so = ext_off + FX_NUM_BLOCKS;
-                    split = TonexSplitCfg {
-                        enabled: bytes[so] != 0,
-                        split_type: bytes[so + 1] & 1,
-                        xover_cc: bytes[so + 2] & 0x7F,
-                        level_a: bytes[so + 3] & 0x7F,
-                        level_b: bytes[so + 4] & 0x7F,
-                        pan_a: bytes[so + 5] & 0x7F,
-                        pan_b: bytes[so + 6] & 0x7F,
-                        flags: bytes[so + 7] & 0x7F,
-                        blend_cc: bytes[so + 8] & 0x7F,
-                    };
-                    cab1_ir_ready = bytes[so + 9] != 0;
-                    cab2_ir_ready = bytes[so + 10] != 0;
-                    let mo = so + 11;
-                    let mut eq_ext_parsed = None;
-                    let mut knobs_parsed = None;
-                    let mut cuts_parsed = None;
-                    if bytes.len() >= mo + 24 + 1 {
-                        for u in 0..2 {
-                            let b = mo + u * 12;
-                            cab_mics[u] = TonexCabMicCfg {
-                                mic1_type: bytes[b] & 7,
-                                mic1_pos: bytes[b + 1] & 0x7F,
-                                mic1_angle: (bytes[b + 2] & 3).min(2),
-                                mic1_dist: bytes[b + 3] & 0x7F,
-                                mic2_type: (bytes[b + 4] & 0x0F).min(8),
-                                mic2_pos: bytes[b + 5] & 0x7F,
-                                mic2_angle: (bytes[b + 6] & 3).min(2),
-                                mic2_dist: bytes[b + 7] & 0x7F,
-                                mic_blend: bytes[b + 8] & 0x7F,
-                                mic2_phase: bytes[b + 9] & 1,
-                                room_mix: bytes[b + 10] & 0x7F,
-                            };
-                        }
-                        let eo = mo + 24;
-                        if bytes.len() >= eo + 32 + 1 {
-                            let mut raw = [0u8; 32];
-                            raw.copy_from_slice(&bytes[eo..eo + 32]);
-                            eq_ext_parsed = Some(raw);
-                            let ko = eo + 32;
-                            if bytes.len() >= ko + 12 + 1 {
-                                let mut k = [0u8; 12];
-                                k.copy_from_slice(&bytes[ko..ko + 12]);
-                                knobs_parsed = Some(k);
-                                if bytes.len() >= ko + 12 + 2 + 1 {
-                                    cuts_parsed = Some([bytes[ko + 12] & 0x7F, bytes[ko + 13] & 0x7F]);
-                                }
-                            }
-                        }
-                    }
-                    return Some(TonexEvent::FxState(TonexFxState {
-                        slot: bytes[5] & 0x0F,
-                        nam1_ready: bytes[6] != 0,
-                        nam2_ready: bytes[7] != 0,
-                        cab1_ir_ready,
-                        cab2_ir_ready,
-                        order,
-                        lanes,
-                        split,
-                        cab_mics,
-                        eq_ext: eq_ext_parsed,
-                        knobs: knobs_parsed,
-                        eq_cuts: cuts_parsed,
-                        blocks,
-                    }));
-                }
-                return Some(TonexEvent::FxState(TonexFxState {
-                    slot: bytes[5] & 0x0F,
-                    nam1_ready: bytes[6] != 0,
-                    nam2_ready: bytes[7] != 0,
-                    cab1_ir_ready,
-                    cab2_ir_ready,
-                    order,
-                    lanes,
-                    split,
-                    cab_mics,
-                    eq_ext: None,
-                    knobs: None,
-                    eq_cuts: None,
-                    blocks,
+            }
+            0x62 if bytes.len() >= 10 => {
+                return Some(TonexEvent::AutosaveState(AutosaveState {
+                    enabled: bytes[5] & 1 == 1,
+                    saved_mask: (bytes[6] as u16 & 0x7F) | ((bytes[7] as u16 & 0x7F) << 7) | ((bytes[8] as u16 & 0x03) << 14),
+                    writable: bytes.len() >= 11 && bytes[9] & 1 == 1,
                 }));
+            }
+            0x63 if bytes.len() == 7 => return Some(TonexEvent::SlotState { slot: bytes[5] & 0x0F, state: None }),
+            0x63 => {
+                // The dump, then Gain / Bass / Mid / Treble / Volume / colour / routing before F7.
+                let n = bytes.len();
+                if n >= 8 + 8 {
+                    if let Some(fx) = parse_fx_state(&bytes[..n - 8].iter().copied().chain([0xF7]).collect::<Vec<u8>>()) {
+                        let v = &bytes[n - 8..n - 1];
+                        return Some(TonexEvent::SlotState {
+                            slot: fx.slot,
+                            state: Some(Box::new(StoredPreset {
+                                gain: v[0] & 0x7F,
+                                bass: v[1] & 0x7F,
+                                mid: v[2] & 0x7F,
+                                treble: v[3] & 0x7F,
+                                volume: v[4] & 0x7F,
+                                color_idx: v[5] & 7,
+                                route_mode: v[6] & 0x7F,
+                                fx,
+                            })),
+                        });
+                    }
+                }
             }
             _ => {}
         }
@@ -2236,6 +2359,56 @@ fn find_a2lite_in_json(v: &Value) -> Option<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A state dump laid out the way the firmware's send_fx_state builds it.
+    fn state_dump(opcode: u8, slot: u8, scalars: Option<[u8; 7]>) -> Vec<u8> {
+        let mut v = vec![0xF0, 0x7D, 0x4E, 0x32, opcode, slot, 1, 0, FX_NUM_BLOCKS as u8];
+        v.extend((0..FX_NUM_BLOCKS as u8).collect::<Vec<_>>());
+        for i in 0..FX_NUM_BLOCKS as u8 {
+            v.extend([i % 2, 0, i, 10 + i, 20 + i, 30 + i]);
+        }
+        v.extend([0u8; FX_NUM_BLOCKS]); // lanes
+        v.extend([1, 0, 64, 100, 100, 0, 127, 0, 77]); // split, blend 77
+        v.extend([0, 0]); // cab IR ready
+        v.extend([0u8; 24]); // mics
+        v.extend([0u8; 32]); // EQ
+        v.extend([0u8; 12]); // knob map
+        v.extend([0, 127, 0]); // cuts, long IR
+        if let Some(sc) = scalars {
+            v.extend(sc);
+        }
+        v.push(0xF7);
+        v
+    }
+
+    #[test]
+    fn stored_preset_reply_parses_dump_and_scalars() {
+        let msg = state_dump(0x63, 5, Some([11, 22, 33, 44, 55, 3, 1]));
+        let Some(TonexEvent::SlotState { slot, state: Some(sp) }) = parse_incoming(&msg) else {
+            panic!("not a stored preset: {:?}", parse_incoming(&msg));
+        };
+        assert_eq!(slot, 5);
+        assert_eq!((sp.gain, sp.bass, sp.mid, sp.treble, sp.volume, sp.color_idx, sp.route_mode), (11, 22, 33, 44, 55, 3, 1));
+        assert_eq!(sp.fx.blocks[3].p, [3, 13, 23, 33]);
+        assert!(sp.fx.blocks[3].enabled && !sp.fx.blocks[2].enabled);
+        assert!(sp.fx.split.enabled);
+        assert_eq!(sp.fx.split.blend_cc, 77);
+        // The live dump (0x73) of the same layout still parses as before.
+        let live = state_dump(0x73, 5, None);
+        assert!(matches!(parse_incoming(&live), Some(TonexEvent::FxState(st)) if st.slot == 5 && st.split.blend_cc == 77));
+    }
+
+    #[test]
+    fn stored_preset_reply_for_an_empty_slot() {
+        assert_eq!(parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x63, 9, 0xF7]), Some(TonexEvent::SlotState { slot: 9, state: None }));
+    }
+
+    #[test]
+    fn autosave_state_parses() {
+        // on, slots 0, 8 and 15 auto-saved (lo7 = 0x01, mid7 = 0x02, hi2 = 0x02), installed firmware
+        let r = parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x62, 1, 0x01, 0x02, 0x02, 1, 0xF7]);
+        assert_eq!(r, Some(TonexEvent::AutosaveState(AutosaveState { enabled: true, saved_mask: 0x8101, writable: true })));
+    }
 
     #[test]
     fn pedal_midi_map_holds_the_first_64_pedal_mappings() {

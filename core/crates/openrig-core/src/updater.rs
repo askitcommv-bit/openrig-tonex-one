@@ -3,18 +3,30 @@
 //! Zero extra HTTP/TLS crate dependencies: speaks HTTPS directly via Windows WinHTTP
 //! (honoring system proxies, TLS store, and HTTPS-to-HTTPS 302 redirects), verifies downloaded
 //! executables (`MZ` header, size floor, and optional `.sha256` digest via `openrig_core::store`),
-//! and performs a clean self-swap + relaunch on exit.
+//! and performs a clean self-swap + relaunch on exit. On macOS it uses the system `curl` and
+//! installs the `.app` from the release's `-macOS.zip` (see `updater/macos.rs`). On Linux, where
+//! OpenRig is built from source, it fast-forwards the checkout to the release tag and rebuilds in
+//! the background while the app keeps running, then swaps and relaunches (see `updater/linux.rs`).
 
 use eframe::egui;
 use serde::Deserialize;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use std::time::{Duration, Instant};
 
 use crate::meta::AppMeta;
+#[cfg(not(target_os = "linux"))]
 use crate::store;
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const MIN_EXE_BYTES: usize = 512 * 1024;
 #[cfg(windows)]
 const DOWNLOAD_CHUNK_BYTES: usize = 32 * 1024;
@@ -86,6 +98,37 @@ pub fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+/// Where a source-built copy of an app lives, so the Linux updater can rebuild it in place.
+/// Build it with [`source_build!`](crate::source_build) from the app crate and return it from
+/// [`RigModule::source_build`](crate::RigModule::source_build).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceBuild {
+    /// The app crate's `CARGO_MANIFEST_DIR` at build time (inside the git checkout).
+    pub manifest_dir: &'static str,
+    /// The Cargo package to rebuild (`cargo build -p <package>`).
+    pub package: &'static str,
+}
+
+/// `Some(SourceBuild)` for the calling app crate on Linux, `None` elsewhere, so Windows and
+/// macOS binaries never carry the build machine's folder paths.
+///
+/// ```ignore
+/// fn source_build() -> Option<SourceBuild> { openrig_core::source_build!("tonex-one-software") }
+/// ```
+#[macro_export]
+macro_rules! source_build {
+    ($package:expr) => {{
+        #[cfg(target_os = "linux")]
+        let source = ::core::option::Option::Some($crate::updater::SourceBuild {
+            manifest_dir: env!("CARGO_MANIFEST_DIR"),
+            package: $package,
+        });
+        #[cfg(not(target_os = "linux"))]
+        let source = ::core::option::Option::None::<$crate::updater::SourceBuild>;
+        source
+    }};
+}
+
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub tag: String,
@@ -116,7 +159,52 @@ pub enum UpdateStatus {
     ReadyToRestart {
         version: String,
     },
+    /// Linux: rebuilding from source in the background while the app keeps running.
+    Building {
+        info: ReleaseInfo,
+        /// Crates compiled so far, out of roughly `total` (from `Cargo.lock`).
+        done: u32,
+        total: u32,
+        phase: String,
+    },
+    /// Linux: the new version is built; restarting swaps it in and relaunches. `note` says what
+    /// happened to local edits, if there were any.
+    Built {
+        info: ReleaseInfo,
+        note: Option<String>,
+    },
+    /// The update stopped before changing anything (e.g. local edits in the source folder).
+    /// `commands` is what to run by hand; `anyway` is the safe way to go on, if there is one.
+    ManualSteps {
+        reason: String,
+        details: Vec<String>,
+        commands: String,
+        anyway: Option<UpdateAnyway>,
+    },
     Error(String),
+}
+
+/// What a Linux source update does with local edits to tracked files in the checkout.
+/// No choice ever discards them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalEdits {
+    /// Stop and ask (the default).
+    Stop,
+    /// Update around them; git refuses (and nothing changes) if the release touches one.
+    Keep,
+    /// `git stash` them (recoverable with `git stash pop`), then update to the clean release.
+    SetAside,
+}
+
+/// The "go on anyway" choice offered with [`UpdateStatus::ManualSteps`].
+#[derive(Debug, Clone)]
+pub struct UpdateAnyway {
+    pub info: ReleaseInfo,
+    pub edits: LocalEdits,
+    /// Button label, e.g. "Update anyway".
+    pub label: String,
+    /// One line on what the button does.
+    pub hint: String,
 }
 
 pub struct Updater {
@@ -125,16 +213,93 @@ pub struct Updater {
     shared: Arc<Mutex<UpdateStatus>>,
     want_exit: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    source: Option<SourceBuild>,
+    #[cfg(target_os = "linux")]
+    linux: linux::Runner,
 }
 
 impl Updater {
     pub fn new(config: UpdaterConfig) -> Self {
+        // macOS and Linux swap the app after it quits; if that step failed, say so in the
+        // updater window.
+        #[cfg(unix)]
+        let last_failure = take_last_failure();
+        #[cfg(not(unix))]
+        let last_failure: Option<String> = None;
         Self {
-            open: false,
+            open: last_failure.is_some(),
             config,
-            shared: Arc::new(Mutex::new(UpdateStatus::Idle)),
+            shared: Arc::new(Mutex::new(last_failure.map_or(UpdateStatus::Idle, UpdateStatus::Error))),
             want_exit: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
+            source: None,
+            #[cfg(target_os = "linux")]
+            linux: linux::Runner::default(),
+        }
+    }
+
+    /// Tells the updater where this copy's source checkout is (Linux rebuilds it in place).
+    pub fn set_source_build(&mut self, source: Option<SourceBuild>) {
+        self.source = source;
+    }
+
+    /// Label of the button that installs an available update on this platform.
+    pub fn install_label(&self) -> &'static str {
+        if cfg!(target_os = "linux") {
+            "Update & Rebuild"
+        } else {
+            "Download & Restart"
+        }
+    }
+
+    /// Linux: takes the "go on anyway" choice offered with [`UpdateStatus::ManualSteps`]
+    /// (keep or set aside local edits). No-op elsewhere.
+    pub fn update_anyway(&mut self, ctx: egui::Context) {
+        #[cfg(target_os = "linux")]
+        {
+            let UpdateStatus::ManualSteps { anyway: Some(anyway), .. } = self.status() else { return };
+            if self.busy.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            self.linux.start(
+                anyway.info,
+                self.source,
+                anyway.edits,
+                Arc::clone(&self.shared),
+                Arc::clone(&self.busy),
+                ctx,
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ctx;
+    }
+
+    /// Linux: switches to the freshly built version (the app quits and relaunches). No-op elsewhere.
+    pub fn restart_to_update(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let UpdateStatus::Built { info, .. } = self.status() else { return };
+            match self.linux.spawn_swap() {
+                Ok(()) => {
+                    self.set(UpdateStatus::ReadyToRestart { version: info.tag });
+                    self.want_exit.store(true, Ordering::SeqCst);
+                }
+                Err(e) => self.set(UpdateStatus::Error(e)),
+            }
+        }
+    }
+
+    /// Linux: stops a running rebuild (the update can be started again). No-op elsewhere.
+    pub fn cancel_build(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.linux.cancel();
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn set(&self, status: UpdateStatus) {
+        if let Ok(mut st) = self.shared.lock() {
+            *st = status;
         }
     }
 
@@ -218,8 +383,9 @@ impl Updater {
         });
     }
 
-    /// Downloads the available release `.exe`, verifies its PE header, size, and optional
-    /// SHA-256 digest, stages the swap script, and requests clean app exit for relaunch.
+    /// Installs the available release. Windows / macOS: downloads the package, verifies it
+    /// (size, header, SHA-256), stages the swap script and requests a clean exit for relaunch.
+    /// Linux: rebuilds this copy from source in the background (see `updater/linux.rs`).
     pub fn start_download_and_install(&mut self, ctx: egui::Context) {
         let info = match self.status() {
             UpdateStatus::Available(info) => info,
@@ -228,7 +394,21 @@ impl Updater {
         if self.busy.swap(true, Ordering::SeqCst) {
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.linux.start(
+            info,
+            self.source,
+            LocalEdits::Stop,
+            Arc::clone(&self.shared),
+            Arc::clone(&self.busy),
+            ctx,
+        );
+        #[cfg(not(target_os = "linux"))]
+        self.start_package_install(info, ctx);
+    }
 
+    #[cfg(not(target_os = "linux"))]
+    fn start_package_install(&mut self, info: ReleaseInfo, ctx: egui::Context) {
         if let Ok(mut st) = self.shared.lock() {
             *st = UpdateStatus::Downloading {
                 info: info.clone(),
@@ -267,6 +447,23 @@ impl Updater {
             }
         });
     }
+}
+
+/// Where the swap step (which runs after the app quits on macOS and Linux) writes why it
+/// failed; read and removed at the next launch.
+#[cfg(unix)]
+fn failure_log() -> std::path::PathBuf {
+    std::env::temp_dir().join("openrig-update-failed.log")
+}
+
+/// Why the last update didn't install, if it failed after the app had quit.
+#[cfg(unix)]
+fn take_last_failure() -> Option<String> {
+    let path = failure_log();
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let text = text.trim();
+    (!text.is_empty()).then(|| format!("The last update wasn't installed: {text}"))
 }
 
 enum LatestRelease {
@@ -319,45 +516,32 @@ fn parse_release_json(body: &[u8], slug: &str) -> Result<ReleaseInfo, String> {
     let version = parse_semver(&rel.tag_name)
         .ok_or_else(|| format!("Unrecognized release tag version: {}", rel.tag_name))?;
 
-    let exe_asset = rel
-        .assets
-        .iter()
-        .find(|a| {
-            let low = a.name.to_ascii_lowercase();
-            low.contains("openrig") && low.ends_with(".exe")
-        })
-        .or_else(|| {
-            rel.assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        })
-        .ok_or_else(|| format!("Release {} has no Windows .exe asset.", rel.tag_name))?;
+    // Linux builds from source, so a release needs no package for it.
+    let exe_asset = pick_package_asset(&rel.assets);
+    #[cfg(not(target_os = "linux"))]
+    let exe_asset =
+        Some(exe_asset.ok_or_else(|| format!("Release {} {}.", rel.tag_name, MISSING_PACKAGE))?);
 
-    let exact_sha_name = format!("{}.sha256", exe_asset.name).to_ascii_lowercase();
-    let exe_stem = exe_asset
-        .name
-        .strip_suffix(".exe")
-        .or_else(|| exe_asset.name.strip_suffix(".EXE"))
-        .unwrap_or(&exe_asset.name)
-        .to_ascii_lowercase();
-
-    let sha256_url = rel
-        .assets
-        .iter()
-        .find(|a| a.name.to_ascii_lowercase() == exact_sha_name)
-        .or_else(|| {
-            rel.assets.iter().find(|a| {
-                let low = a.name.to_ascii_lowercase();
-                low.ends_with(".sha256") && low.contains(&exe_stem)
+    let sha256_url = exe_asset.and_then(|exe_asset| {
+        let exact_sha_name = format!("{}.sha256", exe_asset.name).to_ascii_lowercase();
+        let exe_stem = package_stem(&exe_asset.name).to_ascii_lowercase();
+        rel.assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase() == exact_sha_name)
+            .or_else(|| {
+                rel.assets.iter().find(|a| {
+                    let low = a.name.to_ascii_lowercase();
+                    low.ends_with(".sha256") && low.contains(&exe_stem)
+                })
             })
-        })
-        .or_else(|| {
-            rel.assets.iter().find(|a| {
-                let low = a.name.to_ascii_lowercase();
-                low == "sha256sums.txt" || low == "sha256sums"
+            .or_else(|| {
+                rel.assets.iter().find(|a| {
+                    let low = a.name.to_ascii_lowercase();
+                    low == "sha256sums.txt" || low == "sha256sums"
+                })
             })
-        })
-        .map(|a| a.browser_download_url.clone());
+            .map(|a| a.browser_download_url.clone())
+    });
 
     let html_url = if rel.html_url.is_empty() {
         format!("https://github.com/{slug}/releases/tag/{}", rel.tag_name)
@@ -370,13 +554,73 @@ fn parse_release_json(body: &[u8], slug: &str) -> Result<ReleaseInfo, String> {
         version,
         notes: rel.body.unwrap_or_default().trim().to_string(),
         html_url,
-        asset_name: exe_asset.name.clone(),
-        asset_url: exe_asset.browser_download_url.clone(),
-        asset_size: exe_asset.size,
+        asset_name: exe_asset.map(|a| a.name.clone()).unwrap_or_default(),
+        asset_url: exe_asset.map(|a| a.browser_download_url.clone()).unwrap_or_default(),
+        asset_size: exe_asset.map_or(0, |a| a.size),
         sha256_url,
     })
 }
 
+/// This platform's app package among a release's assets: the Windows `.exe` (an `openrig` one
+/// first), or the macOS `-macOS.zip`.
+#[cfg(not(target_os = "macos"))]
+fn pick_package_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    assets
+        .iter()
+        .find(|a| {
+            let low = a.name.to_ascii_lowercase();
+            low.contains("openrig") && low.ends_with(".exe")
+        })
+        .or_else(|| assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".exe")))
+}
+
+#[cfg(target_os = "macos")]
+fn pick_package_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    assets.iter().find(|a| macos::is_package_asset(&a.name))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const MISSING_PACKAGE: &str = "has no Windows .exe asset";
+#[cfg(target_os = "macos")]
+use macos::MISSING_PACKAGE;
+
+/// Asset name without its package extension (`.exe` / `.zip`), used to find its `.sha256`.
+fn package_stem(name: &str) -> &str {
+    let low = name.to_ascii_lowercase();
+    if low.ends_with(".exe") || low.ends_with(".zip") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+/// Fetches the release's `.sha256` file and checks `bytes` against it.
+#[cfg(not(target_os = "linux"))]
+fn verify_sha256(info: &ReleaseInfo, user_agent: &str, bytes: &[u8]) -> Result<(), String> {
+    let Some(sha_url) = &info.sha256_url else {
+        return Ok(());
+    };
+    let (status, sha_body) = http::get_bytes(sha_url, user_agent, None)
+        .map_err(|e| format!("Failed to download SHA-256 checksum: {e}"))?;
+    if !(200..300).contains(&status) {
+        return Err(format!("SHA-256 checksum download returned HTTP {status}."));
+    }
+    let sha_text = String::from_utf8_lossy(&sha_body);
+    let Some(expected) = parse_sha256_text(&sha_text, &info.asset_name) else {
+        return Err("Could not parse expected SHA-256 hash from release checksum file.".into());
+    };
+    let actual = store::sha256_hex(&store::sha256_bytes(bytes));
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(format!(
+            "SHA-256 verification failed! Expected {}, got {}.",
+            &expected[..12],
+            &actual[..12]
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
 fn parse_sha256_text(text: &str, asset_name: &str) -> Option<String> {
     let asset_low = asset_name.to_ascii_lowercase();
     let extract_hex = |line: &str| -> Option<String> {
@@ -403,6 +647,7 @@ fn parse_sha256_text(text: &str, asset_name: &str) -> Option<String> {
     None
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn resolve_target_path(
     current_exe: &Path,
     exe_dir_writable: bool,
@@ -428,6 +673,19 @@ fn resolve_target_path(
     (current_exe.to_path_buf(), false)
 }
 
+/// macOS installs the `.app` from its zip package (see `updater/macos.rs`).
+#[cfg(target_os = "macos")]
+fn run_download_and_install(
+    info: &ReleaseInfo,
+    user_agent: &str,
+    _exe_prefix: &str,
+    shared: &Arc<Mutex<UpdateStatus>>,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    macos::download_and_install(info, user_agent, shared, ctx)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn run_download_and_install(
     info: &ReleaseInfo,
     user_agent: &str,
@@ -506,37 +764,15 @@ fn run_download_and_install(
         );
     }
 
-    if let Some(sha_url) = &info.sha256_url {
+    if info.sha256_url.is_some() {
         set_phase(
             total_downloaded,
             total_downloaded,
             "Verifying SHA-256 checksum…",
         );
-        let (status, sha_body) = match http::get_bytes(sha_url, user_agent, None) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = std::fs::remove_file(&staging_path);
-                return Err(format!("Failed to download SHA-256 checksum: {e}"));
-            }
-        };
-        if !(200..300).contains(&status) {
+        if let Err(e) = verify_sha256(info, user_agent, &file_bytes) {
             let _ = std::fs::remove_file(&staging_path);
-            return Err(format!("SHA-256 checksum download returned HTTP {status}."));
-        }
-        let sha_text = String::from_utf8_lossy(&sha_body);
-        let Some(expected) = parse_sha256_text(&sha_text, &info.asset_name) else {
-            let _ = std::fs::remove_file(&staging_path);
-            return Err("Could not parse expected SHA-256 hash from release checksum file.".into());
-        };
-        let actual_digest = store::sha256_bytes(&file_bytes);
-        let actual = store::sha256_hex(&actual_digest);
-        if !actual.eq_ignore_ascii_case(&expected) {
-            let _ = std::fs::remove_file(&staging_path);
-            return Err(format!(
-                "SHA-256 verification failed! Expected {}, got {}.",
-                &expected[..12],
-                &actual[..12]
-            ));
+            return Err(e);
         }
     }
 
@@ -628,7 +864,7 @@ fn spawn_apply_script(
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn spawn_apply_script(
     _staging_path: &Path,
     _target_exe: &Path,
@@ -647,7 +883,20 @@ fn local_time_hhmm() -> String {
     format!("{:02}:{:02}", st.wHour, st.wMinute)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn local_time_hhmm() -> String {
+    // SAFETY: `time` and `localtime_r` only write into the locals passed to them.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return "just now".to_string();
+        }
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 fn local_time_hhmm() -> String {
     "just now".to_string()
 }
@@ -655,6 +904,7 @@ fn local_time_hhmm() -> String {
 mod http {
     #[cfg(windows)]
     use super::DOWNLOAD_CHUNK_BYTES;
+    #[cfg(not(target_os = "linux"))]
     use std::path::Path;
 
     #[cfg(windows)]
@@ -935,6 +1185,7 @@ mod http {
 
     #[cfg(not(windows))]
     mod win {
+        #[cfg(not(target_os = "linux"))]
         use std::path::Path;
         use std::process::Command;
 
@@ -981,6 +1232,7 @@ mod http {
             Ok((status, bytes[..split].to_vec()))
         }
 
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         pub fn download_to_file(
             _url: &str,
             _user_agent: &str,
@@ -989,6 +1241,51 @@ mod http {
             _on_progress: impl FnMut(u64, u64),
         ) -> Result<u64, String> {
             Err("Automatic .exe self-update is only available on Windows; pull and rebuild from GitHub on Linux.".into())
+        }
+
+        /// Downloads with the system `curl` (HTTPS only, redirects followed, HTTP errors fail),
+        /// reporting progress from the growing file while it runs.
+        #[cfg(target_os = "macos")]
+        pub fn download_to_file(
+            url: &str,
+            user_agent: &str,
+            dst: &Path,
+            expected_size: u64,
+            mut on_progress: impl FnMut(u64, u64),
+        ) -> Result<u64, String> {
+            use std::process::Stdio;
+            use std::time::Duration;
+            let mut child = Command::new("/usr/bin/curl")
+                .args(["-sS", "-f", "-L", "--proto", "=https", "--proto-redir", "=https", "--max-time", "600", "-A"])
+                .arg(user_agent)
+                .arg("-o")
+                .arg(dst)
+                .arg(url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+            let status = loop {
+                if let Some(status) = child.try_wait().map_err(|e| format!("curl wait: {e}"))? {
+                    break status;
+                }
+                let done = std::fs::metadata(dst).map_or(0, |m| m.len());
+                on_progress(done, expected_size);
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            if !status.success() {
+                let mut err = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = e.read_to_string(&mut err);
+                }
+                let err = err.trim();
+                return Err(if err.is_empty() { format!("Download failed (curl exited with {status})") } else { format!("Download failed: {err}") });
+            }
+            let done = std::fs::metadata(dst).map_err(|e| format!("Downloaded file missing: {e}"))?.len();
+            on_progress(done, done.max(expected_size));
+            Ok(done)
         }
     }
 
@@ -1000,6 +1297,7 @@ mod http {
         win::get_bytes(url, user_agent, accept)
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub fn download_to_file(
         url: &str,
         user_agent: &str,
@@ -1026,6 +1324,7 @@ mod tests {
         assert!(parse_semver("v1.2.1") > parse_semver("v1.2.0"));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn release_asset_and_sha_matching() {
         let json = br####"{
@@ -1059,6 +1358,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn sha256_text_parsing() {
         let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1075,6 +1375,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     #[test]
     fn target_path_resolution() {
         let cur = Path::new("C:/Apps/OpenRig-v1.2.0.exe");

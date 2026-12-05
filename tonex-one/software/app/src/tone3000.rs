@@ -109,7 +109,9 @@ impl Tone3000 {
         let key = BUILT_IN_KEY.map(str::to_string).or_else(|| pod_store::read_text(&key_path()).and_then(|k| check_key(&k).ok()));
         let mut t = Tone3000 {
             key,
-            signed_in: store().load().is_some(),
+            // Checked without unlocking the saved sign-in: on macOS that can bring up a Keychain
+            // prompt, which must never hold up the window. The worker loads it for real.
+            signed_in: store().is_saved(),
             filter: Filter { format: Format::Nam, a2: true },
             busy: None,
             waiting: None,

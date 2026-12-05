@@ -165,6 +165,19 @@ int  dsp_select_slot(int slot);
 /* Save current live params + FX chain + order + split into a slot */
 void dsp_save_params_to_slot(int slot);
 
+/* Like dsp_save_params_to_slot, but the slot keeps the bypass state it was saved with (auto-save:
+ * stepping on bypass is not an edit of the preset). */
+void dsp_save_edits_to_slot(int slot);
+
+/* `out` = the live state with slot `slot`'s stored preset in place of the active one (sound,
+ * FX chain, split, mics, EQ, knob map; engine readiness stays the live one). 0 = no such preset. */
+int  dsp_slot_view(int slot, dsp_state_t *out);
+
+/* Output hold: 1 fades everything the pedal plays to silence in 8 ms, 0 fades it back in. */
+void dsp_set_output_hold(int hold);
+/* 1 once the output is held and has reached silence. */
+int  dsp_output_silent(void);
+
 /* Clone a full slot (NAM1/2 + CAB1/2 IRs + FX chain + split) on-device in <1 ms */
 int  dsp_clone_slot(int src_slot, int dst_slot);
 
@@ -195,6 +208,11 @@ void knob_map_from_wire(knob_map_t *m, const uint8_t wire[KNOB_MAP_WIRE]);
 void knob_map_to_wire(const knob_map_t *m, uint8_t wire[KNOB_MAP_WIRE]);
 /* Set a slot's (0..15) or the live preset's (0x7F) knob assignments. */
 void dsp_set_knob_map(int slot_or_live, const knob_map_t *m);
+
+/* Pedal Bass / Mid / Treble knob (0..2) at `pos` (0..1) on a multi-band EQ (3-band parametric: the band's
+ * gain; 10-band: its group of bands, moved together; `fresh` = a new turn of the knob). 0 = the EQ block
+ * isn't multi-band (the knob keeps its tone-stack job). */
+int  dsp_eq_knob(uint8_t knob, float pos, int fresh);
 
 /* Live or per-slot 10-Band Graphic / 3- & 10-Band Parametric EQ config (slot_or_live: 0..15 or 0x7F = live) */
 void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *cfg);

@@ -60,7 +60,16 @@ fn install_fallback_fonts(ctx: &egui::Context) {
         candidates.push(("openrig_segoe_ui", fonts_dir.join("segoeui.ttf")));
         candidates.push(("openrig_segoe_sym", fonts_dir.join("seguisym.ttf")));
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // Present on every macOS since 10.x: arrows, carets, transport and ⌘⌥⇧ glyphs.
+        candidates.push(("openrig_apple_symbols", PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf")));
+        candidates.push((
+            "openrig_arial_unicode",
+            PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+        ));
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         for (idx, path) in [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",

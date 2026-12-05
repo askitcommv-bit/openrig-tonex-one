@@ -90,8 +90,8 @@ pub fn showcase_setlist() -> TonexSetlist {
         p.cab_mics[0] = dual_mic(MIC_U87, 42, 0, 26, MIC_C414, 66, 1, 36, 52, 24);
         p.fx[FX_CAB1].p = [34, 112, 66, 0];
         p.fx[FX_COMP].enabled = true;
-        p.fx[FX_COMP].model = 1; // VCA Punch
-        p.fx[FX_COMP].p = [74, 68, 16, 70];
+        p.fx[FX_COMP].model = 1; // VCA Studio, slow attack for punch
+        p.fx[FX_COMP].p = [74, 68, 84, 64];
         set_eq(&mut p, 3 /* Studio Tilt */, 68, 56, 78, 82);
         p.fx[FX_MOD].enabled = true;
         p.fx[FX_MOD].model = 1; // Tri-Chorus
@@ -430,8 +430,8 @@ pub fn showcase_setlist() -> TonexSetlist {
         p.cab_mics[0] = dual_mic(MIC_SM7B, 42, 0, 12, MIC_MD421, 64, 1, 18, 44, 12);
         p.fx[FX_CAB1].p = [0, 74, 68, 0]; // Full sub lows (HPF Off) for clean SVT foundation!
         p.fx[FX_COMP].enabled = true;
-        p.fx[FX_COMP].model = 1; // VCA Punch Bass Comp
-        p.fx[FX_COMP].p = [72, 68, 18, 70];
+        p.fx[FX_COMP].model = 1; // VCA Studio bass comp
+        p.fx[FX_COMP].p = [72, 68, 70, 64];
         // Path B (Highs > 300 Hz): Darkglass B7K Ultra + 4x10+Horn for aggressive modern clank
         p.fx[FX_NAM2].enabled = true;
         p.fx[FX_NAM2].model = 16; // Darkglass B7K Ultra

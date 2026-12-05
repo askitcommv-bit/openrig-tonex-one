@@ -154,12 +154,12 @@ impl TonexAudioBridge {
     }
 }
 
-/// Lists all active Windows playback devices (excluding the ToneX One itself to prevent feedback).
+/// Lists all active OS playback devices (excluding the ToneX One itself to prevent feedback).
 pub fn list_output_devices() -> Vec<AudioEndpoint> {
     DualRigBridge::list_pc_outputs(&RigAudioProfile::tonex_one())
 }
 
-/// Lists all active Windows recording devices (excluding the ToneX One itself to prevent feedback).
+/// Lists all active OS recording devices (excluding the ToneX One itself to prevent feedback).
 pub fn list_input_devices() -> Vec<AudioEndpoint> {
     DualRigBridge::list_pc_inputs(&RigAudioProfile::tonex_one())
 }

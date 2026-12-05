@@ -4,6 +4,7 @@
 //!   - Center Stack: Card-based Block Inspector for Gate, Comp, Drive, Dual NAM A2-Lite, EQ, Mod, Delay, Reverb
 
 use super::knob_menu;
+use super::unsaved;
 use super::midi_menu::{self, Midi};
 use super::widgets::{paint_scrolling_text, section};
 use crate::intent::Intent;
@@ -131,7 +132,7 @@ fn cab_full_name(model: u8) -> &'static str {
     CAB_MODEL_CATALOG.iter().find(|(id, _, _, _)| *id == model).map(|(_, _, f, _)| *f).unwrap_or("Custom .wav IR")
 }
 
-fn model_picker(
+pub(super) fn model_picker(
     ui: &mut egui::Ui,
     blk: usize,
     eff_blk: usize,
@@ -310,12 +311,13 @@ pub fn show_library(
     midi: Midi,
     out: &mut Vec<Intent>,
 ) {
-    egui::SidePanel::left("tonex_library")
+    let panel = egui::SidePanel::left("tonex_library")
         .default_width(248.0)
         .width_range(200.0..=520.0)
         .resizable(true)
-        .frame(egui::Frame::default().fill(theme::PANEL).inner_margin(12.0))
-        .show(ctx, |ui| {
+        .frame(egui::Frame::default().fill(theme::PANEL).inner_margin(12.0));
+    // « folds it to a thin strip so the rig gets the full width (remembered).
+    openrig_core::widgets::foldable_left_panel(ctx, "tonex_library", "Setlists & Presets", panel, |ui| {
             // Isolate sidebar contents in a clipped `new_child` so no inner widget (TextEdit,
             // ComboBox, ScrollArea scrollbar, or dirty row) can ever expand SidePanel's width.
             let panel_body = ui.max_rect();
@@ -768,6 +770,7 @@ pub fn show_workspace(
     out: &mut Vec<Intent>,
 ) {
     knob_menu::publish(ctx, tonex);
+    unsaved::publish(ctx, tonex);
     let connected = tonex.is_connected();
     let audio_st = tonex.audio_status();
     if connected || audio_st.listen_active || audio_st.input_active {
@@ -801,6 +804,27 @@ pub fn show_workspace(
                     out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_TRAILS, value: if tr_on { 0 } else { 127 } }));
                 }
                 midi_menu::attach(&tr_btn, Target::TonexTrails, midi, out);
+
+                if let Some(auto) = tonex.autosave {
+                    let on = auto.enabled;
+                    let label = RichText::new(if on { "Auto-save: ON" } else { "Auto-save: OFF" })
+                        .size(11.5)
+                        .color(if on && auto.writable { theme::OK } else { theme::MUTED });
+                    let hover = if auto.writable {
+                        "Saves edits made on the pedal (its knobs, or a MIDI controller plugged into it) by \
+                         itself, once the knobs settle and you stop playing.\n\
+                         While OpenRig is connected, Save here works as usual and the pedal doesn't auto-save; \
+                         presets it saved on its own are taken in when OpenRig connects.\n\
+                         On the pedal: tap ALT 5 times (green = on, red = off)."
+                    } else {
+                        "Auto-save needs OpenRig installed on the pedal (Firmware → Step 3): \
+                         firmware tested in RAM never writes to the pedal's memory."
+                    };
+                    let btn = ui.add_enabled(auto.writable, egui::Button::new(label)).on_hover_text(hover).on_disabled_hover_text(hover);
+                    if btn.clicked() {
+                        out.push(Intent::Tonex(TonexIntent::SetAutosave(!on)));
+                    }
+                }
 
                 let tun_on = tonex.tuner_active;
                 let tun_btn = ui
@@ -922,9 +946,6 @@ pub fn show_workspace(
                 }
                 knob_menu::toolbar_button(ui, tonex);
 
-                rig::toolbar::right_side(ui, |ui| {
-                    rig::toolbar::dsp_badge(ui, tonex.cpu_pct, "Live ToneX One Cortex-M7 DSP CPU load (safe up to ~90–92%)");
-                });
             });
 
             if tonex.tuner_active {
@@ -1048,40 +1069,44 @@ pub fn show_workspace(
     } else {
         "Signal Flow (Click IN / FX / OUT to Edit · Drag Blocks to Reorder)"
     };
-    let mut filter = tonex.inspector_filter;
-    let split_cfg = tonex.split;
-    rig::flow_title_row(ui, flow_title, |ui| {
-        let sp_on = split_cfg.enabled;
-        let sp_btn = ui
-            .add(egui::Button::new(
-                RichText::new(if sp_on { "Split A/B: ON" } else { "Split A/B" })
-                    .strong()
-                    .size(11.5)
-                    .color(if sp_on { Color32::from_rgb(75, 200, 220) } else { theme::MUTED }),
-            ))
-            .on_hover_text("Toggle 2-Path Parallel Split/Merge routing (run dual amps, dual stereo Cab IRs, or Crossover bi-amp) · right-click: Map Key / MIDI");
-        if sp_btn.clicked() {
-            let mut sp = split_cfg;
-            sp.enabled = !sp.enabled;
-            out.push(Intent::Tonex(TonexIntent::SetSplitCfg(sp)));
-        }
-        midi_menu::attach(&sp_btn, Target::TonexSplitToggle, midi, out);
-    });
-
     let in_active = connected || audio_st.input_active;
     let out_active = connected || audio_st.listen_active;
     let view = flow_view(tonex, in_peak, out_peak, in_active, out_active);
-    rig::show_signal_flow(ui, &view, &mut TonexFlow { tonex, midi, out });
+    let mut filter = tonex.inspector_filter;
+    let split_cfg = tonex.split;
+    // The chain shrinks to compact tiles on short screens, and the divider under it can be dragged.
+    let split = rig::FlowSplit::begin(ui, view.id_salt);
+    split.top(ui, |ui, density| {
+        rig::flow_title_row(ui, flow_title, |ui| {
+            let sp_on = split_cfg.enabled;
+            let sp_btn = ui
+                .add(egui::Button::new(
+                    RichText::new(if sp_on { "Split A/B: ON" } else { "Split A/B" })
+                        .strong()
+                        .size(11.5)
+                        .color(if sp_on { Color32::from_rgb(75, 200, 220) } else { theme::MUTED }),
+                ))
+                .on_hover_text("Toggle 2-Path Parallel Split/Merge routing (run dual amps, dual stereo Cab IRs, or Crossover bi-amp) · right-click: Map Key / MIDI");
+            if sp_btn.clicked() {
+                let mut sp = split_cfg;
+                sp.enabled = !sp.enabled;
+                out.push(Intent::Tonex(TonexIntent::SetSplitCfg(sp)));
+            }
+            midi_menu::attach(&sp_btn, Target::TonexSplitToggle, midi, out);
+        });
+        rig::show_signal_flow_with(ui, &view, &mut TonexFlow { tonex, midi, out }, density)
+    });
 
-    ui.add_space(10.0);
-    rig::inspector_view_bar(ui, &mut filter);
-    tonex.inspector_filter = filter;
-    ui.add_space(4.0);
+    split.bottom(ui, |ui| {
+        rig::inspector_view_bar(ui, &mut filter);
+        tonex.inspector_filter = filter;
+        ui.add_space(4.0);
 
-    let mut scroll = std::mem::take(&mut tonex.scroll_to_node);
-    let mut cards = TonexCards { tonex, midi, out, in_peak, out_peak, in_active, out_active };
-    rig::show_inspector_stack(ui, &view, filter, &mut scroll, &mut cards);
-    tonex.scroll_to_node = scroll;
+        let mut scroll = std::mem::take(&mut tonex.scroll_to_node);
+        let mut cards = TonexCards { tonex, midi, out, in_peak, out_peak, in_active, out_active };
+        rig::show_inspector_stack(ui, &view, filter, &mut scroll, &mut cards);
+        tonex.scroll_to_node = scroll;
+    });
 }
 
 /// ToneX One state as the shared rig screen's [`FlowView`].
@@ -1195,6 +1220,10 @@ struct TonexFlow<'a, 'm> {
 }
 
 impl FlowHost for TonexFlow<'_, '_> {
+    fn unsaved(&self, ctx: &egui::Context, node: NodeId) -> Vec<String> {
+        unsaved::node_changes(ctx, self.tonex, node)
+    }
+
     fn event(&mut self, ev: RigEvent) {
         let t = self.tonex;
         let intent = match ev {
@@ -1589,7 +1618,7 @@ fn split_inspector_card(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<I
                 ui.painter().rect_filled(bar, CornerRadius::same(3), color);
                 ui.vertical(|ui| {
                     ui.label(RichText::new("PARALLEL ROUTING · SPLIT NODE").size(10.0).color(theme::MUTED));
-                    ui.label(RichText::new("Signal Split (Path A // Path B)").size(16.5).strong().color(theme::TEXT));
+                    card_title(ui, "Signal Split (Path A // Path B)", true, &unsaved::node_changes(ui.ctx(), tonex, NodeId::Split));
                 });
             });
             ui.add_space(6.0);
@@ -1656,7 +1685,7 @@ fn merge_inspector_card(
                 ui.painter().rect_filled(bar, CornerRadius::same(3), color);
                 ui.vertical(|ui| {
                     ui.label(RichText::new("PARALLEL ROUTING · MERGE NODE").size(10.0).color(theme::MUTED));
-                    ui.label(RichText::new("Path A + Path B Mixer").size(16.5).strong().color(theme::TEXT));
+                    card_title(ui, "Path A + Path B Mixer", true, &unsaved::node_changes(ui.ctx(), tonex, NodeId::Merge));
                 });
                 ui.add_space(12.0);
                 let mut inv_b = (sp.flags & 1) != 0;
@@ -1962,7 +1991,7 @@ fn input_inspector_card(
                 }
 
                 ui.add_space(4.0);
-                windows_volume_row(ui, di.windows_volume, out);
+                os_volume_row(ui, di.os_volume, di.os_volume_absent_note, out);
 
                 let total_secs = di.sample_count as f32 / SAMPLE_RATE as f32;
                 ui.add_space(4.0);
@@ -2006,11 +2035,21 @@ fn input_inspector_card(
     resp
 }
 
-/// Windows' volume slider for Speakers (ToneX One). The loop is played through Windows' mixer,
+/// The OS volume slider of the ToneX One's output. The loop is played through the OS mixer,
 /// so anything below 100% makes it quieter than it was recorded; shown here so that is visible.
-fn windows_volume_row(ui: &mut egui::Ui, vol: Option<crate::di_looper::WindowsVolume>, out: &mut Vec<Intent>) {
+/// Where the OS has no such control (macOS: the ToneX One exposes none), says so in one line.
+fn os_volume_row(
+    ui: &mut egui::Ui,
+    vol: Option<crate::di_looper::OsVolume>,
+    absent_note: Option<&str>,
+    out: &mut Vec<Intent>,
+) {
+    if let (None, Some(note)) = (vol, absent_note) {
+        ui.label(RichText::new(note).size(11.0).color(theme::MUTED));
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Windows volume (Speakers · ToneX One)").size(11.0).color(theme::MUTED));
+        ui.label(RichText::new(crate::di_looper::OS_VOLUME_LABEL).size(11.0).color(theme::MUTED));
         let Some(v) = vol else {
             ui.label(RichText::new("device not found").size(11.0).color(theme::MUTED));
             return;
@@ -2024,20 +2063,20 @@ fn windows_volume_row(ui: &mut egui::Ui, vol: Option<crate::di_looper::WindowsVo
             r.mark_changed();
         }
         if r.changed() {
-            out.push(Intent::Tonex(TonexIntent::DiLoopSetWindowsVolume(pct / 100.0)));
+            out.push(Intent::Tonex(TonexIntent::DiLoopSetOsVolume(pct / 100.0)));
         }
         let at_full = v.level >= 0.995 && !v.muted;
         if at_full {
             ui.label(RichText::new("Loop plays at the level it was recorded").size(11.0).color(theme::MUTED));
         } else {
             let msg = if v.muted {
-                "Muted in Windows: the loop is silent".to_string()
+                crate::di_looper::OS_VOLUME_MUTED_NOTE.to_string()
             } else {
                 format!("Loop plays {:.0} dB quieter than recorded", -v.db)
             };
             ui.label(RichText::new(msg).size(11.0).color(theme::WARN));
             if ui.small_button("Set to 100%").clicked() {
-                out.push(Intent::Tonex(TonexIntent::DiLoopSetWindowsVolume(1.0)));
+                out.push(Intent::Tonex(TonexIntent::DiLoopSetOsVolume(1.0)));
             }
         }
     });
@@ -2063,7 +2102,7 @@ fn output_inspector_card(
                 ui.painter().rect_filled(bar, CornerRadius::same(3), color);
                 ui.vertical(|ui| {
                     ui.label(RichText::new("OUTPUT · FINAL STAGE").size(10.0).color(theme::MUTED));
-                    ui.label(RichText::new("Master Output & Routing").size(16.5).strong().color(theme::TEXT));
+                    card_title(ui, "Master Output & Routing", true, &unsaved::node_changes(ui.ctx(), tonex, NodeId::Output));
                 });
                 ui.add_space(16.0);
                 level_meter(ui, "ToneX Out", out_peak, active);
@@ -2182,11 +2221,7 @@ fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             1 => "Hard Metal Gate".into(),
             _ => "Noise Gate".into(),
         },
-        FX_COMP => match sub_m {
-            1 => "VCA Punch".into(),
-            2 => "Dyna-Squish".into(),
-            _ => "Optical Comp".into(),
-        },
+        FX_COMP => pod_midi::tonex_comp::comp_model(sub_m).short.into(),
         FX_PITCH => match sub_m {
             1 => "Octave Up (+1)".into(),
             2 => "Organ (-1/+1)".into(),
@@ -2326,18 +2361,27 @@ fn block_inspector_card(
                 let (bar, _) = ui.allocate_exact_size(vec2(5.0, bar_h), Sense::hover());
                 ui.painter().rect_filled(bar, CornerRadius::same(3), if fb.enabled { color } else { theme::MUTED });
 
+                let changes = unsaved::node_changes(ui.ctx(), tonex, NodeId::Block(blk));
                 if !assignable {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(format!("{cat} · POSITION {}", pos + 1)).size(10.0).color(theme::MUTED));
-                        ui.label(RichText::new(title).size(16.5).strong().color(if fb.enabled { theme::TEXT } else { theme::MUTED }));
+                        card_title(ui, title, fb.enabled, &changes);
                     });
                     ui.add_space(10.0);
                 }
 
                 let on_lbl = if fb.enabled { "ON" } else { "Bypassed" };
+                let saved_on = unsaved::saved_enabled(ui.ctx(), blk, fb.enabled);
+                let on_col = if saved_on.is_some() { rig::unsaved::UNSAVED } else if fb.enabled { color } else { theme::MUTED };
+                let on_hover = match saved_on {
+                    Some(on) => format!("Toggle block On/Off · right-click: Map Keyboard Key / MIDI
+
+Saved: {}", if on { "ON" } else { "Bypassed" }),
+                    None => "Toggle block On/Off · right-click: Map Keyboard Key / MIDI".to_string(),
+                };
                 let on_btn = ui
-                    .add(egui::Button::new(RichText::new(on_lbl).color(if fb.enabled { color } else { theme::MUTED })).min_size(vec2(76.0, 26.0)))
-                    .on_hover_text("Toggle block On/Off · right-click: Map Keyboard Key / MIDI");
+                    .add(egui::Button::new(RichText::new(on_lbl).color(on_col)).min_size(vec2(76.0, 26.0)))
+                    .on_hover_text(on_hover);
                 if on_btn.clicked() {
                     out.push(Intent::Tonex(TonexIntent::SetFxEnable { block: blk, enabled: !fb.enabled }));
                 }
@@ -2365,6 +2409,10 @@ fn block_inspector_card(
                             block: blk,
                             target_cat_block: cur_cat,
                         }));
+                    }
+                    // No title on these cards (the type picker names the block): the red `*` stands alone.
+                    if let Some(line) = rig::unsaved::hover_line(&changes) {
+                        ui.label(RichText::new("*").size(16.5).strong().color(rig::unsaved::UNSAVED)).on_hover_text(line);
                     }
                 }
 
@@ -2493,11 +2541,7 @@ fn block_inspector_card(
                     fx_slider(ui, blk, 3, "Floor",     fb.p[3], |v| if v == 0 { "Mute".into() } else { format!("{}%", v as u32 * 100 / 127) }, out);
                 }
                 FX_COMP => {
-                    model_picker(ui, blk, eff_blk, "Circuit:", sub_m, &["Optical Smooth", "VCA Punch", "Dyna-Squish"], out);
-                    fx_slider(ui, blk, 0, "Sustain",   fb.p[0], |v| format!("{:.0} dB", -6.0 - v as f32 * (34.0 / 127.0)), out);
-                    fx_slider(ui, blk, 1, "Ratio",     fb.p[1], |v| format!("{:.1}:1", 1.5 + v as f32 * (8.5 / 127.0)), out);
-                    fx_slider(ui, blk, 2, "Attack",    fb.p[2], |v| format!("{:.0} ms", 1.0 + v as f32 * (49.0 / 127.0)), out);
-                    fx_slider(ui, blk, 3, "Makeup",    fb.p[3], |v| format!("{:+.1} dB", -6.0 + v as f32 * (18.0 / 127.0)), out);
+                    super::comp_card::show(ui, blk, eff_blk, sub_m, fb.p, tonex.comp_meter(blk), fb.enabled, out);
                 }
                 FX_PITCH => {
                     model_picker(
@@ -3149,11 +3193,23 @@ fn tempo_sync_row(
     });
 }
 
+/// A card's big title: red with a `*` (and what changed on hover) when it has unsaved changes.
+fn card_title(ui: &mut egui::Ui, title: &str, lit: bool, changes: &[String]) {
+    match rig::unsaved::hover_line(changes) {
+        Some(line) => {
+            ui.label(RichText::new(format!("{title} *")).size(16.5).strong().color(rig::unsaved::UNSAVED)).on_hover_text(line);
+        }
+        None => {
+            ui.label(RichText::new(title).size(16.5).strong().color(if lit { theme::TEXT } else { theme::MUTED }));
+        }
+    }
+}
+
 fn pct_fmt(v: u8) -> String {
     format!("{}%", (v as u32 * 100) / 127)
 }
 
-fn fx_slider(
+pub(super) fn fx_slider(
     ui: &mut egui::Ui,
     block: usize,
     pidx: usize,
@@ -3181,8 +3237,12 @@ fn fx_slider_limited(
 ) {
     let mut v = value;
     ui.horizontal(|ui| {
-        left_label(ui, 128.0, RichText::new(label).size(12.0));
+        let saved = unsaved::saved_param(ui.ctx(), block, pidx, value);
+        rig::unsaved::setting_label(ui, 128.0, label, 12.0, saved.map(&fmt).as_deref());
         let mut r = ui.add(egui::Slider::new(&mut v, 0..=127).show_value(false));
+        if let Some(sv) = saved {
+            rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
+        }
         apply_wheel_u8_distinct(ui, &mut r, &mut v, 0..=127, &fmt);
         if limit < 127 {
             if r.changed() && v > limit {
@@ -3213,8 +3273,15 @@ fn fx_slider_limited(
 fn cc_slider(ui: &mut egui::Ui, label: &str, cc: u8, value: u8, midi: Midi, out: &mut Vec<Intent>) {
     let mut v = value;
     ui.horizontal(|ui| {
-        left_label(ui, 128.0, RichText::new(label).size(12.0));
+        if let Some((block, pidx)) = unsaved::cc_setting(cc) {
+            knob_menu::remember_setting_name(ui.ctx(), block, pidx, label);
+        }
+        let saved = unsaved::saved_cc(ui.ctx(), cc, value);
+        rig::unsaved::setting_label(ui, 128.0, label, 12.0, saved.map(pct_fmt).as_deref());
         let mut r = ui.add(egui::Slider::new(&mut v, 0..=127).show_value(false));
+        if let Some(sv) = saved {
+            rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
+        }
         apply_wheel_u8_distinct(ui, &mut r, &mut v, 0..=127, pct_fmt);
         if rig::typable_u8(ui, ("cc", cc), 64.0, &mut v, 0..=127, pct_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED)) {
             r.mark_changed();

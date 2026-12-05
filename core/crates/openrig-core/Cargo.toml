@@ -2,7 +2,7 @@
 name = "openrig-core"
 description = "Hardware-agnostic OpenRig desktop core: shell, theme, low-latency audio UI, GitHub auto-updater, askit.fun support wall, window state, single-instance guard, and generic keyboard mapping"
 edition.workspace = true
-version = "1.11.0"
+version = "1.16.0"
 license.workspace = true
 
 [dependencies]

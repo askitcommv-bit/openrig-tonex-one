@@ -10,7 +10,7 @@
  * When `(model >> 3) == 0`, each slot uses its classic out-of-the-box category (100% backwards-compatible). */
 enum {
     FX_GATE   = 0,  /* Default: Gate (0=Classic Gate, 1=Hard Metal Gate) */
-    FX_COMP   = 1,  /* Default: Comp (0=Optical Smooth, 1=VCA Punch, 2=Dyna-Squish) */
+    FX_COMP   = 1,  /* Default: Comp (0=Opto, 1=VCA Studio, 2=Dyna, 3=Ross, 4=Blend, 5=CS-3, 6=FET, 7=Squeezer; comp.h) */
     FX_DRIVE  = 2,  /* Default: Drive (0=TS808, 1=Klon, 2=RAT, 3=Big Muff, 4=Bluesbreaker, 5=Treble Boost) */
     FX_NAM1   = 3,  /* NAM A2-Lite Capture #1 (Primary Amp/Rig — fixed Amp/NAM slot) */
     FX_NAM2   = 4,  /* NAM A2-Lite Capture #2 (Pedal / 2nd Amp — fixed Amp/NAM slot) */
@@ -145,6 +145,12 @@ void fx_set_eq_ext(const eq_ext_cfg_t *cfg);
 /* Individual 48-sample stereo block processors (run in ITCM/OCRAM @ 48 kHz) */
 void fx_process_gate(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_comp(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+/* Each assignable slot's compressor meters since the last call, in fx_slot_index order, then
+ * clears them. gain: what the compressor does to the level (out vs in) as 64 + 2 x dB (0.5 dB
+ * steps, -32..+31.5 dB; the one furthest from 0 dB; 64 when silent or not a compressor).
+ * in_pk / out_pk: peaks going in and coming out (0 when not a compressor). */
+void fx_take_comp_meters(uint8_t gain[FX_ASSIGNABLE_SLOTS], float in_pk[FX_ASSIGNABLE_SLOTS],
+                         float out_pk[FX_ASSIGNABLE_SLOTS]);
 void fx_process_pitch(int slot_idx, int inst, float l[48], float r[48], const fx_block_t *b);
 void fx_process_filter(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *b);

@@ -819,6 +819,11 @@ impl CaptureStream {
         wait_event(self.event, timeout_ms)
     }
 
+    /// Real-time scheduling for the worker thread serving this stream: MMCSS "Pro Audio".
+    pub fn realtime_guard(&self) -> Option<MmcssGuard> {
+        boost_audio_thread()
+    }
+
     /// Drains all ready capture packets and decodes them into `out` as stereo `[f32; 2]`.
     pub fn read_into(&mut self, out: &mut Vec<[f32; 2]>) -> Result<usize, StreamLost> {
         ensure_com();
@@ -971,6 +976,11 @@ impl RenderStream {
 
     pub fn wait(&self, timeout_ms: u32) -> WaitOutcome {
         wait_event(self.event, timeout_ms)
+    }
+
+    /// Real-time scheduling for the worker thread serving this stream: MMCSS "Pro Audio".
+    pub fn realtime_guard(&self) -> Option<MmcssGuard> {
+        boost_audio_thread()
     }
 
     /// Requests the next writable DMA buffer from WASAPI, invokes `fill` to synthesize stereo

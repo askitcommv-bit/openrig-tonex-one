@@ -97,6 +97,11 @@ impl RigModule for TonexOneRig {
         ]
     }
 
+    /// Linux source builds rebuild themselves in place on update (`None` on Windows / macOS).
+    fn source_build() -> Option<openrig_core::updater::SourceBuild> {
+        openrig_core::source_build!("tonex-one-software")
+    }
+
     fn icon() -> Option<egui::IconData> {
         Some(egui::IconData {
             rgba: include_bytes!("../../assets/logo/icon-128.rgba").to_vec(),
@@ -106,6 +111,7 @@ impl RigModule for TonexOneRig {
     }
 
     fn init(cc: &eframe::CreationContext<'_>, shell: &mut CoreShell) -> Self {
+        pod_midi::init_os_midi();
         let mut rig = Self {
             ctx: cc.egui_ctx.clone(),
             midi: None,

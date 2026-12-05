@@ -1,0 +1,27 @@
+OpenRig for ToneX One for macOS: early test build
+==================================================
+
+Install
+  Drag "OpenRig for ToneX One" onto the Applications folder.
+
+First launch (test builds aren't notarized by Apple yet)
+  1. Double-click the app. macOS says it can't check the app for malicious software.
+     Click "Done" (or "Cancel").
+  2. Open System Settings > Privacy & Security, scroll down to the line about
+     "OpenRig for ToneX One", and click "Open Anyway". Confirm with your password.
+  You only do this once. Later versions update themselves from inside the app.
+
+  On macOS 14 and older, right-clicking the app and choosing "Open" also works.
+
+Permissions
+  The first time OpenRig listens to the pedal (the audio monitor or the DI looper),
+  macOS asks for microphone access. The pedal's USB audio input counts as a microphone,
+  so allow it. Nothing else is recorded.
+
+The pedal
+  The ToneX One needs no driver on a Mac: it shows up as "ToneX One" under audio
+  and MIDI devices.
+
+Works on Apple Silicon and Intel Macs running macOS 11 Big Sur or later.
+
+Free and open source (MIT) · by askit.fun · https://askit.fun

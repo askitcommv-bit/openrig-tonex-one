@@ -13,6 +13,7 @@ use crate::meta::{AppMeta, LicenseNotice};
 use crate::single_instance;
 use crate::support::Support;
 use crate::theme;
+use crate::ui_prefs::{self, UiPrefs};
 use crate::updater::{UpdateStatus, Updater};
 use crate::views::support::{self as support_view, SupportModalAction, WelcomeAction};
 use crate::views::updater::{self as updater_view, UpdaterAction};
@@ -29,6 +30,9 @@ pub struct CoreShell {
     pub demo_mode: bool,
     window_state: Option<WindowState>,
     last_window_save: Instant,
+    /// The UI preferences as last written to disk (see [`crate::ui_prefs`]).
+    ui_prefs_saved: UiPrefs,
+    last_prefs_save: Instant,
 }
 
 impl CoreShell {
@@ -47,6 +51,8 @@ impl CoreShell {
             demo_mode: false,
             window_state,
             last_window_save: Instant::now(),
+            ui_prefs_saved: UiPrefs::default(),
+            last_prefs_save: Instant::now(),
         }
     }
 
@@ -123,7 +129,9 @@ impl CoreShell {
                     self.open_updater(ctx);
                 }
             }
-            UpdateStatus::Downloading { .. } | UpdateStatus::ReadyToRestart { .. } => {
+            UpdateStatus::Downloading { .. }
+            | UpdateStatus::ReadyToRestart { .. }
+            | UpdateStatus::Building { .. } => {
                 let upd_btn = egui::Button::new(
                     RichText::new("Updating…")
                         .strong()
@@ -132,7 +140,22 @@ impl CoreShell {
                 .fill(Color32::from_rgb(0x19, 0x6f, 0x8a));
                 if ui
                     .add(upd_btn)
-                    .on_hover_text("View update download progress")
+                    .on_hover_text("View update progress")
+                    .clicked()
+                {
+                    self.open_updater(ctx);
+                }
+            }
+            UpdateStatus::Built { info, .. } => {
+                let upd_btn = egui::Button::new(
+                    RichText::new("Restart to update")
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(0x1b, 0x6f, 0x4b));
+                if ui
+                    .add(upd_btn)
+                    .on_hover_text(format!("{} is built and ready; restarting takes a second", info.tag))
                     .clicked()
                 {
                     self.open_updater(ctx);
@@ -163,9 +186,10 @@ impl CoreShell {
             let (upd_lbl, upd_col) = match &update_status {
                 UpdateStatus::Available(info) => (format!("Update {}", info.tag), theme::OK),
                 UpdateStatus::Checking => ("Checking…".to_string(), theme::CYAN),
-                UpdateStatus::Downloading { .. } | UpdateStatus::ReadyToRestart { .. } => {
-                    ("Updating…".to_string(), theme::CYAN)
-                }
+                UpdateStatus::Downloading { .. }
+                | UpdateStatus::ReadyToRestart { .. }
+                | UpdateStatus::Building { .. } => ("Updating…".to_string(), theme::CYAN),
+                UpdateStatus::Built { .. } => ("Restart to update".to_string(), theme::OK),
                 _ => ("Updates".to_string(), theme::MUTED),
             };
             if ui
@@ -175,6 +199,8 @@ impl CoreShell {
             {
                 self.open_updater(ctx);
             }
+            ui.separator();
+            self.show_zoom_control(ui, ctx);
             if !shortcuts_hint.is_empty() {
                 ui.separator();
                 ui.label(RichText::new(shortcuts_hint).size(12.0).color(theme::MUTED));
@@ -237,6 +263,9 @@ impl CoreShell {
                 UpdaterAction::DownloadAndInstall => {
                     self.updater.start_download_and_install(ctx.clone())
                 }
+                UpdaterAction::RestartToUpdate => self.updater.restart_to_update(),
+                UpdaterAction::CancelBuild => self.updater.cancel_build(),
+                UpdaterAction::UpdateAnyway => self.updater.update_anyway(ctx.clone()),
             }
         }
         if let Some(act) = support_view::show_modal_with_licenses(
@@ -271,13 +300,59 @@ impl CoreShell {
                 }
             }
         }
+        // Ctrl − / + / 0 (egui's own zoom keys) change the zoom: keep it in range and remember it.
+        let zoom = ctx.zoom_factor();
+        if (zoom - ui_prefs::get(ctx).zoom).abs() > 0.001 {
+            ui_prefs::set_zoom(ctx, zoom);
+        }
+        if !self.demo_mode && self.last_prefs_save.elapsed() >= Duration::from_millis(400) {
+            self.save_ui_prefs(ctx);
+        }
     }
 
-    fn save_on_exit(&self) {
+    /// Writes the UI preferences, only when they changed since the last write.
+    fn save_ui_prefs(&mut self, ctx: &egui::Context) {
+        let now = ui_prefs::get(ctx);
+        if now != self.ui_prefs_saved {
+            now.save(&self.meta.ui_prefs_path());
+            self.ui_prefs_saved = now;
+            self.last_prefs_save = Instant::now();
+        }
+    }
+
+    /// The UI zoom read-out for the status bar: click for − / 100 % / +.
+    fn show_zoom_control(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let zoom = ctx.zoom_factor();
+        let pct = (zoom * 100.0).round() as i32;
+        let col = if pct == 100 { theme::MUTED } else { theme::CYAN };
+        let btn = ui
+            .add(egui::Button::new(RichText::new(format!("Zoom {pct}%")).size(11.5).color(col)).frame(false))
+            .on_hover_text("Make everything smaller or larger (Ctrl − / Ctrl + / Ctrl 0). Remembered.");
+        let popup = ui.make_persistent_id("openrig_zoom_popup");
+        if btn.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup));
+        }
+        egui::popup_above_or_below_widget(ui, popup, &btn, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(zoom > ui_prefs::MIN_ZOOM + 0.001, egui::Button::new(RichText::new(" − ").strong())).on_hover_text("Smaller (Ctrl −)").clicked() {
+                    ui_prefs::set_zoom(ctx, zoom - 0.1);
+                }
+                if ui.button("100%").on_hover_text("As the operating system scales it (Ctrl 0)").clicked() {
+                    ui_prefs::set_zoom(ctx, 1.0);
+                }
+                if ui.add_enabled(zoom < ui_prefs::MAX_ZOOM - 0.001, egui::Button::new(RichText::new(" + ").strong())).on_hover_text("Larger (Ctrl +)").clicked() {
+                    ui_prefs::set_zoom(ctx, zoom + 0.1);
+                }
+            });
+        });
+    }
+
+    fn save_on_exit(&mut self, ctx: &egui::Context) {
         if !self.demo_mode {
             if let Some(ws) = &self.window_state {
                 ws.save(&self.meta.window_state_path());
             }
+            self.save_ui_prefs(ctx);
         }
     }
 }
@@ -297,6 +372,12 @@ pub trait RigModule: Sized + 'static {
         Vec::new()
     }
 
+    /// Where this app's source checkout is, so the Linux updater can rebuild it in place.
+    /// Implement as `openrig_core::source_build!("<cargo package>")` (it's `None` off Linux).
+    fn source_build() -> Option<crate::updater::SourceBuild> {
+        None
+    }
+
     /// Initializes the hardware module once the egui context and [`CoreShell`] are ready.
     /// Set `shell.demo_mode = true` here if running deterministic screenshot capture.
     fn init(cc: &eframe::CreationContext<'_>, shell: &mut CoreShell) -> Self;
@@ -311,6 +392,7 @@ pub trait RigModule: Sized + 'static {
 struct OpenRigHost<R: RigModule> {
     shell: CoreShell,
     rig: R,
+    ctx: egui::Context,
 }
 
 impl<R: RigModule> OpenRigHost<R> {
@@ -318,18 +400,23 @@ impl<R: RigModule> OpenRigHost<R> {
         theme::apply(&cc.egui_ctx);
         let mut shell = CoreShell::new(meta);
         shell.license_notices = R::license_notices();
+        shell.updater.set_source_build(R::source_build());
         let rig = R::init(cc, &mut shell);
+        // Screenshot (demo) runs always use the defaults and never write the file.
+        let prefs = if shell.demo_mode { UiPrefs::default() } else { UiPrefs::load(&shell.meta.ui_prefs_path()) };
+        shell.ui_prefs_saved = prefs.clone();
+        ui_prefs::install(&cc.egui_ctx, prefs);
         if !shell.demo_mode {
             shell.updater.start_check(cc.egui_ctx.clone(), true);
         }
-        Self { shell, rig }
+        Self { shell, rig, ctx: cc.egui_ctx.clone() }
     }
 }
 
 impl<R: RigModule> eframe::App for OpenRigHost<R> {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.rig.on_exit(&mut self.shell);
-        self.shell.save_on_exit();
+        self.shell.save_on_exit(&self.ctx);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

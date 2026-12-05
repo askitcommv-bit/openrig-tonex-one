@@ -138,7 +138,7 @@ pub fn decode_capture_buffer(raw: &[u8], frames: usize, fmt: StreamFormat, out: 
 /// Transparent soft-clipping safety limiter above `0.90` linear so high monitor boost
 /// (`+12 .. +24 dB`) sounds loud and musical on PC speakers/headphones without harsh hard-clipping.
 #[inline]
-fn soft_limit(x: f32) -> f32 {
+pub(crate) fn soft_limit(x: f32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }

@@ -14,14 +14,21 @@ Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite
 > - **No Warranty & Zero Liability**: All software, firmware, source code, binaries, and documentation in this repository are provided **"AS IS"**, without warranty of any kind, express or implied (including merchantability, fitness for a particular purpose, or non-infringement). In no event shall **askit.fun**, the repository owner, or any contributors be liable for any claim, hardware damage, bricked devices, data/preset loss, voided warranties, hearing or equipment damage, or any other direct, indirect, incidental, special, or consequential damages arising out of or in connection with the use or inability to use this repository.
 > - **No Affiliation**: This is an independent open-source project and is **not** affiliated with, endorsed by, or supported by IK Multimedia. All product names and trademarks are the property of their respective owners.
 
-## Download (Windows)
+## Download
 
-Download the latest Windows executable and checksum from **[Releases](https://github.com/askitcommv-bit/openrig-tonex-one/releases/latest)**:
+Get the latest version from **[Releases](https://github.com/askitcommv-bit/openrig-tonex-one/releases/latest)**.
 
-- `OpenRig-for-ToneX-One-v1.3.9.exe`
-- `OpenRig-for-ToneX-One-v1.3.9.exe.sha256`
+**Windows**
+- `OpenRig-for-ToneX-One-v1.4.6.exe`
+- `OpenRig-for-ToneX-One-v1.4.6.exe.sha256`
 
-The Windows app also includes a built-in GitHub updater that checks `askitcommv-bit/openrig-tonex-one` releases and verifies SHA-256 checksums before updating.
+**macOS 11 or later (experimental)**: one universal app for Apple Silicon and Intel, built on GitHub's Mac runners. It is attached to the release a few minutes after it's published, and it has **not been tested on a real Mac with the pedal yet**.
+- `OpenRig-for-ToneX-One-v1.4.6-macOS.dmg` (or `.zip`), each with a `.sha256`
+- The app isn't notarized yet, so macOS refuses it the first time: open **System Settings → Privacy & Security** and click **Open Anyway** once. The `.dmg` has a "Read Me First" with the steps.
+
+**Linux**: build from source (below).
+
+The app has a built-in updater: it checks this repository's releases and verifies the SHA-256 checksum before it installs anything. On Linux it fetches the release and rebuilds from your source folder.
 
 ## Highlights
 
@@ -32,11 +39,16 @@ The Windows app also includes a built-in GitHub updater that checks `askitcommv-
 - **Low-Latency PC Audio Mirroring & Dry DI Looper (Windows)** — WASAPI Exclusive / `IAudioClient3` Shared monitoring with live Monitor Volume (`-24` to `+24 dB` soft-limited), USB Re-Amp send, and built-in PC Dry DI Riff Looper.
 - **Built-In TONE3000 Browser & 3-Step Reversible Firmware Installer** — Try the firmware in RAM first, back up your factory flash before writing, and restore anytime.
 - **Precision Controls** — Mouse-wheel smallest-step fine-tuning on every hovered slider, plus keyboard & MIDI CC/footswitch mapping.
+- **Eight Classic-Pedal Compressors with Live Meters** — Opto, VCA Studio, Dyna, Ross, Blend, CS-3, FET and Squeezer, voiced after the pedals they're named for, with a live Gain bar and In / Out meters on the card.
+- **Auto-Save on the Pedal** — Edits made with the pedal's knobs or a controller plugged into it are saved on their own at the next quiet moment (tap ALT 5 times to turn it on or off). OpenRig takes them in when it next connects.
+- **See What's Unsaved** — Changed blocks and settings are marked in red, with the saved value shown on each slider.
+- **Fits Smaller Screens** — On short screens the chain switches to compact tiles. Drag the line under the chain to share the height, fold the preset panel away, and zoom with Ctrl − / + / 0.
+- **Pedal Knobs Everywhere** — Bass / Mid / Treble also drive the 3-band and 10-band EQs.
 
 ## Repository Layout
 
 - [`tonex-one/software/`](tonex-one/software/) — Rust / `egui` desktop editor (`OpenRig for ToneX One`)
-- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) — Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.3.5`)
+- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) — Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.3.8`)
 - [`core/`](core/) — Shared hardware-agnostic Rust crates (`openrig-core` and `openrig-audio`)
 
 ## Build from Source
@@ -48,6 +60,16 @@ cargo build --release --manifest-path tonex-one/software/Cargo.toml -p tonex-one
 ```
 
 Optional: set `TONE3000_PUBLISHABLE_KEY=t3k_pub_...` at build time to pre-configure the TONE3000 community browser.
+
+### macOS
+
+The release build comes from the **macOS build** workflow (`.github/workflows/macos.yml`), which runs on every `v*` tag and can be started by hand under **Actions**. To build on your own Mac:
+
+```bash
+sh tonex-one/software/scripts/package-macos.sh
+```
+
+It builds both architectures, merges them into one universal `OpenRig for ToneX One.app`, and writes the `.dmg` / `.zip` with checksums to `tonex-one/software/dist/`. Details: [`tonex-one/software/packaging/macos/README.md`](tonex-one/software/packaging/macos/README.md).
 
 ### Linux (Experimental / Untested — Build from Source)
 
@@ -69,24 +91,30 @@ Because Linux distributions vary widely, prebuilt Linux binaries are not provide
      ```bash
      sudo pacman -S base-devel pkgconf alsa-lib curl
      ```
-2. **Build and run**:
+2. **Build**:
    ```bash
    cargo build --release --manifest-path tonex-one/software/Cargo.toml -p tonex-one-software
-   ./tonex-one/software/target/release/tonex-one-software
    ```
-3. **Optional `udev` rule for Firmware Step 1 (NXP SDP RAM boot without `sudo`)**:
-   Create `/etc/udev/rules.d/99-openrig-tonex-one.rules`:
-   ```udev
-   SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1fc9", ATTRS{idProduct}=="0135", MODE="0666"
-   ```
-   Then reload:
+3. **Add it to your applications menu** (optional). `cargo build` only compiles the binary, so the desktop menu doesn't list it yet. Run this from the repo root to install the binary, icon and menu entry for your user (no `sudo` needed). Run it again after each rebuild:
    ```bash
-   sudo udevadm control --reload-rules && sudo udevadm trigger
+   sh core/packaging/linux/install.sh --binary tonex-one/software/target/release/tonex-one-software --id openrig-tonex-one --name "OpenRig for ToneX One" --comment "Editor for the ToneX One pedal, by askit.fun" --icon tonex-one/software/assets/logo/icon-512.png
+   ```
+   To remove it later: `sh core/packaging/linux/install.sh --id openrig-tonex-one --uninstall`.
+4. **Launch the app**: open **OpenRig for ToneX One** from your applications menu, or run it from a terminal:
+   ```bash
+   ~/.local/bin/openrig-tonex-one
+   ```
+   Skipped step 3? Run the build directly from the repo root instead: `./tonex-one/software/target/release/tonex-one-software`.
+   Later updates are one click: when the app shows a new version, **Update & Rebuild** rebuilds it from this folder in the background, then **Restart to update**.
+5. **Optional `udev` rule for Firmware Step 1 (NXP SDP RAM boot without `sudo`)**. One command writes the rule and reloads udev (asks for your password once):
+   ```bash
+   sh core/packaging/linux/install.sh --id openrig-tonex-one --udev 1fc9:0135
    ```
 
 **Current Linux feature notes:**
 - **Included (untested)**: Full `egui` Wayland/X11 editor, ALSA USB-MIDI pedal control (`midir`), `.nam` / `.wav` IR uploads, preset/setlist management, TONE3000 browser & update check (`curl`), Step 1 RAM boot (`/dev/hidraw*`), and Step 2/3 Backup & Install (USB-MIDI SysEx).
-- **Windows-only for now**: Built-in PC Audio Mirroring (`openrig-audio` WASAPI) and PC Dry DI Looper. Once flashed, the ToneX One pedal itself is a class-compliant USB Audio + USB MIDI device and can be routed directly via PipeWire, JACK, or ALSA.
+- **WSL2**: the editor builds and runs under WSLg. With the pedal attached through `usbipd-win`, the stock WSL kernel (6.6.x) has USB audio and `/dev/hidraw*`, but it is built without the ALSA sequencer (`CONFIG_SND_SEQUENCER`), so `midir` finds no MIDI ports and the editor can't talk to the pedal. Use the Windows build for hardware, or a custom WSL kernel with the sequencer enabled.
+- **Windows and macOS only for now**: Built-in PC Audio Mirroring (`openrig-audio` WASAPI) and PC Dry DI Looper. Once flashed, the ToneX One pedal itself is a class-compliant USB Audio + USB MIDI device and can be routed directly via PipeWire, JACK, or ALSA.
 
 ### Core Unit Tests
 

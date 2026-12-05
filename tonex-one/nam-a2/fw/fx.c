@@ -1,4 +1,6 @@
 #include "fx.h"
+#include "comp.h"
+#include "dsp_math.h"
 #include <stddef.h>
 
 extern void *memset(void *dst, int c, size_t n);
@@ -83,8 +85,8 @@ typedef struct {
     /* Gate */
     float    gate_env, gate_gain;
     uint32_t gate_hold_cnt;
-    /* Comp */
-    float    comp_env, comp_gain;
+    /* Comp (comp.c) */
+    comp_state_t comp;
     /* Filter / Wah */
     float    flt_env;
     uint32_t flt_lfo_ph;
@@ -190,10 +192,8 @@ void fx_reset_slot_state(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     memset(&g_slot_fx[slot_idx], 0, sizeof(fx_slot_state_t));
     g_slot_fx[slot_idx].gate_gain = 1.0f;
-    g_slot_fx[slot_idx].comp_gain = 1.0f;
+    comp_reset(&g_slot_fx[slot_idx].comp);
 }
-
-static inline float f_abs(float x) { return (x < 0.0f) ? -x : x; }
 
 static inline int16_t f_to_q15(float x) {
     if (x > 0.999f)  x = 0.999f;
@@ -205,35 +205,11 @@ static inline float q15_to_f(int16_t s) {
     return (float)s * (1.0f / 32760.0f);
 }
 
-static inline float fast_tanh(float x) {
-    if (x > 2.5f) return 1.0f;
-    if (x < -2.5f) return -1.0f;
-    float x2 = x * x;
-    return x * (27.0f + x2) / (27.0f + 9.0f * x2);
-}
-
 /* Smooth parabolic sine approximation in [-1, +1] from 32-bit phase (0 trig calls!) */
 static inline float lfo_sin_approx(uint32_t ph) {
     int32_t s = (int32_t)ph;
     float x = (float)s * (1.0f / 2147483648.0f);
     return 4.0f * x * (1.0f - f_abs(x));
-}
-
-/* Accurate 2^p (~0.003 cents max error across full range, zero trig/libm calls!) */
-static inline float fast_exp2(float p) {
-    int ip = (int)p;
-    if (p < (float)ip) ip--;
-    float fp = p - (float)ip;
-    float m = 1.0f + fp * (0.69314718f + fp * (0.24022651f + fp * (0.05550411f + fp * 0.00961813f)));
-    int exp = ip + 127;
-    if (exp < 1) return 0.0f;
-    if (exp > 250) exp = 250;
-    union { uint32_t u; float f; } scale = { (uint32_t)exp << 23 };
-    return m * scale.f;
-}
-
-static inline float db_to_lin_approx(float db) {
-    return fast_exp2(db * 0.1660964f);
 }
 
 /* 4-point Catmull-Rom cubic reader from circular Q15 delay ring (bright, low-aliasing 12-string!) */
@@ -510,45 +486,44 @@ void fx_process_gate(int slot_idx, float l[48], float r[48], const fx_block_t *b
 }
 
 /* ----------------------------------------------------------------------------
- * 1. COMPRESSOR (model: 0=Optical Smooth, 1=VCA Punch, 2=Dyna-Squish)
- *    p0=Sustain/Thresh, p1=Ratio/Squash, p2=Attack, p3=Makeup
+ * 1. COMPRESSOR: eight models voiced after classic compressors, see comp.h
  * ---------------------------------------------------------------------------- */
+/* Meter holds per slot since the last fx_take_comp_meters: the block gain (out vs in, dB) with
+ * the largest magnitude, and the In / Out peaks. Blocks quieter than -70 dBFS in don't count. */
+typedef struct {
+    float gain_db, in_pk, out_pk;
+    uint8_t has_gain;
+} comp_meter_t;
+static comp_meter_t g_comp_meter[FX_ASSIGNABLE_SLOTS];
+
+#define COMP_METER_MIN_E (1e-7f * 48.0f) /* -70 dBFS mean square over a block */
+
 void fx_process_comp(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
-    uint8_t m = fx_sub_model(b->model);
-    float thresh_db = -6.0f - ((float)b->p[0] * ((m == 2u ? 40.0f : 34.0f) / 127.0f));
-    float thresh    = db_to_lin_approx(thresh_db);
-    float ratio     = (m == 2u ? 3.5f : 1.5f) + ((float)b->p[1] * ((m == 2u ? 14.0f : 8.5f) / 127.0f));
-    float slope     = 1.0f - (1.0f / ratio);
-    float atk_ms    = (m == 1u ? 2.0f : 0.8f) + ((float)b->p[2] * ((m == 1u ? 60.0f : 45.0f) / 127.0f));
-    float atk_c     = 1.0f / (atk_ms * 48.0f);
-    float rel_c     = (m == 0u) ? 0.00022f : ((m == 1u) ? 0.00060f : 0.00045f);
-    float makeup_db = -6.0f + ((float)b->p[3] * (18.0f / 127.0f));
-    float makeup    = db_to_lin_approx(makeup_db);
-    float slew_c    = (m == 0u) ? 0.015f : 0.045f;
-
-    float env = st->comp_env;
-    float gn  = st->comp_gain;
-
-    for (int i = 0; i < 48; i++) {
-        float al = f_abs(l[i]);
-        float ar = f_abs(r[i]);
-        float pk = (al > ar) ? al : ar;
-        if (pk > env) env += atk_c * (pk - env);
-        else          env += rel_c * (pk - env);
-
-        float target = 1.0f;
-        if (env > thresh && env > 1e-6f) {
-            float over = env / thresh;
-            target = 1.0f / (1.0f + slope * (over - 1.0f));
-        }
-        gn += slew_c * (target - gn);
-        float total = gn * makeup;
-        l[i] *= total;
-        r[i] *= total;
+    comp_process(&st->comp, fx_sub_model(b->model), b->p, l, r);
+    comp_meter_t *m = &g_comp_meter[(slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? slot_idx : 0];
+    const comp_state_t *c = &st->comp;
+    if (c->m_in_pk > m->in_pk) m->in_pk = c->m_in_pk;
+    if (c->m_out_pk > m->out_pk) m->out_pk = c->m_out_pk;
+    if (c->m_in_e > COMP_METER_MIN_E) {
+        float g = 3.0103f * fast_log2((c->m_out_e + 1e-12f) / c->m_in_e);
+        if (!m->has_gain || f_abs(g) > f_abs(m->gain_db)) m->gain_db = g;
+        m->has_gain = 1u;
     }
-    st->comp_env = env;
-    st->comp_gain = gn;
+}
+
+__attribute__((optimize("Os")))  /* 25 times a second: keep it small, not unrolled */
+void fx_take_comp_meters(uint8_t gain[FX_ASSIGNABLE_SLOTS], float in_pk[FX_ASSIGNABLE_SLOTS],
+                         float out_pk[FX_ASSIGNABLE_SLOTS]) {
+    for (int i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
+        comp_meter_t *m = &g_comp_meter[i];
+        float s = m->has_gain ? 64.0f + 2.0f * m->gain_db : 64.0f;
+        s += (s >= 0.0f) ? 0.5f : -0.5f;
+        gain[i] = (s >= 127.0f) ? 127u : (s <= 0.0f) ? 0u : (uint8_t)s;
+        in_pk[i] = m->in_pk;
+        out_pk[i] = m->out_pk;
+        *m = (comp_meter_t){ 0 };
+    }
 }
 
 /* ----------------------------------------------------------------------------

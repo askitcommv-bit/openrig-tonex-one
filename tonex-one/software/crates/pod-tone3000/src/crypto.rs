@@ -1,5 +1,5 @@
-//! The bits of crypto sign-in needs, from Windows: random bytes and SHA-256 for PKCE, and
-//! DPAPI so the saved sign-in can only be read by this Windows user.
+//! The bits of crypto sign-in needs, from the OS: random bytes and SHA-256 for PKCE, and a
+//! per-user vault for the saved sign-in (DPAPI on Windows, the login Keychain on macOS).
 
 /// URL-safe base64 without padding (RFC 4648 §5), as PKCE uses.
 pub fn base64url(bytes: &[u8]) -> String {
@@ -49,7 +49,11 @@ pub fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub use platform::{protect, random, sha256, unprotect};
+pub use platform::{forget, protect, random, saved_without_unlocking, sha256, unprotect};
+
+#[cfg(target_os = "macos")]
+#[path = "crypto/macos.rs"]
+mod platform;
 
 #[cfg(windows)]
 mod platform {
@@ -101,9 +105,17 @@ mod platform {
     pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
         dpapi(data, false)
     }
+
+    /// DPAPI keeps nothing outside the token file.
+    pub fn forget() {}
+
+    /// DPAPI unlocks silently, so callers just unlock to find out.
+    pub fn saved_without_unlocking(_sealed: &[u8]) -> Option<bool> {
+        None
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 mod platform {
     pub fn random(n: usize) -> Vec<u8> {
         // Not used for real off Windows (sign-in needs WinHTTP); time-seeded is enough to build.
@@ -120,6 +132,12 @@ mod platform {
     }
 
     pub fn unprotect(_: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    pub fn forget() {}
+
+    pub fn saved_without_unlocking(_sealed: &[u8]) -> Option<bool> {
         None
     }
 }
@@ -145,12 +163,19 @@ mod tests {
         assert_eq!(url_decode("100%"), "100%");
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn pkce_challenge_matches_rfc7636_example() {
         // RFC 7636 appendix B.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert_eq!(base64url(&sha256(verifier.as_bytes())), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        assert_eq!(random(300).len(), 300);
+    }
+
+    /// Not on macOS: a CI runner's Keychain may be locked, and the item would outlive the test.
+    #[cfg(windows)]
+    #[test]
+    fn protect_round_trips() {
         assert_eq!(unprotect(&protect(b"secret").unwrap()).unwrap(), b"secret");
     }
 }

@@ -11,7 +11,7 @@ pub enum Flow {
     Recording,
 }
 
-/// Low-latency engine strategy (Windows WASAPI; mapped to native equivalents on other OSes).
+/// Low-latency engine strategy (Windows WASAPI; mapped to Core Audio buffer sizes on macOS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LatencyMode {
     /// **Recommended default.** Uses Windows 10/11 `IAudioClient3::InitializeSharedAudioStream`
@@ -29,11 +29,34 @@ pub enum LatencyMode {
 }
 
 impl LatencyMode {
+    /// The modes this platform's backend can honour, in picker order. macOS Core Audio always
+    /// shares the device (with a per-process low-latency buffer), so it has no Exclusive mode.
+    pub fn available() -> &'static [LatencyMode] {
+        #[cfg(target_os = "macos")]
+        {
+            &[LatencyMode::SharedLowLatency, LatencyMode::SharedStandard]
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            &[LatencyMode::SharedLowLatency, LatencyMode::Exclusive, LatencyMode::SharedStandard]
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn label(self) -> &'static str {
         match self {
             LatencyMode::SharedLowLatency => "Low-Latency Shared (Win10+)",
             LatencyMode::Exclusive => "Exclusive (ASIO-Class)",
             LatencyMode::SharedStandard => "Standard Shared",
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn label(self) -> &'static str {
+        match self {
+            LatencyMode::SharedLowLatency => "Low-Latency (Core Audio)",
+            LatencyMode::Exclusive => "Exclusive (not on macOS)",
+            LatencyMode::SharedStandard => "Standard (Core Audio)",
         }
     }
 

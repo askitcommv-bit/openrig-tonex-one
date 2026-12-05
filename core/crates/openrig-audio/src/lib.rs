@@ -28,6 +28,9 @@ pub mod router;
 pub mod types;
 
 pub use backend::{list_endpoints, resolve_endpoint};
+/// A device's own output volume control (macOS); the DI looper shows it when the device has one.
+#[cfg(target_os = "macos")]
+pub use backend::{device_volume, set_device_volume, DeviceVolume};
 pub use bridge::{DualRigBridge, DualRigConfig, DualRigTelemetry};
 pub use pull::{CaptureSource, PullCapture, PullCaptureConfig};
 pub use push::{PushRender, PushRenderConfig};

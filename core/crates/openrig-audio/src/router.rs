@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::backend::{
-    boost_audio_thread, ensure_com, resolve_endpoint, CaptureStream, RenderStream, WaitOutcome,
+    ensure_com, resolve_endpoint, CaptureStream, RenderStream, WaitOutcome,
 };
 use crate::convert::db_to_linear;
 use crate::resampler::AdaptiveResampler;
@@ -441,7 +441,7 @@ fn start_session(
     let cap_name = format!("openrig-cap-{label}");
     let cap_thread = thread::Builder::new().name(cap_name).spawn(move || {
         ensure_com();
-        let _mmcss = boost_audio_thread();
+        let _rt = cap.realtime_guard();
         let mut scratch: Vec<[f32; 2]> = Vec::with_capacity(2048);
         let mut big_packet_streak = 0u32;
         let mut tracked_burst = cap_period_init;
@@ -492,7 +492,7 @@ fn start_session(
     let ren_max_block = ren_info.buffer_frames.max(ren_info.period_frames).max(256) as usize;
     let ren_thread = thread::Builder::new().name(ren_name).spawn(move || {
         ensure_com();
-        let _mmcss = boost_audio_thread();
+        let _rt = ren.realtime_guard();
         let mut resampler = AdaptiveResampler::new(cap_rate, ren_rate, target_fill);
         let mut scratch: Vec<[f32; 2]> = Vec::with_capacity(2048);
         let mut smooth_peak = 0.0f32;

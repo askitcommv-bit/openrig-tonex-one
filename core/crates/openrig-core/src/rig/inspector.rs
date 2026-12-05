@@ -128,11 +128,24 @@ pub fn card_frame(selected: bool, color: Color32) -> egui::Frame {
 /// Colour bar + small overline + big title, as every card starts. Call inside a horizontal row
 /// so controls (ON button, model picker…) can follow it.
 pub fn card_header(ui: &mut egui::Ui, color: Color32, lit: bool, overline: &str, title: &str) {
+    card_header_unsaved(ui, color, lit, overline, title, &[]);
+}
+
+/// [`card_header`] for a card with unsaved changes (`changes` = what differs from the saved
+/// preset; empty = none): the title turns red with a `*`, and its hover lists them.
+pub fn card_header_unsaved(ui: &mut egui::Ui, color: Color32, lit: bool, overline: &str, title: &str, changes: &[String]) {
     let (bar, _) = ui.allocate_exact_size(vec2(5.0, 30.0), Sense::hover());
     ui.painter().rect_filled(bar, CornerRadius::same(3), if lit { color } else { theme::MUTED });
     ui.vertical(|ui| {
         ui.label(RichText::new(overline).size(10.0).color(theme::MUTED));
-        ui.label(RichText::new(title).size(16.5).strong().color(if lit { theme::TEXT } else { theme::MUTED }));
+        match super::unsaved::hover_line(changes) {
+            None => {
+                ui.label(RichText::new(title).size(16.5).strong().color(if lit { theme::TEXT } else { theme::MUTED }));
+            }
+            Some(line) => {
+                ui.label(RichText::new(format!("{title} *")).size(16.5).strong().color(super::unsaved::UNSAVED)).on_hover_text(line);
+            }
+        }
     });
 }
 

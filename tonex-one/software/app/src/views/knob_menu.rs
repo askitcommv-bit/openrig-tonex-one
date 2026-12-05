@@ -10,7 +10,7 @@ use crate::intent::Intent;
 use crate::theme;
 use crate::tonex::{KnobMode, TonexIntent, TonexManager};
 use eframe::egui::{self, RichText};
-use pod_midi::tonex::{fx_effective_block, TonexKnobMap, TonexKnobTarget, FX_NUM_BLOCKS, KNOB_BUILTIN_JOBS, KNOB_LAYER_NAMES, KNOB_NAMES};
+use pod_midi::tonex::{fx_effective_block, TonexKnobMap, TonexKnobTarget, FX_EQ, FX_NUM_BLOCKS, KNOB_BUILTIN_JOBS, KNOB_LAYER_NAMES, KNOB_NAMES};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -65,6 +65,17 @@ fn note_name(ctx: &egui::Context, t: TonexKnobTarget, label: &str) {
     }
 }
 
+/// The slider label of block `block` setting `pidx`, once a card has shown it.
+pub fn setting_name(ctx: &egui::Context, block: usize, pidx: usize) -> Option<String> {
+    ctx.data(|d| d.get_temp::<Arc<HashMap<(u8, u8), String>>>(names_id())).and_then(|m| m.get(&(block as u8, pidx as u8)).cloned())
+}
+
+/// Remembers the label of a setting shown by a slider other than [`attach`]'s (e.g. the built-in
+/// Gain / Bass / Mid / Treble CC sliders).
+pub fn remember_setting_name(ctx: &egui::Context, block: usize, pidx: usize, label: &str) {
+    note_name(ctx, TonexKnobTarget { block: block as u8, pidx: pidx as u8 }, label);
+}
+
 /// "Delay · Mix": the block's name and the setting's slider label (if it has been shown).
 fn target_name(ctx: &egui::Context, p: &Published, t: TonexKnobTarget) -> String {
     let blk = t.block as usize;
@@ -80,8 +91,19 @@ fn target_name(ctx: &egui::Context, p: &Published, t: TonexKnobTarget) -> String
 fn knob_job(ctx: &egui::Context, p: &Published, layer: usize, knob: usize) -> String {
     match p.map.layers[layer][knob] {
         Some(t) => target_name(ctx, p, t),
-        None => KNOB_BUILTIN_JOBS[layer][knob].to_string(),
+        None => builtin_job(p, layer, knob),
     }
+}
+
+/// A knob's built-in job in this preset: on a multi-band EQ (3-band parametric, 10-band graphic /
+/// parametric) the Main-layer Bass / Mid / Treble drive the EQ's bands (Firmware v1.3.7+).
+fn builtin_job(p: &Published, layer: usize, knob: usize) -> String {
+    let sub = pod_midi::tonex::fx_sub_model(FX_EQ, p.models[FX_EQ]);
+    if layer == 0 && (4..=6).contains(&sub) {
+        let part = ["low", "mid", "high"][knob.min(2)];
+        return if sub == 4 { format!("EQ {part} band gain") } else { format!("EQ {part} bands") };
+    }
+    KNOB_BUILTIN_JOBS[layer][knob].to_string()
 }
 
 fn knob_label(layer: usize, knob: usize) -> String {
@@ -100,7 +122,7 @@ pub fn attach(ui: &mut egui::Ui, resp: &egui::Response, block: usize, pidx: usiz
             .on_hover_text(format!(
                 "On the pedal, the {} knob controls this setting in this preset (instead of {}).",
                 knob_label(l, k),
-                KNOB_BUILTIN_JOBS[l][k]
+                builtin_job(&p, l, k)
             ));
     }
 
@@ -137,7 +159,7 @@ pub fn attach(ui: &mut egui::Ui, resp: &egui::Response, block: usize, pidx: usiz
         }
         if let Some((l, k)) = p.map.knob_of(t) {
             ui.separator();
-            if ui.button(format!("Remove from {} knob (back to {})", knob_label(l, k), KNOB_BUILTIN_JOBS[l][k])).clicked() {
+            if ui.button(format!("Remove from {} knob (back to {})", knob_label(l, k), builtin_job(&p, l, k))).clicked() {
                 out.push(Intent::Tonex(TonexIntent::SetKnob { layer: l, knob: k, target: None }));
                 ui.close_menu();
             }
@@ -148,9 +170,18 @@ pub fn attach(ui: &mut egui::Ui, resp: &egui::Response, block: usize, pidx: usiz
 /// Toolbar button that opens the Pedal knobs drawer (next to Footswitch).
 pub fn toolbar_button(ui: &mut egui::Ui, tonex: &mut TonexManager) {
     let arrow = if tonex.show_knob_drawer { "▴" } else { "▾" };
+    let hover = "What the pedal's Bass / Mid / Treble knobs control in this preset, on the Main and ALT layers";
+    let unsaved = super::unsaved::knobs_changed(ui.ctx());
+    let label = if unsaved {
+        RichText::new(format!("Pedal knobs: {} * {arrow}", tonex.knob_mode.label())).color(openrig_core::rig::unsaved::UNSAVED)
+    } else {
+        RichText::new(format!("Pedal knobs: {} {arrow}", tonex.knob_mode.label()))
+    };
     if ui
-        .selectable_label(tonex.show_knob_drawer, format!("Pedal knobs: {} {arrow}", tonex.knob_mode.label()))
-        .on_hover_text("What the pedal's Bass / Mid / Treble knobs control in this preset, on the Main and ALT layers")
+        .selectable_label(tonex.show_knob_drawer, label)
+        .on_hover_text(if unsaved { format!("{hover}
+
+Unsaved: knob assignments") } else { hover.to_string() })
         .clicked()
     {
         tonex.show_knob_drawer = !tonex.show_knob_drawer;
@@ -191,13 +222,13 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
                     Some(t) => {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(target_name(ui.ctx(), &p, t)).size(11.5).strong().color(theme::CYAN));
-                            if ui.small_button("×").on_hover_text(format!("Back to {}", KNOB_BUILTIN_JOBS[layer][knob])).clicked() {
+                            if ui.small_button("×").on_hover_text(format!("Back to {}", builtin_job(&p, layer, knob))).clicked() {
                                 out.push(Intent::Tonex(TonexIntent::SetKnob { layer, knob, target: None }));
                             }
                         });
                     }
                     None => {
-                        ui.label(RichText::new(KNOB_BUILTIN_JOBS[layer][knob]).size(11.5).color(theme::TEXT));
+                        ui.label(RichText::new(builtin_job(&p, layer, knob)).size(11.5).color(theme::TEXT));
                     }
                 }
             }

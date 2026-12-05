@@ -43,7 +43,9 @@ SOURCES = [
     ("usb_host.c", os.path.join(SCRIPT_DIR, "usb_host.c"), ["-Os"]),
     ("usb_role.c", os.path.join(SCRIPT_DIR, "usb_role.c"), ["-Os"]),
     ("qspi_ro.c", os.path.join(SCRIPT_DIR, "qspi_ro.c"), ["-Os"]),
+    ("autosave.c", os.path.join(SCRIPT_DIR, "autosave.c"), ["-Os"]),
     ("fx.c",      os.path.join(SCRIPT_DIR, "fx.c"),      ["-O3", "-ffast-math"]),
+    ("comp.c",    os.path.join(SCRIPT_DIR, "comp.c"),    ["-O2", "-ffast-math"]),  # -O3 unrolls it to 4.5 KB for no gain
     ("amp_sim.c", os.path.join(SCRIPT_DIR, "amp_sim.c"), ["-O3", "-ffast-math"]),
     ("cab_ir.c",  os.path.join(SCRIPT_DIR, "cab_ir.c"),  ["-O3", "-ffast-math"]),
     ("tuner.c",   os.path.join(SCRIPT_DIR, "tuner.c"),   ["-O3", "-ffast-math"]),

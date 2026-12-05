@@ -7,6 +7,16 @@ use std::path::{Path, PathBuf};
 
 const APP_DIR: &str = "pod-hd-open";
 
+/// `%APPDATA%\pod-hd-open` on Windows, `~/Library/Application Support/pod-hd-open` on macOS.
+#[cfg(target_os = "macos")]
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Application Support"))
+        .unwrap_or_else(std::env::temp_dir)
+        .join(APP_DIR)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))

@@ -1,8 +1,8 @@
 [package]
 name = "openrig-audio"
-description = "Modular ultra-low-latency cross-device audio router (WASAPI Exclusive / IAudioClient3 Shared + adaptive clock-drift resampler) for OpenRig apps"
+description = "Modular ultra-low-latency cross-device audio router (WASAPI Exclusive / IAudioClient3 Shared on Windows, Core Audio HAL on macOS, adaptive clock-drift resampler) for OpenRig apps"
 edition.workspace = true
-version = "1.4.0"
+version = "1.5.0"
 license.workspace = true
 
 [dependencies]

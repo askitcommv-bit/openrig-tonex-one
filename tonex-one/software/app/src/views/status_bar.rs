@@ -73,7 +73,10 @@ pub fn show(
                 shell.show_footer_right(
                     ui,
                     ctx,
-                    "Ctrl+S save · Drag blocks/presets · Right-click: Map Key / MIDI",
+                    &format!(
+                        "{} save · Drag blocks/presets · Right-click: Map Key / MIDI",
+                        openrig_core::key_map::command_shortcut_label("S")
+                    ),
                 );
             });
         });
