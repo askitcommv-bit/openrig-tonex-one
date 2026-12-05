@@ -62,6 +62,10 @@ cargo build --release --manifest-path tonex-one/software/Cargo.toml -p tonex-one
 Optional: set `TONE3000_PUBLISHABLE_KEY=t3k_pub_...` at build time to pre-configure the TONE3000 community browser.
 
 ### macOS
+You might need to run this command after you have allowed it in security settings;
+```bash
+xattr -cr "/Applications/OpenRig for ToneX One.app"
+```
 
 The release build comes from the **macOS build** workflow (`.github/workflows/macos.yml`), which runs on every `v*` tag and can be started by hand under **Actions**. To build on your own Mac:
 
