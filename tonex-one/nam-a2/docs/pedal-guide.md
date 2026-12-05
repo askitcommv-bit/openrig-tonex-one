@@ -2,7 +2,7 @@
 
 Reference for the user guide (askit website) and support answers. Written from the firmware source (`fw/main.c`, `fw/usb_role.c`, `fw/usb_host.c`), so it describes what the pedal really does. Keep it in step with the firmware: when a behaviour changes, change this file in the same commit.
 
-Versions: the released OpenRig is **v1.2.23**, which installs firmware **v1.2.10**. Everything here is in that release unless marked otherwise. Marked **v1.2.15 / app v1.2.32** = built, in the next OpenRig release. Marked **v1.3.0 / v1.3.1** = built and tested from RAM, not released yet.
+Versions: this describes firmware **v1.3.8**, which OpenRig **v1.4.6** installs (released 2026-12-05). A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
 
 ## Footswitch (stomp)
 
@@ -31,6 +31,7 @@ In the tuner, letting go of the footswitch (after a tap or a hold) closes it.
 | Hold | shows the footswitch mode in white (Bass = A/B Dual, Mid = Stomp Bypass, Treble = Extended Cycle). With a controller plugged into the pedal, Bass / Mid / Treble flash green instead (learn mode). |
 | Hold + tap the stomp switch | next footswitch mode (A/B Dual → Stomp Bypass → Extended Cycle); the white light moves with it. Saved when ALT is released. |
 | **v1.3.0**, with a controller plugged into the pedal: hold + press a controller button | binds that button to the current preset (see "Learn a preset button on the pedal"). |
+| **v1.3.6** Tap 5 times quickly (each tap within 0.6 s of the last) | auto-save on / off (see "Auto-save"). The knob layer ends where it was before the first tap. |
 
 (Before firmware v1.3.1, holding ALT for 1.2 s toggled A/B ⇄ Stomp and couldn't get back to Extended Cycle.)
 
@@ -47,6 +48,20 @@ On the ALT layer, turning the gate, delay or reverb knob all the way down switch
 
 Bass, Mid and Treble can be reassigned per preset in OpenRig, on either layer. A knob only takes over once you actually turn it, so loading a preset or a MIDI change isn't overwritten by where the knob happens to sit.
 
+**Multi-band EQs (v1.3.7).** With the EQ block set to 3-Band Parametric, 10-Band Graphic or 10-Band Parametric, Bass / Mid / Treble work on its bands:
+- **3-Band Parametric:** each knob sets its band's gain (Bass the lowest band, Mid the middle, Treble the highest): fully left −12 dB, noon 0 dB, fully right +12 dB.
+- **10-Band Graphic and Parametric:** Bass moves the 3 lowest bands, Mid the 4 middle ones and Treble the 3 highest (by frequency). They move together from where they were, so the curve keeps its shape.
+
+## Auto-save (v1.3.6)
+
+With auto-save on, edits made on the pedal are saved to the preset by themselves: its knobs (both layers, knobs assigned per preset included), and effect settings, effect on/off and the split changed from a MIDI controller plugged into the pedal. Stepping on bypass and the tuner aren't edits.
+
+- **When:** once the knobs have settled (3 s) and the guitar has been quiet for about 1.5 s. Writing the pedal's memory stops the sound for about 0.1 s, so it never saves mid-note: the output fades out over 8 ms, the preset is saved, and it fades back in.
+- **Switching presets before then keeps the edit:** the pedal holds it for that preset and saves it at the next quiet moment.
+- **On / off on the pedal: tap ALT 5 times quickly.** A green light runs Treble → Mid → Bass five times for on (counterclockwise, unlocking), a red one Bass → Mid → Treble for off (clockwise, locking). Also the **Auto-save** switch in OpenRig's toolbar. Off by default; the setting survives power-off.
+- **While OpenRig is connected, OpenRig does the saving** (Save and Reset work as usual) and the pedal doesn't auto-save. When OpenRig next connects, it reads back every preset the pedal saved on its own, even after power-off, and says which. A controller's **Save preset** button pressed on the pedal is taken in the same way.
+- A firmware test loaded into RAM (OpenRig's Step 1) never writes the pedal's memory, so auto-save is off there.
+
 ## Lights
 
 **ALT light**
@@ -55,7 +70,7 @@ Bass, Mid and Treble can be reassigned per preset in OpenRig, on either layer. A
 |---|---|
 | preset colour | the active preset (each preset has its own colour, set in OpenRig) |
 | off | bypassed |
-| blinking | knobs are on the ALT layer |
+| blinking | knobs are on the ALT layer. **v1.3.7:** also in Extended Cycle mode with the position lights on: in the step's colour when ALT marks the step, white otherwise |
 | slow pulsing cyan | tuner is on |
 | **v1.3.0** three blue blinks | a controller plugged into the pedal is ready |
 
@@ -67,6 +82,7 @@ Bass, Mid and Treble can be reassigned per preset in OpenRig, on either layer. A
 | cyan flash | the knob under it was turned (or a MIDI message changed that knob) |
 | **v1.3.0** flashing green (while ALT is held) | learn mode: press a controller button to bind it to this preset |
 | running Bass → Mid → Treble / all blinking / steady cyan (while the footswitch is held) | letting go now = next preset / bypass / tuner (v1.3.2) |
+| green running Treble → Mid → Bass, or red running Bass → Mid → Treble, five times (after 5 quick ALT taps) | auto-save turned on / off (v1.3.6) |
 
 **Cycle mode position display** (optional, set in OpenRig): instead of the level meter, the four lights show where you are in the cycle list:
 - 4 per bank: one light per position (Bass, Mid, Treble, ALT), next bank in the next colour;
@@ -94,7 +110,7 @@ Each of the ten effect slots can hold any effect type. Some effects keep their o
 
 OpenRig says so when a preset is at a limit, and changes nothing. Before v1.3.3: one Delay, one Reverb and one Pitch per preset.
 
-## MIDI mappings on the pedal## MIDI mappings on the pedal
+## MIDI mappings on the pedal
 
 OpenRig maps MIDI notes, CCs and program changes to pedal functions (right-click an effect, knob or preset, then press the controller button). Up to **64 mappings are stored on the pedal** and work without the computer. What a mapping can do: select a preset, next / previous preset, bypass, tuner, trails, an effect on or off, an effect parameter or knob value (continuous, e.g. a fader or expression pedal), footswitch mode, A/B split on or off and its blend, save the preset.
 
