@@ -2,6 +2,11 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.22] — 2026-12-05 (Bundled Firmware v1.3.12)
+
+### Fixed
+- **Meter / tuner SysEx only while the OpenRig app is present** (Firmware v1.3.12, [#8](https://github.com/askitcommv-bit/openrig-tonex-one/issues/8)). Pedal ↔ USB-MIDI host with the editor closed no longer streams ~25 Hz meter traffic (e.g. CME H4MIDI TX lights / bus load). Reuses the existing host PING window (`autosave_host_present`).
+
 ## [v1.4.21] — 2026-12-05 (Bundled Firmware v1.3.11)
 
 ### Fixed
