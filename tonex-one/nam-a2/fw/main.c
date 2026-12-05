@@ -248,7 +248,7 @@ static void send_ping_reply(void) {
         st->bypass & 1u,
         st->route_mode & 0x7Fu,
         st->color_idx & 7u,
-        11,                                    /* patch = 11 -> v1.3.11 */
+        12,                                    /* patch = 12 -> v1.3.12 */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
         0xF7
     };
@@ -2492,7 +2492,11 @@ void fw_main(void) {
             }
 
             const usb_stats_t *us = usb_dev_stats();
-            if (us->configured && g_backup_led_mode == 0u && ((tick_count & 3u) == 0u) && usb_midi_tx_idle()) {
+            /* Meter/tuner SysEx only while the OpenRig app is present (PING within ~4 s).
+             * Otherwise a USB-MIDI host (e.g. CME H4MIDI) sees continuous TX with no listener
+             * and may load the shared bus — GitHub issue #8. */
+            if (us->configured && g_backup_led_mode == 0u && ((tick_count & 3u) == 0u)
+                && usb_midi_tx_idle() && autosave_host_present()) {
                 if (tuner_state()->active) {
                     send_tuner_sysex();  /* 25 fps live Chromatic Tuner pitch telemetry while tuning */
                 } else {

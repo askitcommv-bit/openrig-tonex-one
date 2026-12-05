@@ -15,6 +15,6 @@ pub mod toolbar;
 pub mod unsaved;
 
 pub use flow::{flow_header, flow_title_row, paint_inline_vu, show_signal_flow, show_signal_flow_with, small_arrow, DraggedRigBlock, FlowDensity, FlowHost, FlowMetrics};
-pub use inspector::{card_frame, card_header, card_header_unsaved, clicked_inside, inline_label, inspector_view_bar, left_label, note, on_button, show_inspector_stack, typable_f32, typable_u8, InspectorHost};
+pub use inspector::{card_frame, card_header, card_header_unsaved, clicked_inside, inline_label, inspector_view_bar, left_label, note, on_button, show_inspector_stack, slider_change_is_primary, typable_f32, typable_u8, InspectorHost};
 pub use split::FlowSplit;
 pub use model::{BlockActions, BlockId, BlockTile, BlockType, FlowLayout, FlowView, InspectorFilter, IoTile, LaneId, LaneRole, LaneSpec, NodeId, NodeTile, RigEvent};

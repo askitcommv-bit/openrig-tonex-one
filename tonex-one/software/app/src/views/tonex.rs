@@ -3246,6 +3246,10 @@ fn fx_slider_limited(
             rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
         }
         apply_wheel_u8_distinct(ui, &mut r, &mut v, 0..=127, &fmt);
+        // Right-click opens Pedal knob — don't treat secondary press as a value drag (#9).
+        if r.changed() && !rig::slider_change_is_primary(ui, &r) {
+            v = value;
+        }
         if limit < 127 {
             if r.changed() && v > limit {
                 v = limit;
@@ -3262,10 +3266,11 @@ fn fx_slider_limited(
             p.line_segment([egui::pos2(x, rect.top() + 1.0), egui::pos2(x, rect.bottom() - 1.0)], egui::Stroke::new(2.0_f32, theme::WARN));
             r = r.on_hover_text(format!("Stops at {}: the delay memory the other delay leaves free", fmt(limit)));
         }
-        if rig::typable_u8(ui, ("fx", block, pidx), 64.0, &mut v, 0..=limit, &fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED)) {
+        let typed = rig::typable_u8(ui, ("fx", block, pidx), 64.0, &mut v, 0..=limit, &fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
+        if typed {
             r.mark_changed();
         }
-        if r.changed() {
+        if typed || (v != value && rig::slider_change_is_primary(ui, &r)) {
             out.push(Intent::Tonex(TonexIntent::SetFxParam { block, pidx, value: v }));
         }
         knob_menu::attach(ui, &r, block, pidx, label, out);
@@ -3286,10 +3291,15 @@ fn cc_slider(ui: &mut egui::Ui, label: &str, cc: u8, value: u8, midi: Midi, out:
             rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
         }
         apply_wheel_u8_distinct(ui, &mut r, &mut v, 0..=127, pct_fmt);
-        if rig::typable_u8(ui, ("cc", cc), 64.0, &mut v, 0..=127, pct_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED)) {
+        // Right-click opens MIDI / Pedal knob — don't move the value (#9).
+        if r.changed() && !rig::slider_change_is_primary(ui, &r) {
+            v = value;
+        }
+        let typed = rig::typable_u8(ui, ("cc", cc), 64.0, &mut v, 0..=127, pct_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
+        if typed {
             r.mark_changed();
         }
-        if r.changed() {
+        if typed || (v != value && rig::slider_change_is_primary(ui, &r)) {
             out.push(Intent::Tonex(TonexIntent::SetCc { cc, value: v }));
         }
         if let Some((block, pidx)) = knob {

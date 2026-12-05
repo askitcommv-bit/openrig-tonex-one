@@ -262,6 +262,21 @@ fn typable_readout(ui: &mut egui::Ui, id: egui::Id, width: f32, shown: String, s
 /// unit it shows ("300" for 300 ms, "-6" for -6.0 dB, "L 20" for a pan), Enter sets the nearest
 /// step, Esc or clicking away cancels. Returns true when the value changed. `style` styles the
 /// readout text like the label it replaces.
+/// egui's [`Slider`] treats a secondary-button press as a value edit. Right-click menus
+/// (Pedal knob / MIDI map) need the value left alone — call this after `ui.add(Slider…)`
+/// and only apply the change when it returns `true`.
+pub fn slider_change_is_primary(ui: &egui::Ui, response: &egui::Response) -> bool {
+    if !response.changed() {
+        return false;
+    }
+    let secondary = response.clicked_by(egui::PointerButton::Secondary)
+        || ui.input(|i| {
+            i.pointer.button_down(egui::PointerButton::Secondary)
+                || i.pointer.button_released(egui::PointerButton::Secondary)
+        });
+    !secondary
+}
+
 pub fn typable_u8(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
