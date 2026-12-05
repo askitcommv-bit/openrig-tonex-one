@@ -22,9 +22,16 @@ Get the latest version from **[Releases](https://github.com/askitcommv-bit/openr
 - `OpenRig-for-ToneX-One-v1.4.6.exe`
 - `OpenRig-for-ToneX-One-v1.4.6.exe.sha256`
 
-**macOS 11 or later (experimental)**: one universal app for Apple Silicon and Intel, built on GitHub's Mac runners. It is attached to the release a few minutes after it's published, and it has **not been tested on a real Mac with the pedal yet**.
+**macOS 11 or later (experimental)**: one universal app for Apple Silicon and Intel, built on GitHub's Mac runners. It is attached to the release a few minutes after it's published.
 - `OpenRig-for-ToneX-One-v1.4.6-macOS.dmg` (or `.zip`), each with a `.sha256`
 - The app isn't notarized yet, so macOS refuses it the first time: open **System Settings → Privacy & Security** and click **Open Anyway** once. The `.dmg` has a "Read Me First" with the steps.
+
+You might also need to run this command after you have allowed it in security settings;
+
+```bash
+xattr -cr "/Applications/OpenRig for ToneX One.app"
+```
+
 
 **Linux**: build from source (below).
 
@@ -62,10 +69,6 @@ cargo build --release --manifest-path tonex-one/software/Cargo.toml -p tonex-one
 Optional: set `TONE3000_PUBLISHABLE_KEY=t3k_pub_...` at build time to pre-configure the TONE3000 community browser.
 
 ### macOS
-You might need to run this command after you have allowed it in security settings;
-```bash
-xattr -cr "/Applications/OpenRig for ToneX One.app"
-```
 
 The release build comes from the **macOS build** workflow (`.github/workflows/macos.yml`), which runs on every `v*` tag and can be started by hand under **Actions**. To build on your own Mac:
 
