@@ -158,4 +158,40 @@ impl AppMeta {
     pub fn ui_prefs_path(&self) -> PathBuf {
         self.window_state_path().with_extension("ui.json")
     }
+
+    /// This app's key on askit.fun's shared OpenRig support page, read from its repository name
+    /// (`openrig-tonex-one` → `tonexone`, `openrig-standalone` → `standalone`,
+    /// `openrig-pod-hd-pro` → `podhdpro`), so a supporter is recorded under the app they came from.
+    /// Empty for generic OpenRig (no `openrig-<app>` repository).
+    pub fn support_app_key(&self) -> String {
+        let repo = self.github_repo.rsplit('/').next().unwrap_or("");
+        repo.strip_prefix("openrig-")
+            .map(|app| {
+                app.chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn support_app_key_follows_the_repository() {
+        let mut meta = AppMeta::generic("1.0.0");
+        assert_eq!(meta.support_app_key(), "");
+        for (repo, key) in [
+            ("askitcommv-bit/openrig-tonex-one", "tonexone"),
+            ("askitcommv-bit/openrig-standalone", "standalone"),
+            ("askitcommv-bit/openrig-pod-hd-pro", "podhdpro"),
+            ("someone/fork", ""),
+        ] {
+            meta.github_repo = repo.into();
+            assert_eq!(meta.support_app_key(), key, "{repo}");
+        }
+    }
 }

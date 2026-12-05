@@ -76,6 +76,8 @@ pub struct Support {
     pub open: bool,
     just_opened: bool,
     user_agent: String,
+    /// The support page, naming this app when known (`support_page_url`).
+    support_url: String,
     state_path: PathBuf,
     cache_path: PathBuf,
     prompt_seen: bool,
@@ -87,11 +89,13 @@ impl Support {
     /// Loads local support state and cached shout-outs from `meta.data_dir()`. Never touches network.
     pub fn from_meta(meta: &AppMeta) -> Self {
         let dir = meta.data_dir();
-        Self::with_paths(
+        let mut support = Self::with_paths(
             dir.join("support_state.json"),
             dir.join("supporters.json"),
             meta.user_agent.clone(),
-        )
+        );
+        support.support_url = support_page_url(&meta.support_app_key());
+        support
     }
 
     pub fn with_paths(state_path: PathBuf, cache_path: PathBuf, user_agent: String) -> Self {
@@ -104,6 +108,7 @@ impl Support {
             open: false,
             just_opened: false,
             user_agent,
+            support_url: SUPPORT_URL.to_string(),
             state_path,
             cache_path,
             prompt_seen,
@@ -159,7 +164,7 @@ impl Support {
     }
 
     pub fn open_support_page(&self) {
-        open_url_in_browser(SUPPORT_URL);
+        open_url_in_browser(&self.support_url);
     }
 
     /// Sets purely in-memory state for deterministic screenshot capture (`OPENRIG_SHOT`).
@@ -620,9 +625,25 @@ mod http {
     }
 }
 
+/// The shared support page, naming the app the supporter comes from (`?app=tonexone`) so askit.fun
+/// records it with their support; the plain page when the app has no key.
+pub fn support_page_url(app_key: &str) -> String {
+    if app_key.is_empty() {
+        SUPPORT_URL.to_string()
+    } else {
+        format!("{SUPPORT_URL}?app={app_key}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn support_page_names_the_app() {
+        assert_eq!(support_page_url(""), "https://askit.fun/openrig/support/");
+        assert_eq!(support_page_url("tonexone"), "https://askit.fun/openrig/support/?app=tonexone");
+    }
 
     const SAMPLE: &str = r#"{
       "success": true, "total": 124, "count": 2, "page": 1, "limit": 50,

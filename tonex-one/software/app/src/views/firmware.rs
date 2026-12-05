@@ -547,9 +547,13 @@ pub fn show(
                     ui.add_space(3.0);
                     // Older OpenRig installed: one button upgrades (Step 1, then this install).
                     let upgrade = connected && !fw_ready_v24 && tonex.fw_update_available();
-                    let f_enabled = (fw_ready_v24 || upgrade) && has_backup && !busy && !fw.pending_upgrade;
+                    // Rescue: holding Shift unlocks Install without a Step 2 backup (pedal whose flash can't be backed up).
+                    let rescue = !has_backup && fw_ready_v24 && ui.input(|i| i.modifiers.shift);
+                    let f_enabled = (fw_ready_v24 || upgrade) && (has_backup || rescue) && !busy && !fw.pending_upgrade;
                     let f_lbl = if install_running {
                         format!("Installing OpenRig {BUNDLED_FW_VERSION}…")
+                    } else if rescue {
+                        format!("Rescue Install {BUNDLED_FW_VERSION} (no backup)")
                     } else if !has_backup {
                         "Complete Step 2 Backup First".to_string()
                     } else if fw.pending_upgrade {
@@ -605,7 +609,7 @@ pub fn show(
         });
 
     // ── Clickwrap Risk & Responsibility Confirmation Modal ────────────────────────
-    if (fw.confirm_install || fw.confirm_restore) && fw_ready_v24 && has_backup && !busy {
+    if (fw.confirm_install || (fw.confirm_restore && has_backup)) && fw_ready_v24 && !busy {
         let is_install = fw.confirm_install;
         let title = if is_install {
             format!("Confirm Install OpenRig {BUNDLED_FW_VERSION}")
