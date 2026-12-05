@@ -130,6 +130,10 @@ void board_init_io(void) {
     /* Configure Stomp footswitch (empirically verified complementary SPDT momentary poles:
      *   GPIO_B1_08    = GPIO2_IO24: active-LOW  (1 = released, 0 = pressed)
      *   GPIO_AD_B0_04 = GPIO1_IO04: active-HIGH (0 = released, 1 = pressed)
+     * Note: GPIO_AD_B0_04 is also the MIMXRT1061 hardware BOOT_MODE0 pin (GPIO_AD_B0_05 is
+     * BOOT_MODE1, low at POR). Holding the stomp switch while plugging USB-C drives BOOT_MODE[1:0]
+     * = 0b01 at reset, forcing NXP mask ROM Serial Download Mode (VID 1FC9:PID 0135) directly in
+     * hardware regardless of QSPI flash contents.
      * Leave hardware external pull bias intact; only enable ALT5 GPIO input + SION. */
     IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_08    = 0x15u;
     GPIO2_GDIR &= ~(1u << 24);

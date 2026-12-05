@@ -209,7 +209,14 @@ fn run_backup_worker(
         }
         if let Some(TonexEvent::FlashSha256 { status, sha256 }) = dev.poll_timeout(Duration::from_millis(100)) {
             if status == 2 {
-                return Err("Hardware double-read SHA-256 mismatch — aborted safely.".into());
+                return Err(format!(
+                    "Hardware double-read SHA-256 mismatch — aborted safely (read-only; flash unchanged).\n\n\
+                     This usually means unstable QSPI reads while audio is running. Install this app, \
+                     click Step 1 to load Open Firmware {} in RAM, then retry Step 2.\n\n\
+                     If it still fails after Step 1, note the JEDEC flash ID shown at the start of Step 2 \
+                     and reply on GitHub issue #3.",
+                    crate::sdp::BUNDLED_FW_VERSION
+                ));
             }
             if status != 0 {
                 return Err(format!("Hardware SHA-256 failed (status {status})."));

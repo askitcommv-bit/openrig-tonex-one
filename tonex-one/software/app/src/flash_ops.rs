@@ -26,6 +26,21 @@ const NAMB_MAX_LEN: usize = 12 * 1024;
 const OPENRIG_IMAGE_SIZE: usize = NAMB_OFFSET + NAMB_MAX_LEN; // 160 KB (40 x 4 KB sectors)
 const MAX_SECTOR_RETRIES: u8 = 3;
 
+const FLASH_CANCEL_MSG: &str = "Cancelled — sectors already committed stay on flash. If the pedal no \
+longer boots, hold the stomp switch while plugging USB (SDP), reload Step 1, and use Step 2 Restore.";
+
+/// Boot-critical sectors (FCB @ 0x0, IVT @ 0x1000) are written last so an interrupted install is
+/// more likely to leave a bootable or ROM-recoverable image.
+fn sector_write_order(total_sectors: usize) -> Vec<usize> {
+    if total_sectors <= 2 {
+        return (0..total_sectors).collect();
+    }
+    let mut order: Vec<usize> = (2..total_sectors).collect();
+    order.push(1);
+    order.push(0);
+    order
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlashOpKind {
     InstallOpenRig,
@@ -389,15 +404,20 @@ fn stream_sectors(
     on_progress: &mut dyn FnMut(f32, &str, &str),
 ) -> Result<StreamStats, String> {
     let total_bytes = data.len();
-    let total_sectors = (total_bytes + SECTOR_SIZE - 1) / SECTOR_SIZE;
     let started = Instant::now();
     let mut written_sectors = 0usize;
     let mut skipped_sectors = 0usize;
 
-    for (sec_idx, sector) in data.chunks(SECTOR_SIZE).enumerate() {
+    let sectors: Vec<&[u8]> = data.chunks(SECTOR_SIZE).collect();
+    let total_sectors = sectors.len();
+    let order = sector_write_order(total_sectors);
+    let mut sectors_committed = 0usize;
+
+    for &sec_idx in &order {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled by user — flash writer aborted cleanly.".into());
+            return Err(FLASH_CANCEL_MSG.into());
         }
+        let sector = sectors[sec_idx];
         let flash_off = (sec_idx * SECTOR_SIZE) as u32;
         let crc = crc32_ieee(sector);
 
@@ -406,7 +426,7 @@ fn stream_sectors(
 
         for attempt in 0..=MAX_SECTOR_RETRIES {
             if cancel.load(Ordering::Relaxed) {
-                return Err("Cancelled by user — flash writer aborted cleanly.".into());
+                return Err(FLASH_CANCEL_MSG.into());
             }
             // Drain stale events before sending sector chunks
             while dev.poll().is_some() {}
@@ -474,12 +494,14 @@ fn stream_sectors(
         }
 
         if !committed {
-            return Err(format!("{last_err} — aborted cleanly."));
+            return Err(format!(
+                "{last_err}. {FLASH_CANCEL_MSG}"
+            ));
         }
 
-        let done_sectors = sec_idx + 1;
-        let done_bytes = (done_sectors * SECTOR_SIZE).min(total_bytes);
-        let pct = done_sectors as f32 / total_sectors.max(1) as f32;
+        sectors_committed += 1;
+        let done_bytes = (sectors_committed * SECTOR_SIZE).min(total_bytes);
+        let pct = sectors_committed as f32 / total_sectors.max(1) as f32;
         let elapsed = started.elapsed().as_secs_f32().max(0.05);
         let kbps = (done_bytes as f32 / 1024.0) / elapsed;
         let rem_kb = total_bytes.saturating_sub(done_bytes) as f32 / 1024.0;
@@ -840,5 +862,14 @@ mod tests {
             .contains("IVT"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn install_sector_order_writes_boot_headers_last() {
+        let order = sector_write_order(40);
+        assert_eq!(order.len(), 40);
+        assert_eq!(order[0], 2);
+        assert_eq!(order[order.len() - 2], 1);
+        assert_eq!(order[order.len() - 1], 0);
     }
 }

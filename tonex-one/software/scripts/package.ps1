@@ -18,11 +18,16 @@ if (Test-Path "tone3000.key") {
 
 New-Item -ItemType Directory -Force "dist" | Out-Null
 $out = "dist\OpenRig-for-ToneX-One-v$version.exe"
+if (Test-Path $out) { throw "Refusing to overwrite existing $out - bump version in Cargo.toml first." }
+
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+$built = Join-Path $targetDir "release\tonex-one-software.exe"
 
 cargo build --release -p tonex-one-software
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+if (-not (Test-Path $built)) { throw "Expected built binary at $built" }
 
-Copy-Item "target\release\tonex-one-software.exe" $out -Force
+Copy-Item $built $out -Force
 $hash = (Get-FileHash -Path $out -Algorithm SHA256).Hash.ToLower()
 $leaf = Split-Path -Leaf $out
 $shaOut = "$out.sha256"

@@ -83,7 +83,9 @@ void rom_enter_serial_downloader(void) {
 }
 
 #define LUT_CMD_SDR   0x01u
+#define LUT_RADDR_SDR 0x02u
 #define LUT_READ_SDR  0x09u
+#define LUT_DUMMY_SDR 0x0Cu
 #define LUT_STOP      0x00u
 #define LUT_PAD1      0x00u
 #define LUT_OP(inst, pad, op) (((uint32_t)(inst) << 10) | ((uint32_t)(pad) << 8) | (uint32_t)(op))
@@ -91,6 +93,7 @@ void rom_enter_serial_downloader(void) {
 
 static rom_flexspi_nor_cfg_t g_nor_cfg __attribute__((aligned(4)));
 static qspi_ro_info_t        g_info;
+static uint8_t               g_safe_1bit = 0u;
 static uint8_t               g_verify_sec[4096] __attribute__((aligned(4)));
 static uint8_t               g_pad_sec[4096]    __attribute__((aligned(4)));
 
@@ -101,8 +104,6 @@ static void read_jedec_id_via_rom(const rom_flexspi_nor_api_t *api, uint8_t out3
         LUT_PAIR(LUT_STOP, LUT_PAD1, 0u, LUT_STOP, LUT_PAD1, 0u),
         0u, 0u
     };
-    if (api->update_lut(0u, 14u, lut, 1u) != 0) return;
-
     uint32_t rx_word = 0;
     rom_flexspi_xfer_t xf;
     memset(&xf, 0, sizeof(xf));
@@ -112,7 +113,13 @@ static void read_jedec_id_via_rom(const rom_flexspi_nor_api_t *api, uint8_t out3
     xf.seqNum      = 1u;
     xf.rxBuffer    = &rx_word;
     xf.rxSize      = 4u;
-    if (api->xfer(0u, &xf) == 0) {
+
+    __asm__ volatile("cpsid i" ::: "memory");
+    int32_t rc = api->update_lut(0u, 14u, lut, 1u);
+    if (rc == 0) rc = api->xfer(0u, &xf);
+    __asm__ volatile("cpsie i" ::: "memory");
+
+    if (rc == 0) {
         out3[0] = (uint8_t)(rx_word & 0xFFu);
         out3[1] = (uint8_t)((rx_word >> 8) & 0xFFu);
         out3[2] = (uint8_t)((rx_word >> 16) & 0xFFu);
@@ -124,6 +131,7 @@ int qspi_ro_init(qspi_ro_info_t *out_info) {
     if (!tree || !tree->flexspiNorDriver) return 0;
     const rom_flexspi_nor_api_t *api = tree->flexspiNorDriver;
 
+    g_safe_1bit = 0u;
     uint32_t saved_pit_bits = CCM_CSCMR1 & 0x7Fu;
 
     static const uint32_t OPTS[2] = {
@@ -188,6 +196,34 @@ int qspi_is_openrig_installed(void) {
     return (magic == QSPI_OPENRIG_MAGIC) ? 1 : 0;
 }
 
+int qspi_ro_enable_safe_1bit(void) {
+    if (!g_info.ready) return 0;
+    const rom_bootloader_tree_t *tree = rom_tree();
+    if (!tree || !tree->flexspiNorDriver) return 0;
+    const rom_flexspi_nor_api_t *api = tree->flexspiNorDriver;
+
+    /* Universal 1-1-1 Fast Read (0x0B 24-bit addr, or 0x0C 32-bit addr if >16 MB), 8 dummy cycles.
+     * Uses DATA0/DATA1 only: never toggles DATA2/DATA3 (SD_B1_10/11, shared with AK4619VN I2C). */
+    uint8_t cmd       = (g_info.flash_size > (16u * 1024u * 1024u)) ? 0x0Cu : 0x0Bu;
+    uint8_t addr_bits = (g_info.flash_size > (16u * 1024u * 1024u)) ? 32u   : 24u;
+    uint32_t lut[4] = {
+        LUT_PAIR(LUT_CMD_SDR,   LUT_PAD1, cmd, LUT_RADDR_SDR, LUT_PAD1, addr_bits),
+        LUT_PAIR(LUT_DUMMY_SDR, LUT_PAD1, 8u,  LUT_READ_SDR,  LUT_PAD1, 4u),
+        LUT_PAIR(LUT_STOP,      LUT_PAD1, 0u,  LUT_STOP,      LUT_PAD1, 0u),
+        0u
+    };
+    __asm__ volatile("cpsid i" ::: "memory");
+    int32_t rc = api->update_lut(0u, 15u, lut, 1u);
+    __asm__ volatile("cpsie i" ::: "memory");
+    if (rc != 0) return 0;
+    g_safe_1bit = 1u;
+    return 1;
+}
+
+int qspi_ro_is_safe_1bit(void) {
+    return (int)g_safe_1bit;
+}
+
 int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len) {
     if (!g_info.ready || !dst || len == 0u) return 0;
     if (offset >= g_info.flash_size || len > (g_info.flash_size - offset)) return 0;
@@ -195,14 +231,33 @@ int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len) {
     if (!tree || !tree->flexspiNorDriver) return 0;
     const rom_flexspi_nor_api_t *api = tree->flexspiNorDriver;
 
-    /* Read in 256-byte aligned blocks via ROM IP read (proven bit-exact across 16 MB!) */
-    uint32_t tmp[64]; /* 256 bytes */
+    /* Read in 128-byte aligned blocks (fits inside FlexSPI's 128-byte RX FIFO) with IRQs masked
+     * per burst so SAI1 audio ISR cannot preempt inside NXP ROM's FlexSPI IP read sequence. */
+    uint32_t tmp[32]; /* 128 bytes */
     uint32_t done = 0u;
     while (done < len) {
         uint32_t chunk = len - done;
         if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
         uint32_t aligned_len = (chunk + 3u) & ~3u;
-        if (api->read(0u, &g_nor_cfg, tmp, offset + done, aligned_len) != 0) {
+        int32_t rc;
+        if (g_safe_1bit) {
+            rom_flexspi_xfer_t xf;
+            memset(&xf, 0, sizeof(xf));
+            xf.operation   = 3u; /* kFlexSpiOperation_Read */
+            xf.baseAddress = offset + done;
+            xf.seqId       = 15u;
+            xf.seqNum      = 1u;
+            xf.rxBuffer    = tmp;
+            xf.rxSize      = aligned_len;
+            __asm__ volatile("cpsid i" ::: "memory");
+            rc = api->xfer(0u, &xf);
+            __asm__ volatile("cpsie i" ::: "memory");
+        } else {
+            __asm__ volatile("cpsid i" ::: "memory");
+            rc = api->read(0u, &g_nor_cfg, tmp, offset + done, aligned_len);
+            __asm__ volatile("cpsie i" ::: "memory");
+        }
+        if (rc != 0) {
             return 0;
         }
         memcpy(dst + done, tmp, chunk);

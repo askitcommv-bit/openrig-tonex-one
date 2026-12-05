@@ -72,7 +72,7 @@ static uint8_t  g_fw_sec_buf[4096] __attribute__((section(".usbdma"), aligned(4)
 static uint8_t  g_fw_unlocked = 0u;
 static uint32_t g_fw_start = 0u;
 static uint32_t g_fw_total = 0u;
-static uint32_t g_fw_written_end = 0u;
+static uint32_t g_fw_done_bytes = 0u;
 
 /* Saved FlexSPI1A SD_B1_10/11 mux/pad state to coexist cleanly with AK4619VN bit-banged I2C */
 static uint32_t g_qspi_mux10 = 0u, g_qspi_pad10 = 0u;
@@ -248,7 +248,7 @@ static void send_ping_reply(void) {
         st->bypass & 1u,
         st->route_mode & 0x7Fu,
         st->color_idx & 7u,
-        8,                                     /* patch = 8 -> v1.3.8 */
+        9,                                     /* patch = 9 -> v1.3.9 */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
         0xF7
     };
@@ -1420,6 +1420,17 @@ static void handle_sysex(const uint8_t *buf, int len) {
                 qspi_ro_sha256_all(sha2, qspi_tx_keepalive)) {
                 status = (memcmp(sha1, sha2, 32u) == 0) ? 0u : 2u;
             }
+            /* If Quad-mode read failed or mismatched (e.g. DATA2/DATA3 I2C contention on SD_B1_10/11
+             * or flash chip Quad quirks), automatically fall back to universal 1-1-1 SPI Fast Read
+             * (0x0B on DATA0/DATA1 only) and re-run the full double-pass SHA-256 verification. */
+            if (status != 0u && qspi_ro_enable_safe_1bit()) {
+                memset(sha1, 0, sizeof(sha1));
+                memset(sha2, 0, sizeof(sha2));
+                if (qspi_ro_sha256_all(sha1, qspi_tx_keepalive) &&
+                    qspi_ro_sha256_all(sha2, qspi_tx_keepalive)) {
+                    status = (memcmp(sha1, sha2, 32u) == 0) ? 0u : 2u;
+                }
+            }
         }
         if (status != 0u) g_backup_led_mode = 0u;
         uint8_t syx[52];
@@ -1479,7 +1490,7 @@ static void handle_sysex(const uint8_t *buf, int len) {
                     g_fw_unlocked = 1u;
                     g_fw_start = start;
                     g_fw_total = total;
-                    g_fw_written_end = start;
+                    g_fw_done_bytes = 0u;
                     memset(g_fw_sec_buf, 0xFF, sizeof(g_fw_sec_buf));
                     g_backup_led_mode = 2u;
                     g_backup_pct = 0u;
@@ -1532,10 +1543,8 @@ static void handle_sysex(const uint8_t *buf, int len) {
                     else               status = 2u; /* 2 = flash write/verify error */
 
                     if (status == 0u || status == 5u) {
-                        uint32_t end_pos = flash_off + slen;
-                        if (end_pos > g_fw_written_end) g_fw_written_end = end_pos;
-                        uint32_t done_bytes = (end_pos > g_fw_start) ? (end_pos - g_fw_start) : 0u;
-                        if (done_bytes > g_fw_total) done_bytes = g_fw_total;
+                        g_fw_done_bytes += slen;
+                        uint32_t done_bytes = (g_fw_done_bytes > g_fw_total) ? g_fw_total : g_fw_done_bytes;
                         uint32_t pct;
                         if (g_fw_total >= 4096u) {
                             pct = ((done_bytes >> 8) * 100u) / (g_fw_total >> 8);
@@ -1578,8 +1587,10 @@ static void handle_sysex(const uint8_t *buf, int len) {
                     ok = qspi_sha256_range(g_fw_start, g_fw_total, sha, qspi_tx_keepalive);
                 }
                 if (action == 1u && ok) {
+                    int was_safe = qspi_ro_is_safe_1bit();
                     if (qspi_ro_init(NULL)) {
                         qspi_save_pins();
+                        if (was_safe) (void)qspi_ro_enable_safe_1bit();
                         (void)persist_save_to_flash();
                     }
                     /* Restore AK4619VN I2C pins so live audio/input trim resumes immediately without reboot! */

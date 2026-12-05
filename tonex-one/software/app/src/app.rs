@@ -512,8 +512,18 @@ impl TonexOneRig {
                 self.fw_boot.confirm_restore = false;
                 self.fw_boot.backup_notice = None;
                 self.fw_boot.refresh_backup_status();
-                // The Step 3 button and confirm dialog gate this (backup, or the Shift rescue install).
-                let _ = self.tonex.start_install_openrig();
+                match self.fw_boot.verified_backup_path.as_ref() {
+                    Some(path) => match crate::flash_ops::validate_stock_backup_file(path) {
+                        Ok(_) => {
+                            let _ = self.tonex.start_install_openrig();
+                        }
+                        Err(reason) => self.fw_boot.backup_notice = Some(reason),
+                    },
+                    // Shift rescue install (Step 3 without a backup).
+                    None => {
+                        let _ = self.tonex.start_install_openrig();
+                    }
+                }
             }
             Intent::FirmwareRestoreStock => {
                 self.fw_boot.confirm_install = false;
@@ -521,7 +531,12 @@ impl TonexOneRig {
                 self.fw_boot.backup_notice = None;
                 self.fw_boot.refresh_backup_status();
                 if let Some(bin_path) = self.fw_boot.verified_backup_path.clone() {
-                    let _ = self.tonex.start_restore_stock(bin_path);
+                    match crate::flash_ops::validate_stock_backup_file(&bin_path) {
+                        Ok(_) => {
+                            let _ = self.tonex.start_restore_stock(bin_path);
+                        }
+                        Err(reason) => self.fw_boot.backup_notice = Some(reason),
+                    }
                 } else {
                     self.fw_boot.backup_notice =
                         Some("No verified stock backup found to restore.".into());

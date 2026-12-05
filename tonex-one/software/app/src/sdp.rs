@@ -20,8 +20,8 @@ pub const SDP_PID: u16 = 0x0135;
 
 pub const FW_BASE_ADDR: u32 = 0x2022_0000;
 pub const NAMB_ADDR: u32 = 0x2027_D000;
-pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 3, 8);
-pub const BUNDLED_FW_VERSION: &str = "v1.3.8";
+pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 3, 9);
+pub const BUNDLED_FW_VERSION: &str = "v1.3.9";
 
 /// Compiled ToneX One Open Firmware binary (`nam-a2/fw/build/tonex_nam_a2.bin`) bundled in RAM.
 pub const BUNDLED_FW_BIN: &[u8] = include_bytes!("../../assets/firmware/tonex_nam_a2.bin");
@@ -91,11 +91,9 @@ impl FirmwareBootState {
         let found = std::fs::read_dir(&dir).ok().and_then(|rd| {
             rd.filter_map(|e| e.ok())
                 .map(|e| e.path())
-                .find(|p| {
-                    p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
-                        && std::fs::metadata(p).is_ok_and(|m| m.len() >= 1024 * 1024)
-                        && p.with_extension("sha256").exists()
-                })
+                .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin")))
+                .filter(|p| crate::flash_ops::validate_stock_backup_file(p).is_ok())
+                .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
         });
         self.verified_backup_path = found;
     }

@@ -28,6 +28,12 @@ typedef struct {
 /* Initializes FlexSPI1 using NXP Boot ROM API. Returns 1 on success, 0 on failure. */
 int qspi_ro_init(qspi_ro_info_t *out_info);
 
+/* Switches qspi_ro_read() to single-line SPI Fast Read (1-1-1, 0x0B/0x0C on DATA0/DATA1 only),
+ * avoiding DATA2/DATA3 (SD_B1_10/11, shared with AK4619VN I2C) and Quad-mode quirks.
+ * Returns 1 on success, 0 on failure. Reset to Quad mode on the next qspi_ro_init(). */
+int qspi_ro_enable_safe_1bit(void);
+int qspi_ro_is_safe_1bit(void);
+
 /* Enters the boot ROM's USB serial downloader (SDP, 1FC9:0135) through the ROM API, whatever the
  * boot pins said at power-up. Does not return when the ROM takes over. */
 void rom_enter_serial_downloader(void);
