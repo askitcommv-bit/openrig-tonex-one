@@ -145,6 +145,16 @@ Not supported: low-speed USB devices behind a hub (almost every MIDI controller 
 
 ## Firmware notes for support
 
-- **SDP mode** (loading firmware when the pedal can't restart into it by itself): unplug USB-C, hold the stomp footswitch, plug USB-C back in, and release the footswitch once the ALT light turns blue.
+### SDP mode (recovery when flash is bad or Step 3 was interrupted)
+
+OpenRig's Step 1 and Restore need the pedal in **NXP Serial Download Mode** (USB **VID 1FC9 / PID 0135**). That entry is **forced in hardware**, not by our firmware image:
+
+1. Unplug USB-C.
+2. Hold the stomp footswitch.
+3. Plug USB-C back in (keep holding).
+4. Release the footswitch once the ALT light turns blue.
+
+The stomp switch's **GPIO_AD_B0_04** line is also the MIMXRT1061 **BOOT_MODE0** pin (`GPIO_AD_B0_05` is BOOT_MODE1 and sits low at power-on). Holding stomp at plug-in sets `BOOT_MODE[1:0] = 0b01` at reset, so the **mask ROM** starts Serial Download Mode **even if QSPI flash is empty, half-written, or corrupt**. Re-running Step 3 or Restore after a cancelled install uses the same path — already-written sectors are not rolled back, but the pedal remains recoverable through SDP + Step 1.
+
 - A firmware test loaded into RAM (OpenRig's Step 1, or developer tests) doesn't load the saved presets, footswitch mode or cycle list from flash: it starts with built-in defaults. The next normal power-up brings everything back.
 - **Firmware v1.2.15:** MIDI mappings (and, v1.3.0, their LED colours) are saved on their own, without saving presets. Before that, a newly learned mapping was kept only until power-off unless a preset was saved.

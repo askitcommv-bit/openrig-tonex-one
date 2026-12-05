@@ -51,6 +51,12 @@ pub fn url_decode(s: &str) -> String {
 
 pub use platform::{forget, protect, random, saved_without_unlocking, sha256, unprotect};
 
+/// Pure-Rust SHA-256 (Linux PKCE path). Always compiled so Windows/macOS tests can verify it
+/// without needing a Linux runner. Unused in Win/mac production builds (those use OS hashes).
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+#[path = "crypto/sha256_soft.rs"]
+mod sha256_soft;
+
 #[cfg(target_os = "macos")]
 #[path = "crypto/macos.rs"]
 mod platform;
@@ -116,31 +122,8 @@ mod platform {
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
-mod platform {
-    pub fn random(n: usize) -> Vec<u8> {
-        // Not used for real off Windows (sign-in needs WinHTTP); time-seeded is enough to build.
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        (0..n).map(|i| (seed >> (i % 16 * 8)) as u8 ^ i as u8).collect()
-    }
-
-    pub fn sha256(_: &[u8]) -> [u8; 32] {
-        unimplemented!("sign-in is only built for Windows so far")
-    }
-
-    pub fn protect(_: &[u8]) -> Option<Vec<u8>> {
-        None
-    }
-
-    pub fn unprotect(_: &[u8]) -> Option<Vec<u8>> {
-        None
-    }
-
-    pub fn forget() {}
-
-    pub fn saved_without_unlocking(_sealed: &[u8]) -> Option<bool> {
-        None
-    }
-}
+#[path = "crypto/linux.rs"]
+mod platform;
 
 #[cfg(test)]
 mod tests {
@@ -163,13 +146,45 @@ mod tests {
         assert_eq!(url_decode("100%"), "100%");
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn pkce_challenge_matches_rfc7636_example() {
         // RFC 7636 appendix B.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert_eq!(base64url(&sha256(verifier.as_bytes())), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
         assert_eq!(random(300).len(), 300);
+    }
+
+    #[test]
+    fn sha256_matches_fips180_vectors() {
+        let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex(sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hex(sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(hex(sha256(&[b'a'; 1000])), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+    }
+
+    /// The Linux PKCE hash — must pass on every OS, even when `sha256()` is BCrypt/CommonCrypto.
+    #[test]
+    fn soft_sha256_matches_fips180_and_pkce() {
+        let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex(sha256_soft::sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(sha256_soft::sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hex(sha256_soft::sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            hex(sha256_soft::sha256(&[b'a'; 1000])),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            base64url(&sha256_soft::sha256(verifier.as_bytes())),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
     }
 
     /// Not on macOS: a CI runner's Keychain may be locked, and the item would outlive the test.

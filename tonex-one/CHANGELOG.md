@@ -2,6 +2,16 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.20] — 2026-12-05 (Bundled Firmware v1.3.11)
+
+### Changed
+- **Linux TONE3000 SHA-256 is shared and tested on every OS.** The pure-Rust SHA-256 used for Linux PKCE lives in `crypto/sha256_soft.rs` and is checked with FIPS 180 + RFC 7636 vectors on Windows builds too (WSL was down), so the Linux sign-in path from PR #6 is verified before merge.
+
+## [v1.4.19] — 2026-12-05 (Bundled Firmware v1.3.11)
+
+### Fixed
+- **Linux TONE3000 sign-in** ([PR #6](https://github.com/askitcommv-bit/openrig-tonex-one/pull/6) by @robbah99): pure-Rust SHA-256 + /dev/urandom, open the browser with xdg-open, store the sign-in in the freedesktop Secret Service when available, and catch panics in TONE3000 jobs so the panel cannot stick on a spinner. Windows and macOS paths unchanged.
+
 ## [v1.4.18] — 2026-12-05 (Bundled Firmware v1.3.11)
 
 ### Changed

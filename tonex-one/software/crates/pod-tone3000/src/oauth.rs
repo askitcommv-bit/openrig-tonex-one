@@ -270,8 +270,11 @@ pub fn open_browser(url: &str) -> Result<(), Error> {
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        let _ = url;
-        Err(Error::Other("opening the browser is only built for Windows and macOS so far".into()))
+        // `xdg-open` hands the URL to the desktop's default browser.
+        match std::process::Command::new("xdg-open").arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
+            Ok(s) if s.success() => Ok(()),
+            _ => Err(Error::Other("couldn't open the browser (is xdg-open installed?)".into())),
+        }
     }
 }
 
