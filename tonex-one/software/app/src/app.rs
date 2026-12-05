@@ -512,12 +512,8 @@ impl TonexOneRig {
                 self.fw_boot.confirm_restore = false;
                 self.fw_boot.backup_notice = None;
                 self.fw_boot.refresh_backup_status();
-                if self.fw_boot.verified_backup_path.is_none() {
-                    self.fw_boot.backup_notice =
-                        Some("Create a verified stock backup in Step 2 first.".into());
-                } else {
-                    let _ = self.tonex.start_install_openrig();
-                }
+                // The Step 3 button and confirm dialog gate this (backup, or the Shift rescue install).
+                let _ = self.tonex.start_install_openrig();
             }
             Intent::FirmwareRestoreStock => {
                 self.fw_boot.confirm_install = false;
