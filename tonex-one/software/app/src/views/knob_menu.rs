@@ -21,6 +21,26 @@ struct Published {
     mode: KnobMode,
     global_users: usize,
     models: [u8; FX_NUM_BLOCKS],
+    /// Firmware v1.3.10+ drives a reassigned Main knob. Unknown (no pedal yet) stays open.
+    main_knob: bool,
+    fw_label: String,
+}
+
+/// First firmware that applies Main / ALT Main assignments on the pedal.
+const MAIN_KNOB_FW: (u8, u8, u8) = (1, 3, 10);
+
+fn main_knob_supported(fw: Option<(u8, u8, u8)>) -> bool {
+    match fw {
+        Some((2, _, _)) => false,
+        Some(v) => v >= MAIN_KNOB_FW,
+        None => true,
+    }
+}
+
+fn main_knob_hint(fw_label: &str) -> String {
+    format!(
+        "Main knob and ALT Main need firmware v1.3.10 or newer. This pedal is on {fw_label}, so those two stay Volume and Amp gain until you update (Firmware menu)."
+    )
 }
 
 fn published_id() -> egui::Id {
@@ -42,6 +62,8 @@ pub fn publish(ctx: &egui::Context, tonex: &TonexManager) {
         mode: tonex.knob_mode,
         global_users: tonex.global_knob_users(),
         models,
+        main_knob: main_knob_supported(tonex.fw_ver),
+        fw_label: tonex.fw_version_label().unwrap_or_else(|| "an older version".into()),
     });
     ctx.data_mut(|d| d.insert_temp(published_id(), p));
 }
@@ -95,38 +117,63 @@ fn knob_job(ctx: &egui::Context, p: &Published, layer: usize, knob: usize) -> St
     }
 }
 
+/// Display order in menus and the Pedal knobs drawer: big Main knob first, then Bass / Mid / Treble.
+const UI_KNOB_ORDER: [usize; 4] = [3, 0, 1, 2];
+
 /// A knob's built-in job in this preset: on a multi-band EQ (3-band parametric, 10-band graphic /
 /// parametric) the Main-layer Bass / Mid / Treble drive the EQ's bands (Firmware v1.3.7+).
 fn builtin_job(p: &Published, layer: usize, knob: usize) -> String {
     let sub = pod_midi::tonex::fx_sub_model(FX_EQ, p.models[FX_EQ]);
-    if layer == 0 && (4..=6).contains(&sub) {
-        let part = ["low", "mid", "high"][knob.min(2)];
+    if layer == 0 && knob < 3 && (4..=6).contains(&sub) {
+        let part = ["low", "mid", "high"][knob];
         return if sub == 4 { format!("EQ {part} band gain") } else { format!("EQ {part} bands") };
     }
     KNOB_BUILTIN_JOBS[layer][knob].to_string()
 }
 
 fn knob_label(layer: usize, knob: usize) -> String {
-    format!("{} {}", KNOB_LAYER_NAMES[layer], KNOB_NAMES[knob])
+    if layer == 0 && knob == 3 {
+        "Main knob".to_string()
+    } else {
+        format!("{} {}", KNOB_LAYER_NAMES[layer], KNOB_NAMES[knob])
+    }
 }
 
-/// Badge after the slider of block `block` setting `pidx` when a pedal knob controls it, and the
-/// right-click "Pedal knob" menu on `resp`.
-pub fn attach(ui: &mut egui::Ui, resp: &egui::Response, block: usize, pidx: usize, label: &str, out: &mut Vec<Intent>) {
+fn knob_badge(layer: usize, knob: usize) -> String {
+    if layer == 0 && knob == 3 {
+        "Main".to_string()
+    } else {
+        format!("{}·{}", KNOB_LAYER_NAMES[layer], KNOB_NAMES[knob])
+    }
+}
+
+/// Cyan badge after a slider when a pedal knob already controls that setting.
+pub fn badge(ui: &mut egui::Ui, block: usize, pidx: usize, label: &str) {
+    let Some(p) = current(ui.ctx()) else { return };
+    let t = TonexKnobTarget { block: block as u8, pidx: pidx as u8 };
+    note_name(ui.ctx(), t, label);
+    let Some((l, k)) = p.map.knob_of(t) else { return };
+    let on_pedal = if l == 0 && k == 3 {
+        "the Main knob".to_string()
+    } else {
+        format!("the {} knob", knob_label(l, k))
+    };
+    ui.label(RichText::new(knob_badge(l, k)).size(10.5).strong().color(theme::CYAN))
+        .on_hover_text(format!(
+            "On the pedal, {on_pedal} controls this setting in this preset (instead of {}).",
+            builtin_job(&p, l, k)
+        ));
+}
+
+/// Pedal knob section for an open context menu (e.g. above Keyboard / MIDI). Scrolls when the
+/// OpenRig window is too short — egui menus live inside the window and cannot spill outside it.
+pub fn menu_section(ui: &mut egui::Ui, block: usize, pidx: usize, label: &str, out: &mut Vec<Intent>) {
     let Some(p) = current(ui.ctx()) else { return };
     let t = TonexKnobTarget { block: block as u8, pidx: pidx as u8 };
     note_name(ui.ctx(), t, label);
 
-    if let Some((l, k)) = p.map.knob_of(t) {
-        ui.label(RichText::new(format!("{}·{}", KNOB_LAYER_NAMES[l], KNOB_NAMES[k])).size(10.5).strong().color(theme::CYAN))
-            .on_hover_text(format!(
-                "On the pedal, the {} knob controls this setting in this preset (instead of {}).",
-                knob_label(l, k),
-                builtin_job(&p, l, k)
-            ));
-    }
-
-    resp.context_menu(|ui| {
+    let max_h = (ui.ctx().screen_rect().height() * 0.55).clamp(180.0, 420.0);
+    egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
         ui.set_min_width(300.0);
         let (head, note) = match p.mode {
             KnobMode::Factory => ("Pedal knob", "This preset uses Factory knobs; assigning switches it to Custom knobs."),
@@ -135,6 +182,9 @@ pub fn attach(ui: &mut egui::Ui, resp: &egui::Response, block: usize, pidx: usiz
         };
         ui.label(RichText::new(head).strong());
         ui.label(RichText::new(note).size(11.0).color(theme::MUTED));
+        if !p.main_knob {
+            ui.label(RichText::new(main_knob_hint(&p.fw_label)).size(11.0).color(theme::WARN));
+        }
         if p.mode == KnobMode::Global {
             ui.label(RichText::new(format!("{} preset(s) in this setlist use Global knobs.", p.global_users)).size(11.0).color(theme::MUTED));
         }
@@ -142,14 +192,18 @@ pub fn attach(ui: &mut egui::Ui, resp: &egui::Response, block: usize, pidx: usiz
             ui.separator();
             let head = if layer == 0 { "Main layer".to_string() } else { "ALT layer (after pressing ALT)".to_string() };
             ui.label(RichText::new(head).size(11.0).color(theme::MUTED));
-            for knob in 0..3 {
+            for &knob in &UI_KNOB_ORDER {
                 let here = p.map.layers[layer][knob] == Some(t);
                 let text = if here {
                     format!("{} knob: controls this", KNOB_NAMES[knob])
                 } else {
                     format!("{} knob: replaces {}", KNOB_NAMES[knob], knob_job(ui.ctx(), &p, layer, knob))
                 };
-                if ui.selectable_label(here, text).clicked() {
+                let offered = p.main_knob || knob != 3;
+                let row = ui.add_enabled(offered, egui::SelectableLabel::new(here, text));
+                if !offered {
+                    row.on_disabled_hover_text(main_knob_hint(&p.fw_label));
+                } else if row.clicked() {
                     if !here {
                         out.push(Intent::Tonex(TonexIntent::SetKnob { layer, knob, target: Some(t) }));
                     }
@@ -159,7 +213,12 @@ pub fn attach(ui: &mut egui::Ui, resp: &egui::Response, block: usize, pidx: usiz
         }
         if let Some((l, k)) = p.map.knob_of(t) {
             ui.separator();
-            if ui.button(format!("Remove from {} knob (back to {})", knob_label(l, k), builtin_job(&p, l, k))).clicked() {
+            let remove_lbl = if l == 0 && k == 3 {
+                format!("Remove from Main knob (back to {})", builtin_job(&p, l, k))
+            } else {
+                format!("Remove from {} knob (back to {})", knob_label(l, k), builtin_job(&p, l, k))
+            };
+            if ui.button(remove_lbl).clicked() {
                 out.push(Intent::Tonex(TonexIntent::SetKnob { layer: l, knob: k, target: None }));
                 ui.close_menu();
             }
@@ -167,10 +226,16 @@ pub fn attach(ui: &mut egui::Ui, resp: &egui::Response, block: usize, pidx: usiz
     });
 }
 
+/// Badge after the slider of block `block` setting `pidx`, plus its own right-click Pedal knob menu.
+pub fn attach(ui: &mut egui::Ui, resp: &egui::Response, block: usize, pidx: usize, label: &str, out: &mut Vec<Intent>) {
+    badge(ui, block, pidx, label);
+    resp.context_menu(|ui| menu_section(ui, block, pidx, label, out));
+}
+
 /// Toolbar button that opens the Pedal knobs drawer (next to Footswitch).
 pub fn toolbar_button(ui: &mut egui::Ui, tonex: &mut TonexManager) {
     let arrow = if tonex.show_knob_drawer { "▴" } else { "▾" };
-    let hover = "What the pedal's Bass / Mid / Treble knobs control in this preset, on the Main and ALT layers";
+    let hover = "What the pedal's Main / Bass / Mid / Treble knobs control in this preset, on the Main and ALT layers";
     let unsaved = super::unsaved::knobs_changed(ui.ctx());
     let label = if unsaved {
         RichText::new(format!("Pedal knobs: {} * {arrow}", tonex.knob_mode.label())).color(openrig_core::rig::unsaved::UNSAVED)
@@ -191,14 +256,14 @@ Unsaved: knob assignments") } else { hover.to_string() })
     }
 }
 
-/// The Pedal knobs drawer: the preset's knob mode and what each of the six knobs does.
+/// The Pedal knobs drawer: the preset's knob mode and what each of the eight knob jobs does.
 pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
     let Some(p) = current(ui.ctx()) else { return };
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Pedal knobs (this preset):").size(12.0).color(theme::MUTED));
         let mut mode = tonex.knob_mode;
         ui.selectable_value(&mut mode, KnobMode::Factory, "Factory")
-            .on_hover_text("Usual jobs: Bass / Mid / Treble, and on ALT: Gate / Delay mix / Reverb mix");
+            .on_hover_text("Usual jobs: Main (Volume) / Bass / Mid / Treble, and on ALT: Amp gain / Gate / Delay mix / Reverb mix");
         ui.selectable_value(&mut mode, KnobMode::Global, "Global")
             .on_hover_text(format!("The same knobs for every preset set to Global ({} in this setlist)", p.global_users));
         ui.selectable_value(&mut mode, KnobMode::Custom, "Custom")
@@ -210,12 +275,15 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
     let hint = match tonex.knob_mode {
         KnobMode::Factory => "Right-click any block setting → Pedal knob to put it on a knob (the preset switches to Custom).",
         KnobMode::Global => "Right-click any block setting → Pedal knob. Changes apply to every preset set to Global.",
-        KnobMode::Custom => "Right-click any block setting → Pedal knob. Volume always stays Volume (Main) and Amp gain (ALT).",
+        KnobMode::Custom => "Right-click any block setting → Pedal knob to assign Main, Bass, Mid, or Treble on either layer.",
     };
     ui.label(RichText::new(hint).size(11.0).color(theme::MUTED));
+    if !p.main_knob {
+        ui.label(RichText::new(main_knob_hint(&p.fw_label)).size(11.0).color(theme::WARN));
+    }
     ui.add_space(4.0);
     egui::Grid::new("tonex_knob_drawer").num_columns(4).spacing([14.0, 4.0]).show(ui, |ui| {
-        for knob in 0..3 {
+        for &knob in &UI_KNOB_ORDER {
             for layer in 0..2 {
                 ui.label(RichText::new(knob_label(layer, knob)).size(11.5).color(theme::MUTED));
                 match p.map.layers[layer][knob] {

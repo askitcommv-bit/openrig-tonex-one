@@ -248,7 +248,7 @@ static void send_ping_reply(void) {
         st->bypass & 1u,
         st->route_mode & 0x7Fu,
         st->color_idx & 7u,
-        9,                                     /* patch = 9 -> v1.3.9 */
+        11,                                    /* patch = 11 -> v1.3.11 */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
         0xF7
     };
@@ -283,10 +283,11 @@ static void send_fx_state_reply(void) {
 static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars) {
     /* v2.3 format: F0 7D 4E 32 73 <slot> <n1> <n2> <num_blocks=14> <order[14]> <14 * {en, model7, p0..p3}>
      *              <lanes[14]> <split_cfg[9]> <cab1_ir_ready> <cab2_ir_ready> <cab_mic0[12]> <cab_mic1[12]> <eq_ext[32]>
-     *              <knob_map[12]> <eq_cut lo, hi> F7
+     *              <knob_map[12]> <eq_cut lo, hi> <cab1_ir_long> <knob_main[4]> [scalars[7]] F7
      *   knob_map since v1.2.10: {block, pidx} for Main Bass/Mid/Treble, ALT Bass/Mid/Treble
-     *   eq_cut since v1.2.11: EQ block Low Cut (0 = off) / High Cut (127 = off), then cab1_ir_long */
-    uint8_t out[5 + 4 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + FX_NUM_BLOCKS + 9 + 2 + 24 + 32 + KNOB_MAP_WIRE + 2 + 1 + 7 + 2];
+     *   eq_cut since v1.2.11: EQ block Low Cut (0 = off) / High Cut (127 = off), then cab1_ir_long
+     *   knob_main since v1.3.10: {block, pidx} for Main knob (Main layer), Main knob (ALT layer) */
+    uint8_t out[5 + 4 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + FX_NUM_BLOCKS + 9 + 2 + 24 + 32 + KNOB_MAP_WIRE + 2 + 1 + 4 + 7 + 2];
     int k = 0;
     out[k++] = 0xF0; out[k++] = 0x7D; out[k++] = 0x4E; out[k++] = 0x32; out[k++] = opcode;
     out[k++] = st->active_slot & 0x0Fu;
@@ -338,6 +339,8 @@ static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars) {
     out[k++] = st->eq_cut.lo_cc & 0x7Fu;
     out[k++] = st->eq_cut.hi_cc & 0x7Fu;
     out[k++] = st->cab1_ir_long & 1u;
+    knob_map_main_to_wire(&st->knobs, &out[k]);
+    k += 4;
     if (scalars) {
         out[k++] = f_to_cc(st->gain);
         out[k++] = f_to_cc(st->bass);
@@ -362,19 +365,35 @@ static int fx_param_is_mix(uint8_t blk, uint8_t pidx) {
     }
 }
 
-/* Physical Bass / Mid / Treble knob (0 / 1 / 2) moved to `pos` (0..1) on the current layer:
- * the setting the active preset assigned to it, or the knob's built-in job (`fresh` = this turn of
- * the knob just started). */
+/* Physical knob moved to `pos` (0..1) on the current layer (0=Bass, 1=Mid, 2=Treble, 3=Main):
+ * drives the setting the active preset assigned to it, or the knob's built-in job (`fresh` = this
+ * turn of the knob just started). */
 static void knob_turned(dsp_state_t *st, uint8_t knob, float pos, int fresh) {
-    const knob_target_t *t = &st->knobs.t[st->alt_layer ? 1u : 0u][knob];
+    knob_target_t t = knob_map_get(&st->knobs, st->alt_layer ? 1u : 0u, knob);
     uint8_t v = f_to_cc(pos);
-    autosave_note_edit(st->active_slot);
-    if (t->block < FX_NUM_BLOCKS && t->pidx < 4u) {
-        if (fx_param_is_mix(t->block, t->pidx)) dsp_set_fx_enable(t->block, (v > 2u) ? 1u : 0u);
-        dsp_set_fx_param(t->block, t->pidx, v);
+    if (t.block < FX_NUM_BLOCKS && t.pidx < 4u) {
+        autosave_note_edit(st->active_slot);
+        if (fx_param_is_mix(t.block, t.pidx)) dsp_set_fx_enable(t.block, (v > 2u) ? 1u : 0u);
+        dsp_set_fx_param(t.block, t.pidx, v);
         send_fx_state_reply();
         return;
     }
+    if (knob == 3u) {
+        if (!st->alt_layer) {
+            st->volume = pos;
+            if (!st->vol_follow_knob) autosave_note_edit(st->active_slot); /* else not per preset */
+            send_midi_cc(18, f_to_cc(st->volume));
+            /* Software amplitude scalar on test-tone TX samples (pure loudness, cannot alter pitch) */
+            codec_set_tx_volume(pos);
+        } else {
+            st->gain = pos;
+            autosave_note_edit(st->active_slot);
+            dsp_sync_legacy_knobs_to_fx();
+            send_midi_cc(14, f_to_cc(st->gain));
+        }
+        return;
+    }
+    autosave_note_edit(st->active_slot);
     if (!st->alt_layer && dsp_eq_knob(knob, pos, fresh)) {
         /* Main layer on a multi-band EQ (v1.3.7): the knob drives the EQ's band gains */
         send_fx_state_reply();
@@ -1344,10 +1363,10 @@ static void handle_sysex(const uint8_t *buf, int len) {
         if (plen >= 35) dsp_set_eq_cut(slot_arg, p[33], p[34]); /* v1.2.11+: <lo_cut> <hi_cut> */
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7B, target, 0x00, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
-    } else if (cmd == 0x3Cu && plen >= 1 + (int)KNOB_MAP_WIRE) { /* KNOB_SET_MAP: <slot 0..15 or 0x7F live> <12 bytes> */
+    } else if (cmd == 0x3Cu && plen >= 1 + (int)KNOB_MAP_WIRE) { /* KNOB_SET_MAP: <slot 0..15 or 0x7F live> <12 or 16 bytes> */
         uint8_t target = p[0] & 0x7Fu;
         knob_map_t m;
-        knob_map_from_wire(&m, &p[1]);
+        knob_map_from_wire(&m, &p[1], plen - 1);
         dsp_set_knob_map((target < DSP_NUM_SLOTS) ? (int)target : -1, &m);
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7C, target, 0x00, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
@@ -1410,29 +1429,60 @@ static void handle_sysex(const uint8_t *buf, int len) {
         usb_midi_send_sysex(syx, o);
     } else if (cmd == 0x41u) { /* FLASH_RO_SHA256: double-pass full-chip hardware SHA-256 verification */
         g_backup_led_mode = 1u;
-        g_backup_led_ticks = 300u;
+        g_backup_led_ticks = 600u;
         uint8_t sha1[32], sha2[32];
         memset(sha1, 0, sizeof(sha1));
         memset(sha2, 0, sizeof(sha2));
         uint8_t status = 1u;
+        uint8_t tried_mask = 0u;
+        uint8_t fail_stage = 0u;
+        uint32_t diff_off = 0xFFFFFFFFu, diff_w1 = 0u, diff_w2 = 0u;
         if (qspi_ensure_ready()) {
-            if (qspi_ro_sha256_all(sha1, qspi_tx_keepalive) &&
-                qspi_ro_sha256_all(sha2, qspi_tx_keepalive)) {
-                status = (memcmp(sha1, sha2, 32u) == 0) ? 0u : 2u;
-            }
-            /* If Quad-mode read failed or mismatched (e.g. DATA2/DATA3 I2C contention on SD_B1_10/11
-             * or flash chip Quad quirks), automatically fall back to universal 1-1-1 SPI Fast Read
-             * (0x0B on DATA0/DATA1 only) and re-run the full double-pass SHA-256 verification. */
-            if (status != 0u && qspi_ro_enable_safe_1bit()) {
+            /* Escalate through up to 4 progressively safer read modes:
+             *   0 = ROM SFDP Quad (skipped automatically at init if Winbond/GD SR2.QE == 0)
+             *   1 = 1-1-1 Fast Read (0x0B/0x0C), DQS loopback, SD_B1_10/11 held HIGH
+             *   2 = 1-1-1 Standard Read (0x03/0x13, 0 dummy), internal loopback, PODF=/8, SD_B1_10/11 HIGH
+             *   3 = 1-1-1 Standard Read (0x03/0x13, 0 dummy), DQS loopback, PODF=/8, SD_B1_10/11 HIGH
+             * Each mode runs a ~0.2 s 256 KB quick double-read probe before committing to a full
+             * 2x chip SHA-256 pass so an unstable mode escalates immediately instead of burning time. */
+            uint8_t start_mode = qspi_ro_get_mode();
+            for (uint8_t m = start_mode; m < QSPI_MODE_COUNT; m++) {
+                if (m != qspi_ro_get_mode()) {
+                    if (!qspi_ro_set_mode(m)) {
+                        fail_stage |= (uint8_t)(1u << m);
+                        continue;
+                    }
+                    qspi_save_pins();
+                }
+                tried_mask |= (uint8_t)(1u << m);
+                uint32_t doff = 0xFFFFFFFFu, w1 = 0u, w2 = 0u;
+                if (!qspi_ro_quick_probe(&doff, &w1, &w2)) {
+                    fail_stage |= (uint8_t)(1u << m);
+                    if (doff != 0xFFFFFFFFu) { diff_off = doff; diff_w1 = w1; diff_w2 = w2; }
+                    status = 2u;
+                    qspi_tx_keepalive();
+                    continue;
+                }
                 memset(sha1, 0, sizeof(sha1));
                 memset(sha2, 0, sizeof(sha2));
                 if (qspi_ro_sha256_all(sha1, qspi_tx_keepalive) &&
                     qspi_ro_sha256_all(sha2, qspi_tx_keepalive)) {
-                    status = (memcmp(sha1, sha2, 32u) == 0) ? 0u : 2u;
+                    if (memcmp(sha1, sha2, 32u) == 0) {
+                        status = 0u;
+                        break;
+                    }
+                    fail_stage |= (uint8_t)(1u << (m + 4u));
+                    status = 2u;
+                } else {
+                    fail_stage |= (uint8_t)(1u << (m + 4u));
+                    status = 1u;
                 }
             }
         }
-        if (status != 0u) g_backup_led_mode = 0u;
+        if (status != 0u) {
+            g_backup_led_mode = 0u;
+            qspi_ro_pack_diag(sha1, 1u, 3u, 11u, tried_mask, fail_stage, diff_off, diff_w1, diff_w2);
+        }
         uint8_t syx[52];
         int o = 0;
         syx[o++] = 0xF0u; syx[o++] = 0x7Du; syx[o++] = 0x4Eu; syx[o++] = 0x32u;
@@ -1587,10 +1637,10 @@ static void handle_sysex(const uint8_t *buf, int len) {
                     ok = qspi_sha256_range(g_fw_start, g_fw_total, sha, qspi_tx_keepalive);
                 }
                 if (action == 1u && ok) {
-                    int was_safe = qspi_ro_is_safe_1bit();
+                    uint8_t prev_mode = qspi_ro_get_mode();
                     if (qspi_ro_init(NULL)) {
+                        if (prev_mode != QSPI_MODE_QUAD) (void)qspi_ro_set_mode(prev_mode);
                         qspi_save_pins();
-                        if (was_safe) (void)qspi_ro_enable_safe_1bit();
                         (void)persist_save_to_flash();
                     }
                     /* Restore AK4619VN I2C pins so live audio/input trim resumes immediately without reboot! */
@@ -2321,7 +2371,7 @@ void fw_main(void) {
             prev_alt = cur_ctrl.alt_pressed;
 
             /* 4 Physical Knobs: Main layer = Vol/Bass/Mid/Treble, ALT layer = Gain/Gate/Delay/Reverb.
-             * Bass / Mid / Treble can be reassigned per preset on either layer (knob_turned). */
+             * All four knobs (Main, Bass, Mid, Treble) can be reassigned per preset on either layer. */
             int fresh0 = (knob_active[0] == 0u);
             if (knob_moved(cur_ctrl.bass, &prev_ctrl.bass, &knob_active[0])) {
                 knob_turned(st, 0u, cur_ctrl.bass, fresh0);
@@ -2337,19 +2387,9 @@ void fw_main(void) {
                 knob_turned(st, 2u, cur_ctrl.treble, fresh2);
                 g_flash_ticks[LED_TREB] = 10;
             }
+            int fresh3 = (knob_active[3] == 0u);
             if (knob_moved(cur_ctrl.volume, &prev_ctrl.volume, &knob_active[3])) {
-                if (!st->alt_layer) {
-                    st->volume = cur_ctrl.volume;
-                    if (!st->vol_follow_knob) autosave_note_edit(st->active_slot); /* else not per preset */
-                    send_midi_cc(18, f_to_cc(st->volume));
-                    /* Software amplitude scalar on test-tone TX samples (pure loudness, cannot alter pitch) */
-                    codec_set_tx_volume(cur_ctrl.volume);
-                } else {
-                    st->gain = cur_ctrl.volume;
-                    autosave_note_edit(st->active_slot);
-                    dsp_sync_legacy_knobs_to_fx();
-                    send_midi_cc(14, f_to_cc(st->gain));
-                }
+                knob_turned(st, 3u, cur_ctrl.volume, fresh3);
                 g_flash_ticks[LED_ALT] = 10;
             }
 

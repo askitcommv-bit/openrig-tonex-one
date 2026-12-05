@@ -293,18 +293,36 @@ pub struct TonexKnobTarget {
     pub pidx: u8,
 }
 
-/// The pedal's Bass / Mid / Treble knobs whose job a preset can reassign.
-pub const KNOB_NAMES: [&str; 3] = ["Bass", "Mid", "Treble"];
+/// The pedal's knobs whose job a preset can reassign (indices 0..3 keep legacy wire/JSON order).
+pub const KNOB_NAMES: [&str; 4] = ["Bass", "Mid", "Treble", "Main"];
 /// Knob layers: Main, and ALT (after pressing the ALT button).
 pub const KNOB_LAYER_NAMES: [&str; 2] = ["Main", "ALT"];
 /// What each knob does when not reassigned, per layer.
-pub const KNOB_BUILTIN_JOBS: [[&str; 3]; 2] = [["Bass", "Mid", "Treble"], ["Gate threshold", "Delay mix", "Reverb mix"]];
+pub const KNOB_BUILTIN_JOBS: [[&str; 4]; 2] = [
+    ["Bass", "Mid", "Treble", "Volume"],
+    ["Gate threshold", "Delay mix", "Reverb mix", "Amp gain"],
+];
 
-/// A preset's knob assignments: per layer (Main, ALT) and knob (Bass, Mid, Treble), the block
-/// setting it controls, or `None` for its built-in job. The Volume knob is never reassigned.
+fn deserialize_knob_layers<'de, D>(deserializer: D) -> std::result::Result<[[Option<TonexKnobTarget>; 4]; 2], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<Vec<Option<TonexKnobTarget>>> = serde::Deserialize::deserialize(deserializer)?;
+    let mut out = [[None; 4]; 2];
+    for (l, row) in raw.into_iter().take(2).enumerate() {
+        for (k, val) in row.into_iter().take(4).enumerate() {
+            out[l][k] = val;
+        }
+    }
+    Ok(out)
+}
+
+/// A preset's knob assignments: per layer (Main, ALT) and knob (Bass, Mid, Treble, Main), the block
+/// setting it controls, or `None` for its built-in job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TonexKnobMap {
-    pub layers: [[Option<TonexKnobTarget>; 3]; 2],
+    #[serde(deserialize_with = "deserialize_knob_layers")]
+    pub layers: [[Option<TonexKnobTarget>; 4]; 2],
 }
 
 impl TonexKnobMap {
@@ -330,11 +348,13 @@ impl TonexKnobMap {
 
     /// The (layer, knob) controlling `target`, if any.
     pub fn knob_of(&self, target: TonexKnobTarget) -> Option<(usize, usize)> {
-        (0..2).flat_map(|l| (0..3).map(move |k| (l, k))).find(|&(l, k)| self.layers[l][k] == Some(target))
+        (0..2).flat_map(|l| (0..4).map(move |k| (l, k))).find(|&(l, k)| self.layers[l][k] == Some(target))
     }
 
-    pub fn to_wire(&self) -> [u8; 12] {
-        let mut w = [0u8; 12];
+    /// Encodes all 8 knob jobs: bytes 0..12 = Bass/Mid/Treble x 2 layers (legacy prefix),
+    /// bytes 12..16 = Main knob (Main layer), Main knob (ALT layer) (Firmware v1.3.10+).
+    pub fn to_wire(&self) -> [u8; 16] {
+        let mut w = [0u8; 16];
         for l in 0..2 {
             for k in 0..3 {
                 let i = (l * 3 + k) * 2;
@@ -346,18 +366,39 @@ impl TonexKnobMap {
                     _ => w[i] = Self::BUILTIN,
                 }
             }
+            let mi = 12 + l * 2;
+            match self.layers[l][3] {
+                Some(t) if (t.block as usize) < FX_NUM_BLOCKS && t.pidx < 4 => {
+                    w[mi] = t.block;
+                    w[mi + 1] = t.pidx;
+                }
+                _ => w[mi] = Self::BUILTIN,
+            }
         }
         w
     }
 
-    pub fn from_wire(w: &[u8; 12]) -> Self {
+    /// Decodes a 12-byte (Firmware v1.2.10..v1.3.9) or 16-byte (v1.3.10+) wire knob map.
+    pub fn from_wire(w: &[u8]) -> Self {
         let mut m = Self::default();
+        if w.len() < 12 {
+            return m;
+        }
         for l in 0..2 {
             for k in 0..3 {
                 let i = (l * 3 + k) * 2;
                 let (block, pidx) = (w[i] & 0x7F, w[i + 1] & 0x7F);
                 if (block as usize) < FX_NUM_BLOCKS && pidx < 4 {
                     m.layers[l][k] = Some(TonexKnobTarget { block, pidx });
+                }
+            }
+        }
+        if w.len() >= 16 {
+            for l in 0..2 {
+                let mi = 12 + l * 2;
+                let (block, pidx) = (w[mi] & 0x7F, w[mi + 1] & 0x7F);
+                if (block as usize) < FX_NUM_BLOCKS && pidx < 4 {
+                    m.layers[l][3] = Some(TonexKnobTarget { block, pidx });
                 }
             }
         }
@@ -506,8 +547,8 @@ pub struct TonexFxState {
     pub split: TonexSplitCfg,
     pub cab_mics: [TonexCabMicCfg; 2],
     pub eq_ext: Option<[u8; 32]>,
-    /// Knob assignments (Firmware v1.2.10+; `None` from older firmware).
-    pub knobs: Option<[u8; 12]>,
+    /// Knob assignments (Firmware v1.2.10+; bytes 12..16 Main knob on v1.3.10+; `None` from older firmware).
+    pub knobs: Option<[u8; 16]>,
     /// EQ block Low Cut / High Cut (Firmware v1.2.11+; `None` from older firmware).
     pub eq_cuts: Option<[u8; 2]>,
     pub blocks: [TonexFxBlock; FX_NUM_BLOCKS],
@@ -1108,15 +1149,16 @@ impl TonexMidi {
         self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x3E, slot & 0x0F, draft as u8, 0xF7]).map_err(|e| anyhow!("{e}"))
     }
 
-    /// Sets a slot's (0..15) or the live preset's (0x7F) knob assignments (Firmware v1.2.10+).
-    pub fn set_knob_map(&mut self, slot_or_live: u8, wire: &[u8; 12]) -> Result<()> {
-        let mut msg = [0u8; 19];
+    /// Sets a slot's (0..15) or the live preset's (0x7F) knob assignments (Firmware v1.2.10+;
+    /// trailing 4 bytes carry Main / ALT Main on v1.3.10+ and are ignored by older firmware).
+    pub fn set_knob_map(&mut self, slot_or_live: u8, wire: &[u8; 16]) -> Result<()> {
+        let mut msg = [0u8; 23];
         msg[0..5].copy_from_slice(&[0xF0, 0x7D, 0x4E, 0x32, 0x3C]);
         msg[5] = slot_or_live & 0x7F;
-        for i in 0..12 {
+        for i in 0..16 {
             msg[6 + i] = wire[i] & 0x7F;
         }
-        msg[18] = 0xF7;
+        msg[22] = 0xF7;
         self.output.send(&msg).map_err(|e| anyhow!("{e}"))
     }
 
@@ -1765,12 +1807,16 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
                 eq_ext_parsed = Some(raw);
                 let ko = eo + 32;
                 if bytes.len() >= ko + 12 + 1 {
-                    let mut k = [0u8; 12];
-                    k.copy_from_slice(&bytes[ko..ko + 12]);
-                    knobs_parsed = Some(k);
+                    let mut k = [0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0];
+                    k[..12].copy_from_slice(&bytes[ko..ko + 12]);
                     if bytes.len() >= ko + 12 + 2 + 1 {
                         cuts_parsed = Some([bytes[ko + 12] & 0x7F, bytes[ko + 13] & 0x7F]);
                     }
+                    // Firmware v1.3.10+: 4 bytes for Main / ALT Main right after cab1_ir_long (ko + 14).
+                    if bytes.len() >= ko + 15 + 4 + 1 {
+                        k[12..16].copy_from_slice(&bytes[ko + 15..ko + 19]);
+                    }
+                    knobs_parsed = Some(k);
                 }
             }
         }
@@ -2372,8 +2418,9 @@ mod tests {
         v.extend([0, 0]); // cab IR ready
         v.extend([0u8; 24]); // mics
         v.extend([0u8; 32]); // EQ
-        v.extend([0u8; 12]); // knob map
+        v.extend([0u8; 12]); // knob map (Bass/Mid/Treble x 2)
         v.extend([0, 127, 0]); // cuts, long IR
+        v.extend([FX_DRIVE as u8, 0, FX_DRIVE as u8, 1]); // Main / ALT Main knob map (v1.3.10+)
         if let Some(sc) = scalars {
             v.extend(sc);
         }
@@ -2393,6 +2440,9 @@ mod tests {
         assert!(sp.fx.blocks[3].enabled && !sp.fx.blocks[2].enabled);
         assert!(sp.fx.split.enabled);
         assert_eq!(sp.fx.split.blend_cc, 77);
+        let km = TonexKnobMap::from_wire(&sp.fx.knobs.expect("knob map parsed"));
+        assert_eq!(km.layers[0][3], Some(TonexKnobTarget { block: FX_DRIVE as u8, pidx: 0 }));
+        assert_eq!(km.layers[1][3], Some(TonexKnobTarget { block: FX_DRIVE as u8, pidx: 1 }));
         // The live dump (0x73) of the same layout still parses as before.
         let live = state_dump(0x73, 5, None);
         assert!(matches!(parse_incoming(&live), Some(TonexEvent::FxState(st)) if st.slot == 5 && st.split.blend_cc == 77));
@@ -2447,18 +2497,36 @@ mod tests {
     #[test]
     fn knob_map_wire_round_trip_and_one_knob_per_setting() {
         let mut m = TonexKnobMap::default();
-        assert_eq!(m.to_wire(), [0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0]);
+        assert_eq!(m.to_wire(), [0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0, 0x7F, 0]);
         let delay_mix = TonexKnobTarget { block: FX_DELAY as u8, pidx: 2 };
+        let drive = TonexKnobTarget { block: FX_DRIVE as u8, pidx: 0 };
+        let drive_tone = TonexKnobTarget { block: FX_DRIVE as u8, pidx: 1 };
         m.assign(1, 1, delay_mix);
-        m.assign(0, 2, TonexKnobTarget { block: FX_DRIVE as u8, pidx: 0 });
+        m.assign(0, 2, drive);
+        m.assign(0, 3, drive_tone);
+        m.assign(1, 3, TonexKnobTarget { block: FX_DRIVE as u8, pidx: 2 });
         assert_eq!(TonexKnobMap::from_wire(&m.to_wire()), m);
         m.assign(0, 0, delay_mix); // moves, not duplicates
         assert_eq!(m.knob_of(delay_mix), Some((0, 0)));
         assert_eq!(m.layers[1][1], None);
+        assert_eq!(m.knob_of(drive_tone), Some((0, 3)));
+        // Legacy 12-byte wire decodes with Main / ALT Main left on their built-in jobs.
+        let legacy = TonexKnobMap::from_wire(&m.to_wire()[..12]);
+        assert_eq!(legacy.layers[0][0], Some(delay_mix));
+        assert_eq!(legacy.layers[0][3], None);
+        assert_eq!(legacy.layers[1][3], None);
+        // Legacy 3-element JSON preset arrays deserialize cleanly with index 3 = None.
+        let old_json = r#"{"layers":[[null,{"block":6,"pidx":0},null],[null,null,null]]}"#;
+        let parsed: TonexKnobMap = serde_json::from_str(old_json).expect("legacy 3-knob JSON");
+        assert_eq!(parsed.layers[0][1], Some(TonexKnobTarget { block: 6, pidx: 0 }));
+        assert_eq!(parsed.layers[0][3], None);
+        assert_eq!(parsed.layers[1][3], None);
         // Out-of-range bytes from the wire fall back to the built-in job.
         let mut w = m.to_wire();
         w[4] = 40;
+        w[12] = 40;
         assert_eq!(TonexKnobMap::from_wire(&w).layers[0][2], None);
+        assert_eq!(TonexKnobMap::from_wire(&w).layers[0][3], None);
     }
 
     #[test]

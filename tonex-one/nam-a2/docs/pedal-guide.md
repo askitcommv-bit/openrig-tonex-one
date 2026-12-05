@@ -2,7 +2,7 @@
 
 Reference for the user guide (askit website) and support answers. Written from the firmware source (`fw/main.c`, `fw/usb_role.c`, `fw/usb_host.c`), so it describes what the pedal really does. Keep it in step with the firmware: when a behaviour changes, change this file in the same commit.
 
-Versions: this describes firmware **v1.3.8**, which OpenRig **v1.4.6** installs (released 2026-12-05). A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
+Versions: this describes firmware **v1.3.10**, which OpenRig **v1.4.13** installs (released 2026-12-05). A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
 
 ## Footswitch (stomp)
 
@@ -46,7 +46,7 @@ Knobs on each layer (OpenRig's defaults):
 
 On the ALT layer, turning the gate, delay or reverb knob all the way down switches that effect off; turning it up switches it on.
 
-Bass, Mid and Treble can be reassigned per preset in OpenRig, on either layer. A knob only takes over once you actually turn it, so loading a preset or a MIDI change isn't overwritten by where the knob happens to sit.
+All four knobs (Main, Bass, Mid and Treble; Main knob added in **v1.3.10**) can be reassigned per preset — or globally — in OpenRig, on either layer. A knob only takes over once you actually turn it, so loading a preset or a MIDI change isn't overwritten by where the knob happens to sit.
 
 **Multi-band EQs (v1.3.7).** With the EQ block set to 3-Band Parametric, 10-Band Graphic or 10-Band Parametric, Bass / Mid / Treble work on its bands:
 - **3-Band Parametric:** each knob sets its band's gain (Bass the lowest band, Mid the middle, Treble the highest): fully left −12 dB, noon 0 dB, fully right +12 dB.

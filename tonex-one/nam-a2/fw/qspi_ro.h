@@ -25,14 +25,36 @@ typedef struct {
     uint8_t  openrig_installed; /* 1 if "ORBG" magic present at flash 0x2080 */
 } qspi_ro_info_t;
 
-/* Initializes FlexSPI1 using NXP Boot ROM API. Returns 1 on success, 0 on failure. */
+/* Progressive QSPI read modes: Mode 0 is ROM's SFDP Quad config; Modes 1..3 are strictly
+ * read-only 1-1-1 SPI modes that re-init FlexSPI in 1-pad mode and hold SD_B1_10 (/WP) and
+ * SD_B1_11 (/HOLD|/RESET, shared with AK4619VN I2C) solidly HIGH so chips with QE=0 (e.g.
+ * factory Winbond W25Q128JV-IM EF7018) or tight DQS/clock margins read bit-identically. */
+#define QSPI_MODE_QUAD         0u /* ROM SFDP default (Quad 0xEB, 30 MHz) */
+#define QSPI_MODE_1BIT_FAST    1u /* 1-1-1 Fast Read 0x0B/0x0C, DQS loopback, 30 MHz, SD_B1_10/11 HIGH */
+#define QSPI_MODE_1BIT_STD_INT 2u /* 1-1-1 Std Read 0x03/0x13 (0 dummy), internal loopback, PODF=/8, SD_B1_10/11 HIGH */
+#define QSPI_MODE_1BIT_STD_DQS 3u /* 1-1-1 Std Read 0x03/0x13 (0 dummy), DQS loopback, PODF=/8, SD_B1_10/11 HIGH */
+#define QSPI_MODE_COUNT        4u
+
+/* Initializes FlexSPI1 using NXP Boot ROM API. Automatically selects QSPI_MODE_1BIT_FAST if a
+ * Winbond/GigaDevice flash reports SR2.QE == 0. Returns 1 on success, 0 on failure. */
 int qspi_ro_init(qspi_ro_info_t *out_info);
 
-/* Switches qspi_ro_read() to single-line SPI Fast Read (1-1-1, 0x0B/0x0C on DATA0/DATA1 only),
- * avoiding DATA2/DATA3 (SD_B1_10/11, shared with AK4619VN I2C) and Quad-mode quirks.
- * Returns 1 on success, 0 on failure. Reset to Quad mode on the next qspi_ro_init(). */
-int qspi_ro_enable_safe_1bit(void);
-int qspi_ro_is_safe_1bit(void);
+/* Reconfigures FlexSPI1 for one of QSPI_MODE_* (strictly read-only; never writes flash/SR).
+ * Updates the active FCB returned by qspi_get_fcb_512(). Returns 1 on success, 0 on failure. */
+int qspi_ro_set_mode(uint8_t mode);
+uint8_t qspi_ro_get_mode(void);
+
+/* Reads cached Winbond/GD status registers SR1 (0x05), SR2 (0x35), SR3 (0x15) captured at init. */
+void qspi_ro_get_sr(uint8_t out_sr[3]);
+
+/* Fast 256 KB double-read stability check across 4 spread-out 64 KB slices (0, 1/4, 1/2, 3/4).
+ * Returns 1 if both passes match byte-for-byte; 0 on first mismatch (recording offset & words). */
+int qspi_ro_quick_probe(uint32_t *diff_off, uint32_t *w1, uint32_t *w2);
+
+/* Packs a 32-byte "QDBG" diagnostic payload for failed 0x41 double-read replies. */
+void qspi_ro_pack_diag(uint8_t out32[32], uint8_t fw_maj, uint8_t fw_min, uint8_t fw_pat,
+                       uint8_t tried_mask, uint8_t fail_stage,
+                       uint32_t diff_off, uint32_t w1, uint32_t w2);
 
 /* Enters the boot ROM's USB serial downloader (SDP, 1FC9:0135) through the ROM API, whatever the
  * boot pins said at power-up. Does not return when the ROM takes over. */

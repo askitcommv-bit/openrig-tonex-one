@@ -781,7 +781,7 @@ pub fn show_workspace(
         ui.label(RichText::new(err).color(theme::ERR));
     }
 
-    // 1. Sleek single-row hardware bar (Footswitch & Tuner options tucked cleanly into collapsible drawer!)
+    // Hardware bar: play controls on the first row; Footswitch / Cycle LED / Pedal knobs on the next.
     let (in_peak, out_peak) = tonex.audio_peaks();
     rig::toolbar::toolbar(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -876,17 +876,18 @@ pub fn show_workspace(
                 if bpm_resp.changed() {
                     out.push(Intent::Tonex(TonexIntent::SetBpm(bpm_val)));
                 }
+            });
 
-                ui.separator();
+            ui.horizontal_wrapped(|ui| {
                 if tonex.stomp_mode == 2 && tonex.ext_led_mode != 0 {
-                    // In Extended Cycle mode, the pedal LEDs display the Cycle Step's bank color & 4-LED pattern.
+                    // Extended Cycle: pedal LEDs show the step's bank color & 4-LED pattern.
                     let (led_col, step_info) = slot_pedal_led_color(tonex, tonex.selected_slot);
                     if let Some((step, mask)) = step_info {
                         let letter = (b'A' + step as u8) as char;
                         let resp = ui
                             .horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(RichText::new(format!("LED {letter}:")).size(11.5).color(theme::MUTED));
+                                ui.label(RichText::new(format!("Cycle {letter}:")).size(11.5).color(theme::MUTED));
                                 for bit in 0..4u8 {
                                     let lit = (mask & (1u8 << bit)) != 0;
                                     let (r, _) = ui.allocate_exact_size(vec2(9.0, 12.0), Sense::click());
@@ -902,16 +903,18 @@ pub fn show_workspace(
                             .on_hover_text("Pedal LEDs follow the Extended Cycle bank color — click to configure Cycle Steps");
                         if resp.clicked() {
                             tonex.show_hardware_drawer = true;
+                            tonex.show_knob_drawer = false;
                         }
                     } else if ui
                         .add(
-                            egui::Button::new(RichText::new("LED: Not in Cycle").size(11.0).color(theme::MUTED))
+                            egui::Button::new(RichText::new("Cycle: Not in Cycle").size(11.0).color(theme::MUTED))
                                 .frame(false),
                         )
                         .on_hover_text("Assign this slot to a Cycle Step to give it a bank LED color")
                         .clicked()
                     {
                         tonex.show_hardware_drawer = true;
+                        tonex.show_knob_drawer = false;
                     }
                 } else {
                     ui.label(RichText::new("LED:").size(11.5).color(theme::MUTED));
@@ -945,7 +948,6 @@ pub fn show_workspace(
                     }
                 }
                 knob_menu::toolbar_button(ui, tonex);
-
             });
 
             if tonex.tuner_active {
@@ -3273,7 +3275,8 @@ fn fx_slider_limited(
 fn cc_slider(ui: &mut egui::Ui, label: &str, cc: u8, value: u8, midi: Midi, out: &mut Vec<Intent>) {
     let mut v = value;
     ui.horizontal(|ui| {
-        if let Some((block, pidx)) = unsaved::cc_setting(cc) {
+        let knob = unsaved::cc_setting(cc);
+        if let Some((block, pidx)) = knob {
             knob_menu::remember_setting_name(ui.ctx(), block, pidx, label);
         }
         let saved = unsaved::saved_cc(ui.ctx(), cc, value);
@@ -3289,7 +3292,15 @@ fn cc_slider(ui: &mut egui::Ui, label: &str, cc: u8, value: u8, midi: Midi, out:
         if r.changed() {
             out.push(Intent::Tonex(TonexIntent::SetCc { cc, value: v }));
         }
-        midi_menu::attach(&r, Target::TonexParam { cc }, midi, out);
+        if let Some((block, pidx)) = knob {
+            knob_menu::badge(ui, block, pidx, label);
+        }
+        midi_menu::attach_with(&r, Target::TonexParam { cc }, midi, out, |ui, out| {
+            if let Some((block, pidx)) = knob {
+                knob_menu::menu_section(ui, block, pidx, label, out);
+                ui.separator();
+            }
+        });
     });
 }
 

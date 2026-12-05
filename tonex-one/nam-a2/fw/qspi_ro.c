@@ -91,9 +91,11 @@ void rom_enter_serial_downloader(void) {
 #define LUT_OP(inst, pad, op) (((uint32_t)(inst) << 10) | ((uint32_t)(pad) << 8) | (uint32_t)(op))
 #define LUT_PAIR(i0, p0, o0, i1, p1, o1) (LUT_OP(i0, p0, o0) | (LUT_OP(i1, p1, o1) << 16))
 
+static rom_flexspi_nor_cfg_t g_rom_fcb __attribute__((aligned(4)));
 static rom_flexspi_nor_cfg_t g_nor_cfg __attribute__((aligned(4)));
 static qspi_ro_info_t        g_info;
-static uint8_t               g_safe_1bit = 0u;
+static uint8_t               g_read_mode = QSPI_MODE_QUAD;
+static uint8_t               g_sr[3] = { 0xFFu, 0xFFu, 0xFFu };
 static uint8_t               g_verify_sec[4096] __attribute__((aligned(4)));
 static uint8_t               g_pad_sec[4096]    __attribute__((aligned(4)));
 
@@ -126,12 +128,58 @@ static void read_jedec_id_via_rom(const rom_flexspi_nor_api_t *api, uint8_t out3
     }
 }
 
+static uint8_t read_sr_via_rom(const rom_flexspi_nor_api_t *api, uint8_t cmd) {
+    uint32_t lut[4] = {
+        LUT_PAIR(LUT_CMD_SDR, LUT_PAD1, cmd, LUT_READ_SDR, LUT_PAD1, 4u),
+        LUT_PAIR(LUT_STOP, LUT_PAD1, 0u, LUT_STOP, LUT_PAD1, 0u),
+        0u, 0u
+    };
+    uint32_t rx_word = 0xFFFFFFFFu;
+    rom_flexspi_xfer_t xf;
+    memset(&xf, 0, sizeof(xf));
+    xf.operation   = 3u; /* kFlexSpiOperation_Read */
+    xf.baseAddress = 0u;
+    xf.seqId       = 14u;
+    xf.seqNum      = 1u;
+    xf.rxBuffer    = &rx_word;
+    xf.rxSize      = 4u;
+
+    __asm__ volatile("cpsid i" ::: "memory");
+    int32_t rc = api->update_lut(0u, 14u, lut, 1u);
+    if (rc == 0) rc = api->xfer(0u, &xf);
+    __asm__ volatile("cpsie i" ::: "memory");
+
+    return (rc == 0) ? (uint8_t)(rx_word & 0xFFu) : 0xFFu;
+}
+
+static void qspi_delay_cycles(uint32_t cycles) {
+    uint32_t t0 = ARM_DWT_CYCCNT;
+    while ((uint32_t)(ARM_DWT_CYCCNT - t0) < cycles) {}
+}
+
+/* Holds SD_B1_10 (/WP, I2C SDA) and SD_B1_11 (/HOLD|/RESET, I2C SCL) solidly HIGH in 1-1-1 SPI
+ * mode: keeps Winbond W25Q128JV-IM (EF7018) /WP & /HOLD|/RESET deasserted even when QE=0 and
+ * leaves the shared AK4619VN I2C bus completely idle HIGH. */
+static void qspi_pin_wp_hold_high(void) {
+    const uint32_t PAD_SDA_PU = (1u << 16) | (3u << 14) | (1u << 13) | (1u << 12) | (1u << 11) | (2u << 3);
+    const uint32_t PAD_SCL_HI = (1u << 16) | (3u << 14) | (1u << 13) | (1u << 12) | (4u << 3);
+    GPIO3_DR   |= (1u << 10) | (1u << 11);
+    GPIO3_GDIR &= ~(1u << 10); /* SDA open-drain + 22k PU + ext PU -> HIGH with zero I2C contention */
+    GPIO3_GDIR |=  (1u << 11); /* SCL (/HOLD|/RESET) driven solidly HIGH (3.3 V) */
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 = 0x15u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10 = PAD_SDA_PU;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 = 0x15u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 = PAD_SCL_HI;
+    qspi_delay_cycles(600000u); /* 1 ms settle (> 30 us Winbond tRST if /RESET had pulsed) */
+}
+
 int qspi_ro_init(qspi_ro_info_t *out_info) {
     const rom_bootloader_tree_t *tree = rom_tree();
     if (!tree || !tree->flexspiNorDriver) return 0;
     const rom_flexspi_nor_api_t *api = tree->flexspiNorDriver;
 
-    g_safe_1bit = 0u;
+    g_read_mode = QSPI_MODE_QUAD;
+    g_sr[0] = g_sr[1] = g_sr[2] = 0xFFu;
     uint32_t saved_pit_bits = CCM_CSCMR1 & 0x7Fu;
 
     static const uint32_t OPTS[2] = {
@@ -142,16 +190,19 @@ int qspi_ro_init(qspi_ro_info_t *out_info) {
     for (int i = 0; i < 2; i++) {
         memset(&g_nor_cfg, 0, sizeof(g_nor_cfg));
         rom_serial_nor_opt_t opt = { OPTS[i], 0u };
-        if (api->get_config(0u, &g_nor_cfg, &opt) == 0) {
-            if (api->init(0u, &g_nor_cfg) == 0) {
-                ok = 1;
-                break;
-            }
+        __asm__ volatile("cpsid i" ::: "memory");
+        int32_t rc = api->get_config(0u, &g_nor_cfg, &opt);
+        if (rc == 0) rc = api->init(0u, &g_nor_cfg);
+        CCM_CSCMR1 = (CCM_CSCMR1 & ~0x7Fu) | saved_pit_bits;
+        __asm__ volatile("cpsie i" ::: "memory");
+        if (rc == 0) {
+            ok = 1;
+            break;
         }
     }
 
-    CCM_CSCMR1 = (CCM_CSCMR1 & ~0x7Fu) | saved_pit_bits;
     if (!ok) return 0;
+    memcpy(&g_rom_fcb, &g_nor_cfg, sizeof(g_rom_fcb));
 
     uint32_t sz = g_nor_cfg.words[20];  /* memConfig.sflashA1Size at offset 0x050 */
     uint32_t pg = g_nor_cfg.words[112]; /* pageSize at offset 0x1C0 */
@@ -159,6 +210,9 @@ int qspi_ro_init(qspi_ro_info_t *out_info) {
 
     uint8_t jedec[3] = { 0, 0, 0 };
     read_jedec_id_via_rom(api, jedec);
+    g_sr[0] = read_sr_via_rom(api, 0x05u);
+    g_sr[1] = read_sr_via_rom(api, 0x35u);
+    g_sr[2] = read_sr_via_rom(api, 0x15u);
 
     if (jedec[0] != 0x00u && jedec[0] != 0xFFu && jedec[2] >= 0x13u && jedec[2] <= 0x1Au) {
         uint32_t jedec_sz = 1u << jedec[2];
@@ -175,6 +229,14 @@ int qspi_ro_init(qspi_ro_info_t *out_info) {
     g_info.jedec_type  = jedec[1];
     g_info.jedec_cap   = jedec[2];
     g_info.ready       = 1u;
+
+    /* Winbond (0xEF) / GigaDevice (0xC8) with QE=0 (e.g. factory W25Q128JV-IM EF7018):
+     * Quad mode (0xEB) would drive DATA3 (/HOLD|/RESET) low and read garbage. Switch straight
+     * to true 1-1-1 SPI Fast Read with SD_B1_10/11 held HIGH before reading flash at all! */
+    if ((jedec[0] == 0xEFu || jedec[0] == 0xC8u) && g_sr[1] != 0xFFu && ((g_sr[1] & 0x02u) == 0u)) {
+        (void)qspi_ro_set_mode(QSPI_MODE_1BIT_FAST);
+    }
+
     g_info.openrig_installed = (uint8_t)qspi_is_openrig_installed();
 
     if (out_info) *out_info = g_info;
@@ -196,32 +258,72 @@ int qspi_is_openrig_installed(void) {
     return (magic == QSPI_OPENRIG_MAGIC) ? 1 : 0;
 }
 
-int qspi_ro_enable_safe_1bit(void) {
-    if (!g_info.ready) return 0;
+int qspi_ro_set_mode(uint8_t mode) {
+    if (!g_info.ready || mode >= QSPI_MODE_COUNT) return 0;
     const rom_bootloader_tree_t *tree = rom_tree();
     if (!tree || !tree->flexspiNorDriver) return 0;
     const rom_flexspi_nor_api_t *api = tree->flexspiNorDriver;
 
-    /* Universal 1-1-1 Fast Read (0x0B 24-bit addr, or 0x0C 32-bit addr if >16 MB), 8 dummy cycles.
-     * Uses DATA0/DATA1 only: never toggles DATA2/DATA3 (SD_B1_10/11, shared with AK4619VN I2C). */
-    uint8_t cmd       = (g_info.flash_size > (16u * 1024u * 1024u)) ? 0x0Cu : 0x0Bu;
-    uint8_t addr_bits = (g_info.flash_size > (16u * 1024u * 1024u)) ? 32u   : 24u;
-    uint32_t lut[4] = {
-        LUT_PAIR(LUT_CMD_SDR,   LUT_PAD1, cmd, LUT_RADDR_SDR, LUT_PAD1, addr_bits),
-        LUT_PAIR(LUT_DUMMY_SDR, LUT_PAD1, 8u,  LUT_READ_SDR,  LUT_PAD1, 4u),
-        LUT_PAIR(LUT_STOP,      LUT_PAD1, 0u,  LUT_STOP,      LUT_PAD1, 0u),
-        0u
-    };
+    uint32_t saved_pit_bits = CCM_CSCMR1 & 0x7Fu;
+    memcpy(&g_nor_cfg, &g_rom_fcb, sizeof(g_nor_cfg));
+
+    if (mode != QSPI_MODE_QUAD) {
+        uint8_t *fcb = (uint8_t *)&g_nor_cfg;
+        uint8_t addr_bits = (g_info.flash_size > (16u * 1024u * 1024u)) ? 32u : 24u;
+        fcb[0x0C] = (mode == QSPI_MODE_1BIT_STD_INT) ? 0u : 1u; /* readSampleClkSrc: 0=Internal, 1=DQS */
+        fcb[0x0D] = 3u; /* csHoldTime */
+        fcb[0x0E] = 3u; /* csSetupTime */
+        fcb[0x10] = 0u; /* deviceModeCfgEnable = 0 (strictly read-only) */
+        fcb[0x1C] = 0u; /* configCmdEnable = 0 (strictly read-only) */
+        fcb[0x45] = 1u; /* sflashPadType = 1 (1-pad SPI) */
+        fcb[0x46] = 1u; /* serialClkFreq = 1 (30 MHz base) */
+
+        if (mode == QSPI_MODE_1BIT_FAST) {
+            uint8_t cmd = (addr_bits == 32u) ? 0x0Cu : 0x0Bu; /* Fast Read, 8 dummy cycles */
+            g_nor_cfg.words[32] = LUT_PAIR(LUT_CMD_SDR,   LUT_PAD1, cmd, LUT_RADDR_SDR, LUT_PAD1, addr_bits);
+            g_nor_cfg.words[33] = LUT_PAIR(LUT_DUMMY_SDR, LUT_PAD1, 8u,  LUT_READ_SDR,  LUT_PAD1, 4u);
+            g_nor_cfg.words[34] = LUT_PAIR(LUT_STOP,      LUT_PAD1, 0u,  LUT_STOP,      LUT_PAD1, 0u);
+            g_nor_cfg.words[35] = 0u;
+        } else {
+            uint8_t cmd = (addr_bits == 32u) ? 0x13u : 0x03u; /* Standard Read, 0 dummy cycles */
+            g_nor_cfg.words[32] = LUT_PAIR(LUT_CMD_SDR,   LUT_PAD1, cmd, LUT_RADDR_SDR, LUT_PAD1, addr_bits);
+            g_nor_cfg.words[33] = LUT_PAIR(LUT_READ_SDR,  LUT_PAD1, 4u,  LUT_STOP,      LUT_PAD1, 0u);
+            g_nor_cfg.words[34] = 0u;
+            g_nor_cfg.words[35] = 0u;
+        }
+    }
+
     __asm__ volatile("cpsid i" ::: "memory");
-    int32_t rc = api->update_lut(0u, 15u, lut, 1u);
+    int32_t rc = api->init(0u, &g_nor_cfg);
+    CCM_CSCMR1 = (CCM_CSCMR1 & ~0x7Fu) | saved_pit_bits;
+    if (rc == 0 && (mode == QSPI_MODE_1BIT_STD_INT || mode == QSPI_MODE_1BIT_STD_DQS)) {
+        /* Divide FlexSPI serial clock to max post-divider (/8) for generous setup/hold margin. */
+        FLEXSPI_MCR0 |= FLEXSPI_MCR0_MDIS;
+        CCM_CSCMR1 = (CCM_CSCMR1 & ~(7u << 23)) | (7u << 23);
+        qspi_delay_cycles(6000u);
+        FLEXSPI_MCR0 &= ~FLEXSPI_MCR0_MDIS;
+        FLEXSPI_MCR0 |= FLEXSPI_MCR0_SWRESET;
+        for (uint32_t t = 0; t < 100000u && (FLEXSPI_MCR0 & FLEXSPI_MCR0_SWRESET); t++) {}
+    }
+    if (rc == 0 && api->clear_cache) api->clear_cache(0u);
     __asm__ volatile("cpsie i" ::: "memory");
     if (rc != 0) return 0;
-    g_safe_1bit = 1u;
+
+    if (mode != QSPI_MODE_QUAD) {
+        qspi_pin_wp_hold_high();
+    }
+    g_read_mode = mode;
     return 1;
 }
 
-int qspi_ro_is_safe_1bit(void) {
-    return (int)g_safe_1bit;
+uint8_t qspi_ro_get_mode(void) {
+    return g_read_mode;
+}
+
+void qspi_ro_get_sr(uint8_t out_sr[3]) {
+    out_sr[0] = g_sr[0];
+    out_sr[1] = g_sr[1];
+    out_sr[2] = g_sr[2];
 }
 
 int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len) {
@@ -239,24 +341,9 @@ int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len) {
         uint32_t chunk = len - done;
         if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
         uint32_t aligned_len = (chunk + 3u) & ~3u;
-        int32_t rc;
-        if (g_safe_1bit) {
-            rom_flexspi_xfer_t xf;
-            memset(&xf, 0, sizeof(xf));
-            xf.operation   = 3u; /* kFlexSpiOperation_Read */
-            xf.baseAddress = offset + done;
-            xf.seqId       = 15u;
-            xf.seqNum      = 1u;
-            xf.rxBuffer    = tmp;
-            xf.rxSize      = aligned_len;
-            __asm__ volatile("cpsid i" ::: "memory");
-            rc = api->xfer(0u, &xf);
-            __asm__ volatile("cpsie i" ::: "memory");
-        } else {
-            __asm__ volatile("cpsid i" ::: "memory");
-            rc = api->read(0u, &g_nor_cfg, tmp, offset + done, aligned_len);
-            __asm__ volatile("cpsie i" ::: "memory");
-        }
+        __asm__ volatile("cpsid i" ::: "memory");
+        int32_t rc = api->read(0u, &g_nor_cfg, tmp, offset + done, aligned_len);
+        __asm__ volatile("cpsie i" ::: "memory");
         if (rc != 0) {
             return 0;
         }
@@ -264,6 +351,58 @@ int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len) {
         done += chunk;
     }
     return 1;
+}
+
+int qspi_ro_quick_probe(uint32_t *diff_off, uint32_t *w1, uint32_t *w2) {
+    if (!g_info.ready || g_info.flash_size < 4096u) return 0;
+    uint32_t sz = g_info.flash_size;
+    uint32_t bases[4] = { 0u, sz / 4u, sz / 2u, (sz / 4u) * 3u };
+    for (int r = 0; r < 4; r++) {
+        uint32_t base = bases[r] & ~4095u;
+        for (uint32_t k = 0; k < 16u; k++) { /* 16 x 4 KB = 64 KB per region (256 KB total) */
+            uint32_t off = base + k * 4096u;
+            if (off + 4096u > sz) break;
+            if (!qspi_ro_read(off, g_verify_sec, 4096u)) return 0;
+            if (!qspi_ro_read(off, g_pad_sec, 4096u)) return 0;
+            const uint32_t *a = (const uint32_t *)g_verify_sec;
+            const uint32_t *b = (const uint32_t *)g_pad_sec;
+            for (uint32_t j = 0; j < 1024u; j++) {
+                if (a[j] != b[j]) {
+                    if (diff_off) *diff_off = off + j * 4u;
+                    if (w1) *w1 = a[j];
+                    if (w2) *w2 = b[j];
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static void put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+void qspi_ro_pack_diag(uint8_t out32[32], uint8_t fw_maj, uint8_t fw_min, uint8_t fw_pat,
+                       uint8_t tried_mask, uint8_t fail_stage,
+                       uint32_t diff_off, uint32_t w1, uint32_t w2) {
+    out32[0]  = 'Q'; out32[1] = 'D'; out32[2] = 'B'; out32[3] = 'G';
+    out32[4]  = fw_maj;
+    out32[5]  = fw_min;
+    out32[6]  = fw_pat;
+    out32[7]  = tried_mask;
+    out32[8]  = g_sr[0];
+    out32[9]  = g_sr[1];
+    out32[10] = g_sr[2];
+    out32[11] = fail_stage;
+    put_u32_le(out32 + 12, diff_off);
+    put_u32_le(out32 + 16, w1);
+    put_u32_le(out32 + 20, w2);
+    put_u32_le(out32 + 24, CCM_CSCMR1);
+    put_u32_le(out32 + 28, FLEXSPI_MCR0);
 }
 
 int qspi_write_sector_verified(uint32_t offset, const uint8_t *data, uint32_t len) {

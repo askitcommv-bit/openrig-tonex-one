@@ -48,29 +48,9 @@ pub fn show(
 
                 ui.separator();
                 midi_menu::pills(ui, midi.map(|(name, _, _)| name), midi.and_then(|(_, r, _)| r), midi.and_then(|(_, _, p)| p), tonex.is_connected(), out);
-                ui.add_space(10.0);
 
-                // Active Preset Name + Unsaved indicator
-                let slot = tonex.selected_slot;
+                // Preset name lives in the left slot list (rename there / double-click). Top bar keeps Save.
                 let dirty = tonex.is_dirty();
-                let mut name_draft = tonex.current_preset().name.clone();
-                let edit = egui::TextEdit::singleline(&mut name_draft)
-                    .font(egui::FontId::proportional(18.0))
-                    .char_limit(48)
-                    .desired_width(240.0)
-                    .hint_text(format!("Slot {} name", slot + 1));
-                if ui.add(edit).on_hover_text("ToneX One preset name").changed() {
-                    out.push(Intent::Tonex(TonexIntent::RenameSlot {
-                        slot,
-                        name: name_draft,
-                    }));
-                }
-                if dirty {
-                    ui.label(RichText::new("• unsaved").strong().color(theme::ERR))
-                        .on_hover_text(
-                            "Edits are live on ToneX One — click Save to ToneX (Ctrl+S) to keep them",
-                        );
-                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let save_lbl = if dirty {

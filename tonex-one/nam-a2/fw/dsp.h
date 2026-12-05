@@ -25,14 +25,20 @@ typedef struct {
     uint8_t reserved;
 } eq_cut_cfg_t;
 
-/* Per-preset knob assignments: the Bass / Mid / Treble knobs on the Main and ALT layers can each
- * control a block setting instead of their built-in job (Main: tone stack Bass / Mid / Treble;
- * ALT: Gate threshold / Delay mix / Reverb mix). The Volume knob keeps its job on both layers. */
-#define KNOB_COUNT     3u     /* 0 = Bass, 1 = Mid, 2 = Treble */
-#define KNOB_LAYERS    2u     /* 0 = Main, 1 = ALT */
-#define KNOB_BUILTIN   0x7Fu  /* target.block: the knob's built-in job */
-#define KNOB_MAP_MAGIC 0x4Bu  /* 'K' */
-#define KNOB_MAP_WIRE  (KNOB_LAYERS * KNOB_COUNT * 2u) /* 12 bytes on the wire: {block, pidx} x 6 */
+/* Per-preset knob assignments: Bass, Mid, Treble, and the Main knob on both the Main and ALT
+ * layers can each control a block setting instead of their built-in job (Main: Bass / Mid /
+ * Treble / Volume; ALT: Gate threshold / Delay mix / Reverb mix / Amp gain).
+ * Main-knob targets are packed into the 3 trailing bytes of knob_map_t (v1.3.10+) so the 16-byte
+ * flash slot stays binary-compatible with presets saved by older firmware. */
+#define KNOB_COUNT        3u    /* 0 = Bass, 1 = Mid, 2 = Treble (legacy wire prefix) */
+#define KNOB_ALL_COUNT    4u    /* 0 = Bass, 1 = Mid, 2 = Treble, 3 = Main */
+#define KNOB_LAYERS       2u    /* 0 = Main, 1 = ALT */
+#define KNOB_BUILTIN      0x7Fu /* target.block: the knob's built-in job */
+#define KNOB_MAP_MAGIC    0x4Bu /* 'K' */
+#define KNOB_MAIN_MAGIC   0x4Du /* 'M': main_packed[0..1] valid (v1.3.10+) */
+#define KNOB_PACK_BUILTIN 0x7Fu /* packed 7-bit target = built-in job */
+#define KNOB_MAP_WIRE     (KNOB_LAYERS * KNOB_COUNT * 2u) /* 12 bytes: Bass/Mid/Treble x 2 layers */
+#define KNOB_MAP_WIRE_V2  (KNOB_LAYERS * KNOB_ALL_COUNT * 2u) /* 16 bytes: + Main x 2 layers */
 
 typedef struct {
     uint8_t block; /* 0..FX_NUM_BLOCKS-1, or KNOB_BUILTIN */
@@ -40,9 +46,10 @@ typedef struct {
 } knob_target_t;
 
 typedef struct {
-    uint8_t       magic; /* KNOB_MAP_MAGIC when valid */
+    uint8_t       magic;                 /* KNOB_MAP_MAGIC when valid */
     knob_target_t t[KNOB_LAYERS][KNOB_COUNT];
-    uint8_t       reserved[3];
+    uint8_t       main_packed[KNOB_LAYERS]; /* (block << 2) | pidx, or KNOB_PACK_BUILTIN */
+    uint8_t       main_magic;            /* KNOB_MAIN_MAGIC when main_packed is valid */
 } knob_map_t; /* 16 B */
 
 /* 2-Path Parallel Split / Merge configuration (9 bytes, stored per preset!) */
@@ -202,10 +209,13 @@ int dsp_restore_saved_slot_records(uint8_t *sector0, uint32_t flash_pool_off, in
 /* Set a slot's (0..15) or the live preset's (0x7F; also stored in the active slot, like EQ) EQ cuts. */
 void dsp_set_eq_cut(int slot_or_live, uint8_t lo_cc, uint8_t hi_cc);
 
-/* Knob assignments: all built-in; validate (bad entries -> built-in); wire format (12 bytes, 7-bit). */
+/* Knob assignments: all built-in; validate (bad entries -> built-in); wire format (12 + 4 bytes, 7-bit). */
 void knob_map_default(knob_map_t *m);
-void knob_map_from_wire(knob_map_t *m, const uint8_t wire[KNOB_MAP_WIRE]);
+knob_target_t knob_map_get(const knob_map_t *m, uint8_t layer, uint8_t knob);
+void knob_map_validate(knob_map_t *dst, const knob_map_t *src);
+void knob_map_from_wire(knob_map_t *m, const uint8_t *wire, int len);
 void knob_map_to_wire(const knob_map_t *m, uint8_t wire[KNOB_MAP_WIRE]);
+void knob_map_main_to_wire(const knob_map_t *m, uint8_t wire[4]);
 /* Set a slot's (0..15) or the live preset's (0x7F) knob assignments. */
 void dsp_set_knob_map(int slot_or_live, const knob_map_t *m);
 

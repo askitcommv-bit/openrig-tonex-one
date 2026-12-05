@@ -236,10 +236,10 @@ pub enum IrPromptChoice {
     Cancel,
 }
 
-/// Which knob assignments a preset uses on the pedal's Bass / Mid / Treble knobs.
+/// Which knob assignments a preset uses on the pedal's Main / Bass / Mid / Treble knobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum KnobMode {
-    /// The knobs' usual jobs (tone stack; ALT: gate / delay mix / reverb mix).
+    /// The knobs' usual jobs (Volume / tone stack; ALT: Amp gain / gate / delay mix / reverb mix).
     #[default]
     Factory,
     /// The shared map every preset set to Global uses.
@@ -1475,7 +1475,7 @@ impl TonexManager {
         let Some(dev) = self.device.take() else {
             return Err("ToneX One MIDI device is busy or not connected.".into());
         };
-        let job = crate::flash_backup::StockBackupJob::start(dev, self.ctx.clone());
+        let job = crate::flash_backup::StockBackupJob::start(dev, self.fw_ver, self.ctx.clone());
         self.backup_job = Some(job);
         Ok(())
     }
@@ -2830,7 +2830,7 @@ impl TonexManager {
                 }
             }
             TonexIntent::SetKnob { layer, knob, target } => {
-                if layer < 2 && knob < 3 {
+                if layer < 2 && knob < 4 {
                     // Edits the map the preset uses: a Factory preset becomes Custom first.
                     if self.knob_mode == KnobMode::Factory {
                         self.knob_mode = KnobMode::Custom;

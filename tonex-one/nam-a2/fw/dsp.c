@@ -1132,7 +1132,7 @@ int dsp_select_slot(int slot) {
         EQ_CUT_SLOTS[slot] = g_dsp.eq_cut;
     }
     if (KNOB_SLOTS[slot].magic == KNOB_MAP_MAGIC) {
-        knob_map_from_wire(&g_dsp.knobs, (const uint8_t *)KNOB_SLOTS[slot].t); /* re-validates */
+        knob_map_validate(&g_dsp.knobs, &KNOB_SLOTS[slot]); /* re-validates all 4 knobs x 2 layers */
     } else {
         knob_map_default(&g_dsp.knobs); /* flash saved by older firmware: built-in jobs */
         KNOB_SLOTS[slot] = g_dsp.knobs;
@@ -1403,6 +1403,23 @@ void dsp_set_eq_cut(int slot_or_live, uint8_t lo_cc, uint8_t hi_cc) {
     }
 }
 
+static uint8_t knob_pack_target(uint8_t blk, uint8_t pid) {
+    return (blk < FX_NUM_BLOCKS && pid < 4u) ? (uint8_t)((blk << 2) | pid) : KNOB_PACK_BUILTIN;
+}
+
+static knob_target_t knob_unpack_target(uint8_t packed) {
+    knob_target_t t = { KNOB_BUILTIN, 0u };
+    if (packed != KNOB_PACK_BUILTIN) {
+        uint8_t blk = (uint8_t)(packed >> 2);
+        uint8_t pid = (uint8_t)(packed & 3u);
+        if (blk < FX_NUM_BLOCKS) {
+            t.block = blk;
+            t.pidx  = pid;
+        }
+    }
+    return t;
+}
+
 void knob_map_default(knob_map_t *m) {
     memset(m, 0, sizeof(*m));
     m->magic = KNOB_MAP_MAGIC;
@@ -1411,11 +1428,42 @@ void knob_map_default(knob_map_t *m) {
             m->t[l][k].block = KNOB_BUILTIN;
             m->t[l][k].pidx  = 0u;
         }
+        m->main_packed[l] = KNOB_PACK_BUILTIN;
     }
+    m->main_magic = KNOB_MAIN_MAGIC;
 }
 
-void knob_map_from_wire(knob_map_t *m, const uint8_t wire[KNOB_MAP_WIRE]) {
+knob_target_t knob_map_get(const knob_map_t *m, uint8_t layer, uint8_t knob) {
+    knob_target_t out = { KNOB_BUILTIN, 0u };
+    if (layer >= KNOB_LAYERS || knob >= KNOB_ALL_COUNT) return out;
+    if (knob < KNOB_COUNT) {
+        const knob_target_t *t = &m->t[layer][knob];
+        if (t->block < FX_NUM_BLOCKS && t->pidx < 4u) return *t;
+        return out;
+    }
+    if (m->main_magic == KNOB_MAIN_MAGIC) {
+        return knob_unpack_target(m->main_packed[layer]);
+    }
+    return out;
+}
+
+void knob_map_validate(knob_map_t *dst, const knob_map_t *src) {
+    knob_map_t clean;
+    knob_map_default(&clean);
+    for (uint32_t l = 0; l < KNOB_LAYERS; l++) {
+        for (uint32_t k = 0; k < KNOB_COUNT; k++) {
+            knob_target_t t = knob_map_get(src, (uint8_t)l, (uint8_t)k);
+            clean.t[l][k] = t;
+        }
+        knob_target_t mt = knob_map_get(src, (uint8_t)l, 3u);
+        clean.main_packed[l] = knob_pack_target(mt.block, mt.pidx);
+    }
+    *dst = clean;
+}
+
+void knob_map_from_wire(knob_map_t *m, const uint8_t *wire, int len) {
     knob_map_default(m);
+    if (len < (int)KNOB_MAP_WIRE) return;
     for (uint32_t i = 0; i < KNOB_LAYERS * KNOB_COUNT; i++) {
         uint8_t blk = wire[i * 2u] & 0x7Fu;
         uint8_t pid = wire[i * 2u + 1u] & 0x7Fu;
@@ -1424,14 +1472,30 @@ void knob_map_from_wire(knob_map_t *m, const uint8_t wire[KNOB_MAP_WIRE]) {
             m->t[i / KNOB_COUNT][i % KNOB_COUNT].pidx  = pid;
         }
     }
+    if (len >= (int)KNOB_MAP_WIRE_V2) {
+        for (uint32_t l = 0; l < KNOB_LAYERS; l++) {
+            uint8_t blk = wire[KNOB_MAP_WIRE + l * 2u] & 0x7Fu;
+            uint8_t pid = wire[KNOB_MAP_WIRE + l * 2u + 1u] & 0x7Fu;
+            m->main_packed[l] = knob_pack_target(blk, pid);
+        }
+    }
 }
 
 void knob_map_to_wire(const knob_map_t *m, uint8_t wire[KNOB_MAP_WIRE]) {
     for (uint32_t i = 0; i < KNOB_LAYERS * KNOB_COUNT; i++) {
-        const knob_target_t *t = &m->t[i / KNOB_COUNT][i % KNOB_COUNT];
-        int ok = t->block < FX_NUM_BLOCKS && t->pidx < 4u;
-        wire[i * 2u]      = ok ? t->block : KNOB_BUILTIN;
-        wire[i * 2u + 1u] = ok ? t->pidx : 0u;
+        knob_target_t t = knob_map_get(m, (uint8_t)(i / KNOB_COUNT), (uint8_t)(i % KNOB_COUNT));
+        int ok = t.block < FX_NUM_BLOCKS && t.pidx < 4u;
+        wire[i * 2u]      = ok ? t.block : KNOB_BUILTIN;
+        wire[i * 2u + 1u] = ok ? t.pidx : 0u;
+    }
+}
+
+void knob_map_main_to_wire(const knob_map_t *m, uint8_t wire[4]) {
+    for (uint32_t l = 0; l < KNOB_LAYERS; l++) {
+        knob_target_t t = knob_map_get(m, (uint8_t)l, 3u);
+        int ok = t.block < FX_NUM_BLOCKS && t.pidx < 4u;
+        wire[l * 2u]      = ok ? t.block : KNOB_BUILTIN;
+        wire[l * 2u + 1u] = ok ? t.pidx : 0u;
     }
 }
 
