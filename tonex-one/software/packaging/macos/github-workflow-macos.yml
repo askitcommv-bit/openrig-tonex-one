@@ -28,7 +28,9 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-14
+    # macos-latest (Apple Silicon): GitHub retired the macos-14 image (Dec 2026 runs failed with
+    # "The configuration 'macos-14-arm64-us-default' is not supported").
+    runs-on: macos-latest
     timeout-minutes: 45
     defaults:
       run:
