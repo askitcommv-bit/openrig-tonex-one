@@ -1,0 +1,54 @@
+# Linux unit tests for OpenRig for ToneX One.
+#
+# Copy to `.github/workflows/linux-tests.yml` in the public openrig-tonex-one repo
+# (root holds `core/` and `tonex-one/software/`).
+#
+# Runs on every PR and on pushes to main so Linux-only paths (TONE3000 PKCE SHA-256,
+# Secret Service compile) are checked without a local WSL machine.
+
+name: Linux tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            tonex-one/software/target
+            core/target
+          key: linux-cargo-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}
+          restore-keys: linux-cargo-
+
+      - name: System deps (D-Bus for zbus / Secret Service)
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Test shared crates
+        working-directory: core
+        run: cargo test -p openrig-audio -p openrig-core
+
+      - name: Test TONE3000 + MIDI + store (incl. Linux crypto)
+        working-directory: tonex-one/software
+        run: cargo test --locked -p pod-tone3000 -p pod-midi -p pod-store
+        env:
+          # Publishable key optional for unit tests; empty is fine for crypto/oauth unit tests.
+          TONE3000_PUBLISHABLE_KEY: ${{ secrets.TONE3000_PUBLISHABLE_KEY }}
