@@ -157,7 +157,8 @@ impl Client {
     fn fresh_token(&mut self, force: bool) -> Result<String, Error> {
         if force || self.tokens.stale() {
             self.tokens = oauth::refresh(&self.key, &self.tokens)?;
-            self.store.save(&self.tokens)?;
+            // Best effort: without a keyring the fresh token still works for this session.
+            let _ = self.store.save(&self.tokens);
         }
         Ok(self.tokens.access_token.clone())
     }

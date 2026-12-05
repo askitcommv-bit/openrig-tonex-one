@@ -261,10 +261,14 @@ fn run(key: String, jobs: Receiver<Job>, events: Sender<Event>, cancel: Arc<Atom
         ctx.request_repaint();
     };
     for job in jobs {
-        let result = (|| -> Result<(), Error> {
+        // A panic in a job must not leave the panel "busy" for good: report it, then send `Done`.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), Error> {
             if let Job::Pick(filter) = job {
                 let picked = pod_tone3000::oauth::select_tone_as(crate::app::PRODUCT_NAME, &key, filter, &cancel, |url| send(Event::Waiting(url.to_string())))?;
-                store().save(&picked.tokens)?;
+                if let Err(e) = store().save(&picked.tokens) {
+                    // E.g. no desktop keyring: stay signed in for this session, and say why it won't last.
+                    send(Event::Failed(Error::Other(format!("Signed in for this session only ({e}). You'll be asked to sign in again next time."))));
+                }
                 client = Some(Client::new(key.clone(), picked.tokens, store()));
                 send(Event::SignedIn);
                 match picked.tone_id {
@@ -292,7 +296,15 @@ fn run(key: String, jobs: Receiver<Job>, events: Sender<Event>, cancel: Arc<Atom
                 Job::Download(d) => send(Event::Downloaded(c.download(&d.0, &d.1, &downloads_dir())?)),
             }
             Ok(())
-        })();
+        }))
+        .unwrap_or_else(|panic| {
+            let what = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown error".into());
+            Err(Error::Other(format!("TONE3000 stopped with an internal error: {what}")))
+        });
         if let Err(e) = result {
             if e == Error::SignedOut {
                 store().clear();
