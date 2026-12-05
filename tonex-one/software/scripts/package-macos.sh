@@ -52,6 +52,16 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create -output "$app/Contents/MacOS/$exe" \
     "target/aarch64-apple-darwin/release/$exe" \
     "target/x86_64-apple-darwin/release/$exe"
+
+# Guard against issue #5: empty client_id when a key was supposed to be baked in.
+if [ -n "${TONE3000_PUBLISHABLE_KEY:-}" ]; then
+    if ! grep -a -F -q "$TONE3000_PUBLISHABLE_KEY" "$app/Contents/MacOS/$exe"; then
+        echo "Packaged binary is missing baked TONE3000 key (TONE3000_PUBLISHABLE_KEY was set). Refusing to ship a blank client_id build." >&2
+        exit 1
+    fi
+    echo "TONE3000 publishable key present in packaged binary"
+fi
+
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" packaging/macos/Info.plist.in > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 printf 'APPL????' > "$app/Contents/PkgInfo"

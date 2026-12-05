@@ -28,6 +28,17 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 if (-not (Test-Path $built)) { throw "Expected built binary at $built" }
 
 Copy-Item $built $out -Force
+
+# Guard against issue #5: empty client_id when a key was supposed to be baked in.
+if ($env:TONE3000_PUBLISHABLE_KEY) {
+    $key = $env:TONE3000_PUBLISHABLE_KEY.Trim()
+    findstr.exe /C:"$key" /M "$out" > $null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Packaged $out is missing baked TONE3000 key (TONE3000_PUBLISHABLE_KEY was set). Refusing to ship a blank client_id build."
+    }
+    Write-Host "TONE3000 publishable key present in packaged binary"
+}
+
 $hash = (Get-FileHash -Path $out -Algorithm SHA256).Hash.ToLower()
 $leaf = Split-Path -Leaf $out
 $shaOut = "$out.sha256"
