@@ -575,9 +575,67 @@ int qspi_sha256_range(uint32_t start, uint32_t len, uint8_t out_digest[32], void
     return 1;
 }
 
+int qspi_sha256_range_stable(uint32_t start, uint32_t len, uint8_t out_digest[32],
+                             void (*keepalive_cb)(void),
+                             uint32_t *diff_off, uint32_t *w1, uint32_t *w2) {
+    if (!g_info.ready || len == 0u || !out_digest) return 0;
+    if (start >= g_info.flash_size || len > (g_info.flash_size - start)) return 0;
+
+    const rom_bootloader_tree_t *tree = rom_tree();
+    if (tree && tree->flexspiNorDriver && tree->flexspiNorDriver->clear_cache) {
+        tree->flexspiNorDriver->clear_cache(0u);
+    }
+
+    sha256_ctx_t ctx;
+    sha256_init(&ctx);
+
+    for (uint32_t off = 0u; off < len; ) {
+        uint32_t n = len - off;
+        if (n > 4096u) n = 4096u;
+        int matched = 0;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            if (!qspi_ro_read(start + off, g_verify_sec, n)) return 0;
+            if (!qspi_ro_read(start + off, g_pad_sec, n)) return 0;
+            if (memcmp(g_verify_sec, g_pad_sec, n) == 0) {
+                matched = 1;
+                break;
+            }
+            /* Capture first mismatched word for QDBG. */
+            if (diff_off || w1 || w2) {
+                const uint32_t *a = (const uint32_t *)g_verify_sec;
+                const uint32_t *b = (const uint32_t *)g_pad_sec;
+                uint32_t words = (n + 3u) / 4u;
+                for (uint32_t j = 0; j < words; j++) {
+                    if (a[j] != b[j]) {
+                        if (diff_off) *diff_off = start + off + j * 4u;
+                        if (w1) *w1 = a[j];
+                        if (w2) *w2 = b[j];
+                        break;
+                    }
+                }
+            }
+        }
+        if (!matched) return 0;
+        sha256_update(&ctx, g_verify_sec, n);
+        off += n;
+        if (keepalive_cb && ((off & 0x3FFFu) == 0u)) {
+            keepalive_cb();
+        }
+    }
+    sha256_finish(&ctx, out_digest);
+    return 1;
+}
+
 int qspi_ro_sha256_all(uint8_t out_digest[32], void (*keepalive_cb)(void)) {
     if (!g_info.ready) return 0;
     return qspi_sha256_range(0u, g_info.flash_size, out_digest, keepalive_cb);
+}
+
+int qspi_ro_sha256_all_stable(uint8_t out_digest[32], void (*keepalive_cb)(void),
+                              uint32_t *diff_off, uint32_t *w1, uint32_t *w2) {
+    if (!g_info.ready) return 0;
+    return qspi_sha256_range_stable(0u, g_info.flash_size, out_digest, keepalive_cb,
+                                    diff_off, w1, w2);
 }
 
 uint32_t qspi_crc32(const uint8_t *data, uint32_t len) {

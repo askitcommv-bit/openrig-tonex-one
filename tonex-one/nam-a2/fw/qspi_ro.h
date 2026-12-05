@@ -81,8 +81,19 @@ int qspi_write_sector_verified(uint32_t offset, const uint8_t *data, uint32_t le
 /* Computes FIPS 180-4 SHA-256 over QSPI flash range `[start .. start + len)`. */
 int qspi_sha256_range(uint32_t start, uint32_t len, uint8_t out_digest[32], void (*keepalive_cb)(void));
 
+/* Like qspi_sha256_range, but each 4 KB sector is double-read (with retries) before it is hashed.
+ * Catches regions the 256 KB quick probe misses. On persistent mismatch, returns 0 and fills
+ * diff_off / w1 / w2 when those pointers are non-NULL. */
+int qspi_sha256_range_stable(uint32_t start, uint32_t len, uint8_t out_digest[32],
+                             void (*keepalive_cb)(void),
+                             uint32_t *diff_off, uint32_t *w1, uint32_t *w2);
+
 /* Computes FIPS 180-4 SHA-256 over the entire QSPI flash (`0..flash_size`). */
 int qspi_ro_sha256_all(uint8_t out_digest[32], void (*keepalive_cb)(void));
+
+/* Full-chip SHA-256 using per-sector double-read (see qspi_sha256_range_stable). */
+int qspi_ro_sha256_all_stable(uint8_t out_digest[32], void (*keepalive_cb)(void),
+                              uint32_t *diff_off, uint32_t *w1, uint32_t *w2);
 
 /* Fast CRC32 (IEEE 802.3). */
 uint32_t qspi_crc32(const uint8_t *data, uint32_t len);

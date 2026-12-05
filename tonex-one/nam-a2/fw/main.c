@@ -248,7 +248,7 @@ static void send_ping_reply(void) {
         st->bypass & 1u,
         st->route_mode & 0x7Fu,
         st->color_idx & 7u,
-        12,                                    /* patch = 12 -> v1.3.12 */
+        13,                                    /* patch = 13 -> v1.3.13 */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
         0xF7
     };
@@ -1463,25 +1463,37 @@ static void handle_sysex(const uint8_t *buf, int len) {
                     qspi_tx_keepalive();
                     continue;
                 }
+                /* Full-chip hash uses per-sector double-read (issue #3 / EF7018): the 256 KB
+                 * probe can pass while a later region is flaky across two blind SHA passes. */
                 memset(sha1, 0, sizeof(sha1));
                 memset(sha2, 0, sizeof(sha2));
-                if (qspi_ro_sha256_all(sha1, qspi_tx_keepalive) &&
-                    qspi_ro_sha256_all(sha2, qspi_tx_keepalive)) {
-                    if (memcmp(sha1, sha2, 32u) == 0) {
-                        status = 0u;
-                        break;
-                    }
+                doff = 0xFFFFFFFFu; w1 = 0u; w2 = 0u;
+                if (!qspi_ro_sha256_all_stable(sha1, qspi_tx_keepalive, &doff, &w1, &w2)) {
                     fail_stage |= (uint8_t)(1u << (m + 4u));
+                    if (doff != 0xFFFFFFFFu) { diff_off = doff; diff_w1 = w1; diff_w2 = w2; }
                     status = 2u;
-                } else {
-                    fail_stage |= (uint8_t)(1u << (m + 4u));
-                    status = 1u;
+                    qspi_tx_keepalive();
+                    continue;
                 }
+                doff = 0xFFFFFFFFu; w1 = 0u; w2 = 0u;
+                if (!qspi_ro_sha256_all_stable(sha2, qspi_tx_keepalive, &doff, &w1, &w2)) {
+                    fail_stage |= (uint8_t)(1u << (m + 4u));
+                    if (doff != 0xFFFFFFFFu) { diff_off = doff; diff_w1 = w1; diff_w2 = w2; }
+                    status = 2u;
+                    qspi_tx_keepalive();
+                    continue;
+                }
+                if (memcmp(sha1, sha2, 32u) == 0) {
+                    status = 0u;
+                    break;
+                }
+                fail_stage |= (uint8_t)(1u << (m + 4u));
+                status = 2u;
             }
         }
         if (status != 0u) {
             g_backup_led_mode = 0u;
-            qspi_ro_pack_diag(sha1, 1u, 3u, 11u, tried_mask, fail_stage, diff_off, diff_w1, diff_w2);
+            qspi_ro_pack_diag(sha1, 1u, 3u, 13u, tried_mask, fail_stage, diff_off, diff_w1, diff_w2);
         }
         uint8_t syx[52];
         int o = 0;
