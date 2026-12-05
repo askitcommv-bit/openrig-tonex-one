@@ -84,20 +84,20 @@ It builds both architectures, merges them into one universal `OpenRig for ToneX 
 
 Because Linux distributions vary widely, prebuilt Linux binaries are not provided—compile natively for your distro instead:
 
-1. **Install Rust and minimal build dependencies** (uses `xdg-portal` for native file dialogs and `curl` for HTTPS, so no GTK3 or OpenSSL dev headers are required):
+1. **Install Rust and minimal build dependencies** (uses `xdg-portal` for native file dialogs and `curl` for HTTPS, so no GTK3 or OpenSSL dev headers are required; D-Bus headers are for the optional Secret Service keyring used by TONE3000 sign-in):
    - **Debian / Ubuntu**:
      ```bash
-     sudo apt install build-essential pkg-config libasound2-dev curl
+     sudo apt install build-essential pkg-config libasound2-dev libdbus-1-dev curl
      ```
    - **Fedora**:
      ```bash
-     sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel curl
+     sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel dbus-devel curl
      ```
    - **Arch Linux**:
      ```bash
-     sudo pacman -S base-devel pkgconf alsa-lib curl
+     sudo pacman -S base-devel pkgconf alsa-lib dbus curl
      ```
-2. **Build**:
+2. **Build** (optional smoke: `cargo test --locked --manifest-path tonex-one/software/Cargo.toml -p pod-tone3000` first):
    ```bash
    cargo build --release --manifest-path tonex-one/software/Cargo.toml -p tonex-one-software
    ```
@@ -118,7 +118,8 @@ Because Linux distributions vary widely, prebuilt Linux binaries are not provide
    ```
 
 **Current Linux feature notes:**
-- **Included (untested)**: Full `egui` Wayland/X11 editor, ALSA USB-MIDI pedal control (`midir`), `.nam` / `.wav` IR uploads, preset/setlist management, TONE3000 browser & update check (`curl`), Step 1 RAM boot (`/dev/hidraw*`), and Step 2/3 Backup & Install (USB-MIDI SysEx).
+- **Included (untested on real hardware)**: Full `egui` Wayland/X11 editor, ALSA USB-MIDI pedal control (`midir`), `.nam` / `.wav` IR uploads, preset/setlist management, TONE3000 community browser (sign-in via `xdg-open` + PKCE; token in freedesktop Secret Service when available), update check (`curl`), Step 1 RAM boot (`/dev/hidraw*`), and Step 2/3 Backup & Install (USB-MIDI SysEx).
+- **Firmware recovery**: if Step 3 is interrupted, hold the stomp while plugging USB-C to force mask-ROM Serial Download Mode (VID `1fc9:0135`) and use Step 1 / Restore — see `tonex-one/nam-a2/docs/pedal-guide.md` (SDP mode).
 - **WSL2**: the editor builds and runs under WSLg. With the pedal attached through `usbipd-win`, the stock WSL kernel (6.6.x) has USB audio and `/dev/hidraw*`, but it is built without the ALSA sequencer (`CONFIG_SND_SEQUENCER`), so `midir` finds no MIDI ports and the editor can't talk to the pedal. Use the Windows build for hardware, or a custom WSL kernel with the sequencer enabled.
 - **Windows and macOS only for now**: Built-in PC Audio Mirroring (`openrig-audio` WASAPI) and PC Dry DI Looper. Once flashed, the ToneX One pedal itself is a class-compliant USB Audio + USB MIDI device and can be routed directly via PipeWire, JACK, or ALSA.
 
