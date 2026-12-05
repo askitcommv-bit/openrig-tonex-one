@@ -39,8 +39,8 @@ jobs:
           key: linux-cargo-${{ hashFiles('tonex-one/software/Cargo.lock', 'core/Cargo.lock') }}
           restore-keys: linux-cargo-
 
-      - name: System deps (D-Bus for zbus / Secret Service)
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - name: System deps (D-Bus / ALSA for zbus + midir)
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libasound2-dev pkg-config
 
       - name: Test shared crates
         working-directory: core
