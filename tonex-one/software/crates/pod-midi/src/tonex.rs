@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 pub const PORT_MATCH: &str = "ToneX One";
 pub const NUM_SLOTS: usize = 16;
 pub const A2LITE_WEIGHT_COUNT: usize = 1871;
+/// The app's own MIDI client names for the pedal connection (ALSA lists them as ports too).
+pub const MIDI_IN_CLIENT: &str = "pod-tonex-in";
+pub const MIDI_OUT_CLIENT: &str = "pod-tonex-out";
 
 pub const FX_GATE: usize = 0;
 pub const FX_COMP: usize = 1;
@@ -910,7 +913,7 @@ fn pace_us(us: u64) {
 impl TonexMidi {
     /// Finds and opens the `"ToneX One NAM A2-Lite"` USB MIDI IN + OUT ports.
     pub fn connect(waker: Waker) -> Result<Self> {
-        let midi_in = MidiInput::new("pod-tonex-in")?;
+        let midi_in = MidiInput::new(MIDI_IN_CLIENT)?;
         let in_port = midi_in
             .ports()
             .into_iter()
@@ -918,7 +921,7 @@ impl TonexMidi {
             .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI input not found"))?;
         let port_name = midi_in.port_name(&in_port).unwrap_or_else(|_| PORT_MATCH.to_string());
 
-        let midi_out = MidiOutput::new("pod-tonex-out")?;
+        let midi_out = MidiOutput::new(MIDI_OUT_CLIENT)?;
         let out_port = midi_out
             .ports()
             .into_iter()
