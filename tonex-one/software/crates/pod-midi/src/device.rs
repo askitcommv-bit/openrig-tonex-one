@@ -19,6 +19,17 @@ pub fn input_names() -> Vec<String> {
     input.ports().iter().filter_map(|p| input.port_name(p).ok()).collect()
 }
 
+/// Whether a MIDI input can be a controller: not the pedal, not the Linux "Midi Through"
+/// loopback (which the ALSA sequencer lists first) and not this app's own ports, which ALSA lists
+/// too ("pod-tonex-out" talks to the pedal).
+pub fn is_controller_port(name: &str) -> bool {
+    !name.contains(crate::tonex::PORT_MATCH)
+        && !name.starts_with("Midi Through")
+        && !name.starts_with(crate::tonex::MIDI_IN_CLIENT)
+        && !name.starts_with(crate::tonex::MIDI_OUT_CLIENT)
+        && !name.starts_with(CLIENT)
+}
+
 /// Pad LED velocity for a lit pad. Akai APC mini (mk1) uses 1 for green; the mk2 uses a colour
 /// palette where 21 is green; generic controllers use 127. Inferred from Akai's documentation,
 /// to be confirmed on the owner's APC mini.
@@ -80,13 +91,15 @@ impl Controller {
         Ok(Controller { name: name.to_string(), input: Some(conn), output, messages: rx, lit_velocity: lit_velocity(name), leds: HashMap::new() })
     }
 
-    /// Opens the first controller that looks like an APC mini, else the first non-ToneX MIDI input.
+    /// Opens the first controller that looks like an APC mini, else the first other MIDI input
+    /// that can be a controller (see [`is_controller_port`]).
     pub fn open_preferred(waker: Waker) -> Option<Controller> {
         let names = input_names();
         let pick = names
             .iter()
+            .filter(|n| is_controller_port(n))
             .find(|n| n.to_ascii_lowercase().contains("apc"))
-            .or_else(|| names.iter().find(|n| !n.contains(crate::tonex::PORT_MATCH)))?;
+            .or_else(|| names.iter().find(|n| is_controller_port(n)))?;
         Controller::open(pick, waker).ok()
     }
 
@@ -119,5 +132,22 @@ impl Controller {
                 self.leds.insert(control, value);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controller_ports_skip_loopbacks_and_our_own() {
+        // Port names as midir lists them on Linux (ALSA sequencer "client:port c:p").
+        assert!(!is_controller_port("Midi Through:Midi Through Port-0 14:0"));
+        assert!(!is_controller_port("ToneX One:ToneX One MIDI 1 32:0"));
+        assert!(!is_controller_port(&format!("{}:tonex-a2-out 129:0", crate::tonex::MIDI_OUT_CLIENT)));
+        assert!(!is_controller_port(&format!("{}:tonex-a2-in 128:0", crate::tonex::MIDI_IN_CLIENT)));
+        assert!(!is_controller_port(&format!("{CLIENT}:pod-hd-open-out 131:0")));
+        assert!(is_controller_port("APC mini mk2:APC mini mk2 MIDI 1 24:0"));
+        assert!(is_controller_port("nanoKONTROL2"));
     }
 }
