@@ -2292,6 +2292,9 @@ impl TonexManager {
             let _ = dev.set_eq_ext(slot, &p.eq_ext.to_bytes(), [p.eq_ext.low_cut_cc, p.eq_ext.high_cut_cc]);
             let _ = dev.set_knob_map(slot, &p.knob_mode().resolve(p.knobs, global_knobs).to_wire());
             let _ = dev.set_slot_draft(slot, false); // the saved preset
+
+            // A setlist push writes up to 16 slots back to back: let the pedal take this one in first.
+            let _ = dev.flow_barrier();
             self.draft_on_pedal &= !(1 << slot);
         }
         self.valid_mask |= 1u16 << slot;

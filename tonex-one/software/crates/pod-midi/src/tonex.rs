@@ -835,6 +835,13 @@ impl AsyncMidiOut {
                         }
                         i = last;
                     }
+                    if pending[i].barrier.is_some() {
+                        // Tokens repeat every 28 barriers, so an old echo must not release this one; and an
+                        // echo that came after its wait timed out still shows the firmware answers.
+                        if echo.swap(0, Ordering::Relaxed) >= BARRIER_TOKEN_FIRST {
+                            barriers_answered = true;
+                        }
+                    }
                     let ms = epoch.elapsed().as_millis().max(1) as u64;
                     flight_bg.store(ms, Ordering::Relaxed);
                     let res = output.send(&pending[i].bytes);
@@ -896,8 +903,9 @@ impl AsyncMidiOut {
     /// so a busy pedal (dual NAM, a capture commit) can never lose chunks of an upload.
     fn barrier(&mut self) -> Result<()> {
         let token = self.next_token;
+        self.enqueue(TxMsg { bytes: vec![0xF0, 0x7D, 0x4E, 0x32, 0x36, 5, token, 0xF7], pace_us: 0, barrier: Some(token) })?;
         self.next_token = if token == 127 { BARRIER_TOKEN_FIRST } else { token + 1 };
-        self.enqueue(TxMsg { bytes: vec![0xF0, 0x7D, 0x4E, 0x32, 0x36, 5, token, 0xF7], pace_us: 0, barrier: Some(token) })
+        Ok(())
     }
 
     fn enqueue(&mut self, item: TxMsg) -> Result<()> {
@@ -1038,6 +1046,12 @@ impl TonexMidi {
 
     pub fn poll_timeout(&self, timeout: Duration) -> Option<TonexEvent> {
         self.events.recv_timeout(timeout).ok()
+    }
+
+    /// Holds back everything sent after this until the pedal has handled everything sent before
+    /// it (see the upload barriers): for bulk writes such as a setlist push.
+    pub fn flow_barrier(&mut self) -> Result<()> {
+        self.output.barrier().map_err(|e| anyhow!("{e}"))
     }
 
     pub fn ping(&mut self) -> Result<()> {
