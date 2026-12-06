@@ -254,7 +254,21 @@ impl RigModule for TonexOneRig {
         );
         views::status_bar::show(ctx, shell, &self.tonex, learning, key_learning, &mut out);
 
-        if shell.show_error_banner(ctx, self.tonex.error.as_deref()) {
+        // A preset-bank note stays until dismissed (`error` is cleared by any success), and while
+        // presets aren't being saved a short reminder stays for good, so no work is lost unawares.
+        let shell_error = shell.error.is_some();
+        let not_saving = self
+            .tonex
+            .bank_not_saving()
+            .then_some("Presets aren't being saved this session: the presets file couldn't be read. Restart once it's fixed.");
+        let banner = [self.tonex.bank_note.as_deref().or(not_saving), self.tonex.error.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if shell.show_error_banner(ctx, (!banner.is_empty()).then_some(banner.as_str()))
+            && (shell_error || self.tonex.bank_note.take().is_none())
+        {
             self.tonex.error = None;
         }
 
