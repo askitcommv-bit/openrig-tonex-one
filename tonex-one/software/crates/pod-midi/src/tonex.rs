@@ -1372,6 +1372,8 @@ impl TonexMidi {
 
     /// Streams 1,871 float32 NAM A2-Lite weights into `slot` (unit 0 = NAM 1 Amp, unit 1 = NAM 2 Pedal/2nd Amp).
     /// When `silent` is true, loads weights into RAM in the background without switching the active audio slot!
+    /// `level`: the NAM block's Level to store with the capture (see `upload_commit_msg`); `None`
+    /// sends the commit without it, as before.
     #[allow(clippy::too_many_arguments)]
     pub fn upload_capture_unit_ex(
         &mut self,
@@ -1385,6 +1387,7 @@ impl TonexMidi {
         treble: u8,
         volume: u8,
         color: u8,
+        level: Option<u8>,
         silent: bool,
     ) -> Result<()> {
         if weights.len() != A2LITE_WEIGHT_COUNT {
@@ -1423,17 +1426,8 @@ impl TonexMidi {
         }
 
         // 3. UPLOAD_COMMIT (bit 0x40 on slot = silent background commit, zero audio switch!)
-        if unit == 0 {
-            let commit = [
-                0xF0, 0x7D, 0x4E, 0x32, 0x12, commit_slot,
-                gain & 0x7F, bass & 0x7F, mid & 0x7F, treble & 0x7F, volume & 0x7F, color & 0x07,
-                0xF7,
-            ];
-            self.output.send(&commit).map_err(|e| anyhow!("{e}"))?;
-        } else {
-            let commit = [0xF0, 0x7D, 0x4E, 0x32, 0x12, commit_slot, 0xF7];
-            self.output.send(&commit).map_err(|e| anyhow!("{e}"))?;
-        }
+        let commit = upload_commit_msg(unit, commit_slot, [gain, bass, mid, treble, volume, color], level);
+        self.output.send(&commit).map_err(|e| anyhow!("{e}"))?;
         Ok(())
     }
 
@@ -1451,7 +1445,7 @@ impl TonexMidi {
         volume: u8,
         color: u8,
     ) -> Result<()> {
-        self.upload_capture_unit_ex(slot, nam_unit, name, weights, gain, bass, mid, treble, volume, color, false)
+        self.upload_capture_unit_ex(slot, nam_unit, name, weights, gain, bass, mid, treble, volume, color, None, false)
     }
 
     /// Streams 1,871 float32 NAM A2-Lite weights into `slot` NAM 1.
@@ -1718,6 +1712,23 @@ pub fn sha256_hex(d: &[u8; 32]) -> String {
         let _ = write!(&mut s, "{b:02x}");
     }
     s
+}
+
+/// UPLOAD_COMMIT (`0x12`). NAM 1 carries the slot's Gain / Bass / Mid / Treble / Volume / colour;
+/// `level` is the NAM block's Level, stored with the capture so a reload of the slot keeps it
+/// (format agreed in issue #14 for the next firmware: NAM 1 after the colour byte, NAM 2 right
+/// after the slot; older firmware ignores it).
+fn upload_commit_msg(unit: u8, commit_slot: u8, scalars: [u8; 6], level: Option<u8>) -> Vec<u8> {
+    let mut msg = vec![0xF0, 0x7D, 0x4E, 0x32, 0x12, commit_slot];
+    if unit == 0 {
+        let [gain, bass, mid, treble, volume, color] = scalars;
+        msg.extend_from_slice(&[gain & 0x7F, bass & 0x7F, mid & 0x7F, treble & 0x7F, volume & 0x7F, color & 0x07]);
+    }
+    if let Some(lvl) = level {
+        msg.push(lvl & 0x7F);
+    }
+    msg.push(0xF7);
+    msg
 }
 
 pub fn pack_7bit_into(raw: &[u8], out: &mut Vec<u8>) {
@@ -2446,6 +2457,18 @@ mod tests {
         // The live dump (0x73) of the same layout still parses as before.
         let live = state_dump(0x73, 5, None);
         assert!(matches!(parse_incoming(&live), Some(TonexEvent::FxState(st)) if st.slot == 5 && st.split.blend_cc == 77));
+    }
+
+    #[test]
+    fn upload_commit_carries_the_block_level() {
+        let sc = [10, 20, 30, 40, 50, 3];
+        // NAM 1: slot, the six scalars, then Level.
+        assert_eq!(upload_commit_msg(0, 0x45, sc, Some(37)), [0xF0, 0x7D, 0x4E, 0x32, 0x12, 0x45, 10, 20, 30, 40, 50, 3, 37, 0xF7]);
+        // NAM 2: Level right after the slot.
+        assert_eq!(upload_commit_msg(1, 5, sc, Some(127)), [0xF0, 0x7D, 0x4E, 0x32, 0x12, 5, 127, 0xF7]);
+        // Without a Level the messages stay as before.
+        assert_eq!(upload_commit_msg(0, 5, sc, None), [0xF0, 0x7D, 0x4E, 0x32, 0x12, 5, 10, 20, 30, 40, 50, 3, 0xF7]);
+        assert_eq!(upload_commit_msg(1, 5, sc, None), [0xF0, 0x7D, 0x4E, 0x32, 0x12, 5, 0xF7]);
     }
 
     #[test]
