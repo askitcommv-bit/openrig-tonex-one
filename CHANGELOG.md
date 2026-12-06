@@ -2,6 +2,11 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.24] - 2026-12-06 (Bundled Firmware v1.3.14)
+
+### Fixed
+- **Step 2 / flash reads via FlexSPI AHB** (Firmware v1.3.14, [#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): data reads use the memory-mapped AHB window (`0x60000000`) with prefetch disabled, after reporter evidence that ROM IP-command reads were non-repeatable at a fixed address band (`0x00140520..0x001405D5`) while the pedal works on stock IK. Still fails closed if two reads disagree - no synthesized bytes.
+
 ## [v1.4.23] - 2026-12-06 (Bundled Firmware v1.3.13)
 
 ### Fixed

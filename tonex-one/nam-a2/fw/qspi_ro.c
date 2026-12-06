@@ -326,16 +326,37 @@ void qspi_ro_get_sr(uint8_t out_sr[3]) {
     out_sr[2] = g_sr[2];
 }
 
-int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len) {
-    if (!g_info.ready || !dst || len == 0u) return 0;
-    if (offset >= g_info.flash_size || len > (g_info.flash_size - offset)) return 0;
+#define QSPI_AHB_BASE 0x60000000u
+
+/* FlexSPI AHB window read (issue #3): ROM IP command reads can be non-repeatable at fixed
+ * flash addresses on some EF7018 boards while AHB (memory-map) reads stay stable - and stock
+ * IK boots fine on the same pedals. Prefetch/cacheable/bufferable are cleared for the burst so
+ * each access hits the flash sequence, not a stale AHB buffer. */
+static int qspi_ro_read_ahb(uint32_t offset, uint8_t *dst, uint32_t len) {
+    uint32_t saved_ahbcr = FLEXSPI_AHBCR;
+    uint32_t saved_mcr2 = FLEXSPI_MCR2;
+    FLEXSPI_MCR2 = saved_mcr2 | FLEXSPI_MCR2_CLRAHBBUFOPT;
+    FLEXSPI_AHBCR = (saved_ahbcr | FLEXSPI_AHBCR_READADDROPT) &
+                    ~(FLEXSPI_AHBCR_PREFETCHEN | FLEXSPI_AHBCR_CACHABLEEN | FLEXSPI_AHBCR_BUFFERABLEEN);
+    __asm__ volatile("dsb" ::: "memory");
+    __asm__ volatile("cpsid i" ::: "memory");
+    const volatile uint8_t *src = (const volatile uint8_t *)(QSPI_AHB_BASE + offset);
+    for (uint32_t i = 0u; i < len; i++) {
+        dst[i] = src[i];
+    }
+    __asm__ volatile("cpsie i" ::: "memory");
+    FLEXSPI_AHBCR = saved_ahbcr;
+    FLEXSPI_MCR2 = saved_mcr2;
+    return 1;
+}
+
+/* Legacy ROM IP path kept as fallback if AHB is unavailable after a mode switch. */
+static int qspi_ro_read_ip(uint32_t offset, uint8_t *dst, uint32_t len) {
     const rom_bootloader_tree_t *tree = rom_tree();
     if (!tree || !tree->flexspiNorDriver) return 0;
     const rom_flexspi_nor_api_t *api = tree->flexspiNorDriver;
 
-    /* Read in 128-byte aligned blocks (fits inside FlexSPI's 128-byte RX FIFO) with IRQs masked
-     * per burst so SAI1 audio ISR cannot preempt inside NXP ROM's FlexSPI IP read sequence. */
-    uint32_t tmp[32]; /* 128 bytes */
+    uint32_t tmp[32]; /* 128 bytes - FlexSPI RX FIFO */
     uint32_t done = 0u;
     while (done < len) {
         uint32_t chunk = len - done;
@@ -351,6 +372,14 @@ int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len) {
         done += chunk;
     }
     return 1;
+}
+
+int qspi_ro_read(uint32_t offset, uint8_t *dst, uint32_t len) {
+    if (!g_info.ready || !dst || len == 0u) return 0;
+    if (offset >= g_info.flash_size || len > (g_info.flash_size - offset)) return 0;
+    /* Prefer AHB for data reads (backup SHA / chunks). JEDEC/SR still use IP elsewhere. */
+    if (qspi_ro_read_ahb(offset, dst, len)) return 1;
+    return qspi_ro_read_ip(offset, dst, len);
 }
 
 int qspi_ro_quick_probe(uint32_t *diff_off, uint32_t *w1, uint32_t *w2) {
