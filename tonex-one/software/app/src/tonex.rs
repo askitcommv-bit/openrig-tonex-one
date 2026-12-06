@@ -48,28 +48,34 @@ where
     Ok(out)
 }
 
+/// A chain order the app can use: every one of the 14 blocks exactly once.
+fn full_chain_order(v: &[u8]) -> Option<[u8; FX_NUM_BLOCKS]> {
+    let mut out = DEFAULT_CHAIN_ORDER;
+    let mut seen = 0u16;
+    if v.len() != FX_NUM_BLOCKS {
+        return None;
+    }
+    for (i, &b) in v.iter().enumerate() {
+        if (b as usize) >= FX_NUM_BLOCKS {
+            return None;
+        }
+        out[i] = b;
+        seen |= 1u16 << b;
+    }
+    (seen == (1u16 << FX_NUM_BLOCKS) - 1).then_some(out)
+}
+
 /// Deserializes legacy 9-block, v2.0 12-block, or v2.1 14-block `chain_order` seamlessly!
 fn deserialize_chain_order<'de, D>(de: D) -> Result<[u8; FX_NUM_BLOCKS], D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let raw: Vec<u8> = Deserialize::deserialize(de)?;
-    if raw.len() == FX_NUM_BLOCKS {
-        let mut out = DEFAULT_CHAIN_ORDER;
-        let mut seen = 0u16;
-        let mut ok = true;
-        for (i, &b) in raw.iter().enumerate() {
-            if (b as usize) >= FX_NUM_BLOCKS {
-                ok = false;
-                break;
-            }
-            out[i] = b;
-            seen |= 1u16 << b;
-        }
-        if ok && seen == ((1u16 << FX_NUM_BLOCKS) - 1) {
-            return Ok(out);
-        }
+    if let Some(out) = full_chain_order(&raw) {
+        return Ok(out);
     }
+    // Older layouts are migrated, then checked like a current one: a damaged file must never
+    // reach the editor, which indexes the blocks by these numbers.
     if raw.len() == 12 {
         // v2.0 12-block order: insert CAB 1 + CAB 2 right after NAM 1!
         let mut v: Vec<u8> = Vec::with_capacity(FX_NUM_BLOCKS);
@@ -80,11 +86,7 @@ where
                 v.push(FX_CAB2 as u8);
             }
         }
-        if v.len() == FX_NUM_BLOCKS {
-            let mut out = DEFAULT_CHAIN_ORDER;
-            for (i, &b) in v.iter().enumerate() {
-                out[i] = b;
-            }
+        if let Some(out) = full_chain_order(&v) {
             return Ok(out);
         }
     }
@@ -105,11 +107,7 @@ where
                 v.push(FX_MOD2 as u8);
             }
         }
-        if v.len() == FX_NUM_BLOCKS {
-            let mut out = DEFAULT_CHAIN_ORDER;
-            for (i, &b) in v.iter().enumerate() {
-                out[i] = b;
-            }
+        if let Some(out) = full_chain_order(&v) {
             return Ok(out);
         }
     }
@@ -910,18 +908,96 @@ pub struct TonexManager {
     pub demo_connected: bool,
     pub status: Option<String>,
     pub error: Option<String>,
+    /// Why the preset bank was restored from its backup or reset (see `load_bank`). Shown until
+    /// the user dismisses it; `error` is cleared by every successful action.
+    pub bank_note: Option<String>,
+    /// A bank file couldn't be read or moved aside: don't save over it this session.
+    keep_bank_files: bool,
+}
+
+/// What [`load_bank`] found.
+struct LoadedBank {
+    bank: Option<PresetBank>,
+    /// Tells the user what happened when a file was damaged or couldn't be read.
+    note: Option<String>,
+    /// A bank file is still where it was but couldn't be read or moved aside (locked by a sync
+    /// tool or antivirus, no permission): saving would overwrite it, so this session doesn't.
+    keep_files: bool,
+}
+
+/// Reads the preset bank, else its `.bak`. A file that is there but isn't a readable bank (cut off
+/// by a crash, edited by hand, written by a newer version) is moved aside to `<name>.broken-<time>`
+/// (`move_aside`; not in screenshot mode, which mustn't touch the user's files). Left in place, the
+/// next save would copy it over the good `.bak`, and the one after that the defaults over both:
+/// every setlist gone without a word.
+fn load_bank(bank_path: &Path, bak_path: &Path, move_aside: bool) -> LoadedBank {
+    let mut problems: Vec<String> = Vec::new();
+    let mut keep_files = false;
+    // File names only: they all sit in the app's data folder, and a long banner hides its Dismiss.
+    let name = |p: &Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+    for path in [bank_path, bak_path] {
+        // A sync tool or virus scanner can hold the file for a moment at startup.
+        let mut read = std::fs::read(path);
+        for _ in 0..3 {
+            match &read {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    read = std::fs::read(path);
+                }
+                _ => break,
+            }
+        }
+        let bytes = match read {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                keep_files = true;
+                problems.push(format!("{} couldn't be read ({e})", name(path)));
+                continue;
+            }
+            Ok(bytes) => bytes,
+        };
+        let err = match serde_json::from_slice::<PresetBank>(&bytes) {
+            Ok(bank) => return LoadedBank { bank: Some(bank), note: bank_note(&problems, true, keep_files), keep_files },
+            Err(e) => e,
+        };
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut broken = PathBuf::new();
+        for n in 0.. {
+            let mut name = path.as_os_str().to_owned();
+            name.push(if n == 0 { format!(".broken-{secs}") } else { format!(".broken-{secs}-{n}") });
+            broken = PathBuf::from(name);
+            if !broken.exists() {
+                break;
+            }
+        }
+        if move_aside && std::fs::rename(path, &broken).is_ok() {
+            problems.push(format!("damaged, kept as {} ({err})", name(&broken)));
+        } else {
+            keep_files = true;
+            problems.push(format!("{} is damaged ({err})", name(path)));
+        }
+    }
+    LoadedBank { bank: None, note: bank_note(&problems, false, keep_files), keep_files }
+}
+
+/// The message for [`load_bank`]'s problems, if there were any.
+fn bank_note(problems: &[String], from_backup: bool, keep_files: bool) -> Option<String> {
+    if problems.is_empty() {
+        return None;
+    }
+    let loaded = if from_backup { "the backup copy was loaded" } else { "the factory presets were loaded" };
+    let saving = if keep_files { " Changes won't be saved this session, so nothing is overwritten." } else { "" };
+    Some(format!("Presets couldn't be read, so {loaded}: {}.{saving}", problems.join("; ")))
 }
 
 impl TonexManager {
     pub fn new(ctx: egui::Context) -> Self {
         let bank_path = pod_store::data_dir().join("tonex_presets.json");
         let bak_path = pod_store::data_dir().join("tonex_presets.json.bak");
-        let loaded_raw = pod_store::read_text(&bank_path)
-            .and_then(|t| serde_json::from_str::<PresetBank>(&t).ok())
-            .or_else(|| {
-                pod_store::read_text(&bak_path)
-                    .and_then(|t| serde_json::from_str::<PresetBank>(&t).ok())
-            });
+        let shot = crate::demo_scenes::active_scene().is_some();
+        let loaded = load_bank(&bank_path, &bak_path, !shot);
+        let (loaded_raw, keep_bank_files) = (loaded.bank, loaded.keep_files);
+        let bank_note = if shot { None } else { loaded.note };
         let needs_seed_save = loaded_raw.as_ref().is_some_and(|b| !b.artist_setlist_seeded);
         let mut bank = loaded_raw
             .map(PresetBank::normalize)
@@ -1057,6 +1133,8 @@ impl TonexManager {
             demo_connected: false,
             status: None,
             error: None,
+            bank_note,
+            keep_bank_files,
         };
         if !in_shot_mode {
             if needs_seed_save {
@@ -1069,6 +1147,29 @@ impl TonexManager {
 
     pub fn presets(&self) -> &[TonexPreset] {
         &self.setlists[self.active_setlist].slots
+    }
+
+    /// Whether presets are not being saved this session (see `load_bank`).
+    pub fn bank_not_saving(&self) -> bool {
+        self.keep_bank_files
+    }
+
+    /// Makes setlist `idx` the active one and puts its saved presets on the pedal. Unsaved drafts
+    /// belong to the setlist being left, so they go.
+    fn switch_setlist(&mut self, idx: usize) {
+        self.active_setlist = idx;
+        self.unsaved_drafts = [const { None }; NUM_SLOTS];
+        self.save_bank();
+        if self.device.is_some() {
+            self.apply(TonexIntent::PushAllSaved);
+            let slot = self.active_slot;
+            if let Some(dev) = self.device.as_mut() {
+                let _ = dev.select_slot(slot);
+                let _ = dev.ping();
+                let _ = dev.request_fx_state();
+            }
+            self.baseline = None;
+        }
     }
 
     pub fn presets_mut(&mut self) -> &mut [TonexPreset] {
@@ -2348,19 +2449,7 @@ impl TonexManager {
             }
             TonexIntent::SelectSetlist(idx) => {
                 if idx < self.setlists.len() && idx != self.active_setlist {
-                    self.active_setlist = idx;
-                    self.unsaved_drafts = [const { None }; NUM_SLOTS];
-                    self.save_bank();
-                    if self.device.is_some() {
-                        self.apply(TonexIntent::PushAllSaved);
-                        let slot = self.active_slot;
-                        if let Some(dev) = self.device.as_mut() {
-                            let _ = dev.select_slot(slot);
-                            let _ = dev.ping();
-                            let _ = dev.request_fx_state();
-                        }
-                        self.baseline = None;
-                    }
+                    self.switch_setlist(idx);
                 }
             }
             TonexIntent::NewSetlist => {
@@ -2377,11 +2466,18 @@ impl TonexManager {
             }
             TonexIntent::DeleteSetlist(idx) => {
                 if self.setlists.len() > 1 && idx < self.setlists.len() {
+                    let was_active = idx == self.active_setlist;
                     self.setlists.remove(idx);
-                    if self.active_setlist >= self.setlists.len() {
-                        self.active_setlist = self.setlists.len() - 1;
+                    if was_active {
+                        // Its neighbour takes over: the pedal must get its presets, not keep the deleted ones.
+                        self.switch_setlist(idx.min(self.setlists.len() - 1));
+                    } else {
+                        // Keep the same setlist active, whose index moves down when one before it goes.
+                        if idx < self.active_setlist {
+                            self.active_setlist -= 1;
+                        }
+                        self.save_bank();
                     }
-                    self.save_bank();
                 }
             }
             TonexIntent::SetCc { cc, value } => {
@@ -4242,6 +4338,9 @@ impl TonexManager {
     }
 
     fn save_bank(&self) {
+        if self.keep_bank_files {
+            return;
+        }
         let bank = PresetBank {
             slots: Vec::new(),
             setlists: self.setlists.clone(),
@@ -4316,5 +4415,100 @@ mod knob_mode_tests {
         assert_eq!(p.knob_mode(), KnobMode::Global);
         let json = serde_json::to_string(&TonexPreset::default()).unwrap();
         assert!(!json.contains("knob_mode"), "unset mode isn't written");
+    }
+}
+
+#[cfg(test)]
+mod preset_data_tests {
+    use super::*;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("openrig-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn broken_copies(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".broken-")).count()
+    }
+
+    #[test]
+    fn a_damaged_bank_is_kept_aside_and_the_backup_loaded() {
+        let dir = scratch_dir("bank");
+        let (bank, bak) = (dir.join("tonex_presets.json"), dir.join("tonex_presets.json.bak"));
+        let good = serde_json::to_string(&PresetBank::default_bank()).unwrap();
+
+        // Nothing there yet (first start): defaults, no note, saving allowed.
+        let l = load_bank(&bank, &bak, true);
+        assert!(l.bank.is_none() && l.note.is_none() && !l.keep_files);
+
+        // Cut off mid-write, good backup: the backup loads, the damaged file is kept, the backup stays.
+        std::fs::write(&bank, &good[..good.len() / 2]).unwrap();
+        std::fs::write(&bak, &good).unwrap();
+        let l = load_bank(&bank, &bak, true);
+        assert!(l.bank.is_some() && !l.keep_files);
+        assert!(l.note.unwrap().contains("backup copy was loaded"));
+        assert!(!bank.exists(), "moved aside, so the next save can't copy it over the backup");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), good);
+        assert_eq!(broken_copies(&dir), 1);
+
+        // Both damaged: factory presets, both kept.
+        std::fs::write(&bank, "{").unwrap();
+        std::fs::write(&bak, "not json").unwrap();
+        let l = load_bank(&bank, &bak, true);
+        assert!(l.bank.is_none() && !l.keep_files);
+        assert!(l.note.unwrap().contains("factory presets were loaded"));
+        assert!(!bank.exists() && !bak.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bank_that_cant_be_read_or_moved_is_never_saved_over() {
+        let dir = scratch_dir("locked");
+        let (bank, bak) = (dir.join("tonex_presets.json"), dir.join("tonex_presets.json.bak"));
+        let good = serde_json::to_string(&PresetBank::default_bank()).unwrap();
+
+        // Unreadable (here: a directory in its place, like a locked file): left alone, no saving.
+        std::fs::create_dir(&bank).unwrap();
+        std::fs::write(&bak, &good).unwrap();
+        let l = load_bank(&bank, &bak, true);
+        assert!(l.bank.is_some() && l.keep_files);
+        assert!(l.note.unwrap().contains("won't be saved"));
+        std::fs::remove_dir(&bank).unwrap();
+
+        // Screenshot mode: a damaged bank stays where it is, and nothing is saved over it.
+        std::fs::write(&bank, "{").unwrap();
+        let l = load_bank(&bank, &bak, false);
+        assert!(l.bank.is_some() && l.keep_files);
+        assert_eq!(std::fs::read_to_string(&bank).unwrap(), "{");
+        assert_eq!(broken_copies(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Deserialize)]
+    struct Order {
+        #[serde(deserialize_with = "deserialize_chain_order")]
+        order: [u8; FX_NUM_BLOCKS],
+    }
+
+    fn order(json: &str) -> [u8; FX_NUM_BLOCKS] {
+        serde_json::from_str::<Order>(&format!("{{\"order\":{json}}}")).unwrap().order
+    }
+
+    #[test]
+    fn damaged_chain_orders_fall_back_to_the_default() {
+        // A good v2.0 12-block order still migrates, with both cabs after NAM 1.
+        let v2: Vec<u8> = DEFAULT_CHAIN_ORDER.iter().copied().filter(|&b| b != FX_CAB1 as u8 && b != FX_CAB2 as u8).collect();
+        let migrated = order(&serde_json::to_string(&v2).unwrap());
+        assert!(full_chain_order(&migrated).is_some());
+        let nam1 = migrated.iter().position(|&b| b == FX_NAM1 as u8).unwrap();
+        assert_eq!(&migrated[nam1 + 1..nam1 + 3], &[FX_CAB1 as u8, FX_CAB2 as u8]);
+
+        // Out-of-range or repeated blocks in an old layout must not reach the editor.
+        assert_eq!(order("[3,200,0,1,2,4,5,6,7,8,9,10]"), DEFAULT_CHAIN_ORDER);
+        assert_eq!(order("[0,0,0,0,0,0,0,0,0,0,0,3]"), DEFAULT_CHAIN_ORDER);
+        assert_eq!(order("[0,1,2,3,200,5,6,7,8]"), DEFAULT_CHAIN_ORDER);
+        assert_eq!(order("[0,1,2,3,4,5,6,7,8,9,10,11,12,99]"), DEFAULT_CHAIN_ORDER);
     }
 }
