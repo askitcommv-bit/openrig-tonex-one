@@ -3984,14 +3984,18 @@ impl TonexManager {
                 if let Some(lufs) = extracted.loudness_db {
                     meta_parts.push(format!("Loudness {lufs:.1} dB"));
                     if !silent && self.auto_level_nam {
-                        let comp_db = (-18.0 - lufs).clamp(-9.0, 9.0);
-                        let cc = (64.0 * 10.0_f32.powf(comp_db / 20.0)).round().clamp(12.0, 127.0) as u8;
+                        // Show the gain the Level really gives: the block tops out near +6 dB.
+                        let (cc, applied_db) = tonex::nam_level_cc_for_db((-18.0 - lufs).clamp(-9.0, 9.0));
                         matched_lvl_cc = Some(cc);
-                        meta_parts.push(format!("Auto-Match {comp_db:+.1} dB"));
+                        meta_parts.push(format!("Auto-Match {applied_db:+.1} dB"));
                     }
                 }
                 if let Some(in_dbu) = extracted.input_level_dbu {
-                    meta_parts.push(format!("Cal +{in_dbu:.1} dBu"));
+                    meta_parts.push(format!("Cal {in_dbu:+.1} dBu"));
+                }
+                if let Some(sr) = extracted.sample_rate.filter(|sr| (sr - 48_000.0).abs() > 0.5) {
+                    // The pedal runs NAM at 48 kHz: a capture trained at another rate plays shifted in tone.
+                    meta_parts.push(format!("Trained at {:.1} kHz, pedal runs 48 kHz", sr / 1000.0));
                 }
                 let meta_note = meta_parts.join(" · ");
 
