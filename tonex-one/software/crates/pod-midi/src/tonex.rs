@@ -8,7 +8,7 @@ use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -754,6 +754,26 @@ pub enum InstalledFirmware {
 struct TxMsg {
     bytes: Vec<u8>,
     pace_us: u32,
+    /// A flow-control barrier: after sending, the TX thread waits for the pedal to echo this token.
+    barrier: Option<u8>,
+}
+
+/// Barrier tokens are MIDI-map read requests (0x36 sub 5) for entries 100..=127. The pedal's map
+/// holds 64, so it answers each with a short `0x76 5 <token> <count>` that nothing else asks for.
+const BARRIER_TOKEN_FIRST: u8 = 100;
+/// Longest wait for a barrier echo; a capture commit with a full prewarm takes well under this.
+const BARRIER_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Until the pedal has answered one barrier it may be firmware older than v1.3.0, which never
+/// does: wait only this long, and stop sending barriers after a few unanswered ones.
+const BARRIER_FIRST_TIMEOUT: Duration = Duration::from_millis(200);
+/// Big uploads send a barrier after this many chunks: 8 x 201 B stays well inside the 4 KB
+/// Linux ALSA sequencer buffer, which drops whole messages ("MIDI output buffer overrun") when
+/// the pedal is too busy to take them, instead of waiting like WinMM / CoreMIDI do.
+const CHUNKS_PER_BARRIER: usize = 8;
+
+/// The barrier token in a pedal reply, if it is one (see [`BARRIER_TOKEN_FIRST`]).
+fn barrier_echo(bytes: &[u8]) -> Option<u8> {
+    (bytes.len() >= 8 && bytes[..6] == [0xF0, 0x7D, 0x4E, 0x32, 0x76, 5] && bytes[6] >= BARRIER_TOKEN_FIRST).then(|| bytes[6])
 }
 
 struct AsyncMidiOut {
@@ -761,12 +781,25 @@ struct AsyncMidiOut {
     dead: Arc<AtomicBool>,
     in_flight_ms: Arc<AtomicU64>,
     epoch: Instant,
+    next_token: u8,
+    /// Set when the connection is dropped, so a barrier wait never holds the port open.
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for AsyncMidiOut {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
 }
 
 impl AsyncMidiOut {
-    fn new(mut output: MidiOutputConnection) -> Self {
-        let (tx, rx) = sync_channel::<TxMsg>(2048);
+    /// `echo` holds the last barrier token the pedal answered (set by the MIDI input callback).
+    fn new(mut output: MidiOutputConnection, echo: Arc<AtomicU8>) -> Self {
+        // Room for a full 16-slot restore (two captures and two IRs each) with barriers.
+        let (tx, rx) = sync_channel::<TxMsg>(8192);
         let dead = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_bg = Arc::clone(&closed);
         let in_flight_ms = Arc::new(AtomicU64::new(0));
         let epoch = Instant::now();
 
@@ -774,6 +807,10 @@ impl AsyncMidiOut {
         let flight_bg = Arc::clone(&in_flight_ms);
         std::thread::spawn(move || {
             let mut pending: Vec<TxMsg> = Vec::new();
+            // Firmware older than v1.3.0 doesn't answer barriers: until one is answered, a few
+            // short misses switch them off. Once one is, they stay on for this connection.
+            let mut barriers_answered = false;
+            let mut missed_barriers = 0u32;
             while let Ok(first) = rx.recv() {
                 pending.clear();
                 pending.push(first);
@@ -809,12 +846,24 @@ impl AsyncMidiOut {
                     if pending[i].pace_us > 0 {
                         pace_us(pending[i].pace_us as u64);
                     }
+                    if let Some(token) = pending[i].barrier.filter(|_| barriers_answered || missed_barriers < 3) {
+                        let wait = if barriers_answered { BARRIER_TIMEOUT } else { BARRIER_FIRST_TIMEOUT };
+                        let deadline = Instant::now() + wait;
+                        while echo.load(Ordering::Relaxed) != token && Instant::now() < deadline && !closed_bg.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_micros(200));
+                        }
+                        if echo.load(Ordering::Relaxed) == token {
+                            barriers_answered = true;
+                        } else {
+                            missed_barriers += 1;
+                        }
+                    }
                     i += 1;
                 }
             }
         });
 
-        Self { tx, dead, in_flight_ms, epoch }
+        Self { tx, dead, in_flight_ms, epoch, next_token: BARRIER_TOKEN_FIRST, closed }
     }
 
     fn is_stalled(&self) -> bool {
@@ -840,15 +889,27 @@ impl AsyncMidiOut {
     /// Enqueues a MIDI/SysEx message with mandatory post-send pacing executed ON the TX worker
     /// thread so multi-chunk SysEx uploads (NAM, IR, QSPI flash sectors) never overrun USB-MIDI RX.
     fn send_paced(&mut self, bytes: &[u8], pace_us: u32) -> Result<()> {
+        self.enqueue(TxMsg { bytes: bytes.to_vec(), pace_us, barrier: None })
+    }
+
+    /// Holds everything queued after it until the pedal has handled everything queued before it,
+    /// so a busy pedal (dual NAM, a capture commit) can never lose chunks of an upload.
+    fn barrier(&mut self) -> Result<()> {
+        let token = self.next_token;
+        self.next_token = if token == 127 { BARRIER_TOKEN_FIRST } else { token + 1 };
+        self.enqueue(TxMsg { bytes: vec![0xF0, 0x7D, 0x4E, 0x32, 0x36, 5, token, 0xF7], pace_us: 0, barrier: Some(token) })
+    }
+
+    fn enqueue(&mut self, item: TxMsg) -> Result<()> {
         if self.is_stalled() {
             bail!("ToneX One USB MIDI output stalled/disconnected");
         }
-        let item = TxMsg { bytes: bytes.to_vec(), pace_us };
         match self.tx.try_send(item) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(mut payload)) => {
-                // If queue is saturated (e.g. huge upload), wait briefly up to 250ms before failing
-                let deadline = Instant::now() + Duration::from_millis(250);
+                // If queue is saturated (e.g. huge upload), wait before failing: long enough for the
+                // TX thread to come back from a barrier wait.
+                let deadline = Instant::now() + BARRIER_TIMEOUT + Duration::from_millis(250);
                 loop {
                     if self.is_stalled() {
                         bail!("ToneX One USB MIDI output stalled");
@@ -926,11 +987,18 @@ impl TonexMidi {
             .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI output not found"))?;
 
         let (tx, rx) = channel();
+        let echo = Arc::new(AtomicU8::new(0));
+        let echo_in = Arc::clone(&echo);
         let input = midi_in
             .connect(
                 &in_port,
                 "tonex-a2-in",
                 move |_, bytes, _| {
+                    // Upload flow-control echoes are for the TX thread only, never the app.
+                    if let Some(token) = barrier_echo(bytes) {
+                        echo_in.store(token, Ordering::Relaxed);
+                        return;
+                    }
                     if let Some(ev) = parse_incoming(bytes) {
                         if tx.send(ev).is_ok() {
                             waker();
@@ -945,11 +1013,14 @@ impl TonexMidi {
             midi_out
                 .connect(&out_port, "tonex-a2-out")
                 .map_err(|e| anyhow!("opening ToneX MIDI output: {e}"))?,
+            echo,
         );
 
         let mut dev = TonexMidi { port_name, input: Some(input), output, events: rx };
         let _ = dev.ping();
         let _ = dev.request_fx_state();
+        // While the pedal is idle: tells the TX thread at once whether this firmware answers barriers.
+        let _ = dev.output.barrier();
         Ok(dev)
     }
 
@@ -1241,7 +1312,7 @@ impl TonexMidi {
     }
 
     /// Asks for entry `index` of the pedal's MIDI mapping table (Firmware v1.3.0+; answered by
-    /// [`TonexEvent::MidiMapEntry`]).
+    /// [`TonexEvent::MidiMapEntry`]). Indices 100..=127 are upload barriers and never answered here.
     pub fn request_midi_map_entry(&mut self, index: u8) -> Result<()> {
         self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x05, index & 0x7F, 0xF7]).map_err(|e| anyhow!("{e}"))
     }
@@ -1358,11 +1429,16 @@ impl TonexMidi {
             pack_7bit_into(chunk, &mut msg);
             msg.push(0xF7);
             self.output.send_paced(&msg, 350).map_err(|e| anyhow!("{e}"))?;
+            if idx % CHUNKS_PER_BARRIER == CHUNKS_PER_BARRIER - 1 {
+                self.output.barrier().map_err(|e| anyhow!("{e}"))?;
+            }
         }
 
         // 3. UPLOAD_COMMIT_IR (0x16 <slot | (silent?0x40:0)> <cab_unit>)
         let commit = [0xF0, 0x7D, 0x4E, 0x32, 0x16, commit_slot, unit, 0xF7];
         self.output.send(&commit).map_err(|e| anyhow!("{e}"))?;
+        // Nothing else goes out until the pedal has taken the IR in.
+        self.output.barrier().map_err(|e| anyhow!("{e}"))?;
         Ok(())
     }
 
@@ -1420,6 +1496,9 @@ impl TonexMidi {
             pack_7bit_into(chunk, &mut msg);
             msg.push(0xF7);
             self.output.send_paced(&msg, 450).map_err(|e| anyhow!("{e}"))?;
+            if idx % CHUNKS_PER_BARRIER == CHUNKS_PER_BARRIER - 1 {
+                self.output.barrier().map_err(|e| anyhow!("{e}"))?;
+            }
         }
 
         // 3. UPLOAD_COMMIT (bit 0x40 on slot = silent background commit, zero audio switch!)
@@ -1434,6 +1513,8 @@ impl TonexMidi {
             let commit = [0xF0, 0x7D, 0x4E, 0x32, 0x12, commit_slot, 0xF7];
             self.output.send(&commit).map_err(|e| anyhow!("{e}"))?;
         }
+        // Nothing else goes out (e.g. the next capture of a Push) until the pedal has loaded this one.
+        self.output.barrier().map_err(|e| anyhow!("{e}"))?;
         Ok(())
     }
 
@@ -2842,5 +2923,16 @@ mod tests {
         assert_eq!(delay_split(full, full), (DELAY_LINE_SAMPLES / 2, DELAY_LINE_SAMPLES / 2));
         assert_eq!(delay_split(full, 0), (DELAY_LINE_SAMPLES, 0), "alone: all of it (clamped to the line)");
         assert!(delay_plays_ms(0, 127, DELAY_LINE_SAMPLES - n100) < 336.0);
+    }
+
+    #[test]
+    fn barrier_echoes_are_told_apart_from_map_entries() {
+        // The pedal's answer to a barrier: a past-the-end map read for a token index.
+        assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5, 100, 4, 0xF7]), Some(100));
+        assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5, 127, 0, 0xF7]), Some(127));
+        // Real map reads (index < 64) and other 0x76 acks still reach the app.
+        assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5, 9, 4, 0xF7]), None);
+        assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 3, 12, 1, 0xF7]), None);
+        assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5]), None);
     }
 }
