@@ -328,23 +328,82 @@ void qspi_ro_get_sr(uint8_t out_sr[3]) {
 
 #define QSPI_AHB_BASE 0x60000000u
 
-/* FlexSPI AHB window read (issue #3): ROM IP command reads can be non-repeatable at fixed
- * flash addresses on some EF7018 boards while AHB (memory-map) reads stay stable - and stock
- * IK boots fine on the same pedals. Prefetch/cacheable/bufferable are cleared for the burst so
- * each access hits the flash sequence, not a stale AHB buffer. */
+/* 0 = READADDROPT off (aligned AHB start); 1 = READADDROPT on. Flipped between sector passes. */
+static uint8_t g_ahb_readaddropt = 0u;
+
+static void qspi_flexspi_wait_idle(void) {
+    for (uint32_t t = 0; t < 100000u; t++) {
+        uint32_t s = FLEXSPI_STS0;
+        if ((s & FLEXSPI_STS0_ARBIDLE) && (s & FLEXSPI_STS0_SEQIDLE)) return;
+    }
+}
+
+/* FlexSPI AHB window read (issue #3 / EF7018): byte-at-a-time AHB loads can leave the RX
+ * buffer in a partial state; aligned word / 32-byte bursts + idle wait + RX-buf prefetch off
+ * match how the ROM expects the AHB window to be used. READADDROPT is optional (toggled by
+ * the stable-SHA caller). Still no synthesized bytes - callers double-read and fail closed. */
 static int qspi_ro_read_ahb(uint32_t offset, uint8_t *dst, uint32_t len) {
     uint32_t saved_ahbcr = FLEXSPI_AHBCR;
     uint32_t saved_mcr2 = FLEXSPI_MCR2;
+    uint32_t saved_buf0 = FLEXSPI_AHBRXBUF0CR0;
+    uint32_t saved_buf1 = FLEXSPI_AHBRXBUF1CR0;
+    uint32_t saved_buf2 = FLEXSPI_AHBRXBUF2CR0;
+    uint32_t saved_buf3 = FLEXSPI_AHBRXBUF3CR0;
+
+    qspi_flexspi_wait_idle();
+    /* Enable AHB buffer clear when FlexSPI goes idle; force a stop/idle edge so it applies. */
     FLEXSPI_MCR2 = saved_mcr2 | FLEXSPI_MCR2_CLRAHBBUFOPT;
-    FLEXSPI_AHBCR = (saved_ahbcr | FLEXSPI_AHBCR_READADDROPT) &
-                    ~(FLEXSPI_AHBCR_PREFETCHEN | FLEXSPI_AHBCR_CACHABLEEN | FLEXSPI_AHBCR_BUFFERABLEEN);
+    FLEXSPI_MCR0 |= FLEXSPI_MCR0_MDIS;
+    qspi_delay_cycles(600u);
+    FLEXSPI_MCR0 &= ~FLEXSPI_MCR0_MDIS;
+    qspi_flexspi_wait_idle();
+
+    uint32_t ahbcr = saved_ahbcr &
+                     ~(FLEXSPI_AHBCR_PREFETCHEN | FLEXSPI_AHBCR_CACHABLEEN | FLEXSPI_AHBCR_BUFFERABLEEN);
+    if (g_ahb_readaddropt) ahbcr |= FLEXSPI_AHBCR_READADDROPT;
+    else ahbcr &= ~FLEXSPI_AHBCR_READADDROPT;
+    FLEXSPI_AHBCR = ahbcr;
+
+    /* Individual AHB RX buffers: no prefetch; buf0 takes the whole AHB traffic. */
+    FLEXSPI_AHBRXBUF0CR0 = (saved_buf0 & ~(FLEXSPI_AHBRXBUFCR0_PREFETCHEN | FLEXSPI_AHBRXBUFCR0_BUFSZ_MASK))
+                           | FLEXSPI_AHBRXBUFCR0_BUFSZ(0xFFu);
+    FLEXSPI_AHBRXBUF1CR0 = saved_buf1 & ~FLEXSPI_AHBRXBUFCR0_PREFETCHEN;
+    FLEXSPI_AHBRXBUF2CR0 = saved_buf2 & ~FLEXSPI_AHBRXBUFCR0_PREFETCHEN;
+    FLEXSPI_AHBRXBUF3CR0 = saved_buf3 & ~FLEXSPI_AHBRXBUFCR0_PREFETCHEN;
+
     __asm__ volatile("dsb" ::: "memory");
     __asm__ volatile("cpsid i" ::: "memory");
-    const volatile uint8_t *src = (const volatile uint8_t *)(QSPI_AHB_BASE + offset);
-    for (uint32_t i = 0u; i < len; i++) {
-        dst[i] = src[i];
+
+    uint32_t done = 0u;
+    /* Head: bring dst/offset to 4-byte alignment with 32-bit AHB loads when possible. */
+    while (done < len && (((offset + done) & 3u) != 0u || (((uintptr_t)(dst + done)) & 3u) != 0u)) {
+        dst[done] = *(const volatile uint8_t *)(QSPI_AHB_BASE + offset + done);
+        done++;
     }
+    /* Body: 32-byte (8 x u32) bursts, then leftover words. */
+    while ((len - done) >= 32u) {
+        const volatile uint32_t *src = (const volatile uint32_t *)(QSPI_AHB_BASE + offset + done);
+        uint32_t *out = (uint32_t *)(dst + done);
+        out[0] = src[0]; out[1] = src[1]; out[2] = src[2]; out[3] = src[3];
+        out[4] = src[4]; out[5] = src[5]; out[6] = src[6]; out[7] = src[7];
+        done += 32u;
+    }
+    while ((len - done) >= 4u) {
+        *(uint32_t *)(dst + done) = *(const volatile uint32_t *)(QSPI_AHB_BASE + offset + done);
+        done += 4u;
+    }
+    while (done < len) {
+        dst[done] = *(const volatile uint8_t *)(QSPI_AHB_BASE + offset + done);
+        done++;
+    }
+
     __asm__ volatile("cpsie i" ::: "memory");
+    qspi_flexspi_wait_idle();
+
+    FLEXSPI_AHBRXBUF0CR0 = saved_buf0;
+    FLEXSPI_AHBRXBUF1CR0 = saved_buf1;
+    FLEXSPI_AHBRXBUF2CR0 = saved_buf2;
+    FLEXSPI_AHBRXBUF3CR0 = saved_buf3;
     FLEXSPI_AHBCR = saved_ahbcr;
     FLEXSPI_MCR2 = saved_mcr2;
     return 1;
@@ -430,8 +489,10 @@ void qspi_ro_pack_diag(uint8_t out32[32], uint8_t fw_maj, uint8_t fw_min, uint8_
     put_u32_le(out32 + 12, diff_off);
     put_u32_le(out32 + 16, w1);
     put_u32_le(out32 + 20, w2);
+    /* Pack AHBCR in the high half of the former CSCMR1 slot's neighbor: keep CSCMR1,
+     * replace MCR0 with AHBCR so Diag can show READADDROPT / prefetch bits (issue #3). */
     put_u32_le(out32 + 24, CCM_CSCMR1);
-    put_u32_le(out32 + 28, FLEXSPI_MCR0);
+    put_u32_le(out32 + 28, FLEXSPI_AHBCR);
 }
 
 int qspi_write_sector_verified(uint32_t offset, const uint8_t *data, uint32_t len) {
@@ -623,9 +684,12 @@ int qspi_sha256_range_stable(uint32_t start, uint32_t len, uint8_t out_digest[32
         if (n > 4096u) n = 4096u;
         int matched = 0;
         for (int attempt = 0; attempt < 32; attempt++) {
+            /* Alternate READADDROPT across attempts (issue #3 AHB harden). */
+            g_ahb_readaddropt = (uint8_t)(attempt & 1u);
             if (!qspi_ro_read(start + off, g_verify_sec, n)) return 0;
-            /* Brief settle between the two passes so AHB/prefetch state cannot alias (issue #3). */
+            /* Settle + flip READADDROPT + clear path before the second pass. */
             qspi_delay_cycles(60000u); /* ~100 us at 600 MHz */
+            g_ahb_readaddropt = (uint8_t)((attempt & 1u) ^ 1u);
             if (!qspi_ro_read(start + off, g_pad_sec, n)) return 0;
             if (memcmp(g_verify_sec, g_pad_sec, n) == 0) {
                 matched = 1;

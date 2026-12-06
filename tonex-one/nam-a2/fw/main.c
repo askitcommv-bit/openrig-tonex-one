@@ -248,7 +248,7 @@ static void send_ping_reply(void) {
         st->bypass & 1u,
         st->route_mode & 0x7Fu,
         st->color_idx & 7u,
-        15,                                    /* patch = 15 -> v1.3.15 */
+        16,                                    /* patch = 16 -> v1.3.16 */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
         0xF7
     };
@@ -1501,7 +1501,7 @@ static void handle_sysex(const uint8_t *buf, int len) {
         }
         if (status != 0u) {
             g_backup_led_mode = 0u;
-            qspi_ro_pack_diag(sha1, 1u, 3u, 15u, tried_mask, fail_stage, diff_off, diff_w1, diff_w2);
+            qspi_ro_pack_diag(sha1, 1u, 3u, 16u, tried_mask, fail_stage, diff_off, diff_w1, diff_w2);
         }
         codec_resume_after_flash();
         uint8_t syx[52];

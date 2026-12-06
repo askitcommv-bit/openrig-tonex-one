@@ -2,10 +2,15 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
-## [v1.4.25] - 2026-12-06 (Bundled Firmware v1.3.15)
+## [v1.4.26] - 2026-12-06 (Bundled Firmware v1.3.16)
 
 ### Fixed
-- **Step 2 on Winbond EF7018 after AHB still mismatched** (Firmware v1.3.15, [#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): pause SAI and block codec I2C for the whole Step 2 hash so shared `SD_B1_10/11` cannot glitch `/HOLD` mid-read; skip Quad on EF7018 and spend time on 1-bit modes with HOLD high; settle delay + up to 32 retries between the two per-sector reads. Still fails closed if two reads disagree - no synthesized bytes.
+- **Step 2 AHB path harden after v1.3.15 ruled out SAI/I2C** (Firmware v1.3.16, [#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): wait FlexSPI idle, clear AHB RX buffers via MDIS edge + `CLRAHBBUFOPT`, disable per-buffer prefetch, use aligned 32-byte/word AHB bursts (not byte-at-a-time), alternate `READADDROPT` between sector passes. Diag line reports `ahbcr` instead of `mcr0`. v1.4.25 was yanked after reporter confirmation.
+
+## [v1.4.25] - 2026-12-06 (Bundled Firmware v1.3.15) — YANKED
+
+### Fixed
+- **Step 2 on Winbond EF7018 after AHB still mismatched** (Firmware v1.3.15, [#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): pause SAI and block codec I2C for the whole Step 2 hash so shared `SD_B1_10/11` cannot glitch `/HOLD` mid-read; skip Quad on EF7018 and spend time on 1-bit modes with HOLD high; settle delay + up to 32 retries between the two per-sector reads. Still fails closed if two reads disagree - no synthesized bytes. **Yanked:** did not fix reporter's EF7018 band.
 
 ## [v1.4.24] - 2026-12-06 (Bundled Firmware v1.3.14)
 

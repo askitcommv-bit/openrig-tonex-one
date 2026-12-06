@@ -379,10 +379,10 @@ fn format_qspi_diag_line(
         let w1 = u32::from_le_bytes([raw32[16], raw32[17], raw32[18], raw32[19]]);
         let w2 = u32::from_le_bytes([raw32[20], raw32[21], raw32[22], raw32[23]]);
         let cscmr1 = u32::from_le_bytes([raw32[24], raw32[25], raw32[26], raw32[27]]);
-        let mcr0 = u32::from_le_bytes([raw32[28], raw32[29], raw32[30], raw32[31]]);
+        let ahbcr = u32::from_le_bytes([raw32[28], raw32[29], raw32[30], raw32[31]]);
         let qe = (sr2 >> 1) & 1;
         format!(
-            "Diag: JEDEC={} size={} fw={} sr={:02X}/{:02X}/{:02X}(QE={}) tried=0x{:02X} stage=0x{:02X} diff=0x{:08X}({:08X}^={:08X}) cscmr1=0x{:08X} mcr0=0x{:08X}",
+            "Diag: JEDEC={} size={} fw={} sr={:02X}/{:02X}/{:02X}(QE={}) tried=0x{:02X} stage=0x{:02X} diff=0x{:08X}({:08X}^={:08X}) cscmr1=0x{:08X} ahbcr=0x{:08X}",
             info.jedec_hex(),
             info.flash_size,
             fw,
@@ -396,7 +396,7 @@ fn format_qspi_diag_line(
             w1,
             w2,
             cscmr1,
-            mcr0
+            ahbcr
         )
     } else {
         format!(
@@ -427,8 +427,9 @@ fn format_sha_mismatch_error(
         )
     } else {
         format!(
-            "Hardware double-read SHA-256 mismatch — aborted safely (read-only; flash unchanged).\n\n\
-             All 4 read modes (Quad + 1-bit SPI fast/slow) saw differing bytes between two read passes. \
+            "Hardware double-read SHA-256 mismatch - aborted safely (read-only; flash unchanged).\n\n\
+             Every FlexSPI read mode tried for this run saw differing bytes between two read passes \
+             (Quad may be skipped on some chips, e.g. Winbond EF7018). \
              Please copy the line below and paste it on GitHub issue #3:\n\n{diag}"
         )
     }
