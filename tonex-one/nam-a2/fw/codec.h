@@ -21,6 +21,10 @@ typedef struct {
  * and full-duplex 48 kHz 24-bit Stereo I2S on SAI1 (B0_14/15 clocks, B1_00 RX, B1_01 TX) with NVIC IRQ. */
 int  codec_init(void);
 
+/* Release the 1/4" anti-pop mute. Call after codec_init() and after applying persisted
+ * HP Boost / Input Trim so those gain steps are not heard live (#18). */
+void codec_unmute(void);
+
 /* Number of full stereo frames currently buffered from AK4619VN ADC */
 uint32_t codec_rx_available(void);
 

@@ -48,28 +48,34 @@ where
     Ok(out)
 }
 
+/// A chain order the app can use: every one of the 14 blocks exactly once.
+fn full_chain_order(v: &[u8]) -> Option<[u8; FX_NUM_BLOCKS]> {
+    let mut out = DEFAULT_CHAIN_ORDER;
+    let mut seen = 0u16;
+    if v.len() != FX_NUM_BLOCKS {
+        return None;
+    }
+    for (i, &b) in v.iter().enumerate() {
+        if (b as usize) >= FX_NUM_BLOCKS {
+            return None;
+        }
+        out[i] = b;
+        seen |= 1u16 << b;
+    }
+    (seen == (1u16 << FX_NUM_BLOCKS) - 1).then_some(out)
+}
+
 /// Deserializes legacy 9-block, v2.0 12-block, or v2.1 14-block `chain_order` seamlessly!
 fn deserialize_chain_order<'de, D>(de: D) -> Result<[u8; FX_NUM_BLOCKS], D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let raw: Vec<u8> = Deserialize::deserialize(de)?;
-    if raw.len() == FX_NUM_BLOCKS {
-        let mut out = DEFAULT_CHAIN_ORDER;
-        let mut seen = 0u16;
-        let mut ok = true;
-        for (i, &b) in raw.iter().enumerate() {
-            if (b as usize) >= FX_NUM_BLOCKS {
-                ok = false;
-                break;
-            }
-            out[i] = b;
-            seen |= 1u16 << b;
-        }
-        if ok && seen == ((1u16 << FX_NUM_BLOCKS) - 1) {
-            return Ok(out);
-        }
+    if let Some(out) = full_chain_order(&raw) {
+        return Ok(out);
     }
+    // Older layouts are migrated, then checked like a current one: a damaged file must never
+    // reach the editor, which indexes the blocks by these numbers.
     if raw.len() == 12 {
         // v2.0 12-block order: insert CAB 1 + CAB 2 right after NAM 1!
         let mut v: Vec<u8> = Vec::with_capacity(FX_NUM_BLOCKS);
@@ -80,11 +86,7 @@ where
                 v.push(FX_CAB2 as u8);
             }
         }
-        if v.len() == FX_NUM_BLOCKS {
-            let mut out = DEFAULT_CHAIN_ORDER;
-            for (i, &b) in v.iter().enumerate() {
-                out[i] = b;
-            }
+        if let Some(out) = full_chain_order(&v) {
             return Ok(out);
         }
     }
@@ -105,11 +107,7 @@ where
                 v.push(FX_MOD2 as u8);
             }
         }
-        if v.len() == FX_NUM_BLOCKS {
-            let mut out = DEFAULT_CHAIN_ORDER;
-            for (i, &b) in v.iter().enumerate() {
-                out[i] = b;
-            }
+        if let Some(out) = full_chain_order(&v) {
             return Ok(out);
         }
     }
@@ -446,6 +444,9 @@ struct PresetBank {
     setlists: Vec<TonexSetlist>,
     #[serde(default)]
     active_setlist: usize,
+    /// Which setlist index was last pushed/synced to the connected ToneX One pedal (`None` if unknown).
+    #[serde(default)]
+    pedal_setlist: Option<usize>,
     #[serde(default)]
     audio: AudioMonitorConfig,
     #[serde(default = "default_vol_follow")]
@@ -492,6 +493,7 @@ impl PresetBank {
                 crate::tonex_artists::showcase_setlist(),
             ],
             active_setlist: 0,
+            pedal_setlist: None,
             audio: AudioMonitorConfig::default(),
             vol_follow_knob: default_vol_follow(),
             hp_boost_cc: default_hp_boost_cc(),
@@ -535,6 +537,9 @@ impl PresetBank {
         }
         if self.active_setlist >= self.setlists.len() {
             self.active_setlist = 0;
+        }
+        if self.pedal_setlist.is_some_and(|i| i >= self.setlists.len()) {
+            self.pedal_setlist = None;
         }
         self
     }
@@ -789,6 +794,8 @@ pub struct TonexManager {
     pub input_devices: Vec<AudioEndpoint>,
     pub setlists: Vec<TonexSetlist>,
     pub active_setlist: usize,
+    /// Which setlist index is currently loaded on the connected pedal (`None` if unknown).
+    pub pedal_setlist: Option<usize>,
     /// Slot selected in the UI (0..15) for editing / loading captures.
     pub selected_slot: u8,
     /// Slot currently playing on the ToneX One hardware DSP (0..15).
@@ -910,18 +917,96 @@ pub struct TonexManager {
     pub demo_connected: bool,
     pub status: Option<String>,
     pub error: Option<String>,
+    /// Why the preset bank was restored from its backup or reset (see `load_bank`). Shown until
+    /// the user dismisses it; `error` is cleared by every successful action.
+    pub bank_note: Option<String>,
+    /// A bank file couldn't be read or moved aside: don't save over it this session.
+    keep_bank_files: bool,
+}
+
+/// What [`load_bank`] found.
+struct LoadedBank {
+    bank: Option<PresetBank>,
+    /// Tells the user what happened when a file was damaged or couldn't be read.
+    note: Option<String>,
+    /// A bank file is still where it was but couldn't be read or moved aside (locked by a sync
+    /// tool or antivirus, no permission): saving would overwrite it, so this session doesn't.
+    keep_files: bool,
+}
+
+/// Reads the preset bank, else its `.bak`. A file that is there but isn't a readable bank (cut off
+/// by a crash, edited by hand, written by a newer version) is moved aside to `<name>.broken-<time>`
+/// (`move_aside`; not in screenshot mode, which mustn't touch the user's files). Left in place, the
+/// next save would copy it over the good `.bak`, and the one after that the defaults over both:
+/// every setlist gone without a word.
+fn load_bank(bank_path: &Path, bak_path: &Path, move_aside: bool) -> LoadedBank {
+    let mut problems: Vec<String> = Vec::new();
+    let mut keep_files = false;
+    // File names only: they all sit in the app's data folder, and a long banner hides its Dismiss.
+    let name = |p: &Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+    for path in [bank_path, bak_path] {
+        // A sync tool or virus scanner can hold the file for a moment at startup.
+        let mut read = std::fs::read(path);
+        for _ in 0..3 {
+            match &read {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    read = std::fs::read(path);
+                }
+                _ => break,
+            }
+        }
+        let bytes = match read {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                keep_files = true;
+                problems.push(format!("{} couldn't be read ({e})", name(path)));
+                continue;
+            }
+            Ok(bytes) => bytes,
+        };
+        let err = match serde_json::from_slice::<PresetBank>(&bytes) {
+            Ok(bank) => return LoadedBank { bank: Some(bank), note: bank_note(&problems, true, keep_files), keep_files },
+            Err(e) => e,
+        };
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut broken = PathBuf::new();
+        for n in 0.. {
+            let mut name = path.as_os_str().to_owned();
+            name.push(if n == 0 { format!(".broken-{secs}") } else { format!(".broken-{secs}-{n}") });
+            broken = PathBuf::from(name);
+            if !broken.exists() {
+                break;
+            }
+        }
+        if move_aside && std::fs::rename(path, &broken).is_ok() {
+            problems.push(format!("damaged, kept as {} ({err})", name(&broken)));
+        } else {
+            keep_files = true;
+            problems.push(format!("{} is damaged ({err})", name(path)));
+        }
+    }
+    LoadedBank { bank: None, note: bank_note(&problems, false, keep_files), keep_files }
+}
+
+/// The message for [`load_bank`]'s problems, if there were any.
+fn bank_note(problems: &[String], from_backup: bool, keep_files: bool) -> Option<String> {
+    if problems.is_empty() {
+        return None;
+    }
+    let loaded = if from_backup { "the backup copy was loaded" } else { "the factory presets were loaded" };
+    let saving = if keep_files { " Changes won't be saved this session, so nothing is overwritten." } else { "" };
+    Some(format!("Presets couldn't be read, so {loaded}: {}.{saving}", problems.join("; ")))
 }
 
 impl TonexManager {
     pub fn new(ctx: egui::Context) -> Self {
         let bank_path = pod_store::data_dir().join("tonex_presets.json");
         let bak_path = pod_store::data_dir().join("tonex_presets.json.bak");
-        let loaded_raw = pod_store::read_text(&bank_path)
-            .and_then(|t| serde_json::from_str::<PresetBank>(&t).ok())
-            .or_else(|| {
-                pod_store::read_text(&bak_path)
-                    .and_then(|t| serde_json::from_str::<PresetBank>(&t).ok())
-            });
+        let shot = crate::demo_scenes::active_scene().is_some();
+        let loaded = load_bank(&bank_path, &bak_path, !shot);
+        let (loaded_raw, keep_bank_files) = (loaded.bank, loaded.keep_files);
+        let bank_note = if shot { None } else { loaded.note };
         let needs_seed_save = loaded_raw.as_ref().is_some_and(|b| !b.artist_setlist_seeded);
         let mut bank = loaded_raw
             .map(PresetBank::normalize)
@@ -960,6 +1045,7 @@ impl TonexManager {
             input_devices,
             setlists: bank.setlists,
             active_setlist: bank.active_setlist,
+            pedal_setlist: bank.pedal_setlist,
             selected_slot: 0,
             active_slot: 0,
             valid_mask: 0,
@@ -1057,6 +1143,8 @@ impl TonexManager {
             demo_connected: false,
             status: None,
             error: None,
+            bank_note,
+            keep_bank_files,
         };
         if !in_shot_mode {
             if needs_seed_save {
@@ -1069,6 +1157,63 @@ impl TonexManager {
 
     pub fn presets(&self) -> &[TonexPreset] {
         &self.setlists[self.active_setlist].slots
+    }
+
+    /// Whether presets are not being saved this session (see `load_bank`).
+    pub fn bank_not_saving(&self) -> bool {
+        self.keep_bank_files
+    }
+
+    /// True when a pedal is connected and the currently displayed setlist is the one loaded on it.
+    pub fn is_active_setlist_on_pedal(&self) -> bool {
+        self.is_connected() && self.pedal_setlist == Some(self.active_setlist)
+    }
+
+    /// The setlist currently loaded on the connected pedal when it differs from `active_setlist`.
+    pub fn other_pedal_setlist(&self) -> Option<(usize, &str)> {
+        if !self.is_connected() {
+            return None;
+        }
+        let p = self.pedal_setlist?;
+        if p == self.active_setlist {
+            return None;
+        }
+        self.setlists.get(p).map(|sl| (p, sl.name.as_str()))
+    }
+
+    /// Best-effort match of the live pedal's active slot against PC setlists when `pedal_setlist`
+    /// is unknown (e.g. first launch after upgrade). Returns `Some(idx)` only when a single setlist
+    /// uniquely matches the pedal's live parameters on `t.active_slot`.
+    fn infer_pedal_setlist(&self, t: &tonex::TonexTelemetry) -> Option<usize> {
+        infer_pedal_setlist_from_bank(&self.setlists, t)
+    }
+
+    /// Makes setlist `idx` the active one and puts its saved presets on the pedal (unless that
+    /// setlist is already the one loaded on the pedal). Unsaved drafts belong to the setlist being
+    /// left, so they go.
+    fn switch_setlist(&mut self, idx: usize) {
+        self.active_setlist = idx;
+        self.unsaved_drafts = [const { None }; NUM_SLOTS];
+        self.save_bank();
+        if self.device.is_some() {
+            let already_on_pedal = self.pedal_setlist == Some(idx);
+            if !already_on_pedal {
+                self.apply(TonexIntent::PushAllSaved);
+            }
+            let slot = self.active_slot;
+            if let Some(dev) = self.device.as_mut() {
+                let _ = dev.select_slot(slot);
+                let _ = dev.ping();
+                let _ = dev.request_fx_state();
+            }
+            self.baseline = None;
+            if already_on_pedal {
+                self.status = Some(format!(
+                    "Switched to \"{}\" (active on pedal)",
+                    self.setlists[self.active_setlist].name
+                ));
+            }
+        }
     }
 
     pub fn presets_mut(&mut self) -> &mut [TonexPreset] {
@@ -1291,6 +1436,13 @@ impl TonexManager {
             let _ = dev.set_knob_map(0x7F, &snap.knob_mode.resolve(snap.knobs, self.global_knobs).to_wire());
         }
         self.push_fx_chain_to_device(snap.chain_order, snap.fx);
+    }
+
+    /// Toggles visibility of a workspace panel (`openrig_core::ui_prefs`), used by keyboard/MIDI bindings.
+    pub fn toggle_panel(&self, key: &str) {
+        let visible = openrig_core::widgets::panel_visible(&self.ctx, key);
+        openrig_core::ui_prefs::set_panel_folded(&self.ctx, key, visible);
+        self.ctx.request_repaint();
     }
 
     pub fn is_connected(&self) -> bool {
@@ -1813,11 +1965,30 @@ impl TonexManager {
         self.fx[FX_EQ].p[1] = t.mid;
         self.fx[FX_EQ].p[2] = t.treble;
 
-        // Once per connection, silently restore any Setlist presets into ToneX One RAM in the
-        // background (using silent upload + cmd 0x35 SLOT_SET_STATE) so live headphone audio NEVER
-        // cycles or interrupts while connecting!
+        // Once per connection, align with the setlist actually loaded on the pedal (so plugging in
+        // while viewing another setlist switches to the pedal's setlist rather than pretending or
+        // clobbering it), then silently restore any missing RAM captures/slots for that setlist.
         if !self.synced_after_connect {
             self.synced_after_connect = true;
+            let known_on_pedal = self
+                .pedal_setlist
+                .filter(|&i| i < self.setlists.len())
+                .or_else(|| self.infer_pedal_setlist(&t));
+            let mut switched_on_connect = false;
+            if let Some(p_idx) = known_on_pedal {
+                self.pedal_setlist = Some(p_idx);
+                if p_idx != self.active_setlist {
+                    self.active_setlist = p_idx;
+                    self.selected_slot = self.active_slot;
+                    self.unsaved_drafts = [const { None }; NUM_SLOTS];
+                    self.baseline = None;
+                    switched_on_connect = true;
+                    self.save_bank();
+                }
+            } else {
+                self.pedal_setlist = Some(self.active_setlist);
+                self.save_bank();
+            }
             let presets = self.presets().to_vec();
             let mut restored = 0usize;
             for (i, p) in presets.iter().enumerate() {
@@ -1831,16 +2002,20 @@ impl TonexManager {
                     }
                 }
             }
-            if restored > 0 {
+            if restored > 0 || switched_on_connect {
                 if let Some(dev) = self.device.as_mut() {
                     let _ = dev.ping();
                     let _ = dev.request_fx_state();
                 }
                 self.baseline = None;
-                self.status = Some(format!(
-                    "Connected — silently synced {restored} preset(s) from \"{}\" to ToneX One RAM",
-                    self.setlists[self.active_setlist].name
-                ));
+                let name = &self.setlists[self.active_setlist].name;
+                self.status = Some(if switched_on_connect && restored > 0 {
+                    format!("Connected — switched to \"{name}\" (on pedal) and synced {restored} preset(s)")
+                } else if switched_on_connect {
+                    format!("Connected — switched to \"{name}\" (active on pedal)")
+                } else {
+                    format!("Connected — silently synced {restored} preset(s) from \"{name}\" to ToneX One RAM")
+                });
             }
         }
     }
@@ -2141,6 +2316,7 @@ impl TonexManager {
             }
             TonexAction::ToggleDiRec => self.apply(TonexIntent::DiLoopToggleRecord),
             TonexAction::ToggleDiPlay => self.apply(TonexIntent::DiLoopTogglePlay),
+            TonexAction::TogglePanel(panel) => self.toggle_panel(&panel),
             TonexAction::SetCc { cc, value } => self.apply(TonexIntent::SetCc { cc, value }),
         }
     }
@@ -2292,6 +2468,9 @@ impl TonexManager {
             let _ = dev.set_eq_ext(slot, &p.eq_ext.to_bytes(), [p.eq_ext.low_cut_cc, p.eq_ext.high_cut_cc]);
             let _ = dev.set_knob_map(slot, &p.knob_mode().resolve(p.knobs, global_knobs).to_wire());
             let _ = dev.set_slot_draft(slot, false); // the saved preset
+
+            // A setlist push writes up to 16 slots back to back: let the pedal take this one in first.
+            let _ = dev.flow_barrier();
             self.draft_on_pedal &= !(1 << slot);
         }
         self.valid_mask |= 1u16 << slot;
@@ -2348,19 +2527,7 @@ impl TonexManager {
             }
             TonexIntent::SelectSetlist(idx) => {
                 if idx < self.setlists.len() && idx != self.active_setlist {
-                    self.active_setlist = idx;
-                    self.unsaved_drafts = [const { None }; NUM_SLOTS];
-                    self.save_bank();
-                    if self.device.is_some() {
-                        self.apply(TonexIntent::PushAllSaved);
-                        let slot = self.active_slot;
-                        if let Some(dev) = self.device.as_mut() {
-                            let _ = dev.select_slot(slot);
-                            let _ = dev.ping();
-                            let _ = dev.request_fx_state();
-                        }
-                        self.baseline = None;
-                    }
+                    self.switch_setlist(idx);
                 }
             }
             TonexIntent::NewSetlist => {
@@ -2377,11 +2544,19 @@ impl TonexManager {
             }
             TonexIntent::DeleteSetlist(idx) => {
                 if self.setlists.len() > 1 && idx < self.setlists.len() {
+                    let was_active = idx == self.active_setlist;
                     self.setlists.remove(idx);
-                    if self.active_setlist >= self.setlists.len() {
-                        self.active_setlist = self.setlists.len() - 1;
+                    self.pedal_setlist = adjust_setlist_index_after_delete(self.pedal_setlist, idx);
+                    if was_active {
+                        // Its neighbour takes over: the pedal must get its presets, not keep the deleted ones.
+                        self.switch_setlist(idx.min(self.setlists.len() - 1));
+                    } else {
+                        // Keep the same setlist active, whose index moves down when one before it goes.
+                        if idx < self.active_setlist {
+                            self.active_setlist -= 1;
+                        }
+                        self.save_bank();
                     }
-                    self.save_bank();
                 }
             }
             TonexIntent::SetCc { cc, value } => {
@@ -2971,6 +3146,21 @@ impl TonexManager {
                             let _ = dev.set_fx_param(block as u8, 3, 64);
                         }
                     }
+                    // Back from a Built-in Amp (1..16) to NAM (0): the amp's Master / Voice / Level mean
+                    // other things to a capture (Voice would play as Wet/Dry Mix, blending in dry DI), so
+                    // they go back to the NAM defaults: Level 0 dB, 100% wet. Gain (CC 14, the Main knob)
+                    // drives the input in both, so it stays.
+                    if (block == FX_NAM1 || block == FX_NAM2) && prev_m >= 1 && m == 0 {
+                        let d = default_fx_blocks()[block].p;
+                        self.fx[block].p[1..].copy_from_slice(&d[1..]);
+                        if let Some(dev) = self.device.as_mut() {
+                            // The capture first, so the amp never plays these values.
+                            let _ = dev.set_fx_model(block as u8, m);
+                            for (pidx, &v) in d.iter().enumerate().skip(1) {
+                                let _ = dev.set_fx_param(block as u8, pidx as u8, v);
+                            }
+                        }
+                    }
                     // When switching an EQ block into 3-Band Parametric (4) or 10-Band Parametric (6)
                     // while currently flat on the other layout's default frequencies, load musical defaults!
                     if fx_effective_block(block, m) == FX_EQ {
@@ -3156,6 +3346,10 @@ impl TonexManager {
                 if let Some(dev) = self.device.as_mut() {
                     let _ = dev.ping();
                     let _ = dev.request_fx_state();
+                }
+                if self.device.is_some() {
+                    self.pedal_setlist = Some(self.active_setlist);
+                    self.save_bank();
                 }
                 self.baseline = None;
                 self.status = Some(format!(
@@ -3420,7 +3614,7 @@ impl TonexManager {
                             self.save_bank();
                             self.error = None;
                             self.status = Some(format!(
-                                "Imported setlist \"{name}\" ({n} asset(s) unpacked) — click \"Push Setlist -> Pedal\" to load onto ToneX One"
+                                "Imported setlist \"{name}\" ({n} asset(s) unpacked) — click \"Push to Pedal\" to load onto ToneX One"
                             ));
                         }
                         Ok(_) => self.error = Some("That file is not a Setlist bundle (try Import Preset or Import Full Backup).".into()),
@@ -3521,6 +3715,7 @@ impl TonexManager {
                             }
                             self.setlists = setlists;
                             self.active_setlist = active_setlist.min(self.setlists.len() - 1);
+                            self.pedal_setlist = None;
                             self.unsaved_drafts = [const { None }; NUM_SLOTS];
                             for fav in fx_favorites {
                                 self.fx_favorites.add(fav.block, fav.name, fav.model, fav.p);
@@ -3542,7 +3737,7 @@ impl TonexManager {
                             self.save_bank();
                             self.error = None;
                             self.status = Some(format!(
-                                "Restored full backup ({} setlist(s), {n} asset(s) unpacked) — click \"Push Setlist -> Pedal\" to sync",
+                                "Restored full backup ({} setlist(s), {n} asset(s) unpacked) — click \"Push to Pedal\" to sync",
                                 self.setlists.len()
                             ));
                         }
@@ -3984,18 +4179,22 @@ impl TonexManager {
                 if let Some(lufs) = extracted.loudness_db {
                     meta_parts.push(format!("Loudness {lufs:.1} dB"));
                     if !silent && self.auto_level_nam {
-                        let comp_db = (-18.0 - lufs).clamp(-9.0, 9.0);
-                        let cc = (64.0 * 10.0_f32.powf(comp_db / 20.0)).round().clamp(12.0, 127.0) as u8;
+                        // Show the gain the Level really gives: the block tops out near +6 dB.
+                        let (cc, applied_db) = tonex::nam_level_cc_for_db((-18.0 - lufs).clamp(-9.0, 9.0));
                         matched_lvl_cc = Some(cc);
-                        meta_parts.push(format!("Auto-Match {comp_db:+.1} dB"));
+                        meta_parts.push(format!("Auto-Match {applied_db:+.1} dB"));
                     }
                 }
                 if let Some(in_dbu) = extracted.input_level_dbu {
-                    meta_parts.push(format!("Cal +{in_dbu:.1} dBu"));
+                    meta_parts.push(format!("Cal {in_dbu:+.1} dBu"));
+                }
+                if let Some(sr) = extracted.sample_rate.filter(|sr| (sr - 48_000.0).abs() > 0.5) {
+                    // The pedal runs NAM at 48 kHz: a capture trained at another rate plays shifted in tone.
+                    meta_parts.push(format!("Trained at {:.1} kHz, pedal runs 48 kHz", sr / 1000.0));
                 }
                 let meta_note = meta_parts.join(" · ");
 
-                let (final_name, g, b, m, t, v, c) = if silent {
+                let (final_name, g, b, m, t, v, c, lvl) = if silent {
                     let p = &self.presets()[slot as usize];
                     let nm = if unit == 0 {
                         if p.name.trim().is_empty() { name.clone() } else { p.name.clone() }
@@ -4004,7 +4203,7 @@ impl TonexManager {
                     } else {
                         p.nam2_name.clone()
                     };
-                    (nm, p.gain, p.bass, p.mid, p.treble, p.volume, p.color_idx)
+                    (nm, p.gain, p.bass, p.mid, p.treble, p.volume, p.color_idx, None)
                 } else {
                     let p = &mut self.presets_mut()[slot as usize];
                     let final_name = if unit == 0 {
@@ -4025,13 +4224,16 @@ impl TonexManager {
                     if let Some(cc) = matched_lvl_cc {
                         p.fx[blk].p[1] = cc;
                     }
-                    let vals = (final_name, p.gain, p.bass, p.mid, p.treble, p.volume, p.color_idx);
+                    // The saved block's Level goes with the commit so a reload of the slot keeps it
+                    // (#14). A Built-in Amp in the block has no Level there (p[1] is its Master).
+                    let lvl = (p.fx[blk].model == 0).then_some(p.fx[blk].p[1]);
+                    let vals = (final_name, p.gain, p.bass, p.mid, p.treble, p.volume, p.color_idx, lvl);
                     self.save_bank();
                     vals
                 };
 
                 if let Some(dev) = self.device.as_mut() {
-                    match dev.upload_capture_unit_ex(slot, unit, &final_name, &weights, g, b, m, t, v, c, silent) {
+                    match dev.upload_capture_unit_ex(slot, unit, &final_name, &weights, g, b, m, t, v, c, lvl, silent) {
                         Ok(()) => {
                             if !silent {
                                 if let Some(cc) = matched_lvl_cc {
@@ -4242,10 +4444,14 @@ impl TonexManager {
     }
 
     fn save_bank(&self) {
+        if self.keep_bank_files {
+            return;
+        }
         let bank = PresetBank {
             slots: Vec::new(),
             setlists: self.setlists.clone(),
             active_setlist: self.active_setlist,
+            pedal_setlist: self.pedal_setlist,
             audio: self.audio.clone(),
             vol_follow_knob: self.vol_follow_knob,
             hp_boost_cc: self.hp_boost_cc,
@@ -4316,5 +4522,177 @@ mod knob_mode_tests {
         assert_eq!(p.knob_mode(), KnobMode::Global);
         let json = serde_json::to_string(&TonexPreset::default()).unwrap();
         assert!(!json.contains("knob_mode"), "unset mode isn't written");
+    }
+}
+
+#[cfg(test)]
+mod preset_data_tests {
+    use super::*;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("openrig-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn broken_copies(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".broken-")).count()
+    }
+
+    #[test]
+    fn a_damaged_bank_is_kept_aside_and_the_backup_loaded() {
+        let dir = scratch_dir("bank");
+        let (bank, bak) = (dir.join("tonex_presets.json"), dir.join("tonex_presets.json.bak"));
+        let good = serde_json::to_string(&PresetBank::default_bank()).unwrap();
+
+        // Nothing there yet (first start): defaults, no note, saving allowed.
+        let l = load_bank(&bank, &bak, true);
+        assert!(l.bank.is_none() && l.note.is_none() && !l.keep_files);
+
+        // Cut off mid-write, good backup: the backup loads, the damaged file is kept, the backup stays.
+        std::fs::write(&bank, &good[..good.len() / 2]).unwrap();
+        std::fs::write(&bak, &good).unwrap();
+        let l = load_bank(&bank, &bak, true);
+        assert!(l.bank.is_some() && !l.keep_files);
+        assert!(l.note.unwrap().contains("backup copy was loaded"));
+        assert!(!bank.exists(), "moved aside, so the next save can't copy it over the backup");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), good);
+        assert_eq!(broken_copies(&dir), 1);
+
+        // Both damaged: factory presets, both kept.
+        std::fs::write(&bank, "{").unwrap();
+        std::fs::write(&bak, "not json").unwrap();
+        let l = load_bank(&bank, &bak, true);
+        assert!(l.bank.is_none() && !l.keep_files);
+        assert!(l.note.unwrap().contains("factory presets were loaded"));
+        assert!(!bank.exists() && !bak.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bank_that_cant_be_read_or_moved_is_never_saved_over() {
+        let dir = scratch_dir("locked");
+        let (bank, bak) = (dir.join("tonex_presets.json"), dir.join("tonex_presets.json.bak"));
+        let good = serde_json::to_string(&PresetBank::default_bank()).unwrap();
+
+        // Unreadable (here: a directory in its place, like a locked file): left alone, no saving.
+        std::fs::create_dir(&bank).unwrap();
+        std::fs::write(&bak, &good).unwrap();
+        let l = load_bank(&bank, &bak, true);
+        assert!(l.bank.is_some() && l.keep_files);
+        assert!(l.note.unwrap().contains("won't be saved"));
+        std::fs::remove_dir(&bank).unwrap();
+
+        // Screenshot mode: a damaged bank stays where it is, and nothing is saved over it.
+        std::fs::write(&bank, "{").unwrap();
+        let l = load_bank(&bank, &bak, false);
+        assert!(l.bank.is_some() && l.keep_files);
+        assert_eq!(std::fs::read_to_string(&bank).unwrap(), "{");
+        assert_eq!(broken_copies(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Deserialize)]
+    struct Order {
+        #[serde(deserialize_with = "deserialize_chain_order")]
+        order: [u8; FX_NUM_BLOCKS],
+    }
+
+    fn order(json: &str) -> [u8; FX_NUM_BLOCKS] {
+        serde_json::from_str::<Order>(&format!("{{\"order\":{json}}}")).unwrap().order
+    }
+
+    #[test]
+    fn damaged_chain_orders_fall_back_to_the_default() {
+        // A good v2.0 12-block order still migrates, with both cabs after NAM 1.
+        let v2: Vec<u8> = DEFAULT_CHAIN_ORDER.iter().copied().filter(|&b| b != FX_CAB1 as u8 && b != FX_CAB2 as u8).collect();
+        let migrated = order(&serde_json::to_string(&v2).unwrap());
+        assert!(full_chain_order(&migrated).is_some());
+        let nam1 = migrated.iter().position(|&b| b == FX_NAM1 as u8).unwrap();
+        assert_eq!(&migrated[nam1 + 1..nam1 + 3], &[FX_CAB1 as u8, FX_CAB2 as u8]);
+
+        // Out-of-range or repeated blocks in an old layout must not reach the editor.
+        assert_eq!(order("[3,200,0,1,2,4,5,6,7,8,9,10]"), DEFAULT_CHAIN_ORDER);
+        assert_eq!(order("[0,0,0,0,0,0,0,0,0,0,0,3]"), DEFAULT_CHAIN_ORDER);
+        assert_eq!(order("[0,1,2,3,200,5,6,7,8]"), DEFAULT_CHAIN_ORDER);
+        assert_eq!(order("[0,1,2,3,4,5,6,7,8,9,10,11,12,99]"), DEFAULT_CHAIN_ORDER);
+    }
+
+    #[test]
+    fn pedal_setlist_index_adjusts_across_deletes() {
+        assert_eq!(adjust_setlist_index_after_delete(Some(0), 0), None);
+        assert_eq!(adjust_setlist_index_after_delete(Some(2), 0), Some(1));
+        assert_eq!(adjust_setlist_index_after_delete(Some(1), 2), Some(1));
+        assert_eq!(adjust_setlist_index_after_delete(None, 0), None);
+    }
+
+    #[test]
+    fn infer_pedal_setlist_matches_unique_telemetry_only() {
+        let mut a = TonexSetlist::default_setlist("Main");
+        a.slots[0].gain = 88;
+        a.slots[0].color_idx = 3;
+        let mut b = TonexSetlist::default_setlist("Live");
+        b.slots[0].gain = 42;
+        b.slots[0].color_idx = 5;
+        let setlists = vec![a, b];
+
+        let mut t = tonex::TonexTelemetry {
+            num_slots: 16,
+            active_slot: 0,
+            valid_mask: 1,
+            gain: 42,
+            bass: 64,
+            mid: 64,
+            treble: 64,
+            volume: 64,
+            color_idx: 5,
+            route_mode: 0,
+            bypass: false,
+            cpu_pct: 20,
+            fw_major: 1,
+            fw_minor: 3,
+            fw_patch: 18,
+            booted_from_flash: Some(true),
+        };
+        assert_eq!(infer_pedal_setlist_from_bank(&setlists, &t), Some(1));
+
+        // Ambiguous when two setlists share identical active slot defaults -> None.
+        t.active_slot = 1;
+        t.valid_mask = 1 << 1;
+        t.gain = 64;
+        t.color_idx = 0;
+        assert_eq!(infer_pedal_setlist_from_bank(&setlists, &t), None);
+    }
+}
+
+fn adjust_setlist_index_after_delete(current: Option<usize>, deleted: usize) -> Option<usize> {
+    match current {
+        Some(p) if p == deleted => None,
+        Some(p) if deleted < p => Some(p - 1),
+        other => other,
+    }
+}
+
+fn infer_pedal_setlist_from_bank(setlists: &[TonexSetlist], t: &tonex::TonexTelemetry) -> Option<usize> {
+    let slot = (t.active_slot as usize).min(NUM_SLOTS - 1);
+    if (t.valid_mask & (1u16 << slot)) == 0 {
+        return None;
+    }
+    let mut matches = setlists.iter().enumerate().filter_map(|(idx, sl)| {
+        let p = sl.slots.get(slot)?;
+        let same = p.gain == t.gain
+            && p.bass == t.bass
+            && p.mid == t.mid
+            && p.treble == t.treble
+            && p.color_idx == t.color_idx
+            && p.route_mode == t.route_mode;
+        same.then_some(idx)
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first)
     }
 }

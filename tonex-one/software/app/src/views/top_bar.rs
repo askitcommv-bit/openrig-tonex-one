@@ -2,11 +2,13 @@
 
 use super::midi_menu::{self, Midi};
 use crate::intent::Intent;
+use crate::sdp::BUNDLED_FW_VERSION;
 use crate::theme;
 use crate::tonex::{TonexIntent, TonexManager};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 use openrig_core::CoreShell;
-use pod_midi::map::Target;
+
+const TOP_BAR_H: f32 = 26.0;
 
 pub fn show(
     ctx: &egui::Context,
@@ -23,95 +25,153 @@ pub fn show(
                 .inner_margin(egui::Margin::symmetric(16, 10)),
         )
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let connected = tonex.is_connected();
-                shell.show_brand_badge(ui, ctx, connected, |ui| {
-                    if connected {
-                        let cpu_col = if tonex.cpu_pct >= 88 {
-                            theme::ERR
-                        } else if tonex.cpu_pct >= 72 {
-                            theme::WARN
+            // Fixed row height keeps brand text, CPU readout, heart, pills, and buttons on one centerline.
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), TOP_BAR_H),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let connected = tonex.is_connected();
+                    shell.show_brand_badge(ui, ctx, connected, |ui| {
+                        if connected {
+                            let cpu_col = if tonex.cpu_pct >= 88 {
+                                theme::ERR
+                            } else if tonex.cpu_pct >= 72 {
+                                theme::WARN
+                            } else {
+                                Color32::from_rgb(75, 200, 225)
+                            };
+                            ui.label(
+                                RichText::new(format!("{}% CPU", tonex.cpu_pct))
+                                    .monospace()
+                                    .size(12.0)
+                                    .strong()
+                                    .color(cpu_col),
+                            );
                         } else {
-                            Color32::from_rgb(75, 200, 225)
-                        };
-                        ui.label(
-                            RichText::new(format!("{}% CPU", tonex.cpu_pct))
-                                .monospace()
-                                .size(12.0)
-                                .strong()
-                                .color(cpu_col),
-                        );
-                    } else {
-                        ui.label(RichText::new("(Offline)").size(12.0).color(theme::MUTED));
-                    }
-                });
+                            ui.label(RichText::new("(Offline)").size(12.0).color(theme::MUTED));
+                        }
+                    });
 
-                ui.separator();
-                midi_menu::pills(ui, midi.map(|(name, _, _)| name), midi.and_then(|(_, r, _)| r), midi.and_then(|(_, _, p)| p), tonex.is_connected(), out);
-
-                // Preset name lives in the left slot list (rename there / double-click). Top bar keeps Save.
-                let dirty = tonex.is_dirty();
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let save_lbl = if dirty {
-                        RichText::new("Save to ToneX *").strong().color(theme::ERR)
-                    } else {
-                        RichText::new("Save to ToneX")
-                    };
-                    let save_btn = ui.button(save_lbl).on_hover_text(
-                        "Save current FX chain, order, and knobs to this preset slot (Ctrl+S) · right-click: Map Key / MIDI",
-                    );
-                    if save_btn.clicked() {
-                        out.push(Intent::Tonex(TonexIntent::SaveSlot(tonex.active_slot)));
-                    }
-                    midi_menu::attach(
-                        &save_btn,
-                        Target::TonexSave,
-                        midi.and_then(|(_, m, _)| m),
+                    ui.separator();
+                    midi_menu::pills(
+                        ui,
+                        midi.map(|(name, _, _)| name),
+                        midi.and_then(|(_, r, _)| r),
+                        midi.and_then(|(_, _, p)| p),
+                        connected,
                         out,
                     );
-                    if dirty {
+
+                    let fw_update_available =
+                        connected && !tonex.is_fw_current() && !tonex.fw_newer_than_bundled();
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let fw_btn = if !connected && sdp_present {
+                            egui::Button::new(
+                                RichText::new("Firmware · SDP Ready!")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(0x19, 0x6f, 0x8a))
+                        } else {
+                            let label = if fw_update_available {
+                                "Firmware   "
+                            } else {
+                                "Firmware"
+                            };
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .strong()
+                                    .color(Color32::from_rgb(75, 215, 235)),
+                            )
+                        };
+                        let fw_hover = if fw_update_available {
+                            let cur = tonex
+                                .fw_version_label()
+                                .unwrap_or_else(|| "an older version".into());
+                            format!(
+                                "Newer firmware {BUNDLED_FW_VERSION} available (pedal runs {cur}) — click to update"
+                            )
+                        } else {
+                            "Boot Open Firmware to RAM (zero risk), backup stock firmware, or manage custom firmware"
+                                .into()
+                        };
+                        let fw_resp = ui.add(fw_btn).on_hover_text(fw_hover);
+                        if fw_update_available {
+                            let dot_pos = egui::pos2(
+                                fw_resp.rect.right() - 10.0,
+                                fw_resp.rect.center().y,
+                            );
+                            ui.painter().circle_filled(dot_pos, 3.5, theme::WARN);
+                        }
+                        if fw_resp.clicked() {
+                            out.push(Intent::OpenFirmware);
+                        }
+                        shell.show_update_button(ui, ctx);
                         if ui
-                            .button(RichText::new("Reset").color(theme::WARN))
-                            .on_hover_text("Discard unsaved edits and restore this preset slot")
+                            .button("Reconnect")
+                            .on_hover_text("Reconnect ToneX One USB MIDI")
                             .clicked()
                         {
-                            out.push(Intent::Tonex(TonexIntent::RevertSlot(tonex.active_slot)));
+                            out.push(Intent::Tonex(TonexIntent::Reconnect));
                         }
-                    }
-                    let fw_btn = if !connected && sdp_present {
-                        egui::Button::new(
-                            RichText::new("Firmware · SDP Ready!")
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(0x19, 0x6f, 0x8a))
-                    } else {
-                        egui::Button::new(
-                            RichText::new("Firmware")
-                                .strong()
-                                .color(Color32::from_rgb(75, 215, 235)),
-                        )
-                    };
-                    if ui
-                        .add(fw_btn)
-                        .on_hover_text(
-                            "Boot Open Firmware to RAM (zero risk), backup stock firmware, or manage custom firmware",
-                        )
-                        .clicked()
-                    {
-                        out.push(Intent::OpenFirmware);
-                    }
-                    shell.show_update_button(ui, ctx);
-                    if ui
-                        .button("Reconnect")
-                        .on_hover_text("Reconnect ToneX One USB MIDI")
-                        .clicked()
-                    {
-                        out.push(Intent::Tonex(TonexIntent::Reconnect));
-                    }
-                });
-            });
+                        let midi_router = midi.and_then(|(_, r, _)| r);
+                        openrig_core::widgets::panels_menu_button_with(
+                            ui,
+                            "tonex_top_panels",
+                            &[
+                                openrig_core::widgets::PanelToggle {
+                                    key: "tonex_library",
+                                    label: "Setlists & Presets",
+                                    hint: "Left sidebar with PC setlists and 16 hardware preset slots · right-click: Map Key / MIDI",
+                                },
+                                openrig_core::widgets::PanelToggle {
+                                    key: "tonex_toolbar",
+                                    label: "Rig Controls",
+                                    hint: "Play bar (Bypass, Trails, Tuner, A/B, Tap Tempo, Footswitch & Pedal Knobs) · right-click: Map Key / MIDI",
+                                },
+                                openrig_core::widgets::PanelToggle {
+                                    key: "tonex_flow",
+                                    label: "Signal Flow",
+                                    hint: "Interactive effect chain diagram · right-click: Map Key / MIDI",
+                                },
+                                openrig_core::widgets::PanelToggle {
+                                    key: "tonex_inspector",
+                                    label: "Block Settings",
+                                    hint: "Bottom inspector cards for the selected block(s) · right-click: Map Key / MIDI",
+                                },
+                            ],
+                            Some("Right-click any section to map Key / MIDI"),
+                            |ui, panel, resp| {
+                                let target = pod_midi::map::Target::TonexTogglePanel {
+                                    panel: panel.key.to_string(),
+                                };
+                                let info = midi_menu::info(&resp.ctx, &target, midi_router);
+                                if info.key.is_some() || info.midi.is_some() {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if let Some(m) = &info.midi {
+                                            ui.label(
+                                                RichText::new(m)
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(Color32::from_rgb(75, 215, 235)),
+                                            );
+                                        }
+                                        if let Some(k) = &info.key {
+                                            ui.label(
+                                                RichText::new(k)
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(theme::OK),
+                                            );
+                                        }
+                                    });
+                                }
+                                midi_menu::attach(resp, target, midi_router, out);
+                            },
+                        );
+                    });
+                },
+            );
         });
 }
-

@@ -390,10 +390,13 @@ int codec_init(void) {
     g_cstats.last_adc_r_pk = 0;
     __asm__ volatile("cpsie i" ::: "memory");
 
-    /* 6. UNMUTE 1/4" Headphone/Line Output (GPIO_AD_B0_03 = LOW -> TP19 = 11 mV, exact Stock match!) */
-    GPIO1_DR &= ~(1u << 3);
-
+    /* Stay muted: caller applies persisted HP Boost / Input Trim, then codec_unmute() (#18). */
     return ok;
+}
+
+void codec_unmute(void) {
+    /* 1/4" Headphone/Line Output (GPIO_AD_B0_03 = LOW -> TP19 = 11 mV, exact Stock match!) */
+    GPIO1_DR &= ~(1u << 3);
 }
 
 uint32_t codec_rx_available(void) {

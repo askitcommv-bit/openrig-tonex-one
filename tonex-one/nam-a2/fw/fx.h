@@ -170,5 +170,10 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
 void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block_t *b, int input_en);
 int  fx_delay_has_tail(int inst);
 int  fx_reverb_has_tail(int inst);
+/* Request a tank wipe on the next audio block (enable rising edge / model change).
+ * Honored inside fx_process_reverb_trails so the clear stays on the DSP thread. */
+void fx_reverb_request_clear(int inst);
+/* Same idea for Delay: wipe that instance's ring (+ slew state) on the next process. */
+void fx_delay_request_clear(int inst);
 
 #endif /* TONEX_FX_H */

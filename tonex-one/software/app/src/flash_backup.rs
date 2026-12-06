@@ -203,7 +203,7 @@ fn run_backup_worker(
         .map_err(|e| format!("Failed to request hardware SHA-256: {e}"))?;
 
     /* Stable per-sector SHA on 16 MB + mode escalation can exceed a minute on EF7018. */
-    let sha_deadline = Instant::now() + Duration::from_secs(240);
+    let sha_deadline = Instant::now() + Duration::from_secs(300);
     let mut hw_sha256: Option<[u8; 32]> = None;
     let mut saw_any_midi = false;
     while Instant::now() < sha_deadline {

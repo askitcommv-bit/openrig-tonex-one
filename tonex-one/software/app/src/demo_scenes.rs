@@ -324,7 +324,42 @@ pub fn apply(
             tonex.selected_node = TonexSelection::Split;
             tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
         }
-        _ => {}
+        _ => {
+            if let Some(block) = fx_scene_block(scene) {
+                pin_fx_scene_block(tonex, block);
+                tonex.selected_node = TonexSelection::Block(block);
+                tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+            }
+        }
+    }
+}
+
+/// `fx-<block>` scenes (`fx-gate` … `fx-reverb`, `fx-amp`, `fx-cab`): one effect block switched ON and shown on its
+/// own in the Focused view, as on askit.fun's Effects tabs. Returns that block, or `None` for any other scene.
+fn fx_scene_block(scene: &str) -> Option<usize> {
+    use pod_midi::tonex::{FX_COMP, FX_EQ, FX_FILTER, FX_GATE, FX_MOD, FX_MOD2, FX_PITCH};
+    Some(match scene.strip_prefix("fx-")? {
+        "gate" => FX_GATE,
+        "comp" => FX_COMP,
+        "pitch" => FX_PITCH,
+        "filter" => FX_FILTER,
+        "drive" => FX_DRIVE,
+        "amp" => FX_NAM1,
+        "cab" => FX_CAB1,
+        "eq" => FX_EQ,
+        "mod" => FX_MOD,
+        "mod2" => FX_MOD2,
+        "delay" => FX_DELAY,
+        "reverb" => FX_REVERB,
+        _ => return None,
+    })
+}
+
+/// Switches an `fx-<block>` scene's block ON (the amp as a built-in head, JCM800, rather than a capture).
+fn pin_fx_scene_block(tonex: &mut TonexManager, block: usize) {
+    tonex.fx[block].enabled = true;
+    if block == FX_NAM1 {
+        tonex.fx[block].model = 7; // AMP_MODEL_JCM800
     }
 }
 
@@ -372,7 +407,11 @@ pub fn maintain(tonex: &mut TonexManager) {
             tonex.fx[FX_REVERB].enabled = true;
             tonex.selected_node = TonexSelection::Split;
         }
-        _ => {}
+        _ => {
+            if let Some(block) = fx_scene_block(&scene) {
+                pin_fx_scene_block(tonex, block);
+            }
+        }
     }
 }
 

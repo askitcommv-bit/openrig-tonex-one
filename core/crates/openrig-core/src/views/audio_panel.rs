@@ -127,7 +127,7 @@ pub fn show_dual_rig_panel(
         ui.label(RichText::new("Monitor Vol:").size(11.5).color(theme::MUTED));
         let mut slider_resp = ui
             .add(
-                egui::Slider::new(&mut cfg.monitor_gain_db, -24.0..=24.0)
+                crate::rig::primary_slider(ui, &mut cfg.monitor_gain_db, -24.0..=24.0)
                     .show_value(false),
             )
             .on_hover_text("Live PC mirror output volume (-24 to +24 dB with transparent soft safety limiter; scroll wheel: ±0.1 dB; double-click to reset to 0.0 dB). Affects the PC mirror output only.");

@@ -3,7 +3,7 @@
 use crate::map::{Control, Light, Mapping, MidiMap, Target};
 use crate::Message;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TonexAction {
     SelectSlot(u8),
     ToggleBypass,
@@ -18,6 +18,7 @@ pub enum TonexAction {
     SetSplitBlend(u8),
     ToggleDiRec,
     ToggleDiPlay,
+    TogglePanel(String),
     SetCc { cc: u8, value: u8 },
 }
 
@@ -99,6 +100,7 @@ impl Router {
             (Target::TonexSplitBlend, Message::Cc { value, .. }) => Some(TonexAction::SetSplitBlend(value)),
             (Target::TonexDiRec, _) if pressed => Some(TonexAction::ToggleDiRec),
             (Target::TonexDiPlay, _) if pressed => Some(TonexAction::ToggleDiPlay),
+            (Target::TonexTogglePanel { panel }, _) if pressed => Some(TonexAction::TogglePanel(panel.clone())),
             _ => None,
         }
     }

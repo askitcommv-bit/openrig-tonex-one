@@ -885,13 +885,13 @@ fn show_parametric_ui(
     let bcol = BAND_COLORS[sel % BAND_COLORS.len()];
     ui.horizontal(|ui| {
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Freq", sel + 1)).size(12.0).color(bcol));
-        let mut r = ui.add(egui::Slider::new(&mut cfg.bands[sel].freq_cc, 0..=127).show_value(false));
+        let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.bands[sel].freq_cc, 0..=127).show_value(false));
         apply_wheel_u8(ui, &mut r, &mut cfg.bands[sel].freq_cc, 0..=127, 1);
         crate::rig::typable_u8(ui, ("eq_freq", sel), 72.0, &mut cfg.bands[sel].freq_cc, 0..=127, |v| fmt_freq_hz(freq_cc_to_hz(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
     });
     ui.horizontal(|ui| {
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Gain", sel + 1)).size(12.0));
-        let mut r = ui.add(egui::Slider::new(&mut cfg.bands[sel].gain_cc, 0..=127).show_value(false));
+        let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.bands[sel].gain_cc, 0..=127).show_value(false));
         if r.double_clicked() {
             cfg.bands[sel].gain_cc = 64;
             r.mark_changed();
@@ -903,7 +903,7 @@ fn show_parametric_ui(
     });
     ui.horizontal(|ui| {
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Q (Width)", sel + 1)).size(12.0));
-        let mut r = ui.add(egui::Slider::new(&mut cfg.bands[sel].q_cc, 0..=127).show_value(false));
+        let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.bands[sel].q_cc, 0..=127).show_value(false));
         apply_wheel_u8(ui, &mut r, &mut cfg.bands[sel].q_cc, 0..=127, 1);
         crate::rig::typable_u8(ui, ("eq_q", sel), 72.0, &mut cfg.bands[sel].q_cc, 0..=127, |v| format!("{:.2}", q_cc_to_q(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
     });
@@ -930,7 +930,7 @@ pub fn cut_sliders(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg) -> bool {
     ] {
         ui.horizontal(|ui| {
             eq_left_label(ui, 128.0, RichText::new(label).size(12.0));
-            let mut r = ui.add(egui::Slider::new(value, 0..=127).show_value(false)).on_hover_text(hint);
+            let mut r = ui.add(crate::rig::primary_slider(ui, value, 0..=127).show_value(false)).on_hover_text(hint);
             if r.double_clicked() {
                 *value = off;
                 r.mark_changed();
@@ -946,7 +946,7 @@ fn show_eq_footer_controls(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, _accent:
     cut_sliders(ui, cfg);
     ui.horizontal(|ui| {
         eq_left_label(ui, 128.0, RichText::new("Output Level").size(12.0));
-        let mut r = ui.add(egui::Slider::new(&mut cfg.level_cc, 0..=127).show_value(false));
+        let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.level_cc, 0..=127).show_value(false));
         if r.double_clicked() {
             cfg.level_cc = 64;
             r.mark_changed();

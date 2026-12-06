@@ -120,6 +120,7 @@ fn dispatch_target(target: &Target, tonex: &TonexManager, out: &mut Vec<Intent>)
         }
         Target::TonexDiRec => out.push(Intent::Tonex(TonexIntent::DiLoopToggleRecord)),
         Target::TonexDiPlay => out.push(Intent::Tonex(TonexIntent::DiLoopTogglePlay)),
+        Target::TonexTogglePanel { panel } => out.push(Intent::TogglePanel(panel.clone())),
         _ => {}
     }
 }

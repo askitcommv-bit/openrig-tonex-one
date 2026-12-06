@@ -145,6 +145,7 @@ typedef struct {
     float    mix_slew, fb_slew;
     uint32_t drain_blocks;
     uint32_t trails_age;
+    uint8_t  clear_req;
 } dly_inst_t;
 static dly_inst_t g_dly[FX_TIME_INSTANCES];
 
@@ -160,6 +161,7 @@ typedef struct {
     float         mix_slew;
     uint32_t      drain_blocks;
     uint32_t      trails_age;
+    uint8_t       clear_req; /* set from control thread; wiped on next process */
 } rev_inst_t;
 static rev_inst_t g_rev[FX_TIME_INSTANCES];
 
@@ -1303,9 +1305,26 @@ int fx_delay_has_tail(int inst) {
     return (g_dly[inst & (FX_TIME_INSTANCES - 1)].drain_blocks > 0u) ? 1 : 0;
 }
 
+void fx_delay_request_clear(int inst) {
+    g_dly[inst & (FX_TIME_INSTANCES - 1)].clear_req = 1u;
+}
+
+static void dly_clear_inst(dly_inst_t *D) {
+    if (D->len > 0u) dly_clear(D, 0u, D->len);
+    D->wr = 0u;
+    D->mod_ph = 0u;
+    D->lp_l = D->lp_r = 0.0f;
+    D->mix_slew = 0.0f;
+    D->fb_slew = 0.0f;
+    D->drain_blocks = 0u;
+    D->trails_age = 0u;
+    D->clear_req = 0u;
+}
+
 __attribute__((section(".itcm")))
 void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_t *b, int input_en) {
     dly_inst_t *D = &g_dly[inst & (FX_TIME_INSTANCES - 1)];
+    if (D->clear_req) dly_clear_inst(D);
     if (D->len < DLY_MARGIN) return; /* owns no part of the delay line right now */
     if (!input_en && D->drain_blocks == 0u) return;
     int16_t *dl = FXRAM->dly_l + D->anchor, *dr = FXRAM->dly_r + D->anchor;
@@ -1448,9 +1467,21 @@ int fx_reverb_has_tail(int inst) {
     return (g_rev[inst & (FX_TIME_INSTANCES - 1)].drain_blocks > 0u) ? 1 : 0;
 }
 
+void fx_reverb_request_clear(int inst) {
+    g_rev[inst & (FX_TIME_INSTANCES - 1)].clear_req = 1u;
+}
+
+static void rev_clear_inst(rev_inst_t *R) {
+    rev_tank_t *t = R->t;
+    if (t) memset(t, 0, sizeof(*t));
+    memset(R, 0, sizeof(*R));
+    R->t = t;
+}
+
 __attribute__((section(".itcm")))
 void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block_t *b, int input_en) {
     rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
+    if (R->clear_req) rev_clear_inst(R);
     rev_tank_t *T = R->t;
     if (!input_en && R->drain_blocks == 0u) return;
 

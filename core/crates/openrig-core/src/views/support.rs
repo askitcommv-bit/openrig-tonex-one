@@ -34,7 +34,7 @@ pub enum SupportModalAction {
 /// Red heart icon button for the top bar; optically centered to the text baseline.
 /// Returns `true` when clicked.
 pub fn top_bar_heart_button(ui: &mut egui::Ui, modal_open: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
     let hovered = resp.hovered();
     if hovered || modal_open {
         ui.painter()
@@ -47,7 +47,7 @@ pub fn top_bar_heart_button(ui: &mut egui::Ui, modal_open: bool) -> bool {
     };
     paint_heart(
         ui.painter(),
-        pos2(rect.center().x, rect.center().y - 1.5),
+        pos2(rect.center().x, rect.center().y),
         13.0,
         col,
     );

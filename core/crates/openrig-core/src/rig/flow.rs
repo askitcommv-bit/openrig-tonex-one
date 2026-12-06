@@ -512,8 +512,8 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
         theme::TEXT
     } else if selected {
         b.color
-    } else if b.lit {
-        b.color.gamma_multiply(0.7)
+    } else if b.enabled {
+        b.color.gamma_multiply(0.75)
     } else {
         Color32::from_rgb(65, 68, 76)
     };
@@ -525,9 +525,9 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
         painter.line_segment([pos2(bar_x, rect.top() + 4.0), pos2(bar_x, rect.bottom() - 4.0)], Stroke::new(3.0_f32, b.color));
     }
 
-    painter.text(pos2(rect.left() + 10.0, rect.top() + head_y), egui::Align2::LEFT_TOP, &b.category, egui::FontId::proportional(9.5), if b.lit { b.color } else { theme::MUTED });
+    painter.text(pos2(rect.left() + 10.0, rect.top() + head_y), egui::Align2::LEFT_TOP, &b.category, egui::FontId::proportional(9.5), if b.enabled { b.color } else { theme::MUTED });
     let changes = host.unsaved(ui.ctx(), node);
-    paint_title(ui, painter, pos2(rect.left() + 10.0, rect.top() + title_y), &b.name, 12.5, if b.lit { theme::TEXT } else { theme::MUTED }, rect.width() - 18.0, !changes.is_empty());
+    paint_title(ui, painter, pos2(rect.left() + 10.0, rect.top() + title_y), &b.name, 12.5, if b.enabled { theme::TEXT } else { theme::MUTED }, rect.width() - 18.0, !changes.is_empty());
 
     // Compact tiles have no room for the grip: the whole tile still drags.
     if b.draggable && !compact {
@@ -548,8 +548,10 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
         }
     }
     if b.toggleable {
-        painter.circle_filled(power_rect.center(), 5.5, if b.lit { b.color } else { theme::BG });
-        painter.circle_stroke(power_rect.center(), 5.5, Stroke::new(1.5_f32, if b.enabled { b.color } else { theme::MUTED }));
+        // Switched on is a solid dot. A hollow grey ring is bypassed. `lit` (a loaded
+        // model actually sounding) is stricter and was leaving an enabled amp looking off.
+        painter.circle_filled(power_rect.center(), 5.5, if b.enabled { b.color } else { theme::BG });
+        painter.circle_stroke(power_rect.center(), 5.5, Stroke::new(if b.enabled { 2.0_f32 } else { 1.5_f32 }, if b.enabled { b.color } else { theme::MUTED }));
     }
 
     if dragged {

@@ -537,6 +537,86 @@ mod tests {
         assert_eq!(b, 0);
         assert_eq!(boost(b), "+0.0 dB");
     }
+
+    #[test]
+    fn panels_menu_right_click_context_menu_fires_cleanly() {
+        let ctx = egui::Context::default();
+        let panels = [
+            PanelToggle { key: "p_a", label: "Panel A", hint: "" },
+            PanelToggle { key: "p_b", label: "Panel B", hint: "" },
+        ];
+        let mut t = 0.0;
+        let mut clicked_map = false;
+
+        let mut step = |clicked_map: &mut bool, events: Vec<egui::Event>| -> (egui::Rect, Option<egui::Rect>, Option<egui::Rect>) {
+            t += 1.0 / 60.0;
+            let mut btn_rect = egui::Rect::NOTHING;
+            let mut row_rect = None;
+            let mut menu_item_rect = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("t").show(ctx, |ui| {
+                    panels_menu_button_with(ui, "test_panels", &panels, None, |_ui, p, r| {
+                        if p.key == "p_a" {
+                            row_rect = Some(r.rect);
+                            r.context_menu(|ui| {
+                                let b = ui.button("Map Key");
+                                menu_item_rect = Some(b.rect);
+                                if b.clicked() {
+                                    *clicked_map = true;
+                                }
+                            });
+                        }
+                    });
+                    btn_rect = ui.min_rect();
+                });
+            });
+            (btn_rect, row_rect, menu_item_rect)
+        };
+
+        // 1. Open Panels popup
+        let (btn, _, _) = step(&mut clicked_map, vec![]);
+        let btn_pt = pos2(btn.left() + 25.0, btn.center().y);
+        step(&mut clicked_map, vec![
+            egui::Event::PointerMoved(btn_pt),
+            egui::Event::PointerButton { pos: btn_pt, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        let (_, row_r, _) = step(&mut clicked_map, vec![
+            egui::Event::PointerButton { pos: btn_pt, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        assert!(row_r.is_some(), "Panels popup should open and render Panel A");
+
+        // 2. Hover, then right-click Panel A checkbox inside popup
+        let (_, r2, _) = step(&mut clicked_map, vec![]);
+        let row_pt = r2.expect("settled row rect").center();
+        step(&mut clicked_map, vec![egui::Event::PointerMoved(row_pt)]);
+        step(&mut clicked_map, vec![
+            egui::Event::PointerButton { pos: row_pt, button: egui::PointerButton::Secondary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        let (_, _, item_r) = step(&mut clicked_map, vec![
+            egui::Event::PointerButton { pos: row_pt, button: egui::PointerButton::Secondary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        let (_, _, item_r2) = step(&mut clicked_map, vec![]);
+        let item_pt = item_r2
+            .or(item_r)
+            .expect("Right-click on Panel A must open context_menu")
+            .center();
+
+        // 3. Hover, then left-click "Map Key" inside the context menu
+        let (_, _, ir_h) = step(&mut clicked_map, vec![egui::Event::PointerMoved(item_pt)]);
+        let (_, _, ir_p) = step(&mut clicked_map, vec![
+            egui::Event::PointerButton { pos: item_pt, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        let (_, _, ir_r) = step(&mut clicked_map, vec![
+            egui::Event::PointerButton { pos: item_pt, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        assert!(clicked_map, "Clicking 'Map Key' inside Panels row context_menu must fire (item_pt={item_pt:?} ir_h={ir_h:?} ir_p={ir_p:?} ir_r={ir_r:?})");
+    }
 }
 
 
@@ -562,6 +642,104 @@ pub fn paint_mapping_badges(painter: &egui::Painter, anchor: Pos2, align_right: 
         used += w + 3.0;
     }
     used
+}
+
+/// One toggleable workspace section controlled from [`panels_menu_button`], persisted in
+/// [`crate::ui_prefs`] under `key` (visible by default).
+pub struct PanelToggle<'a> {
+    pub key: &'a str,
+    pub label: &'a str,
+    pub hint: &'a str,
+}
+
+/// True when the section identified by `key` is currently shown (visible by default).
+pub fn panel_visible(ctx: &egui::Context, key: &str) -> bool {
+    !crate::ui_prefs::panel_folded(ctx, key)
+}
+
+/// A compact top-bar `Panels ▾` menu button that toggles visibility of any number of workspace
+/// sections in one place (instead of scattered collapse buttons), persisted via [`crate::ui_prefs`].
+pub fn panels_menu_button(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, panels: &[PanelToggle<'_>]) {
+    panels_menu_button_with(ui, id_salt, panels, None, |_, _, _| {});
+}
+
+/// Like [`panels_menu_button`], but calls `decorate_row(ui, panel, &checkbox_response)` on each
+/// section row so apps can attach right-click Key / MIDI mapping menus and inline shortcut badges
+/// while keeping `openrig-core` hardware-agnostic.
+pub fn panels_menu_button_with(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    panels: &[PanelToggle<'_>],
+    footer_hint: Option<&str>,
+    mut decorate_row: impl FnMut(&mut egui::Ui, &PanelToggle<'_>, &egui::Response),
+) {
+    let ctx = ui.ctx().clone();
+    let hidden_count = panels.iter().filter(|p| !panel_visible(&ctx, p.key)).count();
+    let label = if hidden_count > 0 {
+        RichText::new(format!("Panels ({}/{}) ▾", panels.len() - hidden_count, panels.len()))
+            .color(theme::WARN)
+    } else {
+        RichText::new("Panels ▾").color(theme::TEXT)
+    };
+    let btn = ui
+        .button(label)
+        .on_hover_text("Show or hide workspace sections");
+    let popup_id = ui.make_persistent_id((id_salt, "panels_menu"));
+    if btn.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+        let mut any_ctx_open = false;
+        let popup_rect = egui::popup_below_widget(
+            ui,
+            popup_id,
+            &btn,
+            egui::PopupCloseBehavior::IgnoreClicks,
+            |ui| {
+                ui.set_min_width(210.0);
+                ui.label(RichText::new("Visible Sections").size(10.5).strong().color(theme::MUTED));
+                ui.add_space(2.0);
+                for p in panels {
+                    let mut visible = panel_visible(&ctx, p.key);
+                    ui.horizontal(|ui| {
+                        let r = ui.checkbox(&mut visible, p.label).on_hover_text(p.hint);
+                        if r.changed() {
+                            crate::ui_prefs::set_panel_folded(&ctx, p.key, !visible);
+                        }
+                        decorate_row(ui, p, &r);
+                        if r.context_menu_opened() {
+                            any_ctx_open = true;
+                        }
+                    });
+                }
+                if hidden_count > 0 {
+                    ui.separator();
+                    if ui.button("Show all sections").clicked() {
+                        for p in panels {
+                            crate::ui_prefs::set_panel_folded(&ctx, p.key, false);
+                        }
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                }
+                if let Some(hint) = footer_hint {
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(hint).size(10.0).color(theme::MUTED));
+                }
+                ui.min_rect()
+            },
+        );
+        // Close on outside press only when no row context_menu is open (otherwise clicking an item
+        // in the right-click Key/MIDI menu closes the parent popup before the menu click fires).
+        if let Some(rect) = popup_rect {
+            let outside_press = !any_ctx_open
+                && !btn.hovered()
+                && ui.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer.interact_pos().is_some_and(|pos| !rect.expand(12.0).contains(pos))
+                });
+            if outside_press {
+                ui.memory_mut(|m| m.close_popup());
+            }
+        }
 }
 
 /// A left side panel the user can fold away to a thin strip, to give the rig the full width

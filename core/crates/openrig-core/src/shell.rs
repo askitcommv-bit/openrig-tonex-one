@@ -88,16 +88,30 @@ impl CoreShell {
         status_extra: impl FnOnce(&mut egui::Ui),
     ) {
         let dot_col = if connected { theme::OK } else { theme::MUTED };
-        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
         ui.painter().circle_filled(dot_rect.center(), 4.5, dot_col);
-        ui.label(RichText::new("OpenRig").size(15.0).strong().color(theme::TEXT));
+        let mut brand = egui::text::LayoutJob::default();
+        brand.append(
+            "OpenRig",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(15.0),
+                color: theme::TEXT,
+                ..Default::default()
+            },
+        );
         if !self.meta.target_subtitle.is_empty() {
-            ui.label(
-                RichText::new(&self.meta.target_subtitle)
-                    .size(12.0)
-                    .color(theme::MUTED),
+            brand.append(
+                &format!("  {}", self.meta.target_subtitle),
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(12.0),
+                    color: theme::MUTED,
+                    ..Default::default()
+                },
             );
         }
+        ui.label(brand);
         status_extra(ui);
         if support_view::top_bar_heart_button(ui, self.support.open) {
             self.open_support(ctx);

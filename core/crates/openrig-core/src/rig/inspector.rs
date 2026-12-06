@@ -262,18 +262,70 @@ fn typable_readout(ui: &mut egui::Ui, id: egui::Id, width: f32, shown: String, s
 /// unit it shows ("300" for 300 ms, "-6" for -6.0 dB, "L 20" for a pan), Enter sets the nearest
 /// step, Esc or clicking away cancels. Returns true when the value changed. `style` styles the
 /// readout text like the label it replaces.
+/// True while the secondary (right) button is pressed, held, or released this frame.
+pub fn secondary_pointer_active(ui: &egui::Ui) -> bool {
+    ui.input(|i| {
+        i.pointer.button_down(egui::PointerButton::Secondary)
+            || i.pointer.button_pressed(egui::PointerButton::Secondary)
+            || i.pointer.button_released(egui::PointerButton::Secondary)
+    })
+}
+
+fn slider_allows_edit(ui: &egui::Ui) -> bool {
+    ui.input(|i| {
+        let non_primary = [
+            egui::PointerButton::Secondary,
+            egui::PointerButton::Middle,
+            egui::PointerButton::Extra1,
+            egui::PointerButton::Extra2,
+        ]
+        .into_iter()
+        .any(|b| {
+            i.pointer.button_down(b)
+                || i.pointer.button_pressed(b)
+                || i.pointer.button_released(b)
+                || i.pointer.button_clicked(b)
+        });
+        !non_primary
+    })
+}
+
+/// An [`egui::Slider`] that only accepts edits from the primary (left) mouse button or keyboard.
+///
+/// egui's stock [`egui::Slider::new`] responds to *any* pointer button, so right-clicking a slider
+/// to open its context menu (Pedal knob / MIDI map) drags the handle toward the cursor, and
+/// disabling the widget while RMB is held stops `Response::context_menu` from opening. Gating
+/// writes inside `from_get_set` keeps the slider enabled (context menus work normally) while
+/// leaving both the value and the painted handle untouched on right- or middle-click.
+pub fn primary_slider<'a, Num: egui::emath::Numeric>(
+    ui: &egui::Ui,
+    value: &'a mut Num,
+    range: std::ops::RangeInclusive<Num>,
+) -> egui::Slider<'a> {
+    let allow_edit = slider_allows_edit(ui);
+    let range_f64 = range.start().to_f64()..=range.end().to_f64();
+    let slf = egui::Slider::from_get_set(range_f64, move |v: Option<f64>| {
+        if let Some(v) = v {
+            if allow_edit {
+                *value = Num::from_f64(v);
+            }
+        }
+        value.to_f64()
+    });
+    if Num::INTEGRAL { slf.integer() } else { slf }
+}
+
 /// egui's [`Slider`] treats a secondary-button press as a value edit. Right-click menus
 /// (Pedal knob / MIDI map) need the value left alone — call this after `ui.add(Slider…)`
 /// and only apply the change when it returns `true`.
+///
+/// Prefer [`primary_slider`], which keeps the widget enabled (so `context_menu` opens) while
+/// preventing both value edits and handle movement on non-primary pointer buttons.
 pub fn slider_change_is_primary(ui: &egui::Ui, response: &egui::Response) -> bool {
     if !response.changed() {
         return false;
     }
-    let secondary = response.clicked_by(egui::PointerButton::Secondary)
-        || ui.input(|i| {
-            i.pointer.button_down(egui::PointerButton::Secondary)
-                || i.pointer.button_released(egui::PointerButton::Secondary)
-        });
+    let secondary = response.clicked_by(egui::PointerButton::Secondary) || secondary_pointer_active(ui);
     !secondary
 }
 
@@ -455,5 +507,99 @@ mod tests {
         assert!((settled - before).abs() < 1.0, "next frame: {before} -> {settled}");
         let back = frame(&ctx, &mut t, &preset_a, &mut no_scroll, sel);
         assert!((back - before).abs() < 1.0, "back to A: {before} -> {back}");
+    }
+
+    #[test]
+    fn primary_slider_ignores_right_click_but_keeps_context_menu_and_left_drag() {
+        let ctx = egui::Context::default();
+        let mut val: u8 = 20;
+        let mut t = 0.0;
+
+        let mut step = |val: &mut u8, events: Vec<egui::Event>| -> (egui::Rect, bool, bool, bool) {
+            t += 1.0 / 60.0;
+            let mut rect = egui::Rect::NOTHING;
+            let mut changed = false;
+            let mut menu_drawn = false;
+            let mut enabled = false;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui.add(primary_slider(ui, val, 0..=127).show_value(false));
+                    rect = r.rect;
+                    changed = r.changed();
+                    enabled = r.enabled();
+                    r.context_menu(|ui| {
+                        menu_drawn = true;
+                        ui.label("Map MIDI");
+                    });
+                });
+            });
+            (rect, changed, menu_drawn, enabled)
+        };
+
+        // Initial layout frame
+        let (slider_rect, _, _, _) = step(&mut val, vec![]);
+        assert!(slider_rect.width() > 20.0);
+        let right_spot = egui::pos2(slider_rect.right() - 6.0, slider_rect.center().y);
+
+        // Right-click press on the far right of the slider: value must not budge, widget stays enabled.
+        let (_, changed, _, enabled) = step(
+            &mut val,
+            vec![
+                egui::Event::PointerMoved(right_spot),
+                egui::Event::PointerButton {
+                    pos: right_spot,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(val, 20, "right-click press must not change slider value");
+        assert!(!changed, "right-click press must not mark slider changed");
+        assert!(enabled, "slider must stay enabled so context_menu can open");
+
+        // Right-click release: still unchanged, and context_menu opens!
+        let (_, changed, menu_drawn, enabled) = step(
+            &mut val,
+            vec![egui::Event::PointerButton {
+                pos: right_spot,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(val, 20, "right-click release must not change slider value");
+        assert!(!changed);
+        assert!(enabled);
+        assert!(menu_drawn, "right-click release must open context_menu");
+
+        // Left-click press at the same spot (after closing menu with Esc) DOES move the slider.
+        let _ = step(
+            &mut val,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (_, changed, _, _) = step(
+            &mut val,
+            vec![egui::Event::PointerButton {
+                pos: right_spot,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(val > 100, "left-click should move slider toward right edge, got {val}");
+        assert!(changed);
     }
 }

@@ -8,7 +8,7 @@ use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 pub const PORT_MATCH: &str = "ToneX One";
 pub const NUM_SLOTS: usize = 16;
 pub const A2LITE_WEIGHT_COUNT: usize = 1871;
+/// The app's own MIDI client names for the pedal connection (ALSA lists them as ports too).
+pub const MIDI_IN_CLIENT: &str = "pod-tonex-in";
+pub const MIDI_OUT_CLIENT: &str = "pod-tonex-out";
 
 pub const FX_GATE: usize = 0;
 pub const FX_COMP: usize = 1;
@@ -754,6 +757,26 @@ pub enum InstalledFirmware {
 struct TxMsg {
     bytes: Vec<u8>,
     pace_us: u32,
+    /// A flow-control barrier: after sending, the TX thread waits for the pedal to echo this token.
+    barrier: Option<u8>,
+}
+
+/// Barrier tokens are MIDI-map read requests (0x36 sub 5) for entries 100..=127. The pedal's map
+/// holds 64, so it answers each with a short `0x76 5 <token> <count>` that nothing else asks for.
+const BARRIER_TOKEN_FIRST: u8 = 100;
+/// Longest wait for a barrier echo; a capture commit with a full prewarm takes well under this.
+const BARRIER_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Until the pedal has answered one barrier it may be firmware older than v1.3.0, which never
+/// does: wait only this long, and stop sending barriers after a few unanswered ones.
+const BARRIER_FIRST_TIMEOUT: Duration = Duration::from_millis(200);
+/// Big uploads send a barrier after this many chunks: 8 x 201 B stays well inside the 4 KB
+/// Linux ALSA sequencer buffer, which drops whole messages ("MIDI output buffer overrun") when
+/// the pedal is too busy to take them, instead of waiting like WinMM / CoreMIDI do.
+const CHUNKS_PER_BARRIER: usize = 8;
+
+/// The barrier token in a pedal reply, if it is one (see [`BARRIER_TOKEN_FIRST`]).
+fn barrier_echo(bytes: &[u8]) -> Option<u8> {
+    (bytes.len() >= 8 && bytes[..6] == [0xF0, 0x7D, 0x4E, 0x32, 0x76, 5] && bytes[6] >= BARRIER_TOKEN_FIRST).then(|| bytes[6])
 }
 
 struct AsyncMidiOut {
@@ -761,12 +784,25 @@ struct AsyncMidiOut {
     dead: Arc<AtomicBool>,
     in_flight_ms: Arc<AtomicU64>,
     epoch: Instant,
+    next_token: u8,
+    /// Set when the connection is dropped, so a barrier wait never holds the port open.
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for AsyncMidiOut {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
 }
 
 impl AsyncMidiOut {
-    fn new(mut output: MidiOutputConnection) -> Self {
-        let (tx, rx) = sync_channel::<TxMsg>(2048);
+    /// `echo` holds the last barrier token the pedal answered (set by the MIDI input callback).
+    fn new(mut output: MidiOutputConnection, echo: Arc<AtomicU8>) -> Self {
+        // Room for a full 16-slot restore (two captures and two IRs each) with barriers.
+        let (tx, rx) = sync_channel::<TxMsg>(8192);
         let dead = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_bg = Arc::clone(&closed);
         let in_flight_ms = Arc::new(AtomicU64::new(0));
         let epoch = Instant::now();
 
@@ -774,6 +810,10 @@ impl AsyncMidiOut {
         let flight_bg = Arc::clone(&in_flight_ms);
         std::thread::spawn(move || {
             let mut pending: Vec<TxMsg> = Vec::new();
+            // Firmware older than v1.3.0 doesn't answer barriers: until one is answered, a few
+            // short misses switch them off. Once one is, they stay on for this connection.
+            let mut barriers_answered = false;
+            let mut missed_barriers = 0u32;
             while let Ok(first) = rx.recv() {
                 pending.clear();
                 pending.push(first);
@@ -798,6 +838,13 @@ impl AsyncMidiOut {
                         }
                         i = last;
                     }
+                    if pending[i].barrier.is_some() {
+                        // Tokens repeat every 28 barriers, so an old echo must not release this one; and an
+                        // echo that came after its wait timed out still shows the firmware answers.
+                        if echo.swap(0, Ordering::Relaxed) >= BARRIER_TOKEN_FIRST {
+                            barriers_answered = true;
+                        }
+                    }
                     let ms = epoch.elapsed().as_millis().max(1) as u64;
                     flight_bg.store(ms, Ordering::Relaxed);
                     let res = output.send(&pending[i].bytes);
@@ -809,12 +856,24 @@ impl AsyncMidiOut {
                     if pending[i].pace_us > 0 {
                         pace_us(pending[i].pace_us as u64);
                     }
+                    if let Some(token) = pending[i].barrier.filter(|_| barriers_answered || missed_barriers < 3) {
+                        let wait = if barriers_answered { BARRIER_TIMEOUT } else { BARRIER_FIRST_TIMEOUT };
+                        let deadline = Instant::now() + wait;
+                        while echo.load(Ordering::Relaxed) != token && Instant::now() < deadline && !closed_bg.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_micros(200));
+                        }
+                        if echo.load(Ordering::Relaxed) == token {
+                            barriers_answered = true;
+                        } else {
+                            missed_barriers += 1;
+                        }
+                    }
                     i += 1;
                 }
             }
         });
 
-        Self { tx, dead, in_flight_ms, epoch }
+        Self { tx, dead, in_flight_ms, epoch, next_token: BARRIER_TOKEN_FIRST, closed }
     }
 
     fn is_stalled(&self) -> bool {
@@ -840,15 +899,28 @@ impl AsyncMidiOut {
     /// Enqueues a MIDI/SysEx message with mandatory post-send pacing executed ON the TX worker
     /// thread so multi-chunk SysEx uploads (NAM, IR, QSPI flash sectors) never overrun USB-MIDI RX.
     fn send_paced(&mut self, bytes: &[u8], pace_us: u32) -> Result<()> {
+        self.enqueue(TxMsg { bytes: bytes.to_vec(), pace_us, barrier: None })
+    }
+
+    /// Holds everything queued after it until the pedal has handled everything queued before it,
+    /// so a busy pedal (dual NAM, a capture commit) can never lose chunks of an upload.
+    fn barrier(&mut self) -> Result<()> {
+        let token = self.next_token;
+        self.enqueue(TxMsg { bytes: vec![0xF0, 0x7D, 0x4E, 0x32, 0x36, 5, token, 0xF7], pace_us: 0, barrier: Some(token) })?;
+        self.next_token = if token == 127 { BARRIER_TOKEN_FIRST } else { token + 1 };
+        Ok(())
+    }
+
+    fn enqueue(&mut self, item: TxMsg) -> Result<()> {
         if self.is_stalled() {
             bail!("ToneX One USB MIDI output stalled/disconnected");
         }
-        let item = TxMsg { bytes: bytes.to_vec(), pace_us };
         match self.tx.try_send(item) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(mut payload)) => {
-                // If queue is saturated (e.g. huge upload), wait briefly up to 250ms before failing
-                let deadline = Instant::now() + Duration::from_millis(250);
+                // If queue is saturated (e.g. huge upload), wait before failing: long enough for the
+                // TX thread to come back from a barrier wait.
+                let deadline = Instant::now() + BARRIER_TIMEOUT + Duration::from_millis(250);
                 loop {
                     if self.is_stalled() {
                         bail!("ToneX One USB MIDI output stalled");
@@ -910,7 +982,7 @@ fn pace_us(us: u64) {
 impl TonexMidi {
     /// Finds and opens the `"ToneX One NAM A2-Lite"` USB MIDI IN + OUT ports.
     pub fn connect(waker: Waker) -> Result<Self> {
-        let midi_in = MidiInput::new("pod-tonex-in")?;
+        let midi_in = MidiInput::new(MIDI_IN_CLIENT)?;
         let in_port = midi_in
             .ports()
             .into_iter()
@@ -918,7 +990,7 @@ impl TonexMidi {
             .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI input not found"))?;
         let port_name = midi_in.port_name(&in_port).unwrap_or_else(|_| PORT_MATCH.to_string());
 
-        let midi_out = MidiOutput::new("pod-tonex-out")?;
+        let midi_out = MidiOutput::new(MIDI_OUT_CLIENT)?;
         let out_port = midi_out
             .ports()
             .into_iter()
@@ -926,11 +998,18 @@ impl TonexMidi {
             .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI output not found"))?;
 
         let (tx, rx) = channel();
+        let echo = Arc::new(AtomicU8::new(0));
+        let echo_in = Arc::clone(&echo);
         let input = midi_in
             .connect(
                 &in_port,
                 "tonex-a2-in",
                 move |_, bytes, _| {
+                    // Upload flow-control echoes are for the TX thread only, never the app.
+                    if let Some(token) = barrier_echo(bytes) {
+                        echo_in.store(token, Ordering::Relaxed);
+                        return;
+                    }
                     if let Some(ev) = parse_incoming(bytes) {
                         if tx.send(ev).is_ok() {
                             waker();
@@ -945,11 +1024,14 @@ impl TonexMidi {
             midi_out
                 .connect(&out_port, "tonex-a2-out")
                 .map_err(|e| anyhow!("opening ToneX MIDI output: {e}"))?,
+            echo,
         );
 
         let mut dev = TonexMidi { port_name, input: Some(input), output, events: rx };
         let _ = dev.ping();
         let _ = dev.request_fx_state();
+        // While the pedal is idle: tells the TX thread at once whether this firmware answers barriers.
+        let _ = dev.output.barrier();
         Ok(dev)
     }
 
@@ -967,6 +1049,12 @@ impl TonexMidi {
 
     pub fn poll_timeout(&self, timeout: Duration) -> Option<TonexEvent> {
         self.events.recv_timeout(timeout).ok()
+    }
+
+    /// Holds back everything sent after this until the pedal has handled everything sent before
+    /// it (see the upload barriers): for bulk writes such as a setlist push.
+    pub fn flow_barrier(&mut self) -> Result<()> {
+        self.output.barrier().map_err(|e| anyhow!("{e}"))
     }
 
     pub fn ping(&mut self) -> Result<()> {
@@ -1358,11 +1446,16 @@ impl TonexMidi {
             pack_7bit_into(chunk, &mut msg);
             msg.push(0xF7);
             self.output.send_paced(&msg, 350).map_err(|e| anyhow!("{e}"))?;
+            if idx % CHUNKS_PER_BARRIER == CHUNKS_PER_BARRIER - 1 {
+                self.output.barrier().map_err(|e| anyhow!("{e}"))?;
+            }
         }
 
         // 3. UPLOAD_COMMIT_IR (0x16 <slot | (silent?0x40:0)> <cab_unit>)
         let commit = [0xF0, 0x7D, 0x4E, 0x32, 0x16, commit_slot, unit, 0xF7];
         self.output.send(&commit).map_err(|e| anyhow!("{e}"))?;
+        // Nothing else goes out until the pedal has taken the IR in.
+        self.output.barrier().map_err(|e| anyhow!("{e}"))?;
         Ok(())
     }
 
@@ -1372,6 +1465,8 @@ impl TonexMidi {
 
     /// Streams 1,871 float32 NAM A2-Lite weights into `slot` (unit 0 = NAM 1 Amp, unit 1 = NAM 2 Pedal/2nd Amp).
     /// When `silent` is true, loads weights into RAM in the background without switching the active audio slot!
+    /// `level`: the NAM block's Level to store with the capture (see `upload_commit_msg`); `None`
+    /// sends the commit without it, as before.
     #[allow(clippy::too_many_arguments)]
     pub fn upload_capture_unit_ex(
         &mut self,
@@ -1385,6 +1480,7 @@ impl TonexMidi {
         treble: u8,
         volume: u8,
         color: u8,
+        level: Option<u8>,
         silent: bool,
     ) -> Result<()> {
         if weights.len() != A2LITE_WEIGHT_COUNT {
@@ -1420,20 +1516,16 @@ impl TonexMidi {
             pack_7bit_into(chunk, &mut msg);
             msg.push(0xF7);
             self.output.send_paced(&msg, 450).map_err(|e| anyhow!("{e}"))?;
+            if idx % CHUNKS_PER_BARRIER == CHUNKS_PER_BARRIER - 1 {
+                self.output.barrier().map_err(|e| anyhow!("{e}"))?;
+            }
         }
 
         // 3. UPLOAD_COMMIT (bit 0x40 on slot = silent background commit, zero audio switch!)
-        if unit == 0 {
-            let commit = [
-                0xF0, 0x7D, 0x4E, 0x32, 0x12, commit_slot,
-                gain & 0x7F, bass & 0x7F, mid & 0x7F, treble & 0x7F, volume & 0x7F, color & 0x07,
-                0xF7,
-            ];
-            self.output.send(&commit).map_err(|e| anyhow!("{e}"))?;
-        } else {
-            let commit = [0xF0, 0x7D, 0x4E, 0x32, 0x12, commit_slot, 0xF7];
-            self.output.send(&commit).map_err(|e| anyhow!("{e}"))?;
-        }
+        let commit = upload_commit_msg(unit, commit_slot, [gain, bass, mid, treble, volume, color], level);
+        self.output.send(&commit).map_err(|e| anyhow!("{e}"))?;
+        // Nothing else goes out (e.g. the next capture of a Push) until the pedal has loaded this one.
+        self.output.barrier().map_err(|e| anyhow!("{e}"))?;
         Ok(())
     }
 
@@ -1451,7 +1543,7 @@ impl TonexMidi {
         volume: u8,
         color: u8,
     ) -> Result<()> {
-        self.upload_capture_unit_ex(slot, nam_unit, name, weights, gain, bass, mid, treble, volume, color, false)
+        self.upload_capture_unit_ex(slot, nam_unit, name, weights, gain, bass, mid, treble, volume, color, None, false)
     }
 
     /// Streams 1,871 float32 NAM A2-Lite weights into `slot` NAM 1.
@@ -1718,6 +1810,23 @@ pub fn sha256_hex(d: &[u8; 32]) -> String {
         let _ = write!(&mut s, "{b:02x}");
     }
     s
+}
+
+/// UPLOAD_COMMIT (`0x12`). NAM 1 carries the slot's Gain / Bass / Mid / Treble / Volume / colour;
+/// `level` is the NAM block's Level, stored with the capture so a reload of the slot keeps it
+/// (format agreed in issue #14 for the next firmware: NAM 1 after the colour byte, NAM 2 right
+/// after the slot; older firmware ignores it).
+fn upload_commit_msg(unit: u8, commit_slot: u8, scalars: [u8; 6], level: Option<u8>) -> Vec<u8> {
+    let mut msg = vec![0xF0, 0x7D, 0x4E, 0x32, 0x12, commit_slot];
+    if unit == 0 {
+        let [gain, bass, mid, treble, volume, color] = scalars;
+        msg.extend_from_slice(&[gain & 0x7F, bass & 0x7F, mid & 0x7F, treble & 0x7F, volume & 0x7F, color & 0x07]);
+    }
+    if let Some(lvl) = level {
+        msg.push(lvl & 0x7F);
+    }
+    msg.push(0xF7);
+    msg
 }
 
 pub fn pack_7bit_into(raw: &[u8], out: &mut Vec<u8>) {
@@ -2061,6 +2170,8 @@ pub struct ExtractedNam {
     pub loudness_db: Option<f32>,
     pub input_level_dbu: Option<f32>,
     pub output_level_dbu: Option<f32>,
+    /// The rate the capture was trained at, when the file says. The pedal runs NAM at 48 kHz.
+    pub sample_rate: Option<f32>,
 }
 
 /// Extracts the 1,871 float32 NAM A2-Lite weights + optional loudness/calibration metadata
@@ -2071,28 +2182,7 @@ pub fn extract_a2lite_with_meta(path: &Path) -> Result<ExtractedNam> {
 
     // Binary .namb format: u32 LE magic 0x4E414D42 ("BMAN" in bytes)
     if bytes.len() >= 32 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0x4E41_4D42 {
-        let weights_off = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
-        let weight_count = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
-        if weight_count != A2LITE_WEIGHT_COUNT {
-            bail!(
-                ".namb file has {weight_count} weights (expected {A2LITE_WEIGHT_COUNT} for NAM A2-Lite)"
-            );
-        }
-        let end = weights_off.saturating_add(weight_count * 4);
-        if end > bytes.len() {
-            bail!(".namb file truncated (need {end} bytes, have {})", bytes.len());
-        }
-        let mut w = Vec::with_capacity(A2LITE_WEIGHT_COUNT);
-        for chunk in bytes[weights_off..end].chunks_exact(4) {
-            w.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        return Ok(ExtractedNam {
-            name: fallback_name,
-            weights: w,
-            loudness_db: None,
-            input_level_dbu: None,
-            output_level_dbu: None,
-        });
+        return parse_namb(&bytes, fallback_name);
     }
 
     // JSON .nam format
@@ -2108,13 +2198,15 @@ pub fn extract_a2lite_with_meta(path: &Path) -> Result<ExtractedNam> {
     let input_level_dbu = meta.and_then(|m| m.get("input_level_dbu")).and_then(|v| v.as_f64()).map(|v| v as f32);
     let output_level_dbu = meta.and_then(|m| m.get("output_level_dbu")).and_then(|v| v.as_f64()).map(|v| v as f32);
 
-    if let Some(weights) = find_a2lite_in_json(&root) {
+    let found = find_a2lite_in_json(&root, None).map_err(|why| anyhow!("{} can't be loaded: {why}", path.display()))?;
+    if let Some((weights, sample_rate)) = found {
         return Ok(ExtractedNam {
             name: meta_name,
             weights,
             loudness_db,
             input_level_dbu,
             output_level_dbu,
+            sample_rate,
         });
     }
     bail!(
@@ -2372,34 +2464,231 @@ pub fn extract_wav_ir_full(path: &Path) -> Result<WavIr> {
     Ok(WavIr { name, short, short_scale, long })
 }
 
-fn find_a2lite_in_json(v: &Value) -> Option<Vec<f32>> {
-    let arch = v.get("architecture").and_then(|a| a.as_str())?;
-    if arch == "WaveNet" {
-        if let Some(arr) = v.get("weights").and_then(|w| w.as_array()) {
-            if arr.len() == A2LITE_WEIGHT_COUNT {
-                let mut out = Vec::with_capacity(A2LITE_WEIGHT_COUNT);
-                for x in arr {
-                    out.push(x.as_f64()? as f32);
-                }
-                return Some(out);
-            }
+/// The layer layout the pedal's A2-Lite engine is generated for (nam_a2lite.c). Any other
+/// layout with the same weight count would load but play wrong, so it is refused.
+const A2LITE_DILATIONS: [i64; 23] = [1, 3, 7, 17, 41, 101, 239, 1, 3, 7, 17, 41, 101, 239, 1, 13, 1, 3, 7, 17, 41, 101, 239];
+const A2LITE_KERNEL_SIZES: [i64; 23] = [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 15, 15, 6, 6, 6, 6, 6, 6, 6];
+const A2LITE_CHANNELS: i64 = 3;
+const A2LITE_HEAD_KERNEL: i64 = 16;
+
+/// A sample rate as files store it: nam2namb writes -1 when the .nam has none.
+fn known_sample_rate(sr: Option<f64>) -> Option<f32> {
+    sr.filter(|sr| sr.is_finite() && *sr > 0.0).map(|sr| sr as f32)
+}
+
+/// A LeakyReLU with NAM's default slope, the only activation the engine runs. NAM writes an
+/// activation as a name ("LeakyReLU") or an object ({"type": "LeakyReLU", "negative_slope": 0.01}).
+fn is_a2lite_activation(a: &Value) -> bool {
+    match a {
+        Value::String(t) => t == "LeakyReLU",
+        Value::Object(o) => {
+            o.get("type").and_then(Value::as_str) == Some("LeakyReLU")
+                && o.get("negative_slope").and_then(Value::as_f64).is_none_or(|s| (s - 0.01).abs() < 1e-6)
         }
-        return None;
+        _ => false,
+    }
+}
+
+/// Checks a .nam WaveNet's config against the engine's fixed layout, as namb_check_a2lite does
+/// for .namb. The layer array, its channels and dilations must be there; the other keys,
+/// which older exports may lack, are checked when present.
+fn check_a2lite_config(model: &Value) -> std::result::Result<(), String> {
+    let wrong = |what: &str| Err(format!("it doesn't match the NAM A2-Lite layout the pedal runs ({what})"));
+    let Some(layers) = model.get("config").and_then(|c| c.get("layers")).and_then(Value::as_array) else {
+        return wrong("layer config");
+    };
+    let [layer] = layers.as_slice() else {
+        return wrong("number of layer arrays");
+    };
+    let int = |key: &str| layer.get(key).and_then(Value::as_i64);
+    let ints = |key: &str| layer.get(key).and_then(Value::as_array).map(|a| a.iter().map(Value::as_i64).collect::<Vec<_>>());
+    if int("input_size").is_some_and(|n| n != 1) {
+        return wrong("input size");
+    }
+    if int("channels") != Some(A2LITE_CHANNELS) || int("bottleneck").is_some_and(|n| n != A2LITE_CHANNELS) {
+        return wrong("channel count");
+    }
+    if ints("dilations") != Some(A2LITE_DILATIONS.iter().map(|&d| Some(d)).collect()) {
+        return wrong("dilations");
+    }
+    if ints("kernel_sizes").is_some_and(|k| k != A2LITE_KERNEL_SIZES.iter().map(|&d| Some(d)).collect::<Vec<_>>()) {
+        return wrong("kernel sizes");
+    }
+    let head_kernel = layer.get("head").and_then(|h| h.get("kernel_size")).and_then(Value::as_i64);
+    if head_kernel.is_some_and(|k| k != A2LITE_HEAD_KERNEL) {
+        return wrong("head");
+    }
+    if layer.get("head1x1").and_then(|h| h.get("active")).and_then(Value::as_bool) == Some(true) {
+        return wrong("head 1x1");
+    }
+    if layer.get("layer1x1").and_then(|h| h.get("active")).and_then(Value::as_bool) == Some(false) {
+        return wrong("layer 1x1");
+    }
+    let activation_ok = match layer.get("activation") {
+        None => true,
+        Some(Value::Array(acts)) => acts.iter().all(is_a2lite_activation),
+        Some(one) => is_a2lite_activation(one),
+    };
+    if !activation_ok {
+        return wrong("activation");
+    }
+    let gating_ok = match layer.get("gating_mode") {
+        None => true,
+        Some(Value::Array(modes)) => modes.iter().all(|g| g.as_str() == Some("none")),
+        Some(one) => one.as_str() == Some("none"),
+    };
+    if !gating_ok || layer.get("gated").and_then(Value::as_bool) == Some(true) {
+        return wrong("gating");
+    }
+    Ok(())
+}
+
+/// The A2-Lite weights and the sample rate a .nam gives for them.
+type FoundA2lite = (Vec<f32>, Option<f32>);
+
+/// Finds the A2-Lite WaveNet in a .nam, directly or inside a SlimmableContainer / Sequential,
+/// with its sample rate. `Ok(None)`: no 1,871-weight WaveNet. `Err`: one that the pedal's
+/// engine can't run as it is.
+fn find_a2lite_in_json(v: &Value, outer_sample_rate: Option<f64>) -> std::result::Result<Option<FoundA2lite>, String> {
+    let sample_rate = v.get("sample_rate").and_then(Value::as_f64).or(outer_sample_rate);
+    let Some(arch) = v.get("architecture").and_then(|a| a.as_str()) else {
+        return Ok(None);
+    };
+    if arch == "WaveNet" {
+        let Some(arr) = v.get("weights").and_then(|w| w.as_array()).filter(|a| a.len() == A2LITE_WEIGHT_COUNT) else {
+            return Ok(None);
+        };
+        check_a2lite_config(v)?;
+        let mut out = Vec::with_capacity(A2LITE_WEIGHT_COUNT);
+        for x in arr {
+            let Some(f) = x.as_f64() else { return Ok(None) };
+            out.push(f as f32);
+        }
+        return Ok(Some((out, known_sample_rate(sample_rate))));
     }
     // Walk SlimmableContainer / Sequential nested models
+    let mut first_err = None;
     if let Some(cfg) = v.get("config") {
         for key in ["submodels", "models"] {
             if let Some(list) = cfg.get(key).and_then(|m| m.as_array()) {
                 for item in list {
                     let candidate = item.get("model").unwrap_or(item);
-                    if let Some(w) = find_a2lite_in_json(candidate) {
-                        return Some(w);
+                    match find_a2lite_in_json(candidate, sample_rate) {
+                        Ok(Some(w)) => return Ok(Some(w)),
+                        Ok(None) => {}
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
                     }
                 }
             }
         }
     }
-    None
+    first_err.map_or(Ok(None), Err)
+}
+
+/// Reads a .namb (format v1, https://github.com/tone-3000/nam-binary-loader) with the checks
+/// the firmware's namb_reader makes (CRC, WaveNet, A2-Lite shape) plus the layer layout,
+/// activations and gating, and keeps its sample rate and loudness / level metadata.
+fn parse_namb(bytes: &[u8], name: String) -> Result<ExtractedNam> {
+    const MODEL_BLOCK: usize = 80;
+    const META_HAS_LOUDNESS: u8 = 0x01;
+    const META_HAS_INPUT_LEVEL: u8 = 0x02;
+    const META_HAS_OUTPUT_LEVEL: u8 = 0x04;
+    let u16_at = |o: usize| bytes.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| bytes.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let f64_at = |o: usize| bytes.get(o..o + 8).map(|b| f64::from_le_bytes(b.try_into().expect("8 bytes")));
+    let truncated = || anyhow!(".namb file is truncated or damaged");
+
+    if u16_at(4) != Some(1) {
+        bail!(".namb format version {} isn't supported (expected 1)", u16_at(4).unwrap_or(0));
+    }
+    let total = u32_at(8).ok_or_else(truncated)? as usize;
+    if total < MODEL_BLOCK || total > bytes.len() {
+        return Err(truncated());
+    }
+    let crc_bytes: Vec<u8> = bytes[..24].iter().chain(&bytes[28..total]).copied().collect();
+    if u32_at(24) != Some(crc32_ieee(&crc_bytes)) {
+        bail!(".namb file failed its checksum (damaged download or copy)");
+    }
+
+    let shape_err = |what: &str| anyhow!(".namb file doesn't match the NAM A2-Lite layout the pedal runs ({what})");
+    let weights_off = u32_at(12).ok_or_else(truncated)? as usize;
+    let weight_count = u32_at(16).ok_or_else(truncated)? as usize;
+    if weight_count != A2LITE_WEIGHT_COUNT {
+        bail!(".namb file has {weight_count} weights (expected {A2LITE_WEIGHT_COUNT} for NAM A2-Lite)");
+    }
+    if bytes.get(MODEL_BLOCK) != Some(&3) {
+        return Err(shape_err("architecture (not WaveNet)"));
+    }
+    let wn = MODEL_BLOCK + 4;
+    let la = wn + 4;
+    let wn_head = bytes.get(wn..la).ok_or_else(truncated)?;
+    if wn_head[0] != 1 || wn_head[2] != 1 || wn_head[3] != 0 {
+        return Err(shape_err("input / layer-array / condition config"));
+    }
+    if u16_at(la) != Some(1) {
+        return Err(shape_err("input size"));
+    }
+    if u16_at(la + 6) != Some(A2LITE_CHANNELS as u16) || u16_at(la + 8) != Some(A2LITE_CHANNELS as u16) {
+        return Err(shape_err("channel count"));
+    }
+    if u16_at(la + 10) != Some(A2LITE_HEAD_KERNEL as u16) {
+        return Err(shape_err("head"));
+    }
+    let n = *bytes.get(la + 13).ok_or_else(truncated)? as usize;
+    // After num_dilations: groups (2 x u16), layer1x1 (4 B), head1x1 (6 B), 8 FiLM params (4 B each).
+    if bytes.get(la + 18) != Some(&1) {
+        return Err(shape_err("layer 1x1"));
+    }
+    if bytes.get(la + 22) != Some(&0) {
+        return Err(shape_err("head 1x1"));
+    }
+    let dil_off = la + 60;
+    let dilations: Option<Vec<i64>> =
+        (0..n).map(|i| bytes.get(dil_off + i * 4..dil_off + i * 4 + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as i64)).collect();
+    if dilations.as_deref() != Some(&A2LITE_DILATIONS[..]) {
+        return Err(shape_err("dilations"));
+    }
+    let ks_off = dil_off + n * 4;
+    let kernel_sizes: Option<Vec<i64>> = (0..n).map(|i| u16_at(ks_off + i * 2).map(i64::from)).collect();
+    if kernel_sizes.as_deref() != Some(&A2LITE_KERNEL_SIZES[..]) {
+        return Err(shape_err("kernel sizes"));
+    }
+    // One activation per layer: type (4 = LeakyReLU), parameter count, f32 parameters.
+    let mut off = ks_off + n * 2;
+    for _ in 0..n {
+        let (kind, count) = (*bytes.get(off).ok_or_else(truncated)?, *bytes.get(off + 1).ok_or_else(truncated)? as usize);
+        let slope = if count == 0 { Some(0.01) } else { bytes.get(off + 2..off + 6).map(|b| f32::from_le_bytes(b.try_into().unwrap())) };
+        if kind != 4 || count > 1 || slope.is_none_or(|s| (s - 0.01).abs() > 1e-6) {
+            return Err(shape_err("activation"));
+        }
+        off += 2 + count * 4;
+    }
+    // Then one gating mode per layer: 0 = none.
+    if bytes.get(off..off + n).is_none_or(|modes| modes.iter().any(|&m| m != 0)) {
+        return Err(shape_err("gating"));
+    }
+
+    let end = weights_off.checked_add(weight_count * 4).filter(|&e| e <= total).ok_or_else(truncated)?;
+    let weights = bytes[weights_off..end].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let flags = bytes[35];
+    let meta = |flag: u8, off: usize| (flags & flag != 0).then(|| f64_at(off)).flatten().map(|v| v as f32);
+    Ok(ExtractedNam {
+        name,
+        weights,
+        loudness_db: meta(META_HAS_LOUDNESS, 44),
+        input_level_dbu: meta(META_HAS_INPUT_LEVEL, 52),
+        output_level_dbu: meta(META_HAS_OUTPUT_LEVEL, 60),
+        sample_rate: known_sample_rate(f64_at(36)),
+    })
+}
+
+/// The NAM block Level (p[1]) for a gain in dB, and the gain it really gives. 64 is 0 dB (the
+/// default Level; the firmware plays `cc * 2 / 127`), so 127 is the most: +5.9 dB.
+pub fn nam_level_cc_for_db(db: f32) -> (u8, f32) {
+    let cc = (64.0 * 10.0_f32.powf(db / 20.0)).round().clamp(12.0, 127.0) as u8;
+    (cc, 20.0 * (cc as f32 / 64.0).log10())
 }
 
 #[cfg(test)]
@@ -2446,6 +2735,18 @@ mod tests {
         // The live dump (0x73) of the same layout still parses as before.
         let live = state_dump(0x73, 5, None);
         assert!(matches!(parse_incoming(&live), Some(TonexEvent::FxState(st)) if st.slot == 5 && st.split.blend_cc == 77));
+    }
+
+    #[test]
+    fn upload_commit_carries_the_block_level() {
+        let sc = [10, 20, 30, 40, 50, 3];
+        // NAM 1: slot, the six scalars, then Level.
+        assert_eq!(upload_commit_msg(0, 0x45, sc, Some(37)), [0xF0, 0x7D, 0x4E, 0x32, 0x12, 0x45, 10, 20, 30, 40, 50, 3, 37, 0xF7]);
+        // NAM 2: Level right after the slot.
+        assert_eq!(upload_commit_msg(1, 5, sc, Some(127)), [0xF0, 0x7D, 0x4E, 0x32, 0x12, 5, 127, 0xF7]);
+        // Without a Level the messages stay as before.
+        assert_eq!(upload_commit_msg(0, 5, sc, None), [0xF0, 0x7D, 0x4E, 0x32, 0x12, 5, 10, 20, 30, 40, 50, 3, 0xF7]);
+        assert_eq!(upload_commit_msg(1, 5, sc, None), [0xF0, 0x7D, 0x4E, 0x32, 0x12, 5, 0xF7]);
     }
 
     #[test]
@@ -2572,12 +2873,12 @@ mod tests {
             "config": {
                 "submodels": [
                     { "architecture": "WaveNet", "weights": [1.0, 2.0] },
-                    { "architecture": "WaveNet", "weights": weights }
+                    { "architecture": "WaveNet", "config": { "layers": [a2lite_layer(&A2LITE_DILATIONS)] }, "weights": weights }
                 ]
             },
             "weights": []
         });
-        let found = find_a2lite_in_json(&doc).expect("should find 1871-weight A2-Lite submodel");
+        let (found, _) = find_a2lite_in_json(&doc, None).unwrap().expect("should find 1871-weight A2-Lite submodel");
         assert_eq!(found.len(), A2LITE_WEIGHT_COUNT);
         assert!((found[0] - 0.125).abs() < 1e-6);
 
@@ -2842,5 +3143,150 @@ mod tests {
         assert_eq!(delay_split(full, full), (DELAY_LINE_SAMPLES / 2, DELAY_LINE_SAMPLES / 2));
         assert_eq!(delay_split(full, 0), (DELAY_LINE_SAMPLES, 0), "alone: all of it (clamped to the line)");
         assert!(delay_plays_ms(0, 127, DELAY_LINE_SAMPLES - n100) < 336.0);
+    }
+
+    /// The layer array of an A2-Lite WaveNet, as TONE3000 exports it.
+    fn a2lite_layer(dilations: &[i64]) -> Value {
+        serde_json::json!({
+            "input_size": 1, "condition_size": 1, "channels": 3, "bottleneck": 3,
+            "head": {"out_channels": 1, "kernel_size": 16, "bias": true},
+            "dilations": dilations, "kernel_sizes": A2LITE_KERNEL_SIZES,
+            "activation": vec![serde_json::json!({"type": "LeakyReLU", "negative_slope": 0.01}); 23],
+            "gating_mode": vec!["none"; 23],
+            "head1x1": {"active": false, "out_channels": 1, "groups": 1},
+            "layer1x1": {"active": true, "groups": 1},
+        })
+    }
+
+    /// An A2-Lite capture as TONE3000 exports it: a SlimmableContainer holding the 3-channel model.
+    fn a2lite_json(sample_rate: f64, layer: Value) -> Value {
+        let wavenet = serde_json::json!({
+            "architecture": "WaveNet", "sample_rate": sample_rate,
+            "config": {"layers": [layer], "head": null, "head_scale": 0.01},
+            "weights": vec![0.5; A2LITE_WEIGHT_COUNT],
+        });
+        serde_json::json!({
+            "architecture": "SlimmableContainer", "sample_rate": sample_rate,
+            "config": {"submodels": [{"max_value": 0.5, "model": wavenet}]},
+        })
+    }
+
+    #[test]
+    fn a2lite_json_loads_and_wrong_layouts_are_refused() {
+        let (w, sr) = find_a2lite_in_json(&a2lite_json(48_000.0, a2lite_layer(&A2LITE_DILATIONS)), None).unwrap().unwrap();
+        assert_eq!((w.len(), sr), (A2LITE_WEIGHT_COUNT, Some(48_000.0)));
+
+        // Another sample rate still loads; the app warns about it.
+        let (_, sr) = find_a2lite_in_json(&a2lite_json(44_100.0, a2lite_layer(&A2LITE_DILATIONS)), None).unwrap().unwrap();
+        assert_eq!(sr, Some(44_100.0));
+
+        let refused = |layer: Value, why: &str| {
+            let err = find_a2lite_in_json(&a2lite_json(48_000.0, layer), None).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        };
+        let mut dil = A2LITE_DILATIONS;
+        dil[22] = 512;
+        refused(a2lite_layer(&dil), "dilations");
+        // One activation for all layers may be a name or an object, as NAM allows.
+        for act in [
+            serde_json::json!("Tanh"),
+            serde_json::json!({"type": "Tanh"}),
+            serde_json::json!([{"type": "LeakyReLU", "negative_slope": 0.2}]),
+        ] {
+            let mut layer = a2lite_layer(&A2LITE_DILATIONS);
+            layer["activation"] = act;
+            refused(layer, "activation");
+        }
+        let mut layer = a2lite_layer(&A2LITE_DILATIONS);
+        layer["activation"] = serde_json::json!("LeakyReLU");
+        assert!(find_a2lite_in_json(&a2lite_json(48_000.0, layer), None).unwrap().is_some());
+        let mut layer = a2lite_layer(&A2LITE_DILATIONS);
+        layer["gating_mode"] = serde_json::json!("gated");
+        refused(layer, "gating");
+
+        // A standard (non-A2) WaveNet isn't an A2-Lite at all: "not found", not "wrong layout".
+        let standard = serde_json::json!({"architecture": "WaveNet", "config": {}, "weights": vec![0.0; 13802]});
+        assert_eq!(find_a2lite_in_json(&standard, None), Ok(None));
+    }
+
+    /// A .namb (format v1) of the A2-Lite layout, laid out as nam2namb writes it.
+    fn a2lite_namb(sample_rate: f64, loudness: Option<f64>, activation: u8) -> Vec<u8> {
+        let mut model = vec![3u8, 0, 0, 0, 1, 0, 1, 0]; // WaveNet; in 1, no head, 1 array, no condition DSP
+        let mut la = vec![0u8; 60];
+        la[0..2].copy_from_slice(&1u16.to_le_bytes());
+        la[6..8].copy_from_slice(&3u16.to_le_bytes());
+        la[8..10].copy_from_slice(&3u16.to_le_bytes());
+        la[10..12].copy_from_slice(&16u16.to_le_bytes());
+        la[13] = 23;
+        la[18] = 1; // layer1x1 active
+        la.extend(A2LITE_DILATIONS.iter().flat_map(|&d| (d as i32).to_le_bytes()));
+        la.extend(A2LITE_KERNEL_SIZES.iter().flat_map(|&k| (k as u16).to_le_bytes()));
+        for _ in 0..23 {
+            la.extend([activation, 1]);
+            la.extend(0.01f32.to_le_bytes());
+        }
+        la.extend([0u8; 23]); // gating: none
+        model.extend(la);
+        let weights_off = (80 + model.len()).next_multiple_of(4);
+        let total = weights_off + A2LITE_WEIGHT_COUNT * 4;
+        let mut b = vec![0u8; 80];
+        b[0..4].copy_from_slice(&0x4E41_4D42u32.to_le_bytes());
+        b[4..6].copy_from_slice(&1u16.to_le_bytes());
+        b[8..12].copy_from_slice(&(total as u32).to_le_bytes());
+        b[12..16].copy_from_slice(&(weights_off as u32).to_le_bytes());
+        b[16..20].copy_from_slice(&(A2LITE_WEIGHT_COUNT as u32).to_le_bytes());
+        b[35] = u8::from(loudness.is_some());
+        b[36..44].copy_from_slice(&sample_rate.to_le_bytes());
+        b[44..52].copy_from_slice(&loudness.unwrap_or(0.0).to_le_bytes());
+        b.extend(model);
+        b.resize(weights_off, 0);
+        b.extend((0..A2LITE_WEIGHT_COUNT).flat_map(|_| 0.25f32.to_le_bytes()));
+        let crc = crc32_ieee(&[&b[..24], &b[28..]].concat());
+        b[24..28].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn a2lite_namb_loads_with_metadata_and_is_checked() {
+        const LEAKY_RELU: u8 = 4;
+        let e = parse_namb(&a2lite_namb(48_000.0, Some(-16.5), LEAKY_RELU), "cap".into()).unwrap();
+        assert_eq!(e.weights.len(), A2LITE_WEIGHT_COUNT);
+        assert_eq!(e.weights[0], 0.25);
+        assert_eq!((e.loudness_db, e.input_level_dbu, e.sample_rate), (Some(-16.5), None, Some(48_000.0)));
+
+        // nam2namb writes -1 when the .nam has no sample rate: unknown, not a mismatch.
+        assert_eq!(parse_namb(&a2lite_namb(-1.0, None, LEAKY_RELU), "cap".into()).unwrap().sample_rate, None);
+        assert_eq!(parse_namb(&a2lite_namb(96_000.0, None, LEAKY_RELU), "cap".into()).unwrap().sample_rate, Some(96_000.0));
+
+        let err = parse_namb(&a2lite_namb(48_000.0, None, 0), "cap".into()).unwrap_err().to_string();
+        assert!(err.contains("activation"), "Tanh: {err}");
+
+        let mut damaged = a2lite_namb(48_000.0, None, LEAKY_RELU);
+        damaged[600] ^= 1;
+        assert!(parse_namb(&damaged, "cap".into()).unwrap_err().to_string().contains("checksum"));
+
+        assert!(parse_namb(&a2lite_namb(48_000.0, None, LEAKY_RELU)[..300], "cap".into()).is_err(), "truncated");
+    }
+
+    #[test]
+    fn nam_level_tops_out_near_plus_6_db() {
+        assert_eq!(nam_level_cc_for_db(0.0), (64, 0.0));
+        let (cc, db) = nam_level_cc_for_db(9.0);
+        assert_eq!(cc, 127);
+        assert!((db - 5.95).abs() < 0.01, "{db}");
+        let (cc, db) = nam_level_cc_for_db(-9.0);
+        assert_eq!(cc, 23);
+        assert!((db + 8.9).abs() < 0.05, "{db}");
+    }
+
+    #[test]
+    fn barrier_echoes_are_told_apart_from_map_entries() {
+        // The pedal's answer to a barrier: a past-the-end map read for a token index.
+        assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5, 100, 4, 0xF7]), Some(100));
+        assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5, 127, 0, 0xF7]), Some(127));
+        // Real map reads (index < 64) and other 0x76 acks still reach the app.
+        assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5, 9, 4, 0xF7]), None);
+        assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 3, 12, 1, 0xF7]), None);
+        assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5]), None);
     }
 }

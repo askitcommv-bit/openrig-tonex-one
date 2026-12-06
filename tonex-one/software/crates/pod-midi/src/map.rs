@@ -41,6 +41,7 @@ pub enum Target {
     TonexDiRec,
     TonexDiPlay,
     TonexParam { cc: u8 },
+    TonexTogglePanel { panel: String },
 }
 
 impl Target {
@@ -63,6 +64,7 @@ impl Target {
                 | Target::TonexDiRec
                 | Target::TonexDiPlay
                 | Target::TonexParam { .. }
+                | Target::TonexTogglePanel { .. }
         )
     }
 
@@ -111,6 +113,16 @@ impl Target {
             Target::TonexSplitBlend => "ToneX Split A/B blend".into(),
             Target::TonexDiRec => "ToneX DI loop record/stop".into(),
             Target::TonexDiPlay => "ToneX DI loop play/stop".into(),
+            Target::TonexTogglePanel { panel } => {
+                let nm = match panel.as_str() {
+                    "tonex_library" => "Setlists & Presets",
+                    "tonex_toolbar" => "Rig Controls",
+                    "tonex_flow" => "Signal Flow",
+                    "tonex_inspector" => "Block Settings",
+                    other => other,
+                };
+                format!("Panel: {nm} show/hide")
+            }
             Target::TonexParam { cc } => {
                 let nm = match *cc {
                     crate::tonex::CC_GAIN => "Gain",

@@ -533,8 +533,9 @@ static void init_default_slot_params(preset_slot_t *s, uint8_t color, const char
 
 /* Allocate a capture pool slot for (slot, nam_unit):
  *   - nam_unit 0 uses pool index `slot` (0..15) so all 16 slots always have a dedicated NAM1 capture!
- *   - nam_unit 1 reuses existing nam2_cap_idx if in 16..23, else finds a free slot in 16..23 (or recycles). */
-static uint8_t alloc_cap_idx(int slot, int nam_unit) {
+ *   - nam_unit 1 reuses existing nam2_cap_idx if in 16..23, else finds a free slot in 16..23 (or recycles).
+ * `exclude` (e.g. a clone source's nam2 index) is never chosen as a victim and never cleared — see #16. */
+static uint8_t alloc_cap_idx(int slot, int nam_unit, uint8_t exclude) {
     if (nam_unit == 0) return (uint8_t)slot;
     preset_slot_t *s = &SLOTS[slot];
     if (s->nam2_cap_idx >= 16u && s->nam2_cap_idx < DSP_CAP_POOL_SIZE) {
@@ -554,9 +555,9 @@ static uint8_t alloc_cap_idx(int slot, int nam_unit) {
     /* Pool full: evict a non-active slot cleanly without aliasing or disturbing live playback! */
     uint8_t victim = (uint8_t)(16u + (slot % (DSP_CAP_POOL_SIZE - 16)));
     uint8_t act_cap = (g_dsp.active_slot < DSP_NUM_SLOTS) ? SLOTS[g_dsp.active_slot].nam2_cap_idx : DSP_CAP_NONE;
-    if (victim == act_cap) {
+    if (victim == act_cap || victim == exclude) {
         for (uint8_t c = 16u; c < DSP_CAP_POOL_SIZE; c++) {
-            if (c != act_cap) { victim = c; break; }
+            if (c != act_cap && c != exclude) { victim = c; break; }
         }
     }
     for (int k = 0; k < DSP_NUM_SLOTS; k++) {
@@ -567,7 +568,7 @@ static uint8_t alloc_cap_idx(int slot, int nam_unit) {
     return victim;
 }
 
-static uint8_t alloc_ir_idx(int slot, int cab_unit) {
+static uint8_t alloc_ir_idx(int slot, int cab_unit, uint8_t exclude) {
     if (cab_unit == 0) return (uint8_t)slot; /* 0..15 dedicated to each slot's CAB 1 */
     preset_slot_t *s = &SLOTS[slot];
     if (s->cab2_ir_idx >= 16u && s->cab2_ir_idx < CAB_IR_POOL_SIZE) {
@@ -585,9 +586,9 @@ static uint8_t alloc_ir_idx(int slot, int cab_unit) {
     }
     uint8_t victim = (uint8_t)(16u + (slot % (CAB_IR_POOL_SIZE - 16)));
     uint8_t act_ir = (g_dsp.active_slot < DSP_NUM_SLOTS) ? SLOTS[g_dsp.active_slot].cab2_ir_idx : CAB_IR_NONE;
-    if (victim == act_ir) {
+    if (victim == act_ir || victim == exclude) {
         for (uint8_t c = 16u; c < CAB_IR_POOL_SIZE; c++) {
-            if (c != act_ir) { victim = c; break; }
+            if (c != act_ir && c != exclude) { victim = c; break; }
         }
     }
     for (int k = 0; k < DSP_NUM_SLOTS; k++) {
@@ -662,7 +663,7 @@ int dsp_load_ir_unit_ex(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES
         s->valid = SLOT_VALID_MAGIC;
     }
     if (cab_unit == 0) release_long_tail(s);
-    uint8_t ir_idx = alloc_ir_idx(slot, cab_unit);
+    uint8_t ir_idx = alloc_ir_idx(slot, cab_unit, CAB_IR_NONE);
     cab_ir_pool_slot_t *e = &IR_POOL[ir_idx];
     int unchanged = (e->valid == IR_VALID_MAGIC && e->scale == scale &&
                      memcmp(e->pcm, pcm, CAB_IR_SAMPLES * sizeof(int16_t)) == 0);
@@ -729,8 +730,8 @@ int dsp_load_ir_long_ex(int slot, const int16_t pcm[CAB_LONG_SAMPLES], float sca
         s->valid = SLOT_VALID_MAGIC;
     }
     release_long_tail(s);
-    uint8_t head = alloc_ir_idx(slot, 0);
-    uint8_t tail = alloc_ir_idx(slot, 1); /* the slot's CAB 2 entry: CAB 2 can't run beside a long IR */
+    uint8_t head = alloc_ir_idx(slot, 0, CAB_IR_NONE);
+    uint8_t tail = alloc_ir_idx(slot, 1, CAB_IR_NONE); /* the slot's CAB 2 entry: CAB 2 can't run beside a long IR */
     cab_ir_pool_slot_t *h = &IR_POOL[head];
     cab_ir_pool_slot_t *t = &IR_POOL[tail];
     memcpy(h->pcm, pcm, CAB_IR_SAMPLES * sizeof(int16_t));
@@ -814,7 +815,7 @@ int dsp_load_raw_weights_unit_ex(int slot, int nam_unit, const float *weights, i
         copy_name(s->name, name);
     }
 
-    uint8_t cap_idx = alloc_cap_idx(slot, nam_unit);
+    uint8_t cap_idx = alloc_cap_idx(slot, nam_unit, DSP_CAP_NONE);
     capture_pool_slot_t *cap = &CAP_POOL[cap_idx];
     int unchanged = (cap->valid == CAP_VALID_MAGIC &&
                      memcmp(cap->weights, weights, (size_t)DSP_A2LITE_WEIGHTS * sizeof(float)) == 0);
@@ -1228,6 +1229,18 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     if (src->valid != SLOT_VALID_MAGIC) return 0;
     if (src_slot == dst_slot) return 1;
 
+    /* Snapshot source pool indices before any alloc: eviction can clear src->nam2_cap_idx / cab2
+     * (GitHub #16 — CLONE_SLOT BusFault when CAP_POOL[0xFF] is read). */
+    uint8_t src_nam1 = src->nam1_cap_idx;
+    uint8_t src_nam2 = src->nam2_cap_idx;
+    uint8_t src_cab1 = src->cab1_ir_idx;
+    uint8_t src_cab2 = src->cab2_ir_idx;
+    const int16_t *src_tail = long_tail_of(src_cab1);
+    uint8_t src_tail_idx = CAB_IR_NONE;
+    if (src_tail && src_cab1 < CAB_IR_POOL_SIZE) {
+        src_tail_idx = (uint8_t)IR_POOL[src_cab1].name[23];
+    }
+
     preset_slot_t *dst = &SLOTS[dst_slot];
     uint8_t prev_nam2_cap = dst->nam2_cap_idx;
     uint8_t prev_cab2_ir  = dst->cab2_ir_idx;
@@ -1240,27 +1253,26 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     dst->cab1_ir_idx  = CAB_IR_NONE;
     dst->cab2_ir_idx  = prev_cab2_ir;
 
-    if (src->nam1_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[src->nam1_cap_idx].valid == CAP_VALID_MAGIC) {
-        uint8_t cap1 = alloc_cap_idx(dst_slot, 0);
-        CAP_POOL[cap1] = CAP_POOL[src->nam1_cap_idx];
+    if (src_nam1 < DSP_CAP_POOL_SIZE && CAP_POOL[src_nam1].valid == CAP_VALID_MAGIC) {
+        uint8_t cap1 = alloc_cap_idx(dst_slot, 0, DSP_CAP_NONE);
+        CAP_POOL[cap1] = CAP_POOL[src_nam1];
         dst->nam1_cap_idx = cap1;
     }
-    if (src->nam2_cap_idx < DSP_CAP_POOL_SIZE && CAP_POOL[src->nam2_cap_idx].valid == CAP_VALID_MAGIC) {
-        uint8_t cap2 = alloc_cap_idx(dst_slot, 1);
-        CAP_POOL[cap2] = CAP_POOL[src->nam2_cap_idx];
+    if (src_nam2 < DSP_CAP_POOL_SIZE && CAP_POOL[src_nam2].valid == CAP_VALID_MAGIC) {
+        uint8_t cap2 = alloc_cap_idx(dst_slot, 1, src_nam2);
+        CAP_POOL[cap2] = CAP_POOL[src_nam2];
         dst->nam2_cap_idx = cap2;
     } else {
         dst->nam2_cap_idx = DSP_CAP_NONE;
     }
-    const int16_t *src_tail = long_tail_of(src->cab1_ir_idx);
-    if (ir_entry_usable(src->cab1_ir_idx)) {
-        uint8_t ir1 = alloc_ir_idx(dst_slot, 0);
-        IR_POOL[ir1] = IR_POOL[src->cab1_ir_idx];
+    if (ir_entry_usable(src_cab1)) {
+        uint8_t ir1 = alloc_ir_idx(dst_slot, 0, CAB_IR_NONE);
+        IR_POOL[ir1] = IR_POOL[src_cab1];
         dst->cab1_ir_idx = ir1;
-        if (src_tail) {
+        if (src_tail && src_tail_idx < CAB_IR_POOL_SIZE) {
             /* Long IR: copy the second half into the copy's own CAB 2 entry and re-link the halves. */
-            uint8_t t = alloc_ir_idx(dst_slot, 1);
-            IR_POOL[t] = IR_POOL[(uint8_t)IR_POOL[src->cab1_ir_idx].name[23]];
+            uint8_t t = alloc_ir_idx(dst_slot, 1, src_tail_idx);
+            IR_POOL[t] = IR_POOL[src_tail_idx];
             IR_POOL[t].name[23]   = (char)ir1;
             IR_POOL[ir1].name[23] = (char)t;
             dst->cab2_ir_idx = t;
@@ -1271,9 +1283,9 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     }
     if (src_tail) {
         /* CAB 2 entry already holds the long IR's second half */
-    } else if (src->cab2_ir_idx < CAB_IR_POOL_SIZE && IR_POOL[src->cab2_ir_idx].valid == IR_VALID_MAGIC) {
-        uint8_t ir2 = alloc_ir_idx(dst_slot, 1);
-        IR_POOL[ir2] = IR_POOL[src->cab2_ir_idx];
+    } else if (src_cab2 < CAB_IR_POOL_SIZE && IR_POOL[src_cab2].valid == IR_VALID_MAGIC) {
+        uint8_t ir2 = alloc_ir_idx(dst_slot, 1, src_cab2);
+        IR_POOL[ir2] = IR_POOL[src_cab2];
         dst->cab2_ir_idx = ir2;
     } else {
         dst->cab2_ir_idx = CAB_IR_NONE;
@@ -1614,7 +1626,20 @@ void dsp_set_fx_param(uint8_t block, uint8_t pidx, uint8_t val) {
 
 void dsp_set_fx_enable(uint8_t block, uint8_t en) {
     if (block >= FX_NUM_BLOCKS) return;
-    g_dsp.fx[block].enabled = en ? 1u : 0u;
+    uint8_t was = g_dsp.fx[block].enabled;
+    uint8_t on  = en ? 1u : 0u;
+    g_dsp.fx[block].enabled = on;
+    /* Time-FX enable rising edge: wipe residual energy on the next audio block so a
+     * Trails-off (or drained) disable cannot dump a loud burst on re-enable.
+     * Reverb: Reddit report. Delay: same class of bug, cleared for symmetry. */
+    if (!was && on) {
+        uint8_t cat = fx_effective_cat(block, g_dsp.fx[block].model);
+        uint8_t inst = g_time_inst[block];
+        if (inst != TIME_INST_NONE) {
+            if (cat == FXCAT_REVERB) fx_reverb_request_clear((int)inst);
+            else if (cat == FXCAT_DELAY) fx_delay_request_clear((int)inst);
+        }
+    }
 }
 
 void dsp_set_fx_model(uint8_t block, uint8_t model) {
@@ -1622,10 +1647,17 @@ void dsp_set_fx_model(uint8_t block, uint8_t model) {
     uint8_t m = model & 0x7Fu;
     uint8_t prev_cat = fx_effective_cat(block, g_dsp.fx[block].model);
     uint8_t next_cat = fx_effective_cat(block, m);
+    uint8_t prev_m = g_dsp.fx[block].model;
     g_dsp.fx[block].model = m;
     if (prev_cat != next_cat) {
         int sidx = fx_slot_index(block);
         if (sidx >= 0) fx_reset_slot_state(sidx);
+    }
+    /* Same reverb category, different architecture (Hall→Plate…): comb lengths change;
+     * clear so the old tank shape cannot click through the new lengths. */
+    if (next_cat == FXCAT_REVERB && prev_cat == FXCAT_REVERB && prev_m != m) {
+        uint8_t inst = g_time_inst[block];
+        if (inst != TIME_INST_NONE) fx_reverb_request_clear((int)inst);
     }
     /* If switching CAB 1 / CAB 2 back to Custom (0), reload this slot's custom IR if present! */
     if ((block == FX_CAB1 || block == FX_CAB2) && m == CAB_MODEL_CUSTOM) {

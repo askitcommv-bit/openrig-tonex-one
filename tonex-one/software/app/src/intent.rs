@@ -24,6 +24,7 @@ pub enum Intent {
     KeyForget(Target),
     KeyClear,
     Tonex(crate::tonex::TonexIntent),
+    TogglePanel(String),
     OpenFirmware,
     FirmwareBootRam,
     FirmwareBackupStock,

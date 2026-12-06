@@ -248,7 +248,7 @@ static void send_ping_reply(void) {
         st->bypass & 1u,
         st->route_mode & 0x7Fu,
         st->color_idx & 7u,
-        17,                                    /* patch = 17 -> v1.3.17 */
+        18,                                    /* patch = 18 -> v1.3.18 */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
         0xF7
     };
@@ -1087,7 +1087,11 @@ static void handle_sysex(const uint8_t *buf, int len) {
             }
         }
         g_flash_ticks[LED_MID] = 6;
-    } else if (cmd == 0x12u && plen >= 1) { /* UPLOAD_COMMIT: <slot | (silent?0x40:0)> [gain bass mid treb vol color] */
+    } else if (cmd == 0x12u && plen >= 1) {
+        /* UPLOAD_COMMIT: <slot | (silent?0x40:0)>
+         *   NAM1: [gain bass mid treb vol color [block_level]]  (v1.3.18+: optional level CC)
+         *   NAM2: [block_level]                                 (v1.3.18+: optional; older apps send none)
+         * Optional Block Level is stored with the capture so Auto-Match survives slot reload (#14). */
         uint8_t slot   = p[0] & 0x0Fu;
         uint8_t silent = (p[0] & 0x40u) ? 1u : 0u;
         int ok = 0;
@@ -1108,8 +1112,14 @@ static void handle_sysex(const uint8_t *buf, int len) {
                         st->volume    = cc_to_f(p[5]);
                         st->color_idx = p[6] & 7u;
                         dsp_sync_legacy_knobs_to_fx();
+                        if (plen >= 8) {
+                            st->fx[FX_NAM1].p[1] = p[7] & 0x7Fu; /* Block Level after Auto-Match */
+                        }
                         dsp_save_params_to_slot(slot);
                         if (st->vol_follow_knob) st->volume = saved_live_vol;
+                    } else if (g_ul_nam_unit == 1u && plen >= 2) {
+                        st->fx[FX_NAM2].p[1] = p[1] & 0x7Fu;
+                        dsp_save_params_to_slot(slot);
                     }
                 } else if (slot == st->active_slot && res == 1) {
                     /* Weights genuinely changed on active slot during silent sync: defer reload
@@ -2271,10 +2281,10 @@ void fw_main(void) {
      * from then on usb_role switches the port to host mode when a controller is plugged in instead. */
     usb_role_init(dsp_on_usb_audio_rx, dsp_on_usb_audio_tx, on_midi_rx, on_controller_midi);
 
-    /* Init onboard AKM AK4619VN audio codec + SAI1 48 kHz full-duplex right before main loop (0 initial underrun!) */
+    /* Init onboard AKM AK4619VN audio codec + SAI1 48 kHz full-duplex (stays muted until below). */
     codec_init();
 
-    /* Apply persisted hardware codec settings (HP Boost + Input Trim) once AK4619VN is initialized */
+    /* Apply persisted HP Boost / Input Trim while still muted, then unmute (#18 boot hit). */
     {
         dsp_state_t *st = dsp_state();
         if (st->hp_boost_cc != 0u) {
@@ -2285,6 +2295,7 @@ void fw_main(void) {
             dsp_set_input_trim_cc(st->input_trim_cc);
         }
     }
+    codec_unmute();
 
     /* Initial knob baseline so knobs don't overwrite MIDI/preset until user physically moves them */
     board_controls_t prev_ctrl, cur_ctrl;

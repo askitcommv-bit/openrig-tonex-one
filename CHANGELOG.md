@@ -2,6 +2,32 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.33] - 2026-12-06 (Bundled Firmware v1.3.18)
+
+### Added
+- **Top-bar `Panels ▾` visibility menu with Keyboard & MIDI mapping:** Show/hide **Setlists & Presets**, **Rig Controls**, **Signal Flow**, and **Block Settings** from one top-bar menu (replaces the floating `«` sidebar collapse button). Right-click any section row to map a keyboard shortcut or MIDI control.
+- **Setlist-on-pedal tracking & single-row setlist header:** Automatically switches to the setlist currently loaded on the pedal when plugging in, shows live **On pedal / Not on pedal** status, compacts setlist controls into one aligned row (`[Setlist ▾] [+] [⋯]` with Rename, Resync, Delete, Export/Import, and Backup inside `⋯`), and surfaces **Push to Pedal / Switch back** when viewing a new or imported setlist.
+- **Firmware update indicator:** Shows an amber dot inside the **Firmware** button whenever a newer bundled firmware is available for the connected pedal.
+
+### Fixed
+- **Reverb & Delay enable noise burst (Firmware v1.3.18):** Clears internal reverb and delay lines when enabling those blocks so stale buffer residue cannot pop or burst on activation.
+- **`CLONE_SLOT` BusFault / all-LEDs-blue crash (Firmware v1.3.18, [#16](https://github.com/askitcommv-bit/openrig-tonex-one/issues/16)):** Snapshots source NAM 2 / CAB 2 pool indices before allocating and excludes the source slot from eviction (reported by @robbah99).
+- **Power-on loud pop/hit (Firmware v1.3.18, [#18](https://github.com/askitcommv-bit/openrig-tonex-one/issues/18)):** `codec_init()` stays muted until persisted HP Boost and Input Trim are applied before unmuting (reported by @robbah99).
+- **Right-click sliders moving handle & missing context menu ([#9](https://github.com/askitcommv-bit/openrig-tonex-one/issues/9)):** Shared `rig::primary_slider` (`from_get_set`) keeps sliders enabled so right-click MIDI / Pedal Knob menus open reliably while ignoring non-primary pointer buttons (zero handle jump or value change).
+- **Auto-Level Match preserved across slot reload ([#14](https://github.com/askitcommv-bit/openrig-tonex-one/issues/14), [PR #17](https://github.com/askitcommv-bit/openrig-tonex-one/pull/17) by @robbah99):** Sends NAM block Level with `UPLOAD_COMMIT` so reloading a slot keeps its matched level.
+- **NAM import A2-Lite layout checks & `.namb` metadata ([PR #10](https://github.com/askitcommv-bit/openrig-tonex-one/pull/10) by @robbah99):** Validates A2-Lite layer layout, reads `.namb` metadata, and fixes Auto-Match level calculation.
+- **Linux MIDI upload flow control ([PR #11](https://github.com/askitcommv-bit/openrig-tonex-one/pull/11) by @robbah99):** Adds upload flow-control barriers so a busy pedal never drops capture chunks during setlist pushes or uploads on Linux ALSA.
+- **Built-in Amp → NAM Level & Mix reset ([PR #12](https://github.com/askitcommv-bit/openrig-tonex-one/pull/12) by @robbah99):** Resets NAM Level and Mix to sensible defaults when switching from a Built-in Amp back to a NAM capture.
+- **Linux MIDI controller auto-pick ([PR #13](https://github.com/askitcommv-bit/openrig-tonex-one/pull/13) by @robbah99):** Skips ALSA `Midi Through` and OpenRig's own ports when auto-selecting a controller.
+- **Preset bank data safety & setlist delete sync ([PR #15](https://github.com/askitcommv-bit/openrig-tonex-one/pull/15) by @robbah99):** Preserves damaged bank files as `.broken-*` instead of overwriting, validates migrated chain orders, and pushes the neighbouring setlist when deleting the active setlist.
+- **Step 2 SHA wait margin ([#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)):** App waits up to **300 s** for hardware double-SHA verification (was 240 s).
+- **Top bar single-line alignment:** Brand title, subtitle, CPU readout, heart icon, MIDI/Keys pills, and action buttons align on one shared 26 px centerline; removed redundant top-bar `Save to ToneX` button.
+
+## [v1.4.28] - 2026-12-06 (Bundled Firmware v1.3.17)
+
+### Fixed
+- **Step 2 SHA wait margin** ([#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): app waits up to **300 s** for the hardware double-SHA reply (was 240 s). Reporter confirmed v1.4.27 / FW v1.3.17 succeeds but finished near the old cap.
+
 ## [v1.4.27] - 2026-12-06 (Bundled Firmware v1.3.17)
 
 ### Fixed
