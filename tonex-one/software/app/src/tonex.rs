@@ -2971,6 +2971,21 @@ impl TonexManager {
                             let _ = dev.set_fx_param(block as u8, 3, 64);
                         }
                     }
+                    // Back from a Built-in Amp (1..16) to NAM (0): the amp's Master / Voice / Level mean
+                    // other things to a capture (Voice would play as Wet/Dry Mix, blending in dry DI), so
+                    // they go back to the NAM defaults: Level 0 dB, 100% wet. Gain (CC 14, the Main knob)
+                    // drives the input in both, so it stays.
+                    if (block == FX_NAM1 || block == FX_NAM2) && prev_m >= 1 && m == 0 {
+                        let d = default_fx_blocks()[block].p;
+                        self.fx[block].p[1..].copy_from_slice(&d[1..]);
+                        if let Some(dev) = self.device.as_mut() {
+                            // The capture first, so the amp never plays these values.
+                            let _ = dev.set_fx_model(block as u8, m);
+                            for (pidx, &v) in d.iter().enumerate().skip(1) {
+                                let _ = dev.set_fx_param(block as u8, pidx as u8, v);
+                            }
+                        }
+                    }
                     // When switching an EQ block into 3-Band Parametric (4) or 10-Band Parametric (6)
                     // while currently flat on the other layout's default frequencies, load musical defaults!
                     if fx_effective_block(block, m) == FX_EQ {
