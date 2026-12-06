@@ -2,6 +2,11 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.25] - 2026-12-06 (Bundled Firmware v1.3.15)
+
+### Fixed
+- **Step 2 on Winbond EF7018 after AHB still mismatched** (Firmware v1.3.15, [#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): pause SAI and block codec I2C for the whole Step 2 hash so shared `SD_B1_10/11` cannot glitch `/HOLD` mid-read; skip Quad on EF7018 and spend time on 1-bit modes with HOLD high; settle delay + up to 32 retries between the two per-sector reads. Still fails closed if two reads disagree - no synthesized bytes.
+
 ## [v1.4.24] - 2026-12-06 (Bundled Firmware v1.3.14)
 
 ### Fixed

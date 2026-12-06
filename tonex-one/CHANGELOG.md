@@ -2,6 +2,31 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.25] - 2026-12-06 (Bundled Firmware v1.3.15)
+
+### Fixed
+- **Step 2 on Winbond EF7018 after AHB still mismatched** (Firmware v1.3.15, [#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): pause SAI and block codec I2C for the whole Step 2 hash so shared `SD_B1_10/11` cannot glitch `/HOLD` mid-read; skip Quad on EF7018 and spend time on 1-bit modes with HOLD high; settle delay + up to 32 retries between the two per-sector reads. Still fails closed if two reads disagree - no synthesized bytes.
+
+## [v1.4.24] - 2026-12-06 (Bundled Firmware v1.3.14)
+
+### Fixed
+- **Step 2 / flash reads via FlexSPI AHB** (Firmware v1.3.14, [#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): data reads use the memory-mapped AHB window (`0x60000000`) with prefetch disabled, after reporter evidence that ROM IP-command reads were non-repeatable at a fixed address band (`0x00140520..0x001405D5`) while the pedal works on stock IK. Still fails closed if two reads disagree - no synthesized bytes.
+
+## [v1.4.23] - 2026-12-06 (Bundled Firmware v1.3.13)
+
+### Fixed
+- **Step 2 stock backup on flaky EF7018 reads** (Firmware v1.3.13, [#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): full-chip SHA-256 now **double-reads every 4 KB sector** (with retries) before hashing, so regions outside the 256 KB quick probe cannot silently disagree across two blind passes. QDBG packer reports the real firmware patch (no longer hardcoded v1.3.11).
+
+## [v1.4.22] - 2026-12-05 (Bundled Firmware v1.3.12)
+
+### Fixed
+- **Meter / tuner SysEx only while the OpenRig app is present** (Firmware v1.3.12, [#8](https://github.com/askitcommv-bit/openrig-tonex-one/issues/8)). Pedal <-> USB-MIDI host with the editor closed no longer streams ~25 Hz meter traffic (e.g. CME H4MIDI TX lights / bus load). Reuses the existing host PING window (`autosave_host_present`).
+
+## [v1.4.21] — 2026-12-05 (Bundled Firmware v1.3.11)
+
+### Fixed
+- **Right-click on effect / CC sliders no longer moves the value** ([#9](https://github.com/askitcommv-bit/openrig-tonex-one/issues/9)). Pedal knob / MIDI context menus open without treating the secondary click as a drag. Shared helper `rig::slider_change_is_primary` in openrig-core 1.17.1.
+
 ## [v1.4.20] — 2026-12-05 (Bundled Firmware v1.3.11)
 
 ### Changed

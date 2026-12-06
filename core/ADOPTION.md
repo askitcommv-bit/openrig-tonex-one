@@ -26,6 +26,7 @@ Targets: **ToneX** = OpenRig for ToneX One (`tonex-one/software`) · **POD** = O
 
 | Since | Feature | Reference implementation | ToneX | POD | Standalone |
 |---|---|---|---|---|---|
+| ToneX FW v1.3.15 · app v1.4.25 (2026-12-06) | **Step 2 QSPI: pause SAI / block codec I2C on shared SD_B1_10/11, skip Quad on EF7018, settle + more sector-read retries** after AHB still mismatched at `0x0014052C` - GitHub issue #3. | `tonex-one/nam-a2/fw/codec.c` (`codec_pause_for_flash`); `fw/main.c` 0x41; `fw/qspi_ro.c` stable SHA retries | done v1.4.25 | n/a | n/a |
 | core 1.17.1 · ToneX app v1.4.21 (2026-12-05) | **Right-click does not drag egui sliders** (`rig::slider_change_is_primary`). Pedal knob / MIDI menus can open without changing the parameter — GitHub issue #9. | `openrig-core` `rig::inspector::slider_change_is_primary`; ToneX `fx_slider_limited` / `cc_slider` | done v1.4.21 | pending (use helper on POD sliders with right-click menus) | pending (check) |
 | ToneX FW v1.3.14 · app v1.4.24 (2026-12-06) | **QSPI data reads via FlexSPI AHB** (prefetch off) for Step 2 / chunks after EF7018 IP-read non-repeatability at a fixed address band - GitHub issue #3. | `tonex-one/nam-a2/fw/qspi_ro.c` (`qspi_ro_read_ahb`) | done v1.4.24 | n/a | n/a |
 | ToneX FW v1.3.13 · app v1.4.23 (2026-12-06) | **Step 2 full-chip SHA uses per-sector double-read** (retry until two 4 KB reads match, then hash). QDBG reports real FW patch. | `tonex-one/nam-a2/fw/qspi_ro.c` (`qspi_sha256_range_stable`); `fw/main.c` 0x41 path | done v1.4.23 | n/a | n/a |

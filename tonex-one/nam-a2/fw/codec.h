@@ -33,6 +33,11 @@ void codec_write_48(const float in_l[48], const float in_r[48]);
 /* Cleanly stop SAI1 IRQ and restore SD_B1_10/11 to ALT1 before rebooting to SDP */
 void codec_shutdown(void);
 
+/* Pause SAI1 IRQ and block bit-banged I2C for the duration of a long QSPI backup/verify.
+ * Shared SD_B1_10/11 must not toggle /WP|/HOLD while FlexSPI is reading (issue #3). */
+void codec_pause_for_flash(void);
+void codec_resume_after_flash(void);
+
 /* Restore SD_B1_10/11 back to AK4619VN bit-banged I2C after FlexSPI QSPI flash operations */
 void codec_restore_i2c_pins(void);
 

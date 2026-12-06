@@ -622,8 +622,10 @@ int qspi_sha256_range_stable(uint32_t start, uint32_t len, uint8_t out_digest[32
         uint32_t n = len - off;
         if (n > 4096u) n = 4096u;
         int matched = 0;
-        for (int attempt = 0; attempt < 8; attempt++) {
+        for (int attempt = 0; attempt < 32; attempt++) {
             if (!qspi_ro_read(start + off, g_verify_sec, n)) return 0;
+            /* Brief settle between the two passes so AHB/prefetch state cannot alias (issue #3). */
+            qspi_delay_cycles(60000u); /* ~100 us at 600 MHz */
             if (!qspi_ro_read(start + off, g_pad_sec, n)) return 0;
             if (memcmp(g_verify_sec, g_pad_sec, n) == 0) {
                 matched = 1;
@@ -643,6 +645,7 @@ int qspi_sha256_range_stable(uint32_t start, uint32_t len, uint8_t out_digest[32
                     }
                 }
             }
+            qspi_delay_cycles(600000u); /* 1 ms before next attempt */
         }
         if (!matched) return 0;
         sha256_update(&ctx, g_verify_sec, n);

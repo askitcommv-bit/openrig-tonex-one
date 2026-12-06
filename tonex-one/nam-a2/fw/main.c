@@ -248,7 +248,7 @@ static void send_ping_reply(void) {
         st->bypass & 1u,
         st->route_mode & 0x7Fu,
         st->color_idx & 7u,
-        14,                                    /* patch = 14 -> v1.3.14 */
+        15,                                    /* patch = 15 -> v1.3.15 */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
         0xF7
     };
@@ -1437,6 +1437,7 @@ static void handle_sysex(const uint8_t *buf, int len) {
         uint8_t tried_mask = 0u;
         uint8_t fail_stage = 0u;
         uint32_t diff_off = 0xFFFFFFFFu, diff_w1 = 0u, diff_w2 = 0u;
+        codec_pause_for_flash(); /* SAI off; block I2C on shared SD_B1_10/11 (issue #3) */
         if (qspi_ensure_ready()) {
             /* Escalate through up to 4 progressively safer read modes:
              *   0 = ROM SFDP Quad (skipped automatically at init if Winbond/GD SR2.QE == 0)
@@ -1446,6 +1447,13 @@ static void handle_sysex(const uint8_t *buf, int len) {
              * Each mode runs a ~0.2 s 256 KB quick double-read probe before committing to a full
              * 2x chip SHA-256 pass so an unstable mode escalates immediately instead of burning time. */
             uint8_t start_mode = qspi_ro_get_mode();
+            /* Winbond EF7018 with QE=1 still failed Quad+AHB at 0x0014052C - prefer 1-bit + HOLD high. */
+            if (start_mode == QSPI_MODE_QUAD) {
+                const qspi_ro_info_t *qi = qspi_ro_get_info();
+                if (qi && qi->jedec_mfg == 0xEFu && qi->jedec_type == 0x70u && qi->jedec_cap == 0x18u) {
+                    start_mode = QSPI_MODE_1BIT_FAST;
+                }
+            }
             for (uint8_t m = start_mode; m < QSPI_MODE_COUNT; m++) {
                 if (m != qspi_ro_get_mode()) {
                     if (!qspi_ro_set_mode(m)) {
@@ -1493,8 +1501,9 @@ static void handle_sysex(const uint8_t *buf, int len) {
         }
         if (status != 0u) {
             g_backup_led_mode = 0u;
-            qspi_ro_pack_diag(sha1, 1u, 3u, 14u, tried_mask, fail_stage, diff_off, diff_w1, diff_w2);
+            qspi_ro_pack_diag(sha1, 1u, 3u, 15u, tried_mask, fail_stage, diff_off, diff_w1, diff_w2);
         }
+        codec_resume_after_flash();
         uint8_t syx[52];
         int o = 0;
         syx[o++] = 0xF0u; syx[o++] = 0x7Du; syx[o++] = 0x4Eu; syx[o++] = 0x32u;

@@ -54,6 +54,9 @@ static void delay_us_600(uint32_t us) {
     while ((uint32_t)(board_cycles() - s) < c) __asm__ volatile("nop");
 }
 
+/* Set while QSPI backup/verify owns SD_B1_10/11 (shared with this I2C). */
+static volatile uint8_t g_flash_op_lock = 0u;
+
 /* Open-drain bit-banged I2C on confirmed LPI2C2 pins: SCL = GPIO_SD_B1_11, SDA = GPIO_SD_B1_10 */
 static inline void scl_hi(void) { GPIO3_GDIR &= ~(1u << 11); }
 static inline void scl_lo(void) { GPIO3_DR &= ~(1u << 11); GPIO3_GDIR |= (1u << 11); }
@@ -74,6 +77,7 @@ static int i2c_write_byte(uint8_t byte) {
 }
 
 static int i2c_write_reg(uint8_t addr7, uint8_t reg, uint8_t val) {
+    if (g_flash_op_lock) return 0; /* SD_B1_10/11 owned by QSPI hold - do not bit-bang */
     sda_hi(); scl_hi(); bbd();
     sda_lo(); bbd();
     scl_lo(); bbd();
@@ -85,6 +89,7 @@ static int i2c_write_reg(uint8_t addr7, uint8_t reg, uint8_t val) {
 }
 
 static int i2c_read_reg(uint8_t addr7, uint8_t reg, uint8_t *val_out) {
+    if (g_flash_op_lock) return 0;
     sda_hi(); scl_hi(); bbd();
     sda_lo(); bbd(); scl_lo(); bbd();
     if (!i2c_write_byte((uint8_t)(addr7 << 1)) || !i2c_write_byte(reg)) {
@@ -524,6 +529,20 @@ int codec_i2c_read(uint8_t reg, uint8_t *val_out) {
 void codec_reset_adc_peaks(void) {
     g_cstats.last_adc_l_pk = 0;
     g_cstats.last_adc_r_pk = 0;
+}
+
+void codec_pause_for_flash(void) {
+    g_flash_op_lock = 1u;
+    __asm__ volatile("cpsid i" ::: "memory");
+    NVIC_ICER1_REG = (1u << (IRQ_SAI1 - 32));
+    __asm__ volatile("cpsie i" ::: "memory");
+}
+
+void codec_resume_after_flash(void) {
+    __asm__ volatile("cpsid i" ::: "memory");
+    NVIC_ISER1_REG = (1u << (IRQ_SAI1 - 32));
+    __asm__ volatile("cpsie i" ::: "memory");
+    g_flash_op_lock = 0u;
 }
 
 void codec_shutdown(void) {
