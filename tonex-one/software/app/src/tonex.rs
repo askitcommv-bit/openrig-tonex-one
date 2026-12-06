@@ -3995,7 +3995,7 @@ impl TonexManager {
                 }
                 let meta_note = meta_parts.join(" · ");
 
-                let (final_name, g, b, m, t, v, c) = if silent {
+                let (final_name, g, b, m, t, v, c, lvl) = if silent {
                     let p = &self.presets()[slot as usize];
                     let nm = if unit == 0 {
                         if p.name.trim().is_empty() { name.clone() } else { p.name.clone() }
@@ -4004,7 +4004,7 @@ impl TonexManager {
                     } else {
                         p.nam2_name.clone()
                     };
-                    (nm, p.gain, p.bass, p.mid, p.treble, p.volume, p.color_idx)
+                    (nm, p.gain, p.bass, p.mid, p.treble, p.volume, p.color_idx, None)
                 } else {
                     let p = &mut self.presets_mut()[slot as usize];
                     let final_name = if unit == 0 {
@@ -4025,13 +4025,16 @@ impl TonexManager {
                     if let Some(cc) = matched_lvl_cc {
                         p.fx[blk].p[1] = cc;
                     }
-                    let vals = (final_name, p.gain, p.bass, p.mid, p.treble, p.volume, p.color_idx);
+                    // The saved block's Level goes with the commit so a reload of the slot keeps it
+                    // (#14). A Built-in Amp in the block has no Level there (p[1] is its Master).
+                    let lvl = (p.fx[blk].model == 0).then_some(p.fx[blk].p[1]);
+                    let vals = (final_name, p.gain, p.bass, p.mid, p.treble, p.volume, p.color_idx, lvl);
                     self.save_bank();
                     vals
                 };
 
                 if let Some(dev) = self.device.as_mut() {
-                    match dev.upload_capture_unit_ex(slot, unit, &final_name, &weights, g, b, m, t, v, c, silent) {
+                    match dev.upload_capture_unit_ex(slot, unit, &final_name, &weights, g, b, m, t, v, c, lvl, silent) {
                         Ok(()) => {
                             if !silent {
                                 if let Some(cc) = matched_lvl_cc {
