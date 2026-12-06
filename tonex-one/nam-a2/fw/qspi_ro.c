@@ -351,12 +351,9 @@ static int qspi_ro_read_ahb(uint32_t offset, uint8_t *dst, uint32_t len) {
     uint32_t saved_buf3 = FLEXSPI_AHBRXBUF3CR0;
 
     qspi_flexspi_wait_idle();
-    /* Enable AHB buffer clear when FlexSPI goes idle; force a stop/idle edge so it applies. */
+    /* Clear AHB buffers when FlexSPI goes idle. Do NOT MDIS here on every sector: that plus
+     * long IRQ-masked copies was correlated with USB drop mid-SHA (issue #3 timeout reports). */
     FLEXSPI_MCR2 = saved_mcr2 | FLEXSPI_MCR2_CLRAHBBUFOPT;
-    FLEXSPI_MCR0 |= FLEXSPI_MCR0_MDIS;
-    qspi_delay_cycles(600u);
-    FLEXSPI_MCR0 &= ~FLEXSPI_MCR0_MDIS;
-    qspi_flexspi_wait_idle();
 
     uint32_t ahbcr = saved_ahbcr &
                      ~(FLEXSPI_AHBCR_PREFETCHEN | FLEXSPI_AHBCR_CACHABLEEN | FLEXSPI_AHBCR_BUFFERABLEEN);
@@ -372,7 +369,7 @@ static int qspi_ro_read_ahb(uint32_t offset, uint8_t *dst, uint32_t len) {
     FLEXSPI_AHBRXBUF3CR0 = saved_buf3 & ~FLEXSPI_AHBRXBUFCR0_PREFETCHEN;
 
     __asm__ volatile("dsb" ::: "memory");
-    __asm__ volatile("cpsid i" ::: "memory");
+    /* IRQs stay enabled: USB must service SOFs during multi-second Step 2 hashes. */
 
     uint32_t done = 0u;
     /* Head: bring dst/offset to 4-byte alignment with 32-bit AHB loads when possible. */
@@ -397,7 +394,6 @@ static int qspi_ro_read_ahb(uint32_t offset, uint8_t *dst, uint32_t len) {
         done++;
     }
 
-    __asm__ volatile("cpsie i" ::: "memory");
     qspi_flexspi_wait_idle();
 
     FLEXSPI_AHBRXBUF0CR0 = saved_buf0;
@@ -714,7 +710,8 @@ int qspi_sha256_range_stable(uint32_t start, uint32_t len, uint8_t out_digest[32
         if (!matched) return 0;
         sha256_update(&ctx, g_verify_sec, n);
         off += n;
-        if (keepalive_cb && ((off & 0x3FFFu) == 0u)) {
+        /* Keepalive every 4 KB so USB SOF / MIDI TX stay alive during long EF7018 hashes. */
+        if (keepalive_cb) {
             keepalive_cb();
         }
     }

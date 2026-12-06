@@ -2,10 +2,15 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
-## [v1.4.26] - 2026-12-06 (Bundled Firmware v1.3.16)
+## [v1.4.27] - 2026-12-06 (Bundled Firmware v1.3.17)
 
 ### Fixed
-- **Step 2 AHB path harden after v1.3.15 ruled out SAI/I2C** (Firmware v1.3.16, [#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): wait FlexSPI idle, clear AHB RX buffers via MDIS edge + `CLRAHBBUFOPT`, disable per-buffer prefetch, use aligned 32-byte/word AHB bursts (not byte-at-a-time), alternate `READADDROPT` between sector passes. Diag line reports `ahbcr` instead of `mcr0`. v1.4.25 was yanked after reporter confirmation.
+- **Step 2 USB drop / SHA timeout on EF7018** (Firmware v1.3.17, [#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): AHB sector reads no longer mask IRQs or MDIS-toggle FlexSPI every burst (that starved USB mid-hash); keepalive every 4 KB; app waits up to 240 s for the hardware SHA reply and distinguishes quiet-USB vs still-talking timeouts. v1.4.25/v1.4.26 remain yanked.
+
+## [v1.4.26] - 2026-12-06 (Bundled Firmware v1.3.16) — YANKED
+
+### Fixed
+- **Step 2 AHB path harden after v1.3.15 ruled out SAI/I2C** (Firmware v1.3.16, [#3](https://github.com/askitcommv-bit/openrig-tonex-one/issues/3)): wait FlexSPI idle, clear AHB RX buffers via MDIS edge + `CLRAHBBUFOPT`, disable per-buffer prefetch, use aligned 32-byte/word AHB bursts (not byte-at-a-time), alternate `READADDROPT` between sector passes. Diag line reports `ahbcr` instead of `mcr0`. **Yanked** after reporter confirmation.
 
 ## [v1.4.25] - 2026-12-06 (Bundled Firmware v1.3.15) — YANKED
 

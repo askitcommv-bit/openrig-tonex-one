@@ -202,24 +202,47 @@ fn run_backup_worker(
     dev.request_flash_sha256()
         .map_err(|e| format!("Failed to request hardware SHA-256: {e}"))?;
 
-    let sha_deadline = Instant::now() + Duration::from_secs(75);
+    /* Stable per-sector SHA on 16 MB + mode escalation can exceed a minute on EF7018. */
+    let sha_deadline = Instant::now() + Duration::from_secs(240);
     let mut hw_sha256: Option<[u8; 32]> = None;
+    let mut saw_any_midi = false;
     while Instant::now() < sha_deadline {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Backup cancelled (read-only — nothing written to flash).".into());
+            return Err("Backup cancelled (read-only - nothing written to flash).".into());
         }
-        if let Some(TonexEvent::FlashSha256 { status, sha256 }) = dev.poll_timeout(Duration::from_millis(100)) {
-            if status == 2 {
-                return Err(format_sha_mismatch_error(&info, running_fw, &sha256));
+        match dev.poll_timeout(Duration::from_millis(100)) {
+            Some(TonexEvent::FlashSha256 { status, sha256 }) => {
+                if status == 2 {
+                    return Err(format_sha_mismatch_error(&info, running_fw, &sha256));
+                }
+                if status != 0 {
+                    return Err(format!(
+                        "Hardware SHA-256 failed (status {status}).\n{}",
+                        format_qspi_diag_line(&info, running_fw, &sha256)
+                    ));
+                }
+                hw_sha256 = Some(sha256);
+                break;
             }
-            if status != 0 {
-                return Err(format!("Hardware SHA-256 failed (status {status}).\n{}", format_qspi_diag_line(&info, running_fw, &sha256)));
+            Some(_) => {
+                saw_any_midi = true;
             }
-            hw_sha256 = Some(sha256);
-            break;
+            None => {}
         }
     }
-    let hw_sha256 = hw_sha256.ok_or_else(|| "Timed out waiting for hardware SHA-256.".to_string())?;
+    let hw_sha256 = hw_sha256.ok_or_else(|| {
+        if !saw_any_midi {
+            "Timed out waiting for hardware SHA-256 (USB went quiet - pedal may have dropped). \
+             Try Step 1 again, then Step 2. If it keeps dropping, note the time-to-fail and JEDEC \
+             on GitHub issue #3."
+                .to_string()
+        } else {
+            "Timed out waiting for hardware SHA-256 (pedal still talking, but the hash reply never arrived). \
+             Step 2 can take several minutes on some Winbond EF7018 units - wait for the pedal LEDs, \
+             or retry after Step 1."
+                .to_string()
+        }
+    })?;
 
     // ── Phase 3: Wire-Speed 32 KB Burst Download (1 KB CRC32 chunks) ──────────
     let total_bytes = info.flash_size as usize;
