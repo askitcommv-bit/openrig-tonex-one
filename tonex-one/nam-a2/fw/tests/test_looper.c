@@ -1,0 +1,475 @@
+/* Host unit tests for the looper state machine (fw/looper.c), built with the host gcc:
+ *   sh fw/tests/run_host_tests.sh
+ * The firmware file is included directly so its static state can be checked; the board, SDRAM
+ * and USB calls it makes are stubbed below. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#include "../looper.c"
+
+/* ---- stubs ---------------------------------------------------------------------------- */
+static unsigned char g_sdram[4u << 20];
+static size_t g_sdram_used;
+int sdram_ok(void) { return 1; }
+size_t sdram_bytes_free(void) { return sizeof g_sdram - g_sdram_used; }
+void *sdram_alloc(size_t n) { void *p = g_sdram + g_sdram_used; g_sdram_used += n; return p; }
+static uint8_t g_last_syx[64];
+static int g_last_syx_n;
+void usb_midi_send_sysex(const uint8_t *d, int n) { if (n <= 64) { memcpy(g_last_syx, d, (size_t)n); g_last_syx_n = n; } }
+void board_led_color_idx(int led, uint8_t c) { (void)led; (void)c; }
+
+/* ---- helpers -------------------------------------------------------------------------- */
+static int g_failed;
+#define CHECK(cond) do { if (!(cond)) { printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); g_failed = 1; } } while (0)
+
+static uint32_t g_tick = 1000u;
+static void tap_stomp(void) { looper_stomp_press(g_tick); looper_stomp_release(5u); g_tick += 200u; }
+static void run_frames(uint32_t n) {
+    for (uint32_t k = 0; k < n; k++) { float l = 0.25f, r = -0.25f; looper_sample(&l, &r); }
+}
+static int recording_count(void) {
+    int n = 0;
+    for (int i = 0; i < LOOP_N; i++) n += g_loop[i].state == LOOP_REC;
+    return n;
+}
+static void reset(void) { g_sdram_used = 0; memset(g_sdram, 0, sizeof g_sdram); looper_init(); g_tick = 1000u; }
+
+/* ---- tests ---------------------------------------------------------------------------- */
+
+/* User report 2026-12-07: recording loop 1, ALT to loop 2, stomp again = two loops recording
+ * and no way out. Leaving a recording loop must close it first. */
+static void alt_out_of_recording_first_loop_closes_it(void) {
+    reset();
+    CHECK(looper_ready());
+    tap_stomp();                              /* loop 1: record */
+    CHECK(g_loop[0].state == LOOP_REC);
+    run_frames(48000u);
+    looper_select_next();                     /* ALT */
+    CHECK(g_sel == 1u);
+    CHECK(g_loop[0].state == LOOP_PLAY);      /* closed and playing, like a stomp press */
+    CHECK(g_loop[0].length == 48000u);
+    CHECK(recording_count() == 0);
+    tap_stomp();                              /* loop 2: record */
+    CHECK(g_loop[1].state == LOOP_REC);
+    CHECK(recording_count() == 1);
+}
+
+static void alt_out_of_later_loop_closes_on_the_cycle_grid(void) {
+    reset();
+    tap_stomp(); run_frames(48000u); tap_stomp();      /* loop 1 = 1 s cycle, playing */
+    CHECK(g_loop[0].state == LOOP_PLAY);
+    looper_select_next();
+    tap_stomp();                                        /* loop 2 recording */
+    run_frames(60000u);                                 /* 1.25 cycles: rounds to 1 cycle */
+    looper_select_next();
+    CHECK(g_sel == 2u);
+    CHECK(g_loop[1].state == LOOP_PLAY);
+    CHECK(g_loop[1].length == 48000u);
+    CHECK(recording_count() == 0);
+
+    looper_select_next();                               /* back to loop 1, nothing recording */
+    looper_select_next();
+    tap_stomp();                                        /* loop 2 is playing: tap mutes it */
+    CHECK(g_loop[1].state == LOOP_MUTE || g_loop[1].state == LOOP_PLAY);
+}
+
+static void alt_out_before_cycle_end_finishes_by_itself(void) {
+    reset();
+    tap_stomp(); run_frames(48000u); tap_stomp();
+    looper_select_next();
+    tap_stomp();
+    run_frames(80000u);                                 /* 1.67 cycles: rounds up to 2 */
+    looper_select_next();
+    CHECK(g_loop[1].state == LOOP_REC && g_loop[1].close_at == 96000u);
+    run_frames(16000u);                                 /* reaches the cycle boundary */
+    CHECK(g_loop[1].state == LOOP_PLAY);
+    CHECK(g_loop[1].length == 96000u);
+    CHECK(recording_count() == 0);
+}
+
+static void app_select_while_recording_closes_too(void) {
+    reset();
+    tap_stomp(); run_frames(24000u);
+    looper_cmd(1u, 2u, 0u, g_tick);                             /* app picks loop 3 */
+    CHECK(g_sel == 2u);
+    CHECK(g_loop[0].state == LOOP_PLAY);
+    CHECK(recording_count() == 0);
+    looper_cmd(1u, 2u, 0u, g_tick);                             /* same loop again: no-op */
+    CHECK(g_sel == 2u);
+}
+
+static void alt_on_idle_loops_only_moves(void) {
+    reset();
+    looper_select_next(); looper_select_next(); looper_select_next();
+    CHECK(g_sel == SEL_ALL);                    /* the fourth stop: all loops */
+    looper_select_next();
+    CHECK(g_sel == 0u);
+    for (int i = 0; i < LOOP_N; i++) CHECK(g_loop[i].state == LOOP_EMPTY);
+}
+
+/* A knob turned slowly from `from` to `to` (100 Hz readings, ~0.01 apart). band < 0 = Volume. */
+static void turn(int band, float from, float to) {
+    int n = (int)ceilf(fabsf(to - from) / 0.01f);
+    for (int k = 0; k <= n; k++) {
+        float p = n ? from + (to - from) * (float)k / (float)n : from;
+        if (band < 0) looper_sel_knob(p); else looper_tone_knob(band, p);
+    }
+}
+static int near(float a, float b) { return fabsf(a - b) < 0.005f; }
+
+/* A tone knob that hasn't met the stored setting scales it toward the end being turned to, so
+ * knob and setting reach that end together; once met, the knob sets it directly. */
+static void knobs_set_the_selected_loops_tone_without_jumps(void) {
+    reset();
+    for (int i = 0; i < LOOP_N; i++)
+        for (int b = 0; b < LEQ_BANDS; b++) CHECK(g_loop[i].tone_cc[b] == 64u && g_loop[i].eq.flat);
+    const float flat = 64.0f / 127.0f;
+    turn(0, 0.10f, 0.30f);                      /* below the stored flat: Bass rises, scaled */
+    CHECK(near(g_loop[0].tone[0], 1.0f - (1.0f - flat) * 0.70f / 0.90f) && !g_loop[0].eq.flat);
+    turn(0, 0.30f, 1.00f);                      /* both reach the top together */
+    CHECK(g_loop[0].tone_cc[0] == 127u);
+    turn(0, 1.00f, 0.60f);                      /* met: the knob sets it directly */
+    CHECK(g_loop[0].tone_cc[0] == 76u);
+    CHECK(g_loop[0].level_cc == 127u);          /* tone, never the level */
+    CHECK(g_loop[1].tone_cc[0] == 64u && g_loop[0].tone_cc[1] == 64u); /* nothing else moved */
+
+    looper_select_next();                       /* loop 2: Bass scales its own 64 */
+    turn(0, 0.60f, 0.30f);
+    CHECK(near(g_loop[1].tone[0], flat * 0.30f / 0.60f));
+    CHECK(g_loop[0].tone_cc[0] == 76u);         /* loop 1 keeps its own */
+
+    looper_cmd(12u, 1u, 100u, g_tick);          /* the app sets loop 2's Mid: the knob scales from it */
+    CHECK(g_loop[1].tone_cc[1] == 100u);
+    turn(1, 0.20f, 0.50f);
+    CHECK(near(g_loop[1].tone[1], 1.0f - (1.0f - 100.0f / 127.0f) * 0.50f / 0.80f));
+
+    turn(2, 0.20f, 0.20f);                      /* Treble learns 0.20 ... */
+    looper_tone_knob(2, 0.80f);                 /* ... a jump (turned in another mode): learn only */
+    CHECK(g_loop[1].tone_cc[2] == 64u);
+    looper_tone_knob(2, 0.79f);                 /* then a small turn down lowers it a little */
+    CHECK(g_loop[1].tone[2] < flat && g_loop[1].tone_cc[2] >= 63u);
+
+    looper_cmd(11u, 1u, 64u, g_tick); looper_cmd(12u, 1u, 64u, g_tick); looper_cmd(13u, 1u, 64u, g_tick);
+    CHECK(g_loop[1].eq.flat);                   /* every band back at 64: filters bypassed */
+    looper_tone_knob(3, 0.5f);                  /* no such band: ignored */
+}
+
+/* User report 2026-12-07 (v1.3.41): "eq works but volume knob doesnt". A loop starts at 100 %, so
+ * a knob that had to pass the stored level never caught it short of fully clockwise. Volume now
+ * turns the level down at once from wherever it sits. */
+static void volume_turns_a_full_loop_down_from_any_position(void) {
+    reset();
+    CHECK(g_loop[0].level_cc == 127u);
+    looper_sel_knob(0.50f);                     /* first reading: learn only */
+    looper_sel_knob(0.49f);
+    CHECK(g_loop[0].level_cc < 127u);           /* the first nudge down already lowers it */
+    turn(-1, 0.49f, 0.25f);
+    CHECK(near(g_loop[0].level, 0.50f));        /* half the knob's travel to 0 = half the level */
+    turn(-1, 0.25f, 0.00f);
+    CHECK(g_loop[0].level_cc == 0u);            /* both reach 0 together ... */
+    turn(-1, 0.00f, 0.30f);
+    CHECK(near(g_loop[0].level, 0.30f));        /* ... and from there the knob sets it directly */
+}
+
+/* In Looper mode Volume sets the selected loop's level, and each loop scales from its own. */
+static void volume_sets_the_selected_loop(void) {
+    reset();
+    turn(-1, 0.30f, 0.30f);
+    turn(-1, 0.30f, 0.00f); turn(-1, 0.00f, 0.30f); /* loop 1 at 30 % */
+    looper_select_next();                       /* loop 2 (100 %): turning up can't raise it */
+    turn(-1, 0.30f, 0.60f);
+    CHECK(g_loop[1].level_cc == 127u && near(g_loop[0].level, 0.30f));
+    turn(-1, 0.60f, 0.30f);                     /* down: scaled from its own 100 % */
+    CHECK(near(g_loop[1].level, 0.50f));
+    CHECK(near(g_loop[0].level, 0.30f));
+
+    turn(1, 0.00f, 1.00f);                      /* Mid: loop 2's tone, not its level */
+    CHECK(near(g_loop[1].level, 0.50f) && g_loop[1].tone_cc[1] == 127u);
+
+    looper_cmd(5u, 1u, 100u, g_tick);           /* the app sets it: Volume scales from 100 */
+    CHECK(g_loop[1].level_cc == 100u);
+    turn(-1, 0.30f, 0.65f);
+    CHECK(near(g_loop[1].level, 1.0f - (1.0f - 100.0f / 127.0f) * 0.35f / 0.70f));
+}
+
+/* A key / MIDI button per loop acts like the stomp on that loop. */
+static void tap_loop_is_the_stomp_on_that_loop(void) {
+    reset();
+    looper_cmd(9u, 1u, 0u, g_tick); g_tick += 200u;     /* loop 2: select + record */
+    CHECK(g_sel == 1u && g_loop[1].state == LOOP_REC);
+    run_frames(48000u);
+    looper_cmd(9u, 1u, 0u, g_tick); g_tick += 200u;     /* loop 2 again: play */
+    CHECK(g_loop[1].state == LOOP_PLAY && g_loop[1].length == 48000u);
+    looper_cmd(9u, 1u, 0u, g_tick); g_tick += 200u;     /* mute */
+    CHECK(g_loop[1].state == LOOP_MUTE);
+    looper_cmd(9u, 1u, 0u, g_tick); g_tick += 200u;     /* a tap unmutes at once (no hold) */
+    CHECK(g_loop[1].state == LOOP_PLAY);
+
+    looper_cmd(9u, 0u, 0u, g_tick); g_tick += 200u;     /* loop 1: record while 2 plays */
+    CHECK(g_sel == 0u && g_loop[0].state == LOOP_REC && g_loop[1].state == LOOP_PLAY);
+    run_frames(30000u);
+    looper_cmd(9u, 2u, 0u, g_tick); g_tick += 200u;     /* loop 3: closes loop 1, records 3 */
+    CHECK(g_loop[0].state != LOOP_REC || g_loop[0].close_at != 0u);
+    CHECK(g_loop[2].state == LOOP_REC);
+    run_frames(48000u);
+    CHECK(recording_count() == 1);
+    looper_cmd(9u, 7u, 0u, g_tick);                     /* out of range: ignored */
+    CHECK(g_sel == 2u);
+}
+
+static void quick_taps_on_different_loops_do_not_stop_all(void) {
+    reset();
+    tap_stomp(); run_frames(48000u); tap_stomp();       /* loop 1 playing */
+    looper_select_next(); tap_stomp(); run_frames(48000u); tap_stomp(); /* loop 2 playing */
+    looper_cmd(9u, 0u, 0u, g_tick);                      /* mute loop 1 */
+    looper_cmd(9u, 1u, 0u, g_tick + 10u);                /* 100 ms later: mute loop 2 */
+    CHECK(g_restart == 0u);
+    CHECK(g_loop[0].state == LOOP_MUTE && g_loop[1].state == LOOP_MUTE);
+    looper_cmd(9u, 1u, 0u, g_tick + 20u);                /* loop 2 twice quickly: stop all */
+    CHECK(g_restart == 1u);
+    looper_cmd(9u, 0u, 0u, g_tick + 200u);               /* any tap restarts them */
+    CHECK(g_restart == 0u);
+}
+
+static void clear_one_loop_leaves_the_others(void) {
+    reset();
+    tap_stomp(); run_frames(48000u); tap_stomp();       /* loop 1 */
+    looper_select_next(); tap_stomp(); run_frames(48000u); tap_stomp(); /* loop 2 */
+    CHECK(g_sel == 1u);
+    looper_cmd(10u, 0u, 0u, g_tick);                     /* clear loop 1 (not selected) */
+    CHECK(g_loop[0].state == LOOP_EMPTY && g_loop[0].length == 0u);
+    CHECK(g_loop[1].state == LOOP_PLAY && g_loop[1].length == 48000u);
+    CHECK(g_sel == 1u);
+    CHECK(g_cycle == 48000u);                            /* loop 2 still sets the cycle */
+    looper_cmd(10u, 1u, 0u, g_tick);
+    CHECK(g_used == 0u && g_cycle == 0u);                /* all empty: memory back */
+    CHECK(looper_loop_on(0) == 0 && looper_loop_on(1) == 0);
+}
+
+static void loop_lights_follow_recording_and_playing(void) {
+    reset();
+    CHECK(!looper_loop_on(0));
+    looper_cmd(9u, 0u, 0u, g_tick); g_tick += 200u;
+    CHECK(looper_loop_on(0));                            /* recording */
+    run_frames(48000u);
+    looper_cmd(9u, 0u, 0u, g_tick); g_tick += 200u;
+    CHECK(looper_loop_on(0));                            /* playing */
+    looper_cmd(7u, 0u, 0u, g_tick);
+    CHECK(!looper_loop_on(0));                           /* stopped */
+    CHECK(!looper_loop_on(5));
+}
+
+/* User request 2026-12-07: ALT after loop 3 selects all loops. One stomp stops them all (the
+ * next starts them again), a hold of 1..3 s clears them all, Volume turns them all together. */
+static void two_loops(void) {
+    tap_stomp(); run_frames(48000u); tap_stomp();                       /* loop 1 playing */
+    looper_select_next(); tap_stomp(); run_frames(48000u); tap_stomp(); /* loop 2 playing */
+}
+static void select_all(void) { while (g_sel != SEL_ALL) looper_select_next(); }
+
+static void all_loops_one_stomp_stops_and_starts_them(void) {
+    reset();
+    two_loops();
+    looper_select_next();                       /* loop 3 */
+    looper_select_next();                       /* all */
+    CHECK(g_sel == SEL_ALL);
+    tap_stomp();
+    CHECK(g_restart == 1u && !any_playing());
+    CHECK(g_loop[2].state == LOOP_EMPTY);       /* an empty loop is not recorded */
+    run_frames(1000u);
+    tap_stomp();                                /* start them again, together from the top */
+    CHECK(g_restart == 0u);
+    CHECK(g_loop[0].state == LOOP_PLAY && g_loop[1].state == LOOP_PLAY);
+    CHECK(g_loop[0].pos == 0u && g_loop[1].pos == 0u);
+
+    looper_cmd(1u, 0u, 0u, g_tick); tap_stomp();   /* mute loop 1 by itself */
+    CHECK(g_loop[0].state == LOOP_MUTE);
+    select_all(); tap_stomp();                      /* loop 2 still plays: stop all */
+    CHECK(!any_playing());
+    tap_stomp();                                    /* restart: loop 1 stays muted as it was */
+    CHECK(g_loop[0].state == LOOP_MUTE && g_loop[1].state == LOOP_PLAY);
+    tap_stomp(); tap_stomp();                       /* stop, start */
+    looper_cmd(7u, 1u, 0u, g_tick);                 /* everything muted, no restart pending */
+    CHECK(!any_playing() && g_restart == 0u);
+    tap_stomp();                                    /* starts every loop with audio */
+    CHECK(g_loop[0].state == LOOP_PLAY && g_loop[1].state == LOOP_PLAY);
+}
+
+static void all_loops_hold_clears_them_all(void) {
+    reset();
+    two_loops();
+    select_all();
+    looper_stomp_press(g_tick);                 /* hold: stops them on the press... */
+    CHECK(!any_playing());
+    looper_stomp_hold(120u);
+    CHECK(looper_clear_armed());
+    looper_stomp_release(150u);                 /* ...and clears them all at 1.5 s */
+    for (int i = 0; i < LOOP_N; i++) CHECK(g_loop[i].state == LOOP_EMPTY);
+    CHECK(g_used == 0u && g_cycle == 0u);
+
+    /* a hold while they are stopped never starts them first */
+    two_loops(); select_all(); tap_stomp();     /* stopped, restart pending */
+    looper_stomp_press(g_tick += 200u);
+    looper_stomp_hold(120u);
+    CHECK(!any_playing());
+    looper_stomp_release(150u);
+    CHECK(!any_audio());
+
+    /* nothing recorded: a hold arms nothing */
+    select_all();
+    looper_stomp_press(g_tick += 200u);
+    looper_stomp_hold(120u);
+    CHECK(!looper_clear_armed());
+    looper_stomp_release(150u);
+}
+
+static void all_loops_volume_keeps_their_balance(void) {
+    reset();
+    two_loops();
+    looper_cmd(5u, 0u, 100u, g_tick);
+    looper_cmd(5u, 1u, 50u, g_tick);
+    select_all();
+    looper_sel_knob(0.50f);                     /* learn */
+    looper_sel_knob(0.45f); looper_sel_knob(0.40f); looper_sel_knob(0.35f); /* -0.15 */
+    CHECK(g_loop[0].level_cc == 81u);           /* 100 - 19 */
+    CHECK(g_loop[1].level_cc == 31u);           /*  50 - 19 */
+    CHECK(g_loop[2].level_cc == 127u);          /* empty loop untouched */
+    looper_sel_knob(0.95f);                     /* a jump (knob turned in another mode): learn */
+    CHECK(g_loop[0].level_cc == 81u);
+    looper_sel_knob(1.00f);
+    CHECK(g_loop[0].level_cc == 87u && g_loop[1].level_cc == 37u);
+    looper_cmd(5u, 3u, 64u, g_tick);            /* the app: every loop to one level */
+    for (int i = 0; i < LOOP_N; i++) CHECK(g_loop[i].level_cc == 64u);
+}
+
+static void all_loops_from_a_mapped_button(void) {
+    reset();
+    two_loops();
+    looper_cmd(9u, 3u, 0u, g_tick); g_tick += 200u;   /* tap "all loops": stop */
+    CHECK(g_sel == SEL_ALL && !any_playing());
+    CHECK(looper_loop_on(3) == 0);
+    looper_cmd(9u, 3u, 0u, g_tick); g_tick += 200u;   /* start */
+    CHECK(looper_loop_on(3) == 1);
+    looper_cmd(9u, 0u, 0u, g_tick); g_tick += 200u;   /* loop 1's own button: back to loop 1, mute */
+    CHECK(g_sel == 0u && g_loop[0].state == LOOP_MUTE);
+    looper_cmd(10u, 3u, 0u, g_tick);                  /* clear all */
+    CHECK(!any_audio());
+}
+
+static void all_loops_tone_knobs_move_them_together(void) {
+    reset();
+    two_loops();
+    looper_cmd(11u, 0u, 100u, g_tick);
+    select_all();
+    looper_tone_knob(0, 0.50f);                 /* learn */
+    looper_tone_knob(0, 0.45f); looper_tone_knob(0, 0.40f); looper_tone_knob(0, 0.35f); /* -0.15 */
+    CHECK(g_loop[0].tone_cc[0] == 81u);         /* 100 - 19 */
+    CHECK(g_loop[1].tone_cc[0] == 45u);         /*  64 - 19 */
+    CHECK(g_loop[2].tone_cc[0] == 64u);         /* empty loop untouched */
+    for (int k = 0; k < 40; k++) looper_tone_knob(0, 0.35f + 0.005f * (float)(k + 1)); /* slow turn */
+    CHECK(g_loop[0].tone_cc[0] == 106u);        /* small steps add up, nothing rounds away */
+    looper_tone_knob(0, 0.95f);                 /* a jump: learn only */
+    CHECK(g_loop[0].tone_cc[0] == 106u);
+    looper_cmd(13u, 3u, 30u, g_tick);           /* the app: every loop's Treble */
+    for (int i = 0; i < LOOP_N; i++) CHECK(g_loop[i].tone_cc[2] == 30u);
+    looper_cmd(13u, 9u, 70u, g_tick);           /* > 3: the selected loop (all) */
+    for (int i = 0; i < LOOP_N; i++) CHECK(g_loop[i].tone_cc[2] == 70u);
+}
+
+/* Gain in dB of the three bands set to `cc`, for a sine at f Hz. */
+static float eq_gain_db(uint8_t bass, uint8_t mid, uint8_t treb, float f) {
+    leq_t q; leq_state_t z; memset(&z, 0, sizeof z);
+    uint8_t cc[LEQ_BANDS] = { bass, mid, treb };
+    leq_design(&q, cc);
+    double in2 = 0.0, out2 = 0.0;
+    for (int n = 0; n < 96000; n++) {
+        float x = sinf(6.2831853f * f * (float)n / 48000.0f), l = x, r = x;
+        if (!q.flat) leq_run(&q, &z, &l, &r);
+        if (n >= 48000) { in2 += (double)x * x; out2 += (double)l * l; }
+    }
+    return (float)(10.0 * log10(out2 / in2));
+}
+
+static void loop_eq_bands_shape_the_right_frequencies(void) {
+    CHECK(fabsf(leq_exp2(0.99657843f) - 1.99526231f) < 1e-5f);     /* 10^(12/40) */
+    CHECK(fabsf(leq_cc_db(127) - 12.0f) < 1e-6f && fabsf(leq_cc_db(0) + 12.0f) < 1e-6f && leq_cc_db(64) == 0.0f);
+    float g;
+    g = eq_gain_db(127, 64, 64, 50.0f);   CHECK(g > 9.0f && g < 12.3f);   /* Bass +12 */
+    g = eq_gain_db(127, 64, 64, 5000.0f); CHECK(fabsf(g) < 0.5f);
+    g = eq_gain_db(0, 64, 64, 50.0f);     CHECK(g < -9.0f && g > -12.3f); /* Bass -12 */
+    g = eq_gain_db(64, 127, 64, 800.0f);  CHECK(fabsf(g - 12.0f) < 0.3f); /* Mid +12 */
+    g = eq_gain_db(64, 127, 64, 50.0f);   CHECK(fabsf(g) < 1.0f);
+    g = eq_gain_db(64, 0, 64, 800.0f);    CHECK(fabsf(g + 12.0f) < 0.3f);
+    g = eq_gain_db(64, 64, 127, 12000.0f); CHECK(g > 10.0f && g < 12.3f); /* Treble +12 */
+    g = eq_gain_db(64, 64, 127, 100.0f);  CHECK(fabsf(g) < 0.5f);
+    g = eq_gain_db(64, 64, 0, 12000.0f);  CHECK(g < -10.0f && g > -12.3f);
+    g = eq_gain_db(64, 64, 64, 1000.0f);  CHECK(g == 0.0f);               /* flat = untouched */
+}
+
+/* The loop's tone colours its playback only; the recording stays as played. */
+static void loop_tone_changes_playback_not_the_recording(void) {
+    reset();
+    tap_stomp(); run_frames(48000u); tap_stomp();       /* loop 1 playing (constant +0.25 / -0.25) */
+    run_frames(48000u);
+    int16_t before = g_pool[(g_loop[0].start + 24000u) * 2u];
+    float l = 0.0f, r = 0.0f;
+    run_frames(1000u - g_loop[0].pos % 1000u);
+    looper_sample(&l, &r);
+    float flat_out = l;
+    looper_cmd(11u, 0u, 0u, g_tick);                    /* Bass -12 dB: a DC signal drops ~12 dB */
+    run_frames(48000u);
+    l = r = 0.0f; looper_sample(&l, &r);
+    CHECK(fabsf(flat_out - 0.25f) < 0.01f);
+    CHECK(fabsf(l) < 0.25f * 0.3f && fabsf(l) > 0.0f);
+    CHECK(g_pool[(g_loop[0].start + 24000u) * 2u] == before);
+}
+
+static void state_report_carries_each_loops_tone(void) {
+    reset();
+    looper_cmd(11u, 0u, 10u, g_tick);
+    looper_cmd(12u, 1u, 20u, g_tick);
+    looper_cmd(13u, 2u, 127u, g_tick);
+    looper_cmd(6u, 0u, 0u, g_tick);
+    CHECK(g_last_syx_n == 33);
+    CHECK(g_last_syx[4] == 0x5Cu && g_last_syx[32] == 0xF7u);
+    const uint8_t *t = g_last_syx + 23;                 /* after sel, mem, restart, 3x4, 3 in levels */
+    CHECK(t[0] == 10u && t[1] == 64u && t[2] == 64u);
+    CHECK(t[3] == 64u && t[4] == 20u && t[5] == 64u);
+    CHECK(t[6] == 64u && t[7] == 64u && t[8] == 127u);
+}
+
+int main(void) {
+    struct { const char *name; void (*fn)(void); } tests[] = {
+        { "alt_out_of_recording_first_loop_closes_it", alt_out_of_recording_first_loop_closes_it },
+        { "alt_out_of_later_loop_closes_on_the_cycle_grid", alt_out_of_later_loop_closes_on_the_cycle_grid },
+        { "alt_out_before_cycle_end_finishes_by_itself", alt_out_before_cycle_end_finishes_by_itself },
+        { "app_select_while_recording_closes_too", app_select_while_recording_closes_too },
+        { "alt_on_idle_loops_only_moves", alt_on_idle_loops_only_moves },
+        { "knobs_set_the_selected_loops_tone_without_jumps", knobs_set_the_selected_loops_tone_without_jumps },
+        { "volume_turns_a_full_loop_down_from_any_position", volume_turns_a_full_loop_down_from_any_position },
+        { "volume_sets_the_selected_loop", volume_sets_the_selected_loop },
+        { "tap_loop_is_the_stomp_on_that_loop", tap_loop_is_the_stomp_on_that_loop },
+        { "quick_taps_on_different_loops_do_not_stop_all", quick_taps_on_different_loops_do_not_stop_all },
+        { "clear_one_loop_leaves_the_others", clear_one_loop_leaves_the_others },
+        { "loop_lights_follow_recording_and_playing", loop_lights_follow_recording_and_playing },
+        { "all_loops_one_stomp_stops_and_starts_them", all_loops_one_stomp_stops_and_starts_them },
+        { "all_loops_hold_clears_them_all", all_loops_hold_clears_them_all },
+        { "all_loops_volume_keeps_their_balance", all_loops_volume_keeps_their_balance },
+        { "all_loops_from_a_mapped_button", all_loops_from_a_mapped_button },
+        { "all_loops_tone_knobs_move_them_together", all_loops_tone_knobs_move_them_together },
+        { "loop_eq_bands_shape_the_right_frequencies", loop_eq_bands_shape_the_right_frequencies },
+        { "loop_tone_changes_playback_not_the_recording", loop_tone_changes_playback_not_the_recording },
+        { "state_report_carries_each_loops_tone", state_report_carries_each_loops_tone },
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
+        g_failed = 0;
+        tests[i].fn();
+        printf("%s %s\n", g_failed ? "FAIL" : "ok  ", tests[i].name);
+        bad += g_failed;
+    }
+    printf("%d/%zu passed\n", (int)(sizeof tests / sizeof tests[0]) - bad, sizeof tests / sizeof tests[0]);
+    return bad ? 1 : 0;
+}

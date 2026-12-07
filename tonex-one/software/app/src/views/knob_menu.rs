@@ -10,7 +10,12 @@ use crate::intent::Intent;
 use crate::theme;
 use crate::tonex::{KnobMode, TonexIntent, TonexManager};
 use eframe::egui::{self, RichText};
-use pod_midi::tonex::{fx_effective_block, TonexKnobMap, TonexKnobTarget, FX_EQ, FX_NUM_BLOCKS, KNOB_BUILTIN_JOBS, KNOB_LAYER_NAMES, KNOB_NAMES};
+use pod_midi::tonex::{
+    fx_effective_block, knob_ext_label, TonexKnobMap, TonexKnobTarget, FX_ACOUSTIC, FX_CAB1,
+    FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_EQ, FX_FILTER, FX_FREEZE, FX_GATE, FX_MOD, FX_MOD2,
+    FX_NAM1, FX_NAM2, FX_NUM_BLOCKS, FX_PITCH, FX_REVERB, KNOB_BLK_EXT, KNOB_EXT_COUNT,
+    KNOB_LAYER_NAMES, KNOB_NAMES,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -24,6 +29,7 @@ struct Published {
     /// Firmware v1.3.10+ drives a reassigned Main knob. Unknown (no pedal yet) stays open.
     main_knob: bool,
     fw_label: String,
+    fw_ver: Option<(u8, u8, u8)>,
 }
 
 /// First firmware that applies Main / ALT Main assignments on the pedal.
@@ -64,6 +70,7 @@ pub fn publish(ctx: &egui::Context, tonex: &TonexManager) {
         models,
         main_knob: main_knob_supported(tonex.fw_ver),
         fw_label: tonex.fw_version_label().unwrap_or_else(|| "an older version".into()),
+        fw_ver: tonex.fw_ver,
     });
     ctx.data_mut(|d| d.insert_temp(published_id(), p));
 }
@@ -100,6 +107,9 @@ pub fn remember_setting_name(ctx: &egui::Context, block: usize, pidx: usize, lab
 
 /// "Delay · Mix": the block's name and the setting's slider label (if it has been shown).
 fn target_name(ctx: &egui::Context, p: &Published, t: TonexKnobTarget) -> String {
+    if t.block == KNOB_BLK_EXT {
+        return knob_ext_label(t.pidx).to_string();
+    }
     let blk = t.block as usize;
     let block = if blk < FX_NUM_BLOCKS { block_meta(fx_effective_block(blk, p.models[blk])).1 } else { "?" };
     let setting = ctx
@@ -128,7 +138,7 @@ fn builtin_job(p: &Published, layer: usize, knob: usize) -> String {
         let part = ["low", "mid", "high"][knob];
         return if sub == 4 { format!("EQ {part} band gain") } else { format!("EQ {part} bands") };
     }
-    KNOB_BUILTIN_JOBS[layer][knob].to_string()
+    pod_midi::tonex::knob_builtin_job(layer, knob, p.fw_ver).to_string()
 }
 
 fn knob_label(layer: usize, knob: usize) -> String {
@@ -252,18 +262,48 @@ Unsaved: knob assignments") } else { hover.to_string() })
         tonex.show_knob_drawer = !tonex.show_knob_drawer;
         if tonex.show_knob_drawer {
             tonex.show_hardware_drawer = false;
+            tonex.show_looper_drawer = false;
         }
     }
 }
 
-/// The Pedal knobs drawer: the preset's knob mode and what each of the eight knob jobs does.
+/// Default parameter labels for a block when its card hasn't been visited yet in this session.
+fn default_param_labels(eff_blk: usize) -> [&'static str; 4] {
+    match eff_blk {
+        FX_GATE => ["Threshold", "Release / Ratio", "Hold / Knee", "Floor / Release"],
+        FX_COMP => ["Sustain / Thresh", "Attack / Ratio", "Level / Release", "Mix / Tone"],
+        FX_DRIVE => ["Drive", "Tone", "Level", "Mix / Low"],
+        FX_NAM1 | FX_NAM2 => ["Gain / Input", "Bass / Trim", "Mid / Tone", "Level / Align"],
+        FX_EQ => ["Bass", "Mid", "Treble", "Presence"],
+        FX_MOD => ["Rate", "Depth", "Mix", "Feedback"],
+        FX_MOD2 => ["Rate", "Depth", "Mix", "Resonance / Tone"],
+        FX_DELAY => ["Time", "Feedback", "Mix", "Tone / Mod"],
+        FX_REVERB => ["Decay", "Damping", "Mix", "Pre-Delay / Width"],
+        FX_PITCH => ["Shift / Key", "Mix / Scale", "Tone / Interval", "Track / Mix"],
+        FX_FILTER => ["Sensitivity / Freq", "Resonance", "Range / Mix", "Speed / Mode"],
+        FX_CAB1 | FX_CAB2 => ["Low Cut", "High Cut", "Cab Level", "Align Delay"],
+        FX_ACOUSTIC => ["Body", "Top", "Mix", "Shimmer / Tone"],
+        FX_FREEZE => ["Level", "Attack", "Release", "Tone"],
+        _ => ["Setting 1", "Setting 2", "Setting 3", "Setting 4"],
+    }
+}
+
+fn param_label_for(ctx: &egui::Context, p: &Published, blk: usize, pidx: usize) -> String {
+    if let Some(cached) = setting_name(ctx, blk, pidx) {
+        return cached;
+    }
+    let eff = fx_effective_block(blk, p.models[blk]);
+    default_param_labels(eff)[pidx.min(3)].to_string()
+}
+
+/// The Pedal knobs drawer: the preset's knob mode and clickable assignment pickers for all 8 knobs.
 pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
     let Some(p) = current(ui.ctx()) else { return };
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Pedal knobs (this preset):").size(12.0).color(theme::MUTED));
         let mut mode = tonex.knob_mode;
         ui.selectable_value(&mut mode, KnobMode::Factory, "Factory")
-            .on_hover_text("Usual jobs: Main (Volume) / Bass / Mid / Treble, and on ALT: Amp gain / Gate / Delay mix / Reverb mix");
+            .on_hover_text("Usual jobs: Main (Volume) / Bass / Mid / Treble, and on ALT: Amp gain / Gate / Compressor / Reverb mix, as printed on the pedal (firmware v1.3.43+; before: Delay mix on ALT Mid)");
         ui.selectable_value(&mut mode, KnobMode::Global, "Global")
             .on_hover_text(format!("The same knobs for every preset set to Global ({} in this setlist)", p.global_users));
         ui.selectable_value(&mut mode, KnobMode::Custom, "Custom")
@@ -273,9 +313,9 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
         }
     });
     let hint = match tonex.knob_mode {
-        KnobMode::Factory => "Right-click any block setting → Pedal knob to put it on a knob (the preset switches to Custom).",
-        KnobMode::Global => "Right-click any block setting → Pedal knob. Changes apply to every preset set to Global.",
-        KnobMode::Custom => "Right-click any block setting → Pedal knob to assign Main, Bass, Mid, or Treble on either layer.",
+        KnobMode::Factory => "Click any knob below to assign a parameter, or right-click any parameter name / slider (switches preset to Custom).",
+        KnobMode::Global => "Click any knob below or right-click any parameter name / slider. Changes apply to every preset set to Global.",
+        KnobMode::Custom => "Click any knob below or right-click any parameter name / slider to assign Main, Bass, Mid, or Treble on either layer.",
     };
     ui.label(RichText::new(hint).size(11.0).color(theme::MUTED));
     if !p.main_knob {
@@ -286,19 +326,102 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
         for &knob in &UI_KNOB_ORDER {
             for layer in 0..2 {
                 ui.label(RichText::new(knob_label(layer, knob)).size(11.5).color(theme::MUTED));
-                match p.map.layers[layer][knob] {
-                    Some(t) => {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(target_name(ui.ctx(), &p, t)).size(11.5).strong().color(theme::CYAN));
-                            if ui.small_button("×").on_hover_text(format!("Back to {}", builtin_job(&p, layer, knob))).clicked() {
-                                out.push(Intent::Tonex(TonexIntent::SetKnob { layer, knob, target: None }));
+                let cur_target = p.map.layers[layer][knob];
+                let offered = p.main_knob || knob != 3;
+                let btn_text = match cur_target {
+                    Some(t) => RichText::new(format!("{} ▾", target_name(ui.ctx(), &p, t)))
+                        .size(11.5)
+                        .strong()
+                        .color(theme::CYAN),
+                    None => RichText::new(format!("{} ▾", builtin_job(&p, layer, knob)))
+                        .size(11.5)
+                        .color(theme::TEXT),
+                };
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(offered, |ui| {
+                        ui.menu_button(btn_text, |ui| {
+                            ui.set_min_width(220.0);
+                            if cur_target.is_some()
+                                && ui
+                                    .button(format!("Reset to Built-in ({})", builtin_job(&p, layer, knob)))
+                                    .clicked()
+                            {
+                                out.push(Intent::Tonex(TonexIntent::SetKnob {
+                                    layer,
+                                    knob,
+                                    target: None,
+                                }));
+                                ui.close_menu();
                             }
+                            ui.separator();
+                            let max_h = (ui.ctx().screen_rect().height() * 0.55).clamp(200.0, 440.0);
+                            egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                                for &b in &tonex.chain_order {
+                                    let blk = b as usize;
+                                    if blk >= FX_NUM_BLOCKS {
+                                        continue;
+                                    }
+                                    let eff = fx_effective_block(blk, p.models[blk]);
+                                    let (_, full_name, _) = block_meta(eff);
+                                    ui.menu_button(full_name, |ui| {
+                                        for pidx in 0..4usize {
+                                            let tgt = TonexKnobTarget {
+                                                block: blk as u8,
+                                                pidx: pidx as u8,
+                                            };
+                                            let lbl = param_label_for(ui.ctx(), &p, blk, pidx);
+                                            if ui.selectable_label(cur_target == Some(tgt), lbl).clicked() {
+                                                out.push(Intent::Tonex(TonexIntent::SetKnob {
+                                                    layer,
+                                                    knob,
+                                                    target: Some(tgt),
+                                                }));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.separator();
+                                ui.menu_button("Extended (Output · Split · Mics · EQ)", |ui| {
+                                    let ext_h = (ui.ctx().screen_rect().height() * 0.55).clamp(200.0, 440.0);
+                                    egui::ScrollArea::vertical().max_height(ext_h).show(ui, |ui| {
+                                        for pidx in 0..KNOB_EXT_COUNT {
+                                            let tgt = TonexKnobTarget {
+                                                block: KNOB_BLK_EXT,
+                                                pidx,
+                                            };
+                                            if ui
+                                                .selectable_label(cur_target == Some(tgt), knob_ext_label(pidx))
+                                                .clicked()
+                                            {
+                                                out.push(Intent::Tonex(TonexIntent::SetKnob {
+                                                    layer,
+                                                    knob,
+                                                    target: Some(tgt),
+                                                }));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        })
+                        .response
+                        .on_hover_text(if offered {
+                            "Click to choose which parameter this pedal knob controls".to_string()
+                        } else {
+                            main_knob_hint(&p.fw_label)
                         });
+                    });
+                    if cur_target.is_some()
+                        && ui
+                            .small_button("×")
+                            .on_hover_text(format!("Back to {}", builtin_job(&p, layer, knob)))
+                            .clicked()
+                    {
+                        out.push(Intent::Tonex(TonexIntent::SetKnob { layer, knob, target: None }));
                     }
-                    None => {
-                        ui.label(RichText::new(builtin_job(&p, layer, knob)).size(11.5).color(theme::TEXT));
-                    }
-                }
+                });
             }
             ui.end_row();
         }

@@ -1,21 +1,30 @@
 //! Deterministic screenshot scene hook activated ONLY when `OPENRIG_SHOT` is set.
 //! Completely inert during normal OpenRig use (zero runtime cost, zero disk writes).
+//! Scenes show demo data only: `main` points the data folder at an empty one first, so nothing the
+//! user saved (setlists, NAM files, key and MIDI maps) can appear in a screenshot.
 
 use crate::flash_backup::StockBackupJob;
 use crate::intent::UiState;
 use crate::key_map::KeyMap;
 use crate::sdp::FirmwareBootState;
 use crate::tone3000::Tone3000;
+use crate::tonex_audio::AudioEndpoint;
 use crate::tonex::{DuplicateDraft, TonexIntent, TonexManager, TonexSelection};
 use openrig_core::support::Support;
 use openrig_core::updater::{ReleaseInfo, UpdateStatus, Updater};
-use pod_midi::map::Target;
+use eframe::egui;
+use pod_midi::map::{Control, MidiMap, Target};
+use pod_midi::router::Router;
 use pod_midi::tonex::{
-    FX_CAB1, FX_CAB2, FX_DELAY, FX_DRIVE, FX_NAM1, FX_NAM2, FX_REVERB, LANE_A, LANE_B,
+    fx_encode_model, FX_ACOUSTIC, FX_CAB1, FX_CAB2, FX_DELAY, FX_DRIVE, FX_FILTER, FX_FREEZE, FX_MOD2, FX_NAM1, FX_NAM2,
+    FX_PITCH, FX_REVERB, LANE_A, LANE_B,
 };
-use pod_tone3000::api::User;
+use pod_tone3000::api::{Provenance, User};
 use pod_tone3000::{Format, Tone};
 use std::path::{Path, PathBuf};
+
+/// The stand-in MIDI controller's name in scenes that show MIDI mappings.
+pub const DEMO_MIDI_NAME: &str = "MIDI Controller";
 
 /// Returns the active screenshot scene name if `OPENRIG_SHOT` is set and non-empty.
 pub fn active_scene() -> Option<String> {
@@ -77,6 +86,7 @@ fn ensure_connected_visuals(tonex: &mut TonexManager) {
 #[allow(clippy::too_many_arguments)]
 pub fn apply(
     scene: &str,
+    ctx: &egui::Context,
     tonex: &mut TonexManager,
     fw_boot: &mut FirmwareBootState,
     updater: &mut Updater,
@@ -102,7 +112,9 @@ pub fn apply(
         tonex.setlists.len() - 1
     };
     tonex.active_setlist = idx;
-    tonex.apply(TonexIntent::SelectSlot(0));
+    tonex.demo_load_slot(0);
+    // The showcase setlist is the one on the pedal: no "Push to Pedal" card, "On pedal" in the list.
+    tonex.pedal_setlist = Some(idx);
 
     // Default: hide welcome card so non-welcome scenes stay clean.
     support.set_demo_state(true, false, None, false, false);
@@ -205,6 +217,10 @@ pub fn apply(
             fw_boot.verified_backup_path =
                 Some(PathBuf::from("backups/tonex_one_stock_backup_verified.bin"));
         }
+        "fw-ram" => {
+            fw_boot.open = true;
+            fw_ram(tonex);
+        }
         "fw-clickwrap" => {
             fw_boot.open = true;
             fw_boot.verified_backup_path =
@@ -213,7 +229,10 @@ pub fn apply(
             fw_boot.risk_accepted = false;
         }
         "footswitch-cycle" => footswitch_cycle(tonex),
+        "pedalboard" => pedalboard(tonex),
         "fx-limit" => fx_limit(tonex),
+        "looper" => looper(tonex),
+        "looper-old-fw" => looper_old_fw(tonex),
         "tuner" => {
             tonex.tuner_active = true;
             tonex.tuner_locked = true;
@@ -226,6 +245,7 @@ pub fn apply(
             ui.tone3000.tonex_target_nam_unit = 0;
             tone3000.key = Some("t3k_pub_demo".into());
             tone3000.signed_in = true;
+            tone3000.local = demo_downloads();
             tone3000.filter = pod_tone3000::Filter {
                 format: Format::Nam,
                 a2: true,
@@ -308,6 +328,16 @@ pub fn apply(
             tonex.selected_node = TonexSelection::Block(FX_CAB1);
             tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
         }
+        "midi-learn" => {
+            tonex.fx[FX_DRIVE].enabled = true;
+            tonex.selected_node = TonexSelection::Block(FX_DRIVE);
+            tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+            let mut map = MidiMap::default();
+            map.assign(Control::Cc { channel: 0, cc: 21 }, Target::TonexFxParam { block: FX_DRIVE, pidx: 0 });
+            map.assign(Control::Note { channel: 0, note: 36 }, Target::TonexToggleBlock { block: FX_DRIVE });
+            ui.demo_midi = Some(Router::new(map));
+            crate::views::midi_menu::show_menu_open_for(ctx, Target::TonexFxParam { block: FX_DRIVE, pidx: 1 });
+        }
         "split-merge" => {
             tonex.split.enabled = true;
             tonex.split.split_type = 1; // Crossover split
@@ -324,14 +354,136 @@ pub fn apply(
             tonex.selected_node = TonexSelection::Split;
             tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
         }
+        "fx-output" => {
+            tonex.selected_node = TonexSelection::Output;
+            tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+        }
         _ => {
-            if let Some(block) = fx_scene_block(scene) {
-                pin_fx_scene_block(tonex, block);
+            if let Some(block) = scene_block(tonex, scene) {
                 tonex.selected_node = TonexSelection::Block(block);
                 tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
             }
         }
     }
+    use_demo_audio_devices(tonex);
+    // A scene shows a preset as saved: its own settings carry no unsaved marks.
+    tonex.demo_mark_saved();
+}
+
+/// The PC audio lists show made-up devices, never this PC's (a headset's model name is
+/// personal), with the mirror output set to the first so the Output panel reads naturally.
+fn use_demo_audio_devices(tonex: &mut TonexManager) {
+    fn dev(id: &str, name: &str, is_default: bool) -> AudioEndpoint {
+        AudioEndpoint { id: id.into(), name: name.into(), is_default, likely_bluetooth: false }
+    }
+    tonex.output_devices = vec![
+        dev("demo-out-1", "Headphones (USB Audio Interface)", true),
+        dev("demo-out-2", "Speakers (Realtek(R) Audio)", false),
+        dev("demo-out-3", "Speakers (ToneX One)", false),
+    ];
+    tonex.input_devices = vec![
+        dev("demo-in-1", "Line In (USB Audio Interface)", true),
+        dev("demo-in-2", "Microphone (Realtek(R) Audio)", false),
+    ];
+    tonex.audio.output_device_id = Some("demo-out-1".into());
+    tonex.audio.input_device_id = None;
+}
+
+/// Two NAM files for the TONE3000 window's "On this computer" list.
+fn demo_downloads() -> Vec<crate::tone3000::Local> {
+    let local = |file: &str, id: u64, title: &str, creator: &str| crate::tone3000::Local {
+        path: PathBuf::from("TONE3000").join(file),
+        kind: pod_device::hub::ChainKind::Nam,
+        credit: Provenance {
+            tone_id: id,
+            model_id: id * 10,
+            title: title.into(),
+            creator: creator.into(),
+            license: Some("CC-BY-4.0".into()),
+            url: format!("https://www.tone3000.com/tones/{id}"),
+        },
+    };
+    vec![
+        local("Plexi Lead 1968 - Bright Cranked.nam", 1004, "Plexi Lead 1968 - Bright Cranked (A2-Lite)", "StudioCaptures"),
+        local("Boutique Clean - Edge of Breakup.nam", 1005, "Boutique Clean - Edge of Breakup (A2-Lite)", "VintageVault"),
+    ]
+}
+
+/// Sets up an `fx-<block>` or feature scene and returns the block it shows, or `None` for another scene.
+fn scene_block(tonex: &mut TonexManager, scene: &str) -> Option<usize> {
+    if let Some(block) = fx_scene_block(scene) {
+        pin_fx_scene_block(tonex, block);
+        return Some(block);
+    }
+    feature_scene(tonex, scene)
+}
+
+/// The feature scenes of askit.fun's product page (`fx-harmonizer`, `fx-4tap`, `fx-acoustic`,
+/// `fx-freeze`, `fx-cab-dual-ir`, `knob-drawer`): sets one up and returns the block to show on its
+/// own, or `None` for another scene (and for `knob-drawer`, which shows no block). Also re-applied
+/// each frame by [`maintain`].
+fn feature_scene(tonex: &mut TonexManager, scene: &str) -> Option<usize> {
+    use openrig_core::views::eq_panel::CutSlope;
+    let block = match scene {
+        "fx-nam" => {
+            tonex.fx[FX_NAM1].model = 0; // NAM A2-Lite capture
+            let slot = tonex.active_slot as usize;
+            let p = &mut tonex.presets_mut()[slot];
+            p.capture_path = Some("Captures/Plexi Lead 1968 - Bright Cranked.nam".into());
+            p.nam1_meta_note = "Loudness -14.2 dB · Auto-Match -3.8 dB · Cal +12.0 dBu".into();
+            FX_NAM1
+        }
+        "fx-harmonizer" => {
+            tonex.fx[FX_PITCH].model = fx_encode_model(FX_PITCH, FX_PITCH, 6); // Intelligent Harmonizer
+            tonex.fx[FX_PITCH].p = [104, 127, 73, 64]; // A, Pent Minor, +3rd, 50% (Dual)
+            FX_PITCH
+        }
+        "fx-4tap" => {
+            tonex.fx[FX_DELAY].model = 6; // 4-Tap Modulated
+            tonex.fx[FX_DELAY].p = [70, 52, 58, 66]; // Time, Feedback, Mix, Mod Depth
+            tonex.fx_tone.set_dly_kill_dry(true);
+            tonex.fx_tone.dly_lo_cc = 60; // ~127 Hz
+            tonex.fx_tone.dly_hi_cc = 88;
+            FX_DELAY
+        }
+        "fx-acoustic" => {
+            tonex.fx[FX_FILTER].model = fx_encode_model(FX_FILTER, FX_ACOUSTIC, 4); // 12-String Dread
+            tonex.fx[FX_FILTER].p = [84, 76, 96, 64]; // Body, Tone, 12-String, Level
+            FX_FILTER
+        }
+        "fx-freeze" => {
+            tonex.fx[FX_MOD2].model = fx_encode_model(FX_MOD2, FX_FREEZE, 0); // Latch (Tap to Hold)
+            tonex.fx[FX_MOD2].p = [85, 40, 72, 60]; // Pad Level 100%, Rise, Fall, Tone
+            tonex.freeze_active = true;
+            FX_MOD2
+        }
+        "fx-cab-dual-ir" => {
+            tonex.fx[FX_CAB1].model = 0; // Custom .wav IR
+            tonex.fx[FX_CAB1].p = [65, 72, 64, 0]; // Low Cut ~80 Hz, High Cut ~7 kHz, Level, Align
+            let names = ["4x12 Vintage 30 - Dynamic Edge.wav", "4x12 Greenback - Ribbon Center.wav"];
+            for (unit, name) in names.iter().enumerate() {
+                tonex.live_cab_ir[unit] = Some(format!("IRs/{name}"));
+                tonex.live_cab_ir_name[unit] = (*name).into();
+            }
+            tonex.live_cab1_ir_long = false;
+            tonex.cab1_ir_ready = true;
+            tonex.cab2_ir_ready = true;
+            let mic = &mut tonex.cab_mics[0];
+            mic.set_dual_ir_mix(true);
+            mic.mic_blend = 52;
+            mic.set_lo_slope(CutSlope::Db24.to_bits());
+            mic.set_hi_slope(CutSlope::Db18.to_bits());
+            FX_CAB1
+        }
+        "knob-drawer" => {
+            tonex.show_knob_drawer = true;
+            tonex.show_hardware_drawer = false;
+            return None;
+        }
+        _ => return None,
+    };
+    tonex.fx[block].enabled = true;
+    Some(block)
 }
 
 /// `fx-<block>` scenes (`fx-gate` … `fx-reverb`, `fx-amp`, `fx-cab`): one effect block switched ON and shown on its
@@ -363,6 +515,35 @@ fn pin_fx_scene_block(tonex: &mut TonexManager, block: usize) {
     }
 }
 
+/// "looper": the Looper drawer open with loop 1 playing, loop 2 recording (selected), loop 3 empty.
+fn looper(tonex: &mut TonexManager) {
+    tonex.show_looper_drawer = true;
+    tonex.looper_sel = 1;
+    tonex.looper_mem = 14;
+    tonex.looper_restart = false;
+    tonex.looper_loops = [(2, 110, 127, 42), (1, 127, 100, 18), (0, 127, 127, 0)];
+    tonex.looper_tone = [[80, 64, 52], [64, 90, 64], [64, 64, 64]];
+    tonex.looper_peaks = [0.55, 0.8, 0.0];
+}
+
+/// "looper-old-fw": the Looper drawer on firmware without per-loop tone (v1.3.40), all loops
+/// stopped together: a note stands in for Bass / Mid / Treble and the header offers "Start all".
+fn looper_old_fw(tonex: &mut TonexManager) {
+    looper(tonex);
+    tonex.fw_ver = Some((1, 3, 40));
+    tonex.looper_sel = 3;
+    tonex.looper_restart = true;
+    tonex.looper_loops = [(3, 110, 127, 42), (3, 127, 100, 18), (0, 127, 127, 0)];
+    tonex.looper_peaks = [0.0; 3];
+}
+
+/// "fw-ram": the Firmware window while OpenRig runs from RAM over an installed OpenRig, with the
+/// way back to it.
+fn fw_ram(tonex: &mut TonexManager) {
+    tonex.fw_from_flash = Some(false);
+    tonex.fw_installed = Some(pod_midi::tonex::InstalledFirmware::Different);
+}
+
 /// Re-applies volatile per-scene visual pins after `tonex.pump()` so live USB telemetry
 /// from a connected ToneX One does not overwrite a screenshot scene's showcase state.
 /// Only ever called when `OPENRIG_SHOT` is set.
@@ -381,7 +562,11 @@ pub fn maintain(tonex: &mut TonexManager) {
             tonex.tuner_cents = 2;
         }
         "footswitch-cycle" => footswitch_cycle(tonex),
+        "pedalboard" => pedalboard(tonex),
         "fx-limit" => fx_limit(tonex),
+        "looper" => looper(tonex),
+        "looper-old-fw" => looper_old_fw(tonex),
+        "fw-ram" => fw_ram(tonex),
         "fx-favorites" => {
             tonex.fx[FX_DELAY].enabled = true;
         }
@@ -407,10 +592,11 @@ pub fn maintain(tonex: &mut TonexManager) {
             tonex.fx[FX_REVERB].enabled = true;
             tonex.selected_node = TonexSelection::Split;
         }
+        "midi-learn" => {
+            tonex.fx[FX_DRIVE].enabled = true;
+        }
         _ => {
-            if let Some(block) = fx_scene_block(&scene) {
-                pin_fx_scene_block(tonex, block);
-            }
+            scene_block(tonex, &scene);
         }
     }
 }
@@ -426,6 +612,17 @@ fn footswitch_cycle(tonex: &mut TonexManager) {
     tonex.ext_slots[..5].copy_from_slice(&[0, 1, 2, 3, 3]);
 }
 
+/// "pedalboard": the footswitch drawer in Pedalboard mode, focused on the 6th block in the chain,
+/// each block showing the pedal lights that mark its place (firmware v1.3.45+).
+fn pedalboard(tonex: &mut TonexManager) {
+    tonex.show_hardware_drawer = true;
+    tonex.show_knob_drawer = false;
+    tonex.stomp_mode = 4;
+    tonex.pb_focus = tonex.chain_order[5];
+    tonex.selected_node = TonexSelection::Block(tonex.pb_focus as usize);
+    tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+}
+
 /// "fx-limit": a preset with two delays (Delay and Mod 2 slots), and the message for a third.
 fn fx_limit(tonex: &mut TonexManager) {
     use pod_midi::tonex::{fx_encode_model, FX_MOD2, FX_REVERB};
@@ -438,5 +635,95 @@ fn fx_limit(tonex: &mut TonexManager) {
     tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
     if std::env::var_os("OPENRIG_SHOT_NO_MODAL").is_none() && tonex.limit_prompt.is_none() {
         tonex.limit_prompt = tonex.fx_limit_reason(FX_REVERB, FX_DELAY, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pod_midi::tonex::{fx_effective_block, fx_sub_model};
+
+    /// A manager on the showcase setlist with slot 01 loaded, as every scene starts.
+    fn showcase() -> TonexManager {
+        let mut t = TonexManager::new(egui::Context::default());
+        t.setlists.push(crate::tonex_artists::showcase_setlist());
+        t.active_setlist = t.setlists.len() - 1;
+        t.demo_load_slot(0);
+        t
+    }
+
+    #[test]
+    fn scenes_start_on_slot_01_as_saved() {
+        let t = showcase();
+        let saved = &t.presets()[0];
+        assert_eq!(t.active_slot, 0);
+        assert_eq!(t.fx[FX_NAM1].model, saved.fx[FX_NAM1].model, "the flow shows slot 01, not what was live");
+        assert!(!t.is_dirty() && t.unsaved_changes().is_none());
+    }
+
+    #[test]
+    fn feature_scenes_show_the_effect_they_are_named_for() {
+        for (scene, slot, effect, sub) in [
+            ("fx-harmonizer", FX_PITCH, FX_PITCH, 6),
+            ("fx-4tap", FX_DELAY, FX_DELAY, 6),
+            ("fx-acoustic", FX_FILTER, FX_ACOUSTIC, 4),
+            ("fx-freeze", FX_MOD2, FX_FREEZE, 0),
+            ("fx-cab-dual-ir", FX_CAB1, FX_CAB1, 0),
+        ] {
+            let mut t = showcase();
+            assert_eq!(feature_scene(&mut t, scene), Some(slot), "{scene}");
+            let m = t.fx[slot].model;
+            assert_eq!((fx_effective_block(slot, m), fx_sub_model(slot, m)), (effect, sub), "{scene}");
+            assert!(t.fx[slot].enabled, "{scene}");
+            t.demo_mark_saved();
+            assert!(!t.is_dirty(), "{scene}: no unsaved marks");
+        }
+        let mut t = showcase();
+        assert!(feature_scene(&mut t, "fx-4tap").is_some());
+        assert!(t.fx_tone.dly_kill_dry() && t.fx_tone.dly_lo_cc > 0 && t.fx_tone.dly_hi_cc > 0);
+        let mut t = showcase();
+        assert!(feature_scene(&mut t, "fx-cab-dual-ir").is_some());
+        assert!(t.cab_mics[0].dual_ir_mix() && !t.cab1_long(0), "the Dual Custom IR Mix row shows");
+        assert!(t.live_cab_ir.iter().flatten().all(|p| p.starts_with("IRs/")));
+    }
+
+    #[test]
+    fn the_nam_scene_shows_a_relative_capture_with_its_meta() {
+        let mut t = showcase();
+        assert_eq!(feature_scene(&mut t, "fx-nam"), Some(FX_NAM1));
+        let p = &t.presets()[t.active_slot as usize];
+        let path = p.capture_path.as_deref().expect("the NAM card shows a capture");
+        assert!(path.starts_with("Captures/") && path.ends_with(".nam"), "{path}");
+        assert!(!p.nam1_meta_note.is_empty(), "the loudness / calibration line shows");
+        t.demo_mark_saved();
+        assert!(!t.is_dirty(), "no unsaved marks");
+    }
+
+    #[test]
+    fn scenes_show_demo_audio_devices_never_this_pcs() {
+        let mut t = showcase();
+        t.output_devices = vec![AudioEndpoint { id: "real".into(), name: "Headphones (9- Shure MV7)".into(), is_default: true, likely_bluetooth: false }];
+        t.audio.output_device_id = Some("real".into());
+        use_demo_audio_devices(&mut t);
+        assert!(t.output_devices.iter().chain(&t.input_devices).all(|d| d.id.starts_with("demo-")));
+        let sel = t.audio.output_device_id.as_deref().expect("the mirror output shows a device");
+        assert!(t.output_devices.iter().any(|d| d.id == sel), "the selected output is one of the demo devices");
+    }
+
+    #[test]
+    fn the_knob_drawer_scene_opens_the_drawer_alone() {
+        let mut t = showcase();
+        t.show_hardware_drawer = true;
+        assert_eq!(feature_scene(&mut t, "knob-drawer"), None);
+        assert!(t.show_knob_drawer && !t.show_hardware_drawer);
+        assert_eq!(feature_scene(&mut t, "hero"), None, "other scenes are left alone");
+    }
+
+    #[test]
+    fn demo_downloads_carry_no_local_paths() {
+        for l in demo_downloads() {
+            assert!(l.path.is_relative() && l.path.starts_with("TONE3000"), "{:?}", l.path);
+            assert!(l.credit.url.starts_with("https://www.tone3000.com/tones/"));
+        }
     }
 }

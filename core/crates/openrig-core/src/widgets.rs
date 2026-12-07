@@ -341,6 +341,75 @@ pub fn wheel_steps(ui: &egui::Ui, resp: &egui::Response) -> i32 {
     line_steps + point_steps
 }
 
+/// Keyboard arrow fine-tuning (`ArrowLeft`/`ArrowDown` = -1, `ArrowRight`/`ArrowUp` = +1;
+/// hold `Shift` for ±5) on a hovered or most-recently-clicked slider when no text input is active.
+///
+/// Clicking or dragging a slider remembers it as the active keyboard target so the user can fine-tune
+/// it with arrow keys without holding the cursor over it. Hovering a different slider takes priority
+/// immediately, and `Escape` clears the active target.
+fn arrow_steps(ui: &egui::Ui, resp: &egui::Response) -> i32 {
+    let active_key = egui::Id::new("openrig_slider_arrow_active");
+    let hover_key = egui::Id::new("openrig_slider_arrow_hover");
+    let frame = ui.ctx().cumulative_pass_nr();
+
+    if resp.clicked_by(egui::PointerButton::Primary)
+        || resp.dragged_by(egui::PointerButton::Primary)
+    {
+        ui.ctx().data_mut(|d| d.insert_temp(active_key, resp.id));
+    }
+    if resp.hovered() {
+        ui.ctx().data_mut(|d| d.insert_temp(hover_key, (frame, resp.id)));
+    }
+    if ui.ctx().wants_keyboard_input() {
+        return 0;
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ui.ctx().data_mut(|d| d.remove::<egui::Id>(active_key));
+        return 0;
+    }
+
+    let is_target = if resp.hovered() {
+        true
+    } else {
+        let active: Option<egui::Id> = ui.ctx().data(|d| d.get_temp(active_key));
+        let last_hover: Option<(u64, egui::Id)> = ui.ctx().data(|d| d.get_temp(hover_key));
+        let another_hovered = last_hover
+            .is_some_and(|(f, id)| id != resp.id && frame.saturating_sub(f) <= 1);
+        active == Some(resp.id) && !another_hovered
+    };
+    if !is_target || resp.has_focus() {
+        // When egui itself focused the slider (e.g. Tab), egui::Slider already handled arrow keys
+        // for this frame; skip here to avoid double-stepping.
+        return 0;
+    }
+
+    let mut delta = 0i32;
+    ui.input_mut(|i| {
+        if i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight)
+            || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp)
+        {
+            delta += 5;
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+            || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+        {
+            delta += 1;
+        }
+        if i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft)
+            || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown)
+        {
+            delta -= 5;
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+            || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+        {
+            delta -= 1;
+        }
+    });
+    if delta != 0 {
+        ui.ctx().data_mut(|d| d.insert_temp(active_key, resp.id));
+    }
+    delta
+}
+
 /// Pure helper: steps `value` by `steps * step` snapped cleanly to `step` multiples inside `range`
 /// with no floating-point drift or `-0.0`.
 pub fn step_f32_quantized(
@@ -372,7 +441,7 @@ pub fn apply_wheel_f32(
     range: std::ops::RangeInclusive<f32>,
     step: f32,
 ) -> bool {
-    let steps = wheel_steps(ui, resp);
+    let steps = wheel_steps(ui, resp) + arrow_steps(ui, resp);
     if steps == 0 {
         return false;
     }
@@ -386,7 +455,7 @@ pub fn apply_wheel_f32(
     }
 }
 
-/// Applies mouse-wheel stepping to a `u8` slider by `step` units per detent while hovered.
+/// Applies mouse-wheel & keyboard-arrow stepping to a `u8` slider by `step` units per detent.
 pub fn apply_wheel_u8(
     ui: &egui::Ui,
     resp: &mut egui::Response,
@@ -394,7 +463,7 @@ pub fn apply_wheel_u8(
     range: std::ops::RangeInclusive<u8>,
     step: u8,
 ) -> bool {
-    let steps = wheel_steps(ui, resp);
+    let steps = wheel_steps(ui, resp) + arrow_steps(ui, resp);
     if steps == 0 {
         return false;
     }
@@ -471,7 +540,7 @@ pub fn apply_wheel_u8_distinct(
     range: std::ops::RangeInclusive<u8>,
     fmt: impl Fn(u8) -> String,
 ) -> bool {
-    let steps = wheel_steps(ui, resp);
+    let steps = wheel_steps(ui, resp) + arrow_steps(ui, resp);
     if steps == 0 {
         return false;
     }
@@ -616,6 +685,66 @@ mod tests {
             egui::Event::PointerButton { pos: item_pt, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
         ]);
         assert!(clicked_map, "Clicking 'Map Key' inside Panels row context_menu must fire (item_pt={item_pt:?} ir_h={ir_h:?} ir_p={ir_p:?} ir_r={ir_r:?})");
+    }
+
+    #[test]
+    fn slider_arrow_keys_fine_tune_hovered_and_last_clicked() {
+        let ctx = egui::Context::default();
+        let mut a: u8 = 50;
+        let mut b: u8 = 50;
+        let mut t = 0.0;
+        let pct = |v: u8| format!("{}%", (v as u32 * 100) / 127);
+
+        let mut step = |a: &mut u8, b: &mut u8, shift: bool, events: Vec<egui::Event>| -> (egui::Rect, egui::Rect) {
+            t += 1.0 / 60.0;
+            let mut ra = egui::Rect::NOTHING;
+            let mut rb = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))),
+                time: Some(t),
+                modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut r1 = ui.add(crate::rig::primary_slider(ui, a, 0..=127).show_value(false));
+                    apply_wheel_u8_distinct(ui, &mut r1, a, 0..=127, pct);
+                    ra = r1.rect;
+                    let mut r2 = ui.add(crate::rig::primary_slider(ui, b, 0..=127).show_value(false));
+                    apply_wheel_u8_distinct(ui, &mut r2, b, 0..=127, pct);
+                    rb = r2.rect;
+                });
+            });
+            (ra, rb)
+        };
+
+        let key = |k: egui::Key, shift: bool| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+        };
+
+        let (ra, rb) = step(&mut a, &mut b, false, vec![]);
+        // Hover slider A and tap ArrowRight -> advances A by 1 distinct %, leaves B alone.
+        let p0 = pct(a);
+        step(&mut a, &mut b, false, vec![egui::Event::PointerMoved(ra.center()), key(egui::Key::ArrowRight, false)]);
+        assert_ne!(pct(a), p0, "hovered slider must step on ArrowRight");
+        assert_eq!(b, 50);
+
+        // Move mouse completely away from both sliders: A is still the active target -> ArrowLeft steps it back.
+        let after_right = a;
+        step(&mut a, &mut b, false, vec![egui::Event::PointerMoved(pos2(380.0, 180.0)), key(egui::Key::ArrowLeft, false)]);
+        assert!(a < after_right, "last-adjusted slider stays arrow-tunable after pointer leaves");
+
+        // Now hover slider B and tap Shift+ArrowRight -> B takes priority and steps coarsely (+5%).
+        let a_before_b = a;
+        step(&mut a, &mut b, false, vec![egui::Event::PointerMoved(rb.center())]);
+        step(&mut a, &mut b, true, vec![key(egui::Key::ArrowRight, true)]);
+        assert_eq!(a, a_before_b, "hovering B must prevent A from consuming arrow key");
+        assert!(b >= 55, "Shift+ArrowRight must step B coarsely, got {b}");
     }
 }
 

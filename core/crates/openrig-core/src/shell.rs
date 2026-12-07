@@ -271,15 +271,32 @@ impl CoreShell {
 
     /// Renders the shared GitHub Updater modal and Support & About OpenRig modal.
     pub fn show_modals(&mut self, ctx: &egui::Context) {
+        self.show_modals_with(ctx, |_| {});
+    }
+
+    /// Like [`Self::show_modals`], invoking `before_update` right before the updater downloads,
+    /// applies, or restarts into an update so the host app can snapshot setlists & settings first.
+    pub fn show_modals_with(
+        &mut self,
+        ctx: &egui::Context,
+        mut before_update: impl FnMut(&mut CoreShell),
+    ) {
         if let Some(act) = updater_view::show(ctx, &mut self.updater) {
             match act {
                 UpdaterAction::CheckNow => self.updater.start_check(ctx.clone(), false),
                 UpdaterAction::DownloadAndInstall => {
+                    before_update(self);
                     self.updater.start_download_and_install(ctx.clone())
                 }
-                UpdaterAction::RestartToUpdate => self.updater.restart_to_update(),
+                UpdaterAction::RestartToUpdate => {
+                    before_update(self);
+                    self.updater.restart_to_update()
+                }
                 UpdaterAction::CancelBuild => self.updater.cancel_build(),
-                UpdaterAction::UpdateAnyway => self.updater.update_anyway(ctx.clone()),
+                UpdaterAction::UpdateAnyway => {
+                    before_update(self);
+                    self.updater.update_anyway(ctx.clone())
+                }
             }
         }
         if let Some(act) = support_view::show_modal_with_licenses(
@@ -399,6 +416,10 @@ pub trait RigModule: Sized + 'static {
     /// Called once per frame after [`CoreShell`] checks auto-exit and captures window geometry.
     fn update(&mut self, ctx: &egui::Context, shell: &mut CoreShell);
 
+    /// Optional hook called right before the in-app updater applies or restarts into an update,
+    /// so the app can create an automatic backup of its setlists and settings beforehand.
+    fn before_app_update(&mut self, _shell: &mut CoreShell) {}
+
     /// Optional shutdown hook called right before the window exits.
     fn on_exit(&mut self, _shell: &mut CoreShell) {}
 }
@@ -436,7 +457,8 @@ impl<R: RigModule> eframe::App for OpenRigHost<R> {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.shell.begin_frame(ctx);
         self.rig.update(ctx, &mut self.shell);
-        self.shell.show_modals(ctx);
+        self.shell
+            .show_modals_with(ctx, |shell| self.rig.before_app_update(shell));
     }
 }
 

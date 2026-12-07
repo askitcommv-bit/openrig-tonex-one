@@ -65,12 +65,21 @@ pub fn send(method: &str, url: &Url, headers: &[(&str, &str)], body: &[u8]) -> R
     platform::send(method, url, headers, body)
 }
 
-/// GET following up to five redirects; `auth` (a bearer token) is only sent to `url`'s host.
+/// Whether the TONE3000 sign-in token may go to `url`: HTTPS on tone3000.com or a subdomain only.
+/// Download links (`model_url`) come from the API and may point at file storage elsewhere; those
+/// are signed URLs that don't need the token, and must never receive it.
+pub fn may_carry_token(url: &Url) -> bool {
+    let host = url.host.to_ascii_lowercase();
+    url.secure && (host == "tone3000.com" || host.ends_with(".tone3000.com"))
+}
+
+/// GET following up to five redirects; `auth` (a bearer token) is only sent to `url`'s host, and
+/// only when that host is TONE3000's own ([`may_carry_token`]).
 pub fn get(url: &str, auth: Option<&str>, accept_json: bool) -> Result<Response, String> {
     let first = Url::parse(url)?;
     let mut url = first.clone();
     for _ in 0..6 {
-        let bearer = auth.filter(|_| url.host == first.host).map(|t| format!("Bearer {t}"));
+        let bearer = auth.filter(|_| url.host == first.host && may_carry_token(&url)).map(|t| format!("Bearer {t}"));
         let mut headers = Vec::new();
         if let Some(b) = &bearer {
             headers.push(("Authorization", b.as_str()));
@@ -338,5 +347,18 @@ mod tests {
         assert_eq!(u.join("y.nam").unwrap().path, "/api/v1/y.nam");
         assert_eq!(u.join("https://cdn.example.com/a?sig=1").unwrap().host, "cdn.example.com");
         assert!(Url::parse("ftp://x").is_err());
+    }
+
+    /// Gear Forum #63 (Richard_G): the token must not follow `model_url` to another host.
+    #[test]
+    fn token_only_goes_to_tone3000_over_https() {
+        let ok = |u: &str| may_carry_token(&Url::parse(u).unwrap());
+        assert!(ok("https://www.tone3000.com/api/v1/models?tone_id=4"));
+        assert!(ok("https://tone3000.com/x"));
+        assert!(ok("https://CDN.Tone3000.com/files/a.nam"));
+        assert!(!ok("http://www.tone3000.com/api/v1/models"));
+        assert!(!ok("https://cdn.example.com/a.nam?sig=1"));
+        assert!(!ok("https://tone3000.com.evil.example/a"));
+        assert!(!ok("https://eviltone3000.com/a"));
     }
 }

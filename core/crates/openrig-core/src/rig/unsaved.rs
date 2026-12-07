@@ -31,21 +31,20 @@ pub fn with_hover(hover: &str, changes: &[String]) -> String {
 
 /// [`left_label`](super::left_label) for a setting: red when it differs from the saved preset
 /// (`saved` = the saved value as shown, e.g. "40%"), with "Saved: 40%" on hover.
-pub fn setting_label(ui: &mut egui::Ui, width: f32, text: &str, size: f32, saved: Option<&str>) {
+pub fn setting_label(ui: &mut egui::Ui, width: f32, text: &str, size: f32, saved: Option<&str>) -> egui::Response {
     let rich = RichText::new(text).size(size);
     let Some(saved) = saved else {
-        super::left_label(ui, width, rich);
-        return;
+        return super::left_label(ui, width, rich);
     };
     let widget_text: egui::WidgetText = rich.color(UNSAVED).into();
     let galley = widget_text.into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body);
     let row_h = ui.spacing().interact_size.y.max(galley.size().y);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
     if ui.is_rect_visible(rect) {
         let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(pos, galley, UNSAVED);
     }
-    resp.on_hover_text(format!("Saved: {saved}"));
+    resp.on_hover_text(format!("Saved: {saved}"))
 }
 
 /// A tick across an egui slider (`slider` = its response) where the saved value sits, at

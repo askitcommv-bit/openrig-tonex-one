@@ -10,6 +10,7 @@ extern int   memcmp(const void *a, const void *b, size_t n);
 #define CAB_PART_LEN   48u
 #define CAB_NUM_PARTS  22u  /* 22 * 48 = 1056 >= 1024 samples (one unit, normal layout) */
 #define CAB_POOL_PARTS (CAB_NUM_PARTS * CAB_NUM_UNITS) /* both units' partitions: 44 */
+#define CAB_BUILD_PARTS 6u  /* partition spectra per cab_ir_switch_step slice */
 #define CAB_LONG_PARTS 43u  /* 43 * 48 = 2064 >= 2048: a long IR on CAB 1 uses both units' partitions */
 #define CAB_BINS       65u  /* N/2 + 1 = 65 complex frequency bins */
 #define CAB_ALIGN_MAX  256u /* up to 5.33 ms @ 48 kHz */
@@ -65,18 +66,28 @@ static float g_fdl_im[CAB_POOL_PARTS][CAB_BINS] __attribute__((section(".dtcm"))
 static uint8_t g_long_mode = 0u; /* 1: unit 0 runs a long IR over the whole pool */
 
 typedef struct {
+    float   b0, b1, b2, a1, a2;
+    uint8_t active;
+} cab_bq_t;
+
+typedef struct {
     uint32_t      part0;  /* first pool partition */
     uint32_t      nparts; /* partitions in use (0: unit passes audio through) */
     float         overlap[CAB_PART_LEN];
     float         align_buf[CAB_ALIGN_MAX];
     uint32_t      align_wr;
     uint32_t      fdl_pos;
-    float         hp_z1, hp_z2;
-    float         lp_z1, lp_z2;
+    cab_bq_t      hp_bq[2];
+    cab_bq_t      lp_bq[2];
+    float         hp_z[2][2];
+    float         lp_z[2][2];
+    uint8_t       cut_p0, cut_p1, cut_slopes, cut_valid;
     cab_mic_cfg_t mic_cfg;
     uint8_t       loaded_model;
     uint8_t       has_custom;
     uint8_t       custom_active;
+    uint8_t       build_model; /* built-in cab being built in slices (cab_ir_switch_step), 0 = none */
+    uint8_t       build_pos;   /* its next slice: synthesis phases, then partition groups */
 } cab_engine_t;
 
 static cab_engine_t g_cab[CAB_NUM_UNITS] __attribute__((section(".dtcm")));
@@ -413,7 +424,50 @@ static void apply_mic_to_ir(const float base_ir[CAB_IR_SAMPLES], float out_ir[CA
     }
 }
 
-static void synthesize_cab_with_mics(uint8_t model, const cab_mic_cfg_t *mic, float ir[CAB_IR_SAMPLES]) {
+/* Built-in cab synthesis in CAB_SYNTH_PHASES parts (each ~0.1-0.25 ms), so a preset switch can
+ * spread it over audio blocks: 0 speaker + cabinet, 1 Mic 1, 2 Mic 2, 3 blend + window + trim.
+ * `ir` keeps the speaker IR from phase 0 until phase 3 writes the result over it. */
+#define CAB_SYNTH_PHASES 4u
+static void synth_phase(uint32_t phase, uint8_t model, const cab_mic_cfg_t *mic, float ir[CAB_IR_SAMPLES]) {
+    float room_amt = (float)(mic->room_mix & 0x7Fu) * (1.0f / 127.0f);
+    int dual = (mic->mic2_type >= 1u && mic->mic2_type <= MIC_COUNT);
+    if (phase == 1u) {
+        apply_mic_to_ir(ir, g_mic_ir1, mic->mic1_type, mic->mic1_pos, mic->mic1_angle, mic->mic1_dist, room_amt);
+        return;
+    }
+    if (phase == 2u) {
+        if (dual) {
+            apply_mic_to_ir(ir, g_mic_ir2, (uint8_t)(mic->mic2_type - 1u),
+                            mic->mic2_pos, mic->mic2_angle, mic->mic2_dist, room_amt);
+        }
+        return;
+    }
+    if (phase == 3u) {
+        int mute1 = (mic->reserved & 1u) != 0u;
+        int mute2 = (mic->reserved & 2u) != 0u;
+        if (dual) {
+            float b = (float)(mic->mic_blend & 0x7Fu) * (1.0f / 127.0f);
+            float g1 = mute1 ? 0.0f : (mute2 ? 1.0f : (1.0f - b));
+            float g2 = mute2 ? 0.0f : (mute1 ? ((mic->mic2_phase & 1u) ? -1.0f : 1.0f) : ((mic->mic2_phase & 1u) ? -b : b));
+            for (uint32_t n = 0u; n < CAB_IR_SAMPLES; n++) {
+                ir[n] = g1 * g_mic_ir1[n] + g2 * g_mic_ir2[n];
+            }
+        } else if (mute1) {
+            memset(ir, 0, CAB_IR_SAMPLES * sizeof(float));
+        } else {
+            memcpy(ir, g_mic_ir1, CAB_IR_SAMPLES * sizeof(float));
+        }
+        /* Smooth window fade-out on final 64 samples */
+        for (uint32_t n = CAB_IR_SAMPLES - 64u; n < CAB_IR_SAMPLES; n++) {
+            float w = (float)(CAB_IR_SAMPLES - 1u - n) * (1.0f / 63.0f);
+            ir[n] *= w;
+        }
+        /* Exact studio unity calibration (-2 dB trim so +4..+5 dB presence peaks average ~0 dB unity!) */
+        for (uint32_t n = 0u; n < CAB_IR_SAMPLES; n++) {
+            ir[n] *= 0.78f;
+        }
+        return;
+    }
     memset(ir, 0, CAB_IR_SAMPLES * sizeof(float));
     uint8_t idx = (model >= 1u && model < CAB_NUM_MODELS) ? (model - 1u) : 0u;
     const cab_voice_t *v = &CAB_VOICES[idx];
@@ -440,34 +494,10 @@ static void synthesize_cab_with_mics(uint8_t model, const cab_mic_cfg_t *mic, fl
             ir[n] += v->r2_g * g_mic_ir1[n - (uint32_t)v->r2_s];
         }
     }
+}
 
-    /* 2. Apply Mic 1 (and optional Dual-Mic 2 with blend & phase!) */
-    float room_amt = (float)(mic->room_mix & 0x7Fu) * (1.0f / 127.0f);
-    apply_mic_to_ir(ir, g_mic_ir1, mic->mic1_type, mic->mic1_pos, mic->mic1_angle, mic->mic1_dist, room_amt);
-
-    if (mic->mic2_type >= 1u && mic->mic2_type <= MIC_COUNT) {
-        apply_mic_to_ir(ir, g_mic_ir2, (uint8_t)(mic->mic2_type - 1u),
-                        mic->mic2_pos, mic->mic2_angle, mic->mic2_dist, room_amt);
-        float b = (float)(mic->mic_blend & 0x7Fu) * (1.0f / 127.0f);
-        float g1 = 1.0f - b;
-        float g2 = (mic->mic2_phase & 1u) ? -b : b;
-        for (uint32_t n = 0u; n < CAB_IR_SAMPLES; n++) {
-            ir[n] = g1 * g_mic_ir1[n] + g2 * g_mic_ir2[n];
-        }
-    } else {
-        memcpy(ir, g_mic_ir1, CAB_IR_SAMPLES * sizeof(float));
-    }
-
-    /* Smooth window fade-out on final 64 samples */
-    for (uint32_t n = CAB_IR_SAMPLES - 64u; n < CAB_IR_SAMPLES; n++) {
-        float w = (float)(CAB_IR_SAMPLES - 1u - n) * (1.0f / 63.0f);
-        ir[n] *= w;
-    }
-
-    /* Exact studio unity calibration (-2 dB trim so +4..+5 dB presence peaks average ~0 dB unity!) */
-    for (uint32_t n = 0u; n < CAB_IR_SAMPLES; n++) {
-        ir[n] *= 0.78f;
-    }
+static void synthesize_cab_with_mics(uint8_t model, const cab_mic_cfg_t *mic, float ir[CAB_IR_SAMPLES]) {
+    for (uint32_t p = 0u; p < CAB_SYNTH_PHASES; p++) synth_phase(p, model, mic, ir);
 }
 
 void cab_ir_default_mic(cab_mic_cfg_t *m, int unit) {
@@ -541,10 +571,11 @@ void cab_ir_reset(int unit) {
     }
     memset(e->overlap, 0, sizeof(e->overlap));
     memset(e->align_buf, 0, sizeof(e->align_buf));
-    e->align_wr = 0u;
-    e->fdl_pos  = 0u;
-    e->hp_z1 = e->hp_z2 = 0.0f;
-    e->lp_z1 = e->lp_z2 = 0.0f;
+    e->align_wr  = 0u;
+    e->fdl_pos   = 0u;
+    memset(e->hp_z, 0, sizeof(e->hp_z));
+    memset(e->lp_z, 0, sizeof(e->lp_z));
+    e->cut_valid = 0u;
 }
 
 void cab_ir_reset_all(void) {
@@ -578,10 +609,10 @@ int cab_ir_long_active(void) {
 
 /* Spectra of `n` samples (float `ir`, or int16 `pcm` x `scale`, or two int16 halves) into the
  * unit's partitions; samples past `n` are zero. */
-static void load_ir_partitions(cab_engine_t *e, const float *ir, const int16_t *pcm, const int16_t *pcm_tail,
-                               float scale, uint32_t n) {
+static void load_ir_partitions_range(cab_engine_t *e, const float *ir, const int16_t *pcm, const int16_t *pcm_tail,
+                                     float scale, uint32_t n, uint32_t p_first, uint32_t p_end) {
     float tmp[CAB_FFT_N];
-    for (uint32_t p = 0u; p < e->nparts; p++) {
+    for (uint32_t p = p_first; p < p_end; p++) {
         memset(tmp, 0, sizeof(tmp));
         uint32_t base = p * CAB_PART_LEN;
         for (uint32_t i = 0u; i < CAB_PART_LEN; i++) {
@@ -596,6 +627,11 @@ static void load_ir_partitions(cab_engine_t *e, const float *ir, const int16_t *
         }
         rfft128_fwd(tmp, g_h_re[e->part0 + p], g_h_im[e->part0 + p]);
     }
+}
+
+static void load_ir_partitions(cab_engine_t *e, const float *ir, const int16_t *pcm, const int16_t *pcm_tail,
+                               float scale, uint32_t n) {
+    load_ir_partitions_range(e, ir, pcm, pcm_tail, scale, n, 0u, e->nparts);
 }
 
 static void mark_custom(cab_engine_t *e) {
@@ -622,6 +658,27 @@ void cab_ir_load_i16(int unit, const int16_t pcm[CAB_IR_SAMPLES], float scale) {
     mark_custom(e);
 }
 
+__attribute__((optimize("Os")))
+void cab_ir_load_dual_i16(const int16_t pcm1[CAB_IR_SAMPLES], float scale1,
+                          const int16_t pcm2[CAB_IR_SAMPLES], float scale2,
+                          const cab_mic_cfg_t *cfg) {
+    if (!pcm1 || !pcm2 || !cfg) return;
+    set_layout(0u);
+    cab_engine_t *e = &g_cab[0];
+    uint8_t b_cc = cfg->mic_blend & 0x7Fu;
+    float b  = (b_cc == 64u) ? 0.5f : ((float)b_cc * (1.0f / 127.0f));
+    float w1 = (cfg->reserved & CAB_FLAG_MIC1_MUTE) ? 0.0f : (1.0f - b);
+    float w2 = (cfg->reserved & CAB_FLAG_MIC2_MUTE) ? 0.0f : b;
+    if (cfg->mic2_phase & 1u) w2 = -w2;
+    w1 *= scale1;
+    w2 *= scale2;
+    for (uint32_t i = 0u; i < CAB_IR_SAMPLES; i++) {
+        g_synth_ir[i] = (float)pcm1[i] * w1 + (float)pcm2[i] * w2;
+    }
+    load_ir_partitions(e, g_synth_ir, 0, 0, 1.0f, CAB_IR_SAMPLES);
+    mark_custom(e);
+}
+
 void cab_ir_load_long(const int16_t head[CAB_IR_SAMPLES], const int16_t tail[CAB_IR_SAMPLES], float scale) {
     set_layout(1u);
     cab_engine_t *e = &g_cab[0];
@@ -635,15 +692,16 @@ void cab_ir_load_builtin(int unit, uint8_t model) {
     if (unit == 0) set_layout(0u);
     else if (g_long_mode) return;
     cab_engine_t *e = &g_cab[unit];
+    /* The scratch IR is shared: a build in slices under way starts its synthesis again */
+    for (uint32_t u = 0u; u < CAB_NUM_UNITS; u++) g_cab[u].build_pos = 0u;
     synthesize_cab_with_mics(m, &e->mic_cfg, g_synth_ir);
     load_ir_partitions(e, g_synth_ir, 0, 0, 1.0f, CAB_IR_SAMPLES);
     e->loaded_model  = m;
     e->custom_active = 0u;
 }
 
-void cab_ir_set_mic_cfg(int unit, const cab_mic_cfg_t *cfg) {
-    if (unit < 0 || unit >= (int)CAB_NUM_UNITS || !cfg) return;
-    cab_engine_t *e = &g_cab[unit];
+/* Stores a unit's mic setup; returns 1 when the setup the synthesis uses has changed. */
+static int store_mic_cfg(cab_engine_t *e, const cab_mic_cfg_t *cfg) {
     cab_mic_cfg_t c = *cfg;
     c.mic1_type  &= 7u;
     c.mic1_pos   &= 0x7Fu;
@@ -656,13 +714,144 @@ void cab_ir_set_mic_cfg(int unit, const cab_mic_cfg_t *cfg) {
     c.mic_blend  &= 0x7Fu;
     c.mic2_phase &= 1u;
     c.room_mix   &= 0x7Fu;
-    c.reserved    = 0u;
+    c.reserved   &= 0x7Fu;
 
-    int changed = (memcmp(&e->mic_cfg, &c, sizeof(c)) != 0);
+    cab_mic_cfg_t prev_s = e->mic_cfg;
+    cab_mic_cfg_t next_s = c;
+    prev_s.reserved &= (CAB_FLAG_MIC1_MUTE | CAB_FLAG_MIC2_MUTE);
+    next_s.reserved &= (CAB_FLAG_MIC1_MUTE | CAB_FLAG_MIC2_MUTE);
     e->mic_cfg = c;
-    if (changed && !e->custom_active) {
+    return memcmp(&prev_s, &next_s, sizeof(prev_s)) != 0;
+}
+
+void cab_ir_set_mic_cfg(int unit, const cab_mic_cfg_t *cfg) {
+    if (unit < 0 || unit >= (int)CAB_NUM_UNITS || !cfg) return;
+    cab_engine_t *e = &g_cab[unit];
+    if (store_mic_cfg(e, cfg) && !e->custom_active) {
         cab_ir_load_builtin(unit, e->loaded_model);
     }
+}
+
+/* The built-in model cab_ir_process would load for block model `fx_model`, or 0 if it keeps
+ * what is loaded; `resynth`: the mic setup changed, so a built-in cab is synthesized again. */
+static uint8_t builtin_needed(const cab_engine_t *e, uint8_t fx_model, int resynth) {
+    uint8_t want = (fx_model < CAB_NUM_MODELS) ? fx_model : CAB_MODEL_MESA_412_V30;
+    if (want == CAB_MODEL_CUSTOM) {
+        if (e->custom_active) return 0u;
+        uint8_t m = e->has_custom ? e->loaded_model : CAB_MODEL_MESA_412_V30;
+        if (m < 1u || m >= CAB_NUM_MODELS) m = CAB_MODEL_MESA_412_V30;
+        return (m != e->loaded_model || resynth) ? m : 0u;
+    }
+    return (want != e->loaded_model || e->custom_active || resynth) ? want : 0u;
+}
+
+void cab_ir_switch_begin(int unit, const cab_mic_cfg_t *cfg, uint8_t fx_model) {
+    if (unit < 0 || unit >= (int)CAB_NUM_UNITS || !cfg) return;
+    cab_engine_t *e = &g_cab[unit];
+    int resynth = store_mic_cfg(e, cfg);
+    e->build_model = 0u;
+    if (unit == 0) {
+        uint8_t m = builtin_needed(e, fx_model, resynth);
+        if (m) set_layout(0u); /* may leave unit 1 needing its cab again: begin unit 1 after this */
+        e->build_model = m;
+    } else if (e->nparts) {
+        e->build_model = builtin_needed(e, fx_model, resynth);
+    }
+    e->build_pos = 0u;
+}
+
+int cab_ir_switch_step(void) {
+    for (uint32_t u = 0u; u < CAB_NUM_UNITS; u++) {
+        cab_engine_t *e = &g_cab[u];
+        if (!e->build_model) continue;
+        uint32_t pos = e->build_pos++;
+        if (pos < CAB_SYNTH_PHASES) {
+            synth_phase(pos, e->build_model, &e->mic_cfg, g_synth_ir);
+            return 0;
+        }
+        uint32_t p0 = (pos - CAB_SYNTH_PHASES) * CAB_BUILD_PARTS;
+        uint32_t p1 = p0 + CAB_BUILD_PARTS;
+        if (p1 > e->nparts) p1 = e->nparts;
+        load_ir_partitions_range(e, g_synth_ir, 0, 0, 1.0f, CAB_IR_SAMPLES, p0, p1);
+        if (p1 >= e->nparts) {
+            e->loaded_model  = e->build_model;
+            e->custom_active = 0u;
+            e->build_model   = 0u;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+__attribute__((optimize("Os")))
+static void cab_design_1st(cab_bq_t *bq, float fc, int hp) {
+    float w = TWO_PI * fc * (1.0f / 48000.0f);
+    float k = cab_sin(w) / (1.0f + cab_cos(w));
+    float inv = 1.0f / (1.0f + k);
+    bq->b0 = hp ? inv : (k * inv);
+    bq->b1 = hp ? -inv : (k * inv);
+    bq->b2 = 0.0f;
+    bq->a1 = (k - 1.0f) * inv;
+    bq->a2 = 0.0f;
+    bq->active = 1u;
+}
+
+__attribute__((optimize("Os")))
+static void cab_design_2nd(cab_bq_t *bq, float fc, int hp, float q) {
+    float w = TWO_PI * fc * (1.0f / 48000.0f);
+    float s = cab_sin(w);
+    float c = cab_cos(w);
+    float alpha = s / (2.0f * q);
+    float inv = 1.0f / (1.0f + alpha);
+    float k = hp ? (1.0f + c) : (1.0f - c);
+    bq->b0 = 0.5f * k * inv;
+    bq->b1 = (hp ? -k : k) * inv;
+    bq->b2 = bq->b0;
+    bq->a1 = -2.0f * c * inv;
+    bq->a2 = (1.0f - alpha) * inv;
+    bq->active = 1u;
+}
+
+__attribute__((optimize("Os")))
+static void cab_design_cut(cab_bq_t sec[2], float fc, int hp, uint8_t slope, int enable) {
+    sec[0].active = 0u;
+    sec[1].active = 0u;
+    if (!enable) return;
+    switch (slope & 3u) {
+    case 1u: /* 6 dB/oct (1st-order) */
+        cab_design_1st(&sec[0], fc, hp);
+        break;
+    case 2u: /* 18 dB/oct (3rd-order Butterworth) */
+        cab_design_2nd(&sec[0], fc, hp, 1.0f);
+        cab_design_1st(&sec[1], fc, hp);
+        break;
+    case 3u: /* 24 dB/oct (4th-order Butterworth) */
+        cab_design_2nd(&sec[0], fc, hp, 0.5411961f);
+        cab_design_2nd(&sec[1], fc, hp, 1.3065630f);
+        break;
+    default: /* 0: 12 dB/oct (2nd-order Butterworth) */
+        cab_design_2nd(&sec[0], fc, hp, 0.7071068f);
+        break;
+    }
+}
+
+__attribute__((optimize("Os")))
+static void cab_update_cuts(cab_engine_t *e, uint8_t p0, uint8_t p1, uint8_t slopes) {
+    float fc_hp = 20.0f * cab_pow2((float)p0 * (3.9069f / 127.0f));
+    float fc_lp = 2000.0f * cab_pow2((float)p1 * (3.170f / 127.0f));
+    cab_design_cut(e->hp_bq, fc_hp, 1, slopes & 3u, p0 > 1u);
+    cab_design_cut(e->lp_bq, fc_lp, 0, (slopes >> 2) & 3u, p1 < 126u);
+    e->cut_p0     = p0;
+    e->cut_p1     = p1;
+    e->cut_slopes = slopes;
+    e->cut_valid  = 1u;
+}
+
+static inline float cab_bq_step(const cab_bq_t *bq, float z[2], float x) {
+    float y = bq->b0 * x + z[0];
+    z[0] = bq->b1 * x - bq->a1 * y + z[1];
+    z[1] = bq->b2 * x - bq->a2 * y;
+    return y;
 }
 
 void cab_ir_get_mic_cfg(int unit, cab_mic_cfg_t *out) {
@@ -719,24 +908,20 @@ void cab_ir_process(int unit, float l[48], float r[48], const fx_block_t *b) {
 
     rfft128_inv(g_acc_re, g_acc_im, g_time_out);
 
-    float p_hp  = (float)b->p[0] * (1.0f / 127.0f);
-    float p_lp  = (float)b->p[1] * (1.0f / 127.0f);
     float p_lvl = (float)b->p[2] * (1.0f / 127.0f);
     float p_dly = (float)b->p[3] * (1.0f / 127.0f);
 
-    float fc_hp = 20.0f * cab_pow2(p_hp * 3.9069f);
-    float fc_lp = 2000.0f * cab_pow2(p_lp * 3.170f);
     float gain  = cab_pow2((p_lvl - 0.5f) * 4.0f);
     float dly_s = p_dly * 240.0f;
 
-    float a_hp = cab_exp(-TWO_PI * fc_hp * (1.0f / 48000.0f));
-    float a_lp = 1.0f - cab_exp(-TWO_PI * fc_lp * (1.0f / 48000.0f));
-    int do_hp  = (b->p[0] > 1u);
-    int do_lp  = (b->p[1] < 126u);
+    uint8_t slopes = (e->mic_cfg.reserved >> CAB_FLAG_LO_SLOPE_SH) & 0x0Fu;
+    if (!e->cut_valid || e->cut_p0 != b->p[0] || e->cut_p1 != b->p[1] || e->cut_slopes != slopes) {
+        cab_update_cuts(e, b->p[0], b->p[1], slopes);
+    }
+    int do_hp0 = e->hp_bq[0].active, do_hp1 = e->hp_bq[1].active;
+    int do_lp0 = e->lp_bq[0].active, do_lp1 = e->lp_bq[1].active;
     int do_dly = (b->p[3] > 0u);
 
-    float hp_z1 = e->hp_z1, hp_z2 = e->hp_z2;
-    float lp_z1 = e->lp_z1, lp_z2 = e->lp_z2;
     uint32_t wr = e->align_wr;
     uint32_t d_int = (uint32_t)dly_s;
     float    d_frc = dly_s - (float)d_int;
@@ -745,16 +930,13 @@ void cab_ir_process(int unit, float l[48], float r[48], const fx_block_t *b) {
         float y = g_time_out[i] + e->overlap[i];
         e->overlap[i] = g_time_out[CAB_PART_LEN + i];
 
-        if (do_hp) {
-            float h1 = a_hp * (hp_z1 + y - hp_z2);
-            hp_z2 = y;
-            hp_z1 = h1;
-            y = h1;
+        if (do_hp0) {
+            y = cab_bq_step(&e->hp_bq[0], e->hp_z[0], y);
+            if (do_hp1) y = cab_bq_step(&e->hp_bq[1], e->hp_z[1], y);
         }
-        if (do_lp) {
-            lp_z1 += a_lp * (y - lp_z1);
-            lp_z2 += a_lp * (lp_z1 - lp_z2);
-            y = lp_z2;
+        if (do_lp0) {
+            y = cab_bq_step(&e->lp_bq[0], e->lp_z[0], y);
+            if (do_lp1) y = cab_bq_step(&e->lp_bq[1], e->lp_z[1], y);
         }
         y *= gain;
 
@@ -772,7 +954,5 @@ void cab_ir_process(int unit, float l[48], float r[48], const fx_block_t *b) {
         l[i] = y;
         r[i] = y;
     }
-    e->hp_z1 = hp_z1; e->hp_z2 = hp_z2;
-    e->lp_z1 = lp_z1; e->lp_z2 = lp_z2;
     e->align_wr = wr;
 }

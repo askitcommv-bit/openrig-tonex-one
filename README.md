@@ -4,6 +4,8 @@ Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite
 
 **❤️ [Support OpenRig](https://askit.fun/openrig/support/)**: OpenRig is free, with no ads and no tracking. If it's useful to you, a contribution keeps the app and the firmware going.
 
+**📖 [User guide and manual](https://askit.fun/openrig/tonex-one/#pedal-guide)**: footswitch modes, ALT functions, what the lights mean, the looper, Pedalboard mode, MIDI and the app, with a page for each ([Footswitch](https://askit.fun/openrig/tonex-one/#pg-footswitch) · [Lights](https://askit.fun/openrig/tonex-one/#pg-lights) · [Looper](https://askit.fun/openrig/tonex-one/#pg-looper) · [Pedalboard](https://askit.fun/openrig/tonex-one/#pg-pedalboard) · [MIDI](https://askit.fun/openrig/tonex-one/#pg-midi) · [The app](https://askit.fun/openrig/tonex-one/#pg-app)).
+
 > [!CAUTION]
 > **USE ENTIRELY AT YOUR OWN RISK — NO WARRANTY, NO LIABILITY**
 >

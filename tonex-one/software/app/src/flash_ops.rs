@@ -5,7 +5,9 @@
 //! per-sector IEEE CRC32 + automatic retries and final hardware SHA-256 verification before
 //! cold-rebooting into standalone OpenRig or factory stock IK firmware.
 
-use crate::sdp::{BUNDLED_BOOT_STUB, BUNDLED_FW_BIN, BUNDLED_FW_VERSION, BUNDLED_NAMB_BIN};
+use crate::sdp::{
+    BUNDLED_BOOT_STUB, BUNDLED_COLD_BIN, BUNDLED_FW_BIN, BUNDLED_FW_VERSION, BUNDLED_NAMB_BIN,
+};
 use pod_midi::tonex::{crc32_ieee, sha256_bytes, sha256_hex, TonexEvent, TonexMidi};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +25,11 @@ const FW_SLOT_SIZE: usize = 0x2_2000; // 136 KB
 const FW_MAX_LEN: usize = 0x2_1800 - 0x40;
 const NAMB_OFFSET: usize = FW_SLOT_OFFSET + FW_SLOT_SIZE; // 0x2_5000
 const NAMB_MAX_LEN: usize = 12 * 1024;
-const OPENRIG_IMAGE_SIZE: usize = NAMB_OFFSET + NAMB_MAX_LEN; // 160 KB (40 x 4 KB sectors)
+/// SDRAM cold-code blob in QSPI flash (64 KB window at 0x2_8000..0x3_8000, AHB 0x6002_8000).
+/// Loaded directly by `sdram_init()` on cold flash boot before `persist_load_from_flash()`.
+const COLD_OFFSET: usize = NAMB_OFFSET + NAMB_MAX_LEN; // 0x2_8000
+const COLD_MAX_LEN: usize = 64 * 1024;
+const OPENRIG_IMAGE_SIZE: usize = COLD_OFFSET + COLD_MAX_LEN; // 224 KB (56 x 4 KB sectors)
 const MAX_SECTOR_RETRIES: u8 = 3;
 
 const FLASH_CANCEL_MSG: &str = "Cancelled — sectors already committed stay on flash. If the pedal no \
@@ -298,6 +304,15 @@ fn build_openrig_qspi_image(fcb: &[u8; 512]) -> Result<Vec<u8>, String> {
             BUNDLED_NAMB_BIN.len()
         ));
     }
+    if BUNDLED_COLD_BIN.len() > COLD_MAX_LEN {
+        return Err(format!(
+            "Bundled SDRAM cold blob too large ({} B > 64 KB).",
+            BUNDLED_COLD_BIN.len()
+        ));
+    }
+    if !BUNDLED_COLD_BIN.is_empty() && BUNDLED_COLD_BIN.get(0..4) != Some(b"COLD") {
+        return Err("Bundled SDRAM cold blob is missing its 'COLD' magic header.".into());
+    }
 
     let mut img = vec![0xFFu8; OPENRIG_IMAGE_SIZE];
 
@@ -350,6 +365,11 @@ fn build_openrig_qspi_image(fcb: &[u8; 512]) -> Result<Vec<u8>, String> {
 
     // 0x25000..: Default NAM A2-Lite weights
     img[NAMB_OFFSET..NAMB_OFFSET + BUNDLED_NAMB_BIN.len()].copy_from_slice(BUNDLED_NAMB_BIN);
+
+    // 0x28000..: SDRAM cold-code blob (loaded via live FlexSPI AHB at 0x6002_8000 on cold boot)
+    if !BUNDLED_COLD_BIN.is_empty() {
+        img[COLD_OFFSET..COLD_OFFSET + BUNDLED_COLD_BIN.len()].copy_from_slice(BUNDLED_COLD_BIN);
+    }
 
     Ok(img)
 }
@@ -592,11 +612,11 @@ fn run_install_worker(
         on_progress,
     )?;
 
-    // 5. Finalize: verify written range SHA-256 + persist all 16 RAM slots/settings & stay live!
+    // 5. Finalize: verify written range SHA-256 & preserve existing flash presets (or init on first install)
     on_progress(
         0.95,
-        "Verifying SHA-256 & saving 16 slots…",
-        "Persisting presets to pedal flash",
+        "Verifying SHA-256 & preserving presets…",
+        "Checking firmware integrity on pedal flash",
     );
     let verified_sha = wait_write_end(dev, 1, Duration::from_secs(15), &expected_sha, unlocked)?;
     let hex = sha256_hex(&verified_sha);
@@ -769,7 +789,7 @@ mod tests {
     fn install_image_layout_matches_boot_meta() {
         let fcb = [0u8; 512];
         let img = build_openrig_qspi_image(&fcb).expect("bundled firmware fits");
-        assert_eq!(img.len(), 0x2_8000);
+        assert_eq!(img.len(), 0x3_8000);
         let u32_at = |o: usize| u32::from_le_bytes(img[o..o + 4].try_into().unwrap());
         assert_eq!(u32_at(0x2080), 0x4742_524F); // "ORBG"
         assert_eq!(u32_at(0x2084), 0x6000_3000); // firmware in flash
@@ -778,9 +798,12 @@ mod tests {
         assert_eq!(u32_at(0x2090), 0x6002_5000); // default capture in flash
         assert_eq!(&img[FW_SLOT_OFFSET..FW_SLOT_OFFSET + BUNDLED_FW_BIN.len()], BUNDLED_FW_BIN);
         assert_eq!(&img[NAMB_OFFSET..NAMB_OFFSET + BUNDLED_NAMB_BIN.len()], BUNDLED_NAMB_BIN);
+        assert_eq!(&img[COLD_OFFSET..COLD_OFFSET + BUNDLED_COLD_BIN.len()], BUNDLED_COLD_BIN);
         assert!(BUNDLED_FW_BIN.len() <= FW_MAX_LEN && FW_MAX_LEN <= FW_SLOT_SIZE);
-        // Nothing of the firmware spills into the capture's sectors.
+        assert!(BUNDLED_COLD_BIN.len() <= COLD_MAX_LEN);
+        // Nothing of the firmware spills into the capture's sectors, nor capture into cold blob.
         assert!(FW_SLOT_OFFSET + BUNDLED_FW_BIN.len() <= NAMB_OFFSET);
+        assert!(NAMB_OFFSET + BUNDLED_NAMB_BIN.len() <= COLD_OFFSET);
     }
 
     fn synthetic_stock_dump() -> Vec<u8> {
@@ -871,5 +894,18 @@ mod tests {
         assert_eq!(order[0], 2);
         assert_eq!(order[order.len() - 2], 1);
         assert_eq!(order[order.len() - 1], 0);
+    }
+
+    #[test]
+    fn install_image_never_overlaps_persisted_preset_storage() {
+        // Firmware install writes 0x00000..OPENRIG_IMAGE_SIZE; user presets live at
+        // QSPI_PERSIST_HDR_OFF (0x10_0000) and QSPI_PERSIST_POOL_OFF (0x11_0000).
+        const QSPI_PERSIST_HDR_OFF: usize = 0x10_0000;
+        assert!(
+            OPENRIG_IMAGE_SIZE <= QSPI_PERSIST_HDR_OFF,
+            "Install image 0x{:X} must never touch persisted preset storage at 0x{:X}",
+            OPENRIG_IMAGE_SIZE,
+            QSPI_PERSIST_HDR_OFF
+        );
     }
 }

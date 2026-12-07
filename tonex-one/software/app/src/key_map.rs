@@ -1,11 +1,11 @@
 //! ToneX One keyboard shortcut adapter built on `openrig_core::KeyMap`.
 
 use crate::intent::Intent;
-use crate::tonex::{TonexIntent, TonexManager};
+use crate::tonex::TonexManager;
 use eframe::egui;
 use openrig_core::key_map::{KeyMap as CoreKeyMap, KeyMapData};
 use pod_midi::map::Target;
-use pod_midi::tonex::{CC_STOMP_MODE, CC_TRAILS, CC_TUNER};
+use pod_midi::router::{press_action, TonexAction};
 use std::sync::Arc;
 
 const CTX_KEY: &str = "tonex_one_key_map_data";
@@ -73,54 +73,15 @@ impl KeyMap {
     }
 }
 
+/// A mapped key does what a MIDI button mapped to the same function does
+/// ([`pod_midi::router::press_action`]). Only Audio Freeze differs: a key has no release, so in
+/// Momentary mode each press toggles the hold.
 fn dispatch_target(target: &Target, tonex: &TonexManager, out: &mut Vec<Intent>) {
-    match target {
-        Target::TonexPreset { slot } => out.push(Intent::Tonex(TonexIntent::SelectSlot(*slot))),
-        Target::TonexBypass => out.push(Intent::Tonex(TonexIntent::ToggleBypass)),
-        Target::TonexTuner => {
-            let val = if tonex.tuner_active { 0 } else { 127 };
-            out.push(Intent::Tonex(TonexIntent::SetCc {
-                cc: CC_TUNER,
-                value: val,
-            }));
-        }
-        Target::TonexTrails => {
-            let val = if tonex.trails_enabled { 0 } else { 127 };
-            out.push(Intent::Tonex(TonexIntent::SetCc {
-                cc: CC_TRAILS,
-                value: val,
-            }));
-        }
-        Target::TonexToggleBlock { block } => {
-            if *block < tonex.fx.len() {
-                out.push(Intent::Tonex(TonexIntent::SetFxEnable {
-                    block: *block,
-                    enabled: !tonex.fx[*block].enabled,
-                }));
-            }
-        }
-        Target::TonexSave => out.push(Intent::Tonex(TonexIntent::SaveSlot(tonex.active_slot))),
-        Target::TonexStompMode { mode } => {
-            let val = match mode {
-                0 => 0,
-                1 => 64,
-                _ => 127,
-            };
-            out.push(Intent::Tonex(TonexIntent::SetCc {
-                cc: CC_STOMP_MODE,
-                value: val,
-            }));
-        }
-        Target::TonexAbCompare => out.push(Intent::Tonex(TonexIntent::ToggleAbCompare)),
-        Target::TonexTapTempo => out.push(Intent::Tonex(TonexIntent::TapTempo)),
-        Target::TonexSplitToggle => {
-            let mut sp = tonex.split;
-            sp.enabled = !sp.enabled;
-            out.push(Intent::Tonex(TonexIntent::SetSplitCfg(sp)));
-        }
-        Target::TonexDiRec => out.push(Intent::Tonex(TonexIntent::DiLoopToggleRecord)),
-        Target::TonexDiPlay => out.push(Intent::Tonex(TonexIntent::DiLoopTogglePlay)),
-        Target::TonexTogglePanel { panel } => out.push(Intent::TogglePanel(panel.clone())),
-        _ => {}
+    let action = match target {
+        Target::TonexFreezeTrigger => Some(TonexAction::FreezeTrigger(if tonex.freeze_is_momentary() { !tonex.freeze_active } else { true })),
+        t => press_action(t),
+    };
+    if let Some(a) = action {
+        out.push(Intent::ControlAction(a));
     }
 }

@@ -552,6 +552,8 @@ pub fn show(
 
                 let s1_desc = if already_installed {
                     "Loads into RAM for testing or reflashing — does not write to flash."
+                } else if tonex.openrig_installed() {
+                    "Runs in RAM only. Unplugging returns to the installed OpenRig; PC presets stay safe."
                 } else {
                     "Runs in RAM only. Unplugging returns to stock firmware; PC presets stay safe."
                 };
@@ -593,6 +595,25 @@ pub fn show(
                     );
                 } else if let Some(err) = &prog.last_err {
                     inline_callout(ui, theme::ERR, err);
+                }
+
+                // Running from RAM: the way back to what is installed, without a replug.
+                if connected && tonex.fw_from_flash == Some(false) && !prog.running {
+                    ui.add_space(2.0);
+                    let what = tonex.installed_fw_phrase();
+                    if tonex.can_run_installed() {
+                        let label = format!("Back to {what}");
+                        let r = action_button(ui, ui.available_width(), &label, !busy, BtnStyle::Secondary).on_hover_text(
+                            "Leaves the firmware in RAM and restarts the pedal with the one in its memory, as \
+                             unplugging it would. Nothing is written to the pedal. It drops off USB for a moment.",
+                        );
+                        if r.clicked() {
+                            out.push(Intent::Tonex(crate::tonex::TonexIntent::RunInstalledFirmware));
+                        }
+                    } else {
+                        let text = format!("To go back to {what}, unplug the pedal and plug it back in.");
+                        ui.add(egui::Label::new(RichText::new(text).size(11.5).color(theme::MUTED)).wrap());
+                    }
                 }
             });
 
@@ -820,6 +841,8 @@ pub fn show(
                     format!("Complete Step 1 ({BUNDLED_FW_VERSION}) First")
                 } else if already_installed {
                     format!("Reinstall OpenRig {BUNDLED_FW_VERSION}")
+                } else if tonex.fw_installed == Some(InstalledFirmware::Different) {
+                    format!("Update Flash to OpenRig {BUNDLED_FW_VERSION}")
                 } else {
                     format!("Install OpenRig {BUNDLED_FW_VERSION} to Pedal")
                 };

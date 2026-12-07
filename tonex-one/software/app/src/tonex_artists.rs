@@ -44,6 +44,7 @@ fn dual_mic(
         mic_blend: blend,
         mic2_phase: 0,
         room_mix: room,
+        flags: 0,
     }
 }
 

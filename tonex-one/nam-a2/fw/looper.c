@@ -1,0 +1,817 @@
+#include "looper.h"
+#include "loop_eq.h"
+#include "sdram.h"
+#include "board.h"
+#include "usb_dev.h"
+
+#include <stddef.h>
+
+extern void *memset(void *dst, int c, size_t n);
+
+/* 16-bit stereo, 48 kHz. Three loops share one pool. Not kept at power-off. */
+
+#define LOOP_N    3
+#define SEL_ALL   LOOP_N /* ALT's fourth stop: all loops at once */
+#define XFD_N     384u /* 8.0 ms true overlap seam crossfade @ 48 kHz (zero click, zero volume dip) */
+#define EDGE_N    192u /* 4.0 ms fallback edge fade when stopping recording directly into Muted */
+#define LOOP_EMPTY 0u
+#define LOOP_REC   1u
+#define LOOP_PLAY  2u
+#define LOOP_MUTE  3u
+
+typedef struct {
+    uint8_t  state;
+    uint8_t  level_cc;
+    uint8_t  in_cc;
+    float    level;
+    float    in_level;
+    float    gain;     /* smoothed playback gain (Play <-> Mute & Level changes only) */
+    uint32_t start;    /* frame index in the pool */
+    uint32_t length;   /* frames */
+    uint32_t pos;
+    uint32_t close_at; /* non-zero: keep recording until this length */
+    uint16_t tail_xfd;     /* current live-tail crossfade frame */
+    uint16_t tail_xfd_len; /* non-zero while baking initial 8 ms live tail into [0..tail_xfd_len) */
+    float    peak;         /* peak audio amplitude since last looper_take_peaks() */
+    uint8_t  was_on;   /* playing (not muted) before stop-all */
+    uint8_t  tone_cc[LEQ_BANDS]; /* Bass / Mid / Treble 0..127, 64 = flat */
+    float    tone[LEQ_BANDS];    /* the same 0..1, so relative knob turns don't round away */
+    leq_t       eq;  /* playback tone, swapped whole with interrupts masked */
+    leq_state_t eqz;
+} loop_t;
+
+static int16_t *g_pool;
+static uint32_t g_pool_frames;
+static uint32_t g_used;
+static uint32_t g_cycle;
+static loop_t   g_loop[LOOP_N];
+static uint8_t  g_sel;   /* 0..2, or SEL_ALL */
+static uint8_t  g_ready;
+static uint8_t  g_restart;
+static uint8_t  g_from;
+static uint8_t  g_took_back;
+static uint8_t  g_clear_arm;
+static uint8_t  g_defer; /* 1 = unmute on a short release, 2 = restart on a short release */
+static uint32_t g_last_press;
+
+/* A physical knob setting a stored level without a jump. Until it has caught the stored value,
+ * each turn moves the value toward the end being turned to, scaled so knob and value reach that
+ * end together (so a loop stored at 100% still turns down at once); once they meet, the knob
+ * sets it directly. When the app or MIDI sets the level, or the selection changes, it scales again. */
+typedef struct {
+    float   last;   /* last reading; < 0 = not read yet */
+    uint8_t caught; /* has passed the stored level and now sets it */
+} pickup_t;
+static pickup_t g_pick[LEQ_BANDS]; /* Bass / Mid / Treble = the selected loop's tone */
+static pickup_t g_pick_vol;     /* Volume = the selected loop */
+
+static int any_audio(void) {
+    for (int i = 0; i < LOOP_N; i++) {
+        if (g_loop[i].state != LOOP_EMPTY && g_loop[i].length > 0u) return 1;
+    }
+    return 0;
+}
+
+static int any_playing(void) {
+    for (int i = 0; i < LOOP_N; i++) {
+        if (g_loop[i].state == LOOP_PLAY || g_loop[i].state == LOOP_REC) return 1;
+    }
+    return 0;
+}
+
+#if defined(__arm__)
+static inline uint32_t irq_save(void) {
+    uint32_t pm;
+    __asm__ volatile("mrs %0, primask\ncpsid i" : "=r"(pm) :: "memory");
+    return pm;
+}
+static inline void irq_restore(uint32_t pm) {
+    if (!pm) __asm__ volatile("cpsie i" ::: "memory");
+}
+#else /* host unit tests (tests/test_looper.c): no interrupts to mask */
+static inline uint32_t irq_save(void) { return 0u; }
+static inline void irq_restore(uint32_t pm) { (void)pm; }
+#endif
+
+static void reclaim_if_all_empty(void) {
+    if (!any_audio()) {
+        g_used = 0;
+        g_cycle = 0;
+        g_restart = 0;
+    }
+}
+
+COLD_TEXT void looper_init(void) {
+    memset(g_loop, 0, sizeof(g_loop));
+    for (int i = 0; i < LOOP_N; i++) {
+        g_loop[i].level = 1.0f;
+        g_loop[i].level_cc = 127u;
+        g_loop[i].in_level = 1.0f;
+        g_loop[i].in_cc = 127u;
+        for (int b = 0; b < LEQ_BANDS; b++) {
+            g_loop[i].tone_cc[b] = LEQ_FLAT_CC;
+            g_loop[i].tone[b] = (float)LEQ_FLAT_CC * (1.0f / 127.0f);
+        }
+        leq_design(&g_loop[i].eq, g_loop[i].tone_cc);
+    }
+    for (int b = 0; b < LEQ_BANDS; b++) {
+        g_pick[b].last = -1.0f;
+        g_pick[b].caught = 0;
+    }
+    g_pick_vol.last = -1.0f;
+    g_pick_vol.caught = 0;
+    g_sel = 0;
+    g_ready = 0;
+    g_used = 0;
+    g_cycle = 0;
+    g_restart = g_from = g_took_back = g_clear_arm = g_defer = 0;
+    g_last_press = 0;
+    if (!sdram_ok()) return;
+    size_t bytes = sdram_bytes_free() & ~(size_t)3u;
+    if (bytes > 0x10000u) bytes -= 0x10000u;
+    if (bytes < 48000u * 4u) return;
+    g_pool = (int16_t *)sdram_alloc(bytes);
+    if (!g_pool) return;
+    g_pool_frames = (uint32_t)(bytes / 4u);
+    g_used = 0;
+    g_ready = 1;
+}
+
+int looper_ready(void) { return g_ready; }
+int looper_clear_armed(void) { return g_clear_arm; }
+
+static void set_level(int i, uint8_t cc) {
+    if (i < 0 || i >= LOOP_N) return;
+    g_loop[i].level_cc = cc & 0x7Fu;
+    g_loop[i].level = (float)(cc & 0x7Fu) * (1.0f / 127.0f);
+}
+
+/* A knob's level, kept unrounded: a scaled pickup moves it in steps far below 1/127. */
+static void set_level_f(int i, float v) {
+    g_loop[i].level = v;
+    g_loop[i].level_cc = (uint8_t)(v * 127.0f + 0.5f);
+}
+
+/* Loop i's level set by the app or a MIDI control: Volume picks the selected loop up again. */
+static void set_level_cmd(int i, uint8_t cc) {
+    if (i == SEL_ALL) {
+        for (int k = 0; k < LOOP_N; k++) set_level_cmd(k, cc);
+        return;
+    }
+    if (i < 0 || i >= LOOP_N) return;
+    set_level(i, cc);
+    if (i == (int)g_sel) g_pick_vol.caught = 0;
+}
+
+static inline float clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+
+/* The value (0..1) a knob turned to `pos` gives a setting stored at `stored`, or < 0 for none.
+ * Caught (the knob has met the setting): the knob's position. Not caught: the setting moves the
+ * way the knob turns, scaled so both reach that end of travel together; v1.3.41 waited until the
+ * knob passed the setting, so a loop at 100 % needed Volume fully clockwise first and every other
+ * turn did nothing (user report 2026-12-07). Nothing ever jumps. A first reading, or one far from
+ * the last (the knob was turned while it had another job), only learns where the knob is. */
+static float pickup_move(pickup_t *k, float pos, float stored) {
+    float prev = k->last;
+    k->last = pos;
+    float d = pos - prev;
+    if (prev < 0.0f || d > 0.15f || d < -0.15f) return -1.0f;
+    if (k->caught) return pos;
+    if ((prev - stored) * (pos - stored) <= 0.0f) { /* reached or passed it */
+        k->caught = 1u;
+        return pos;
+    }
+    float v;
+    if (d > 0.0f) v = stored + d * (1.0f - stored) / (1.0f - prev); /* prev < pos <= 1 */
+    else if (d < 0.0f) v = stored + d * stored / prev;              /* 0 <= pos < prev */
+    else return -1.0f;
+    v = clamp01(v);
+    if (v - pos < 0.004f && pos - v < 0.004f) k->caught = 1u; /* met at the end of travel */
+    return v;
+}
+
+static void set_in_level(int i, uint8_t cc) {
+    if (i == SEL_ALL) {
+        for (int k = 0; k < LOOP_N; k++) set_in_level(k, cc);
+        return;
+    }
+    if (i < 0 || i >= LOOP_N) return;
+    g_loop[i].in_cc = cc & 0x7Fu;
+    g_loop[i].in_level = (float)(cc & 0x7Fu) * (1.0f / 127.0f);
+}
+
+static void press_selected(void);
+
+/* Leaving a loop that is still recording closes it first, exactly as a stomp press would (it
+ * starts playing on the cycle grid), so a loop never keeps recording once it isn't selected.
+ * A double tap (stop all) only counts on the same loop, and Volume picks the new loop up. */
+COLD_TEXT static void select_loop(uint8_t i) {
+    if (i > SEL_ALL || i == g_sel) return;
+    if (g_sel < LOOP_N && g_loop[g_sel].state == LOOP_REC && g_loop[g_sel].close_at == 0u) press_selected();
+    g_defer = 0;
+    g_clear_arm = 0;
+    g_took_back = 0;
+    g_last_press = 0;
+    g_pick_vol.caught = 0;
+    for (int b = 0; b < LEQ_BANDS; b++) g_pick[b].caught = 0;
+    g_sel = i;
+}
+
+COLD_TEXT void looper_select_next(void) {
+    select_loop((uint8_t)((g_sel + 1u) % (SEL_ALL + 1u))); /* loop 1, 2, 3, all, loop 1 ... */
+}
+
+COLD_TEXT uint8_t looper_selected(void) { return g_sel; }
+
+COLD_TEXT void looper_select(uint8_t i) { select_loop(i); }
+
+/* Loop i's tone band set to t (0..1). The filters are designed outside the audio interrupt and
+ * swapped in whole; one that was bypassed (flat) starts from silence, not from old state. */
+COLD_TEXT static void put_tone(int i, int band, float t) {
+    loop_t *L = &g_loop[i];
+    uint8_t cc = (uint8_t)(t * 127.0f + 0.5f);
+    L->tone[band] = t;
+    if (L->tone_cc[band] == cc) return;
+    L->tone_cc[band] = cc;
+    leq_t q;
+    leq_design(&q, L->tone_cc);
+    uint32_t pm = irq_save();
+    if (L->eq.flat && !q.flat) {
+        for (int b = 0; b < LEQ_BANDS; b++)
+            for (int c = 0; c < 2; c++) L->eqz.s[b][c][0] = L->eqz.s[b][c][1] = 0.0f;
+    }
+    for (int b = 0; b < LEQ_BANDS; b++) L->eq.c[b] = q.c[b];
+    L->eq.flat = q.flat;
+    irq_restore(pm);
+}
+
+/* Like set_level_cmd, for a tone band: its knob picks the selected loop up again. */
+COLD_TEXT static void set_tone_cmd(int i, int band, uint8_t cc) {
+    if (i == SEL_ALL) {
+        for (int k = 0; k < LOOP_N; k++) set_tone_cmd(k, band, cc);
+        return;
+    }
+    if (i < 0 || i >= LOOP_N || band < 0 || band >= LEQ_BANDS) return;
+    put_tone(i, band, (float)(cc & 0x7Fu) * (1.0f / 127.0f));
+    if (i == (int)g_sel) g_pick[band].caught = 0;
+}
+
+/* Bass / Mid / Treble set the selected loop's tone. With all loops selected they turn that band
+ * on every loop that holds audio by the same amount, like Volume does. */
+COLD_TEXT void looper_tone_knob(int band, float pos) {
+    if (band < 0 || band >= LEQ_BANDS) return;
+    pickup_t *k = &g_pick[band];
+    pos = clamp01(pos);
+    if (g_sel == SEL_ALL) {
+        float prev = k->last;
+        k->last = pos;
+        float d = pos - prev;
+        if (prev < 0.0f || d > 0.15f || d < -0.15f) return;
+        for (int i = 0; i < LOOP_N; i++) {
+            if (g_loop[i].state != LOOP_EMPTY) put_tone(i, band, clamp01(g_loop[i].tone[band] + d));
+        }
+        return;
+    }
+    int i = (int)g_sel;
+    float v = pickup_move(k, pos, g_loop[i].tone[band]);
+    if (v >= 0.0f) put_tone(i, band, v);
+}
+
+/* Volume sets the selected loop's playback level. With all loops selected it turns every loop
+ * that holds audio up or down by the same amount, so their balance stays (no pickup needed). */
+void looper_sel_knob(float pos) {
+    pos = clamp01(pos);
+    if (g_sel == SEL_ALL) {
+        float prev = g_pick_vol.last;
+        g_pick_vol.last = pos;
+        float d = pos - prev;
+        /* first reading, or the knob moved while it had another job: only learn where it is */
+        if (prev < 0.0f || d > 0.15f || d < -0.15f) return;
+        for (int k = 0; k < LOOP_N; k++) {
+            loop_t *L = &g_loop[k];
+            if (L->state == LOOP_EMPTY) continue;
+            L->level = clamp01(L->level + d);
+            L->level_cc = (uint8_t)(L->level * 127.0f + 0.5f);
+        }
+        return;
+    }
+    int i = (int)g_sel;
+    float v = pickup_move(&g_pick_vol, pos, g_loop[i].level);
+    if (v >= 0.0f) set_level_f(i, v);
+}
+
+static uint32_t round_cycle(uint32_t n) {
+    if (g_cycle == 0u) return n < 48u ? 48u : n;
+    uint32_t q = (n + g_cycle / 2u) / g_cycle;
+    if (q < 1u) q = 1u;
+    uint32_t frames = q * g_cycle;
+    uint32_t room = g_pool_frames - g_loop[g_sel].start;
+    if (frames > room) {
+        frames = (room / g_cycle) * g_cycle;
+        if (frames < g_cycle) frames = 0;
+    }
+    return frames;
+}
+
+static inline float looper_abs(float x) { return x < 0.0f ? -x : x; }
+
+static inline int16_t looper_q15(float x) {
+    int32_t s = (int32_t)(x * 32767.0f);
+    if (s > 32767) s = 32767;
+    if (s < -32768) s = -32768;
+    return (int16_t)s;
+}
+
+/* C1-smooth cubic ramp 0 -> 1 (zero slope at both ends, eliminating seam clicks). */
+static inline float smoothstep_u(uint32_t k, uint32_t n) {
+    if (n == 0u || k >= n) return 1.0f;
+    float t = (float)k * (1.0f / (float)n);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+/* Fallback 4 ms C1 edge fade-in/fade-out baked directly into SDRAM when a loop is
+ * stopped into Muted before its 8 ms live continuation tail could be crossfaded in. */
+static void looper_fade_edges(loop_t *L) {
+    if (!g_pool || L->length < 16u) return;
+    uint32_t n = L->length / 4u;
+    if (n > EDGE_N) n = EDGE_N;
+    for (uint32_t k = 0; k < n; k++) {
+        float w = smoothstep_u(k, n);
+        uint32_t head = (L->start + k) * 2u;
+        uint32_t tail = (L->start + L->length - 1u - k) * 2u;
+        g_pool[head]      = (int16_t)((float)g_pool[head]      * w);
+        g_pool[head + 1u] = (int16_t)((float)g_pool[head + 1u] * w);
+        g_pool[tail]      = (int16_t)((float)g_pool[tail]      * w);
+        g_pool[tail + 1u] = (int16_t)((float)g_pool[tail + 1u] * w);
+    }
+}
+
+static void start_rec(int i) {
+    loop_t *L = &g_loop[i];
+    if (g_used >= g_pool_frames) return;
+    L->state = LOOP_REC;
+    L->start = g_used;
+    L->length = 0;
+    L->pos = 0;
+    L->close_at = 0;
+    L->tail_xfd = 0;
+    L->tail_xfd_len = 0;
+    L->gain = 0.0f;
+    L->peak = 0.0f;
+}
+
+static void finish_rec(int i, uint32_t length) {
+    loop_t *L = &g_loop[i];
+    if (length < 48u) {
+        uint32_t pm = irq_save();
+        L->state = LOOP_EMPTY;
+        L->length = 0;
+        L->tail_xfd = 0;
+        L->tail_xfd_len = 0;
+        L->peak = 0.0f;
+        irq_restore(pm);
+        reclaim_if_all_empty();
+        return;
+    }
+
+    uint32_t max_n = length / 4u;
+    if (max_n > XFD_N) max_n = XFD_N;
+
+    /* Atomically close recording against the 48 kHz SAI1 audio ISR so L->pos, L->length,
+     * and L->tail_xfd_len are always 100% in sync when playback begins on frame 0! */
+    uint32_t pm = irq_save();
+    uint32_t recorded = L->length;
+    L->length = length;
+    L->pos = 0;
+    L->close_at = 0;
+    if (L->start + length > g_used) g_used = L->start + length;
+    if (g_cycle == 0u) g_cycle = length;
+    if (recorded > length && g_pool && max_n >= 16u) {
+        L->tail_xfd = 0;
+        L->tail_xfd_len = 0;
+        L->state = LOOP_MUTE;
+        irq_restore(pm);
+        uint32_t extra = recorded - length;
+        uint32_t n = extra < max_n ? extra : max_n;
+        for (uint32_t k = 0; k < n; k++) {
+            float w = smoothstep_u(k, n);
+            float iw = 1.0f - w;
+            uint32_t dst = (L->start + k) * 2u;
+            uint32_t src = (L->start + length + k) * 2u;
+            g_pool[dst]      = (int16_t)((float)g_pool[src]      * iw + (float)g_pool[dst]      * w);
+            g_pool[dst + 1u] = (int16_t)((float)g_pool[src + 1u] * iw + (float)g_pool[dst + 1u] * w);
+        }
+        pm = irq_save();
+        L->pos = 0;
+        L->state = LOOP_PLAY;
+        irq_restore(pm);
+    } else {
+        L->tail_xfd = 0;
+        L->tail_xfd_len = (uint16_t)max_n;
+        L->state = LOOP_PLAY;
+        irq_restore(pm);
+    }
+}
+
+COLD_TEXT static void stop_all(void);
+COLD_TEXT static void restart_all(void);
+COLD_TEXT static void stop_one(int i);
+
+/* Stops every loop; one still recording (closing on the cycle grid) stops where it is. */
+COLD_TEXT static void stop_everything(void) {
+    for (int i = 0; i < LOOP_N; i++) {
+        if (g_loop[i].state == LOOP_REC) stop_one(i);
+    }
+    stop_all();
+}
+
+/* Starts every loop that holds audio, together from the top. */
+COLD_TEXT static void play_all(void) {
+    for (int i = 0; i < LOOP_N; i++) g_loop[i].was_on = 1u;
+    restart_all();
+}
+
+static void press_selected(void) {
+    if (!g_ready) return;
+    if (g_sel == SEL_ALL) { /* stop them all, or start them all */
+        if (any_playing()) stop_everything();
+        else if (any_audio()) play_all();
+        return;
+    }
+    loop_t *L = &g_loop[g_sel];
+    if (L->state == LOOP_EMPTY) {
+        start_rec(g_sel);
+    } else if (L->state == LOOP_REC) {
+        uint32_t target = round_cycle(L->length);
+        if (target == 0u) {
+            L->state = LOOP_EMPTY;
+            reclaim_if_all_empty();
+        } else if (L->length >= target) {
+            finish_rec(g_sel, target);
+        } else {
+            L->close_at = target;
+        }
+    } else if (L->state == LOOP_PLAY) {
+        L->state = LOOP_MUTE;
+    } else if (L->state == LOOP_MUTE) {
+        L->state = LOOP_PLAY;
+    }
+}
+
+static void undo_press(void) {
+    if (g_sel == SEL_ALL) return;
+    loop_t *L = &g_loop[g_sel];
+    if (g_from == LOOP_EMPTY && L->state == LOOP_REC) {
+        L->state = LOOP_EMPTY;
+        L->length = 0;
+        L->close_at = 0;
+        reclaim_if_all_empty();
+    } else if (g_from == LOOP_PLAY && L->state == LOOP_MUTE) {
+        L->state = LOOP_PLAY;
+    } else if (g_from == LOOP_MUTE && L->state == LOOP_PLAY) {
+        L->state = LOOP_MUTE;
+    }
+}
+
+COLD_TEXT static void clear_loop(int i) {
+    if (i == SEL_ALL) {
+        for (int k = 0; k < LOOP_N; k++) clear_loop(k);
+        return;
+    }
+    if (i < 0 || i >= LOOP_N) return;
+    loop_t *L = &g_loop[i];
+    L->state = LOOP_EMPTY;
+    L->length = 0;
+    L->pos = 0;
+    L->close_at = 0;
+    L->tail_xfd = 0;
+    L->tail_xfd_len = 0;
+    L->gain = 0.0f;
+    L->peak = 0.0f;
+    uint32_t top = 0;
+    for (int i = 0; i < LOOP_N; i++) {
+        if (g_loop[i].state != LOOP_EMPTY && g_loop[i].start + g_loop[i].length > top)
+            top = g_loop[i].start + g_loop[i].length;
+    }
+    g_used = top;
+    reclaim_if_all_empty();
+}
+
+static void clear_selected(void) { clear_loop((int)g_sel); }
+
+COLD_TEXT static void stop_all(void) {
+    for (int i = 0; i < LOOP_N; i++) {
+        g_loop[i].was_on = (g_loop[i].state == LOOP_PLAY) ? 1u : 0u;
+        if (g_loop[i].state == LOOP_PLAY || g_loop[i].state == LOOP_MUTE) {
+            if (g_loop[i].tail_xfd_len > 0u) {
+                looper_fade_edges(&g_loop[i]);
+                g_loop[i].tail_xfd_len = 0;
+            }
+            /* Ramp gain smoothly to 0 in looper_sample instead of hard-cutting (zero click!). */
+            g_loop[i].state = LOOP_MUTE;
+        }
+    }
+    g_restart = 1u;
+}
+
+COLD_TEXT static void restart_all(void) {
+    for (int i = 0; i < LOOP_N; i++) {
+        if (g_loop[i].length == 0u || g_loop[i].state == LOOP_EMPTY) continue;
+        g_loop[i].pos = 0;
+        g_loop[i].gain = 0.0f;
+        if (g_loop[i].was_on) g_loop[i].state = LOOP_PLAY;
+        else g_loop[i].state = LOOP_MUTE;
+    }
+    g_restart = 0;
+}
+
+static void press_now(void) {
+    g_defer = 0;
+    if (g_restart) {
+        restart_all();
+        return;
+    }
+    press_selected();
+}
+
+COLD_TEXT static void stop_one(int i) {
+    if (i < 0 || i > SEL_ALL) i = (int)g_sel;
+    if (i == SEL_ALL) {
+        stop_everything();
+        return;
+    }
+    loop_t *L = &g_loop[i];
+    if (L->state == LOOP_REC) {
+        uint32_t n = L->length;
+        if (g_cycle && n >= g_cycle) n = (n / g_cycle) * g_cycle;
+        if (n >= 48u) {
+            finish_rec(i, n);
+            if (g_loop[i].tail_xfd_len > 0u) {
+                looper_fade_edges(&g_loop[i]);
+                g_loop[i].tail_xfd_len = 0;
+            }
+            g_loop[i].state = LOOP_MUTE;
+        } else {
+            L->state = LOOP_EMPTY;
+            L->length = 0;
+            L->close_at = 0;
+            reclaim_if_all_empty();
+        }
+    } else if (L->state == LOOP_PLAY) {
+        L->state = LOOP_MUTE;
+    }
+}
+
+void looper_stomp_press(uint32_t tick) {
+    if (!g_ready) return;
+    if (g_restart) {
+        /* A hold must not play the stopped loops. A short release restarts them. */
+        g_defer = 2u;
+        g_from = LOOP_MUTE;
+        g_took_back = 0;
+        g_clear_arm = 0;
+        g_last_press = tick;
+        return;
+    }
+    if (g_sel == SEL_ALL) {
+        /* All loops: a tap stops them all (the next one starts them again), a hold of 1..3 s
+         * clears them all. Starting is left to the release, so a hold never plays them. */
+        g_from = LOOP_MUTE;
+        g_took_back = 0;
+        g_clear_arm = 0;
+        g_last_press = tick;
+        g_defer = 0;
+        if (any_playing()) stop_everything();
+        else if (any_audio()) g_defer = 3u;
+        return;
+    }
+    if (g_last_press != 0u && (uint32_t)(tick - g_last_press) <= 50u &&
+        (g_from == LOOP_PLAY || g_from == LOOP_MUTE) && any_audio()) {
+        if (g_defer == 1u) g_defer = 0;
+        undo_press();
+        stop_all();
+        g_from = LOOP_EMPTY;
+        g_took_back = 0;
+        g_clear_arm = 0;
+        g_defer = 0;
+        g_last_press = tick;
+        return;
+    }
+    g_from = g_loop[g_sel].state;
+    g_took_back = 0;
+    g_clear_arm = 0;
+    g_last_press = tick;
+    if (g_from == LOOP_MUTE) {
+        g_defer = 1u;
+        return;
+    }
+    g_defer = 0;
+    press_selected();
+}
+
+void looper_stomp_hold(uint32_t ticks) {
+    if (!g_ready || g_took_back) return;
+    if (ticks < 100u) return;
+    if (g_sel == SEL_ALL && !any_audio()) return; /* nothing to clear */
+    if (g_defer) {
+        g_defer = 0;
+        g_took_back = 1u;
+        g_clear_arm = 1u;
+        return;
+    }
+    if (g_from == LOOP_REC) {
+        g_clear_arm = 1u;
+        g_took_back = 1u;
+        return;
+    }
+    if (g_from == LOOP_EMPTY) undo_press();
+    /* A mute from this press stays muted. Taking it back would play the loop during the hold. */
+    g_took_back = 1u;
+    g_clear_arm = 1u;
+}
+
+void looper_stomp_release(uint32_t ticks) {
+    if (!g_ready) return;
+    if (g_clear_arm && ticks >= 100u && ticks < 300u) {
+        clear_selected();
+    } else if (ticks < 100u && g_defer == 1u) {
+        g_loop[g_sel].state = LOOP_PLAY;
+    } else if (ticks < 100u && g_defer == 2u) {
+        restart_all();
+    } else if (ticks < 100u && g_defer == 3u) {
+        play_all();
+    }
+    g_defer = 0;
+    g_clear_arm = 0;
+    g_took_back = 0;
+}
+
+/* A key or MIDI button for one loop: selects it and taps the stomp on it (empty: record,
+ * recording: play, playing: mute, muted: play; tapped twice quickly: stop all). */
+COLD_TEXT static void tap_loop(int i, uint32_t now) {
+    if (i < 0 || i > SEL_ALL) return;
+    select_loop((uint8_t)i);
+    looper_stomp_press(now);
+    looper_stomp_release(0u);
+}
+
+/* Clearing the selected loop also drops a hold that was about to clear it. */
+COLD_TEXT static void clear_one(int i) {
+    if (i < 0 || i > SEL_ALL) i = (int)g_sel;
+    if (i == (int)g_sel) g_defer = g_clear_arm = g_took_back = 0;
+    clear_loop(i);
+}
+
+void looper_stomp_to_tuner(void) {
+    if (g_sel < LOOP_N && g_from == LOOP_PLAY && g_loop[g_sel].state == LOOP_MUTE) g_loop[g_sel].state = LOOP_PLAY;
+    if (g_sel < LOOP_N && g_from == LOOP_EMPTY && g_loop[g_sel].state == LOOP_REC) undo_press();
+    g_defer = 0;
+    g_clear_arm = 0;
+    g_took_back = 0;
+}
+
+COLD_TEXT void looper_cmd(uint8_t op, uint8_t a, uint8_t b, uint32_t now) {
+    if (!g_ready && op != 6u) return;
+    switch (op) {
+    case 1: select_loop(a); break;
+    case 2: press_now(); break;
+    case 3: clear_one(-1); break;
+    case 4: stop_all(); break;
+    case 5: set_level_cmd(a <= SEL_ALL ? (int)a : (int)g_sel, b); break;
+    case 6: looper_send_state(); break;
+    case 7: stop_one((int)a); break;
+    case 8: set_in_level(a <= SEL_ALL ? (int)a : (int)g_sel, b); break;
+    case 9: tap_loop((int)a, now); break;
+    case 10: clear_one((int)a); break;
+    case 11: case 12: case 13: set_tone_cmd(a <= SEL_ALL ? (int)a : (int)g_sel, (int)op - 11, b); break;
+    default: break;
+    }
+}
+
+int looper_loop_on(int i) {
+    if (i == SEL_ALL) return any_playing();
+    if (i < 0 || i >= LOOP_N) return 0;
+    return g_loop[i].state == LOOP_REC || g_loop[i].state == LOOP_PLAY;
+}
+
+static void send_sysex(const uint8_t *msg, int n);
+
+COLD_TEXT void looper_send_state(void) {
+    uint8_t msg[40];
+    int k = 0;
+    msg[k++] = 0xF0; msg[k++] = 0x7D; msg[k++] = 0x4E; msg[k++] = 0x32; msg[k++] = 0x5C;
+    msg[k++] = g_sel & 3u;
+    uint32_t pct = g_pool_frames ? (g_used * 100u) / g_pool_frames : 0u;
+    if (pct > 127u) pct = 127u;
+    msg[k++] = (uint8_t)pct;
+    msg[k++] = g_restart;
+    for (int i = 0; i < LOOP_N; i++) {
+        uint32_t tenths = g_loop[i].length / 4800u;
+        if (tenths > 16383u) tenths = 16383u;
+        msg[k++] = g_loop[i].state & 7u;
+        msg[k++] = g_loop[i].level_cc & 0x7Fu;
+        msg[k++] = (uint8_t)(tenths & 0x7Fu);
+        msg[k++] = (uint8_t)((tenths >> 7) & 0x7Fu);
+    }
+    for (int i = 0; i < LOOP_N; i++) msg[k++] = g_loop[i].in_cc & 0x7Fu;
+    for (int i = 0; i < LOOP_N; i++)
+        for (int b = 0; b < LEQ_BANDS; b++) msg[k++] = g_loop[i].tone_cc[b] & 0x7Fu; /* v1.3.41 */
+    msg[k++] = 0xF7;
+    send_sysex(msg, k);
+}
+
+static void send_sysex(const uint8_t *msg, int n) { usb_midi_send_sysex(msg, n); }
+
+void looper_take_peaks(float pk[3]) {
+    for (int i = 0; i < LOOP_N; i++) {
+        pk[i] = g_loop[i].peak;
+        g_loop[i].peak = 0.0f;
+    }
+}
+
+__attribute__((section(".itcm")))
+void looper_sample(float *l, float *r) {
+    if (!g_ready || !l || !r) return;
+    float in_l = *l, in_r = *r;
+    float add_l = 0.0f, add_r = 0.0f;
+    for (int i = 0; i < LOOP_N; i++) {
+        loop_t *L = &g_loop[i];
+        if (L->state == LOOP_REC) {
+            float rl = in_l * L->in_level;
+            float rr = in_r * L->in_level;
+            float p_rec = looper_abs(rl);
+            float pr = looper_abs(rr);
+            if (pr > p_rec) p_rec = pr;
+            if (p_rec > L->peak) L->peak = p_rec;
+
+            if (L->start + L->length < g_pool_frames) {
+                uint32_t p = L->start + L->length;
+                g_pool[p * 2u]      = looper_q15(rl);
+                g_pool[p * 2u + 1u] = looper_q15(rr);
+                L->length++;
+            }
+            if (L->close_at && L->length >= L->close_at) finish_rec(i, L->close_at);
+            else if (L->start + L->length >= g_pool_frames) {
+                uint32_t n = L->length;
+                if (g_cycle) n = (n / g_cycle) * g_cycle;
+                finish_rec(i, n);
+            }
+            continue;
+        }
+        if (L->length == 0u || (L->state != LOOP_PLAY && L->state != LOOP_MUTE)) continue;
+        float tgt = (L->state == LOOP_PLAY) ? L->level : 0.0f;
+        L->gain += (tgt - L->gain) * (1.0f / 96.0f);
+        uint32_t idx = (L->start + L->pos) * 2u;
+        float sl = (float)g_pool[idx]      * (1.0f / 32768.0f);
+        float sr = (float)g_pool[idx + 1u] * (1.0f / 32768.0f);
+        float out_l, out_r;
+        if (L->tail_xfd_len > 0u && L->state == LOOP_PLAY) {
+            uint32_t k = L->tail_xfd;
+            float w = smoothstep_u(k, L->tail_xfd_len);
+            float iw = 1.0f - w;
+            /* Bake the natural live continuation tail into SDRAM [0..tail_xfd_len) so every
+             * subsequent loop wrap is 100% sample-continuous with zero dip and zero click! */
+            float bl = iw * (in_l * L->in_level) + w * sl;
+            float br = iw * (in_r * L->in_level) + w * sr;
+            g_pool[idx]      = looper_q15(bl);
+            g_pool[idx + 1u] = looper_q15(br);
+            /* On pass 1, live guitar (in_l/in_r) is already playing at unity, so only add w * old. */
+            out_l = (w * sl) * L->gain;
+            out_r = (w * sr) * L->gain;
+            L->tail_xfd++;
+            if (L->tail_xfd >= L->tail_xfd_len) L->tail_xfd_len = 0u;
+        } else {
+            out_l = sl * L->gain;
+            out_r = sr * L->gain;
+        }
+        if (!L->eq.flat) leq_run(&L->eq, &L->eqz, &out_l, &out_r);
+        add_l += out_l;
+        add_r += out_r;
+        if (L->state == LOOP_PLAY) {
+            float p_out = looper_abs(out_l);
+            float pr = looper_abs(out_r);
+            if (pr > p_out) p_out = pr;
+            if (p_out > L->peak) L->peak = p_out;
+        }
+        L->pos++;
+        if (L->pos >= L->length) L->pos = 0;
+    }
+    *l = in_l + add_l;
+    *r = in_r + add_r;
+}
+
+void looper_draw_leds(uint32_t tick) {
+    static const int led[LOOP_N] = { LED_BASS, LED_MID, LED_TREB };
+    int pulse = ((tick / 25u) & 1u) != 0u;
+    for (int i = 0; i < LOOP_N; i++) {
+        int color = 7;
+        uint8_t st = g_loop[i].state;
+        int sel = (g_sel == SEL_ALL) || i == (int)g_sel;
+        if (g_clear_arm && sel) color = ((tick / 8u) & 1u) ? 2 : 7;
+        else if (st == LOOP_REC) color = 2;
+        else if (st == LOOP_PLAY) color = (g_loop[i].pos < 480u) ? 6 : 0;
+        else if (st == LOOP_MUTE) color = 3;
+        if (sel && pulse && color != 2 && !g_clear_arm) color = 6;
+        board_led_color_idx(led[i], color);
+    }
+}

@@ -48,6 +48,11 @@ pub const FXCAT_MOD2: u8 = 7;
 pub const FXCAT_PITCH: u8 = 8;
 pub const FXCAT_DELAY: u8 = 9;
 pub const FXCAT_REVERB: u8 = 10;
+pub const FXCAT_ACOUSTIC: u8 = 11;
+pub const FXCAT_FREEZE: u8 = 12;
+/// UI-only category ids. Not chain slots. Firmware v1.3.19+/v1.3.26+ runs them in any assignable slot.
+pub const FX_ACOUSTIC: usize = 14;
+pub const FX_FREEZE: usize = 15;
 
 /// Ordered list of the 10 assignable FX categories (as canonical block IDs) for UI menus.
 pub const ASSIGNABLE_FX_CATEGORIES: [usize; 10] = [
@@ -107,13 +112,34 @@ pub const ROTARY_LIMIT: usize = 2;
 pub const DELAY_LINE_SAMPLES: u32 = 21000;
 const DELAY_MARGIN: u32 = 128;
 
-/// The delay Time a model's `p0` stands for, in ms (Slapback: 35..150 ms; the others 40..435 ms).
+/// The delay Time a model's `p0` stands for, in ms (Slapback: 35..150 ms; legacy OCRAM: 40..435 ms).
 pub fn delay_time_ms(sub_model: u8, p0: u8) -> f32 {
     if sub_model == 5 {
         35.0 + p0 as f32 * (115.0 / 127.0)
     } else {
         40.0 + p0 as f32 * (395.0 / 127.0)
     }
+}
+
+/// SDRAM Long Delay Time curve (Firmware v1.3.28+: Slapback 35..150 ms; others 20..2000 ms).
+pub fn delay_time_ms_sdram(sub_model: u8, p0: u8) -> f32 {
+    if sub_model == 5 {
+        35.0 + p0 as f32 * (115.0 / 127.0)
+    } else {
+        let t = (p0 & 0x7F) as f32 / 127.0;
+        20.0 + 1980.0 * (0.20 * t + 0.80 * t * t)
+    }
+}
+
+/// Nearest `p0` (`0..=127`) for `ms` under the SDRAM Long Delay curve (or Slapback).
+pub fn delay_p0_for_ms_sdram(sub_model: u8, ms: f32) -> u8 {
+    if sub_model == 5 {
+        return (((ms - 35.0) / 115.0).clamp(0.0, 1.0) * 127.0).round() as u8;
+    }
+    // Invert y = 0.20*t + 0.80*t^2  =>  t = (-0.20 + sqrt(0.04 + 3.20*y)) / 1.60
+    let y = ((ms - 20.0) / 1980.0).clamp(0.0, 1.0);
+    let t = ((-0.20 + (0.04 + 3.20 * y).sqrt()) / 1.60).clamp(0.0, 1.0);
+    (t * 127.0).round() as u8
 }
 
 /// Delay line samples a delay with this model and Time needs, counted like the firmware
@@ -167,6 +193,8 @@ pub const fn fx_block_to_cat(blk: usize) -> Option<u8> {
         FX_PITCH => Some(FXCAT_PITCH),
         FX_DELAY => Some(FXCAT_DELAY),
         FX_REVERB => Some(FXCAT_REVERB),
+        FX_ACOUSTIC => Some(FXCAT_ACOUSTIC),
+        FX_FREEZE => Some(FXCAT_FREEZE),
         _ => None,
     }
 }
@@ -185,6 +213,8 @@ pub const fn fx_cat_to_block(cat: u8) -> Option<usize> {
         FXCAT_PITCH => Some(FX_PITCH),
         FXCAT_DELAY => Some(FX_DELAY),
         FXCAT_REVERB => Some(FX_REVERB),
+        FXCAT_ACOUSTIC => Some(FX_ACOUSTIC),
+        FXCAT_FREEZE => Some(FX_FREEZE),
         _ => None,
     }
 }
@@ -242,6 +272,8 @@ pub const fn default_fx_params_for_category(eff_blk: usize) -> (u8, [u8; 4]) {
         FX_MOD2 => (0, [28, 70, 56, 48]),
         FX_DELAY => (1, [84, 46, 36, 72]),
         FX_REVERB => (0, [62, 44, 34, 90]),
+        FX_ACOUSTIC => (0, [110, 64, 28, 64]),
+        FX_FREEZE => (0, [96, 24, 56, 86]),
         _ => (0, [64, 64, 64, 64]),
     }
 }
@@ -300,11 +332,38 @@ pub struct TonexKnobTarget {
 pub const KNOB_NAMES: [&str; 4] = ["Bass", "Mid", "Treble", "Main"];
 /// Knob layers: Main, and ALT (after pressing the ALT button).
 pub const KNOB_LAYER_NAMES: [&str; 2] = ["Main", "ALT"];
-/// What each knob does when not reassigned, per layer.
+/// What each knob does when not reassigned, per layer (current firmware).
 pub const KNOB_BUILTIN_JOBS: [[&str; 4]; 2] = [
     ["Bass", "Mid", "Treble", "Volume"],
-    ["Gate threshold", "Delay mix", "Reverb mix", "Amp gain"],
+    ["Gate threshold", "Compressor", "Reverb mix", "Amp gain"],
 ];
+/// First firmware whose ALT Mid is the compressor amount, as printed on the pedal and as on the
+/// stock firmware; older OpenRig firmware put the delay mix there.
+pub const ALT_MID_COMP_FW: (u8, u8, u8) = (1, 3, 43);
+
+/// First firmware whose Pedalboard mode lights show where the focused block is in the chain
+/// (older firmware showed the previous, focused and next block on or off).
+pub const PB_POSITION_LEDS_FW: (u8, u8, u8) = (1, 3, 45);
+
+/// Pedalboard mode's Bass / Mid / Treble lights for the block at chain position `pos` (0-based), as
+/// the firmware draws them (`pb_position_leds` in fw/pedal_ui.c): each group of four lights Bass,
+/// Mid, Treble, then all three, in the group's colour. Returns the lit lights (bit 0 Bass, 1 Mid,
+/// 2 Treble) and the pedal's colour index (0 green for 1-4, 3 yellow 5-8, 5 magenta 9-12, 1 blue 13-14).
+pub fn pb_position_leds(pos: usize) -> (u8, u8) {
+    const GROUP_COLOR: [u8; 4] = [0, 3, 5, 1];
+    let step = pos % 4;
+    let lit = if step == 3 { 0b111 } else { 1u8 << step };
+    (lit, GROUP_COLOR[(pos / 4) % 4])
+}
+
+/// What knob `knob` on `layer` does when not reassigned, on firmware `fw` (`None`: not known yet,
+/// the current firmware's).
+pub fn knob_builtin_job(layer: usize, knob: usize, fw: Option<(u8, u8, u8)>) -> &'static str {
+    if layer == 1 && knob == 1 && fw.is_some_and(|v| v < ALT_MID_COMP_FW) {
+        return "Delay mix";
+    }
+    KNOB_BUILTIN_JOBS[layer][knob]
+}
 
 fn deserialize_knob_layers<'de, D>(deserializer: D) -> std::result::Result<[[Option<TonexKnobTarget>; 4]; 2], D::Error>
 where
@@ -318,6 +377,80 @@ where
         }
     }
     Ok(out)
+}
+
+/// Extended virtual knob target block (`block = 14`, `pidx = 0..32`) for binding any
+/// non-FX parameter (Input Trim, Headphone Boost, Split Blend/Xover/Levels/Pans, EQ Cuts,
+/// Cab Mics, Multi-band EQ bands) to the physical pedal knobs (Firmware v1.3.27+).
+pub const KNOB_BLK_EXT: u8 = 14;
+pub const KNOB_EXT_COUNT: u8 = 33;
+pub const KNOB_EXT_VOLUME: u8 = 0;
+pub const KNOB_EXT_INPUT_TRIM: u8 = 1;
+pub const KNOB_EXT_HP_BOOST: u8 = 2;
+pub const KNOB_EXT_SPLIT_BLEND: u8 = 3;
+pub const KNOB_EXT_SPLIT_XOVER: u8 = 4;
+pub const KNOB_EXT_SPLIT_LVL_A: u8 = 5;
+pub const KNOB_EXT_SPLIT_LVL_B: u8 = 6;
+pub const KNOB_EXT_SPLIT_PAN_A: u8 = 7;
+pub const KNOB_EXT_SPLIT_PAN_B: u8 = 8;
+pub const KNOB_EXT_EQ_LOCUT: u8 = 9;
+pub const KNOB_EXT_EQ_HICUT: u8 = 10;
+pub const KNOB_EXT_CAB1_MIC1_POS: u8 = 11;
+pub const KNOB_EXT_CAB1_MIC1_DIST: u8 = 12;
+pub const KNOB_EXT_CAB1_MIC2_POS: u8 = 13;
+pub const KNOB_EXT_CAB1_MIC2_DIST: u8 = 14;
+pub const KNOB_EXT_CAB1_MIC_BLEND: u8 = 15;
+pub const KNOB_EXT_CAB1_ROOM: u8 = 16;
+pub const KNOB_EXT_CAB2_MIC1_POS: u8 = 17;
+pub const KNOB_EXT_CAB2_MIC1_DIST: u8 = 18;
+pub const KNOB_EXT_CAB2_MIC2_POS: u8 = 19;
+pub const KNOB_EXT_CAB2_MIC2_DIST: u8 = 20;
+pub const KNOB_EXT_CAB2_MIC_BLEND: u8 = 21;
+pub const KNOB_EXT_CAB2_ROOM: u8 = 22;
+
+#[inline]
+pub const fn knob_target_valid(block: u8, pidx: u8) -> bool {
+    ((block as usize) < FX_NUM_BLOCKS && pidx < 4)
+        || (block == KNOB_BLK_EXT && pidx < KNOB_EXT_COUNT)
+}
+
+pub fn knob_ext_label(pidx: u8) -> &'static str {
+    match pidx {
+        0 => "Output · Master Volume",
+        1 => "Input · Input Trim",
+        2 => "Output · Headphone Boost",
+        3 => "Merge · A/B Blend",
+        4 => "Split · Crossover Freq",
+        5 => "Merge · Path A Level",
+        6 => "Merge · Path B Level",
+        7 => "Merge · Path A Pan",
+        8 => "Merge · Path B Pan",
+        9 => "EQ · Low Cut (HPF)",
+        10 => "EQ · High Cut (LPF)",
+        11 => "Cab 1 · Mic 1 Position",
+        12 => "Cab 1 · Mic 1 Distance",
+        13 => "Cab 1 · Mic 2 Position",
+        14 => "Cab 1 · Mic 2 Distance",
+        15 => "Cab 1 · Mic 1↔2 Blend",
+        16 => "Cab 1 · Room Ambience",
+        17 => "Cab 2 · Mic 1 Position",
+        18 => "Cab 2 · Mic 1 Distance",
+        19 => "Cab 2 · Mic 2 Position",
+        20 => "Cab 2 · Mic 2 Distance",
+        21 => "Cab 2 · Mic 1↔2 Blend",
+        22 => "Cab 2 · Room Ambience",
+        23 => "EQ · Band 1 Gain",
+        24 => "EQ · Band 2 Gain",
+        25 => "EQ · Band 3 Gain",
+        26 => "EQ · Band 4 Gain",
+        27 => "EQ · Band 5 Gain",
+        28 => "EQ · Band 6 Gain",
+        29 => "EQ · Band 7 Gain",
+        30 => "EQ · Band 8 Gain",
+        31 => "EQ · Band 9 Gain",
+        32 => "EQ · Band 10 Gain",
+        _ => "Extended Param",
+    }
 }
 
 /// A preset's knob assignments: per layer (Main, ALT) and knob (Bass, Mid, Treble, Main), the block
@@ -362,7 +495,7 @@ impl TonexKnobMap {
             for k in 0..3 {
                 let i = (l * 3 + k) * 2;
                 match self.layers[l][k] {
-                    Some(t) if (t.block as usize) < FX_NUM_BLOCKS && t.pidx < 4 => {
+                    Some(t) if knob_target_valid(t.block, t.pidx) => {
                         w[i] = t.block;
                         w[i + 1] = t.pidx;
                     }
@@ -371,7 +504,7 @@ impl TonexKnobMap {
             }
             let mi = 12 + l * 2;
             match self.layers[l][3] {
-                Some(t) if (t.block as usize) < FX_NUM_BLOCKS && t.pidx < 4 => {
+                Some(t) if knob_target_valid(t.block, t.pidx) => {
                     w[mi] = t.block;
                     w[mi + 1] = t.pidx;
                 }
@@ -391,7 +524,7 @@ impl TonexKnobMap {
             for k in 0..3 {
                 let i = (l * 3 + k) * 2;
                 let (block, pidx) = (w[i] & 0x7F, w[i + 1] & 0x7F);
-                if (block as usize) < FX_NUM_BLOCKS && pidx < 4 {
+                if knob_target_valid(block, pidx) {
                     m.layers[l][k] = Some(TonexKnobTarget { block, pidx });
                 }
             }
@@ -400,7 +533,7 @@ impl TonexKnobMap {
             for l in 0..2 {
                 let mi = 12 + l * 2;
                 let (block, pidx) = (w[mi] & 0x7F, w[mi + 1] & 0x7F);
-                if (block as usize) < FX_NUM_BLOCKS && pidx < 4 {
+                if knob_target_valid(block, pidx) {
                     m.layers[l][3] = Some(TonexKnobTarget { block, pidx });
                 }
             }
@@ -479,6 +612,69 @@ pub fn default_fx_blocks() -> [TonexFxBlock; FX_NUM_BLOCKS] {
     ]
 }
 
+pub const FX_TONE_FLAG_KILL_DRY: u8 = 0x01;
+pub const FX_TONE_FLAG_GATE_SC: u8 = 0x02;
+pub const FX_TONE_EQ_LO_SLOPE_SH: u8 = 2;
+pub const FX_TONE_EQ_HI_SLOPE_SH: u8 = 4;
+
+/// Per-preset Delay/Reverb Low & High Cut + Delay Kill Dry + Gate Clean-Input Sidechain
+/// + EQ Low/High Cut Slopes (FW v1.3.28+ / v1.3.32+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TonexFxToneCfg {
+    pub dly_lo_cc: u8, // 0 = Off, 1..127 -> 20..1000 Hz
+    pub dly_hi_cc: u8, // 127 = Off, 0..126 -> 800..16000 Hz
+    pub rev_lo_cc: u8, // 0 = Off, 1..127 -> 20..1000 Hz
+    pub rev_hi_cc: u8, // 127 = Off, 0..126 -> 800..16000 Hz
+    pub flags: u8,     // bit 0 = dly_kill_dry, bit 1 = gate_sidechain, bits 2..3 = eq_lo_slope, bits 4..5 = eq_hi_slope
+}
+
+impl Default for TonexFxToneCfg {
+    fn default() -> Self {
+        Self {
+            dly_lo_cc: 0,
+            dly_hi_cc: 127,
+            rev_lo_cc: 0,
+            rev_hi_cc: 127,
+            flags: 0,
+        }
+    }
+}
+
+impl TonexFxToneCfg {
+    pub fn dly_kill_dry(&self) -> bool {
+        (self.flags & FX_TONE_FLAG_KILL_DRY) != 0
+    }
+    pub fn set_dly_kill_dry(&mut self, on: bool) {
+        if on { self.flags |= FX_TONE_FLAG_KILL_DRY; } else { self.flags &= !FX_TONE_FLAG_KILL_DRY; }
+    }
+    pub fn gate_sidechain(&self) -> bool {
+        (self.flags & FX_TONE_FLAG_GATE_SC) != 0
+    }
+    pub fn set_gate_sidechain(&mut self, on: bool) {
+        if on { self.flags |= FX_TONE_FLAG_GATE_SC; } else { self.flags &= !FX_TONE_FLAG_GATE_SC; }
+    }
+    /// EQ Low Cut slope bits (`0=12 dB, 1=6 dB, 2=18 dB, 3=24 dB`).
+    pub fn eq_lo_slope(&self) -> u8 {
+        (self.flags >> FX_TONE_EQ_LO_SLOPE_SH) & 3
+    }
+    pub fn set_eq_lo_slope(&mut self, slope_bits: u8) {
+        self.flags = (self.flags & !(3 << FX_TONE_EQ_LO_SLOPE_SH)) | ((slope_bits & 3) << FX_TONE_EQ_LO_SLOPE_SH);
+    }
+    /// EQ High Cut slope bits (`0=12 dB, 1=6 dB, 2=18 dB, 3=24 dB`).
+    pub fn eq_hi_slope(&self) -> u8 {
+        (self.flags >> FX_TONE_EQ_HI_SLOPE_SH) & 3
+    }
+    pub fn set_eq_hi_slope(&mut self, slope_bits: u8) {
+        self.flags = (self.flags & !(3 << FX_TONE_EQ_HI_SLOPE_SH)) | ((slope_bits & 3) << FX_TONE_EQ_HI_SLOPE_SH);
+    }
+}
+
+pub const CAB_FLAG_MIC1_MUTE: u8 = 0x01;
+pub const CAB_FLAG_MIC2_MUTE: u8 = 0x02;
+pub const CAB_FLAG_LO_SLOPE_SH: u8 = 2;
+pub const CAB_FLAG_HI_SLOPE_SH: u8 = 4;
+pub const CAB_FLAG_DUAL_IR_MIX: u8 = 0x40;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TonexCabMicCfg {
     pub mic1_type: u8,   // 0..7 (SM57, R-121, MD421, U87, e906, C414, SM7B, M160)
@@ -492,9 +688,31 @@ pub struct TonexCabMicCfg {
     pub mic_blend: u8,   // 0..127 (0=100% Mic1, 64=50/50, 127=100% Mic2)
     pub mic2_phase: u8,  // 0=Normal, 1=180 deg Invert
     pub room_mix: u8,    // 0..127 Studio Room Early Reflections
+    /// Bit 0 = mute Mic 1/IR 1, Bit 1 = mute Mic 2/IR 2, Bits 2..3 = Low Cut slope,
+    /// Bits 4..5 = High Cut slope, Bit 6 = Dual 1024-sample Custom IR Mix on Cab 1.
+    #[serde(default)]
+    pub flags: u8,
 }
 
 impl TonexCabMicCfg {
+    pub fn lo_slope(&self) -> u8 {
+        (self.flags >> CAB_FLAG_LO_SLOPE_SH) & 3
+    }
+    pub fn set_lo_slope(&mut self, slope_bits: u8) {
+        self.flags = (self.flags & !(3 << CAB_FLAG_LO_SLOPE_SH)) | ((slope_bits & 3) << CAB_FLAG_LO_SLOPE_SH);
+    }
+    pub fn hi_slope(&self) -> u8 {
+        (self.flags >> CAB_FLAG_HI_SLOPE_SH) & 3
+    }
+    pub fn set_hi_slope(&mut self, slope_bits: u8) {
+        self.flags = (self.flags & !(3 << CAB_FLAG_HI_SLOPE_SH)) | ((slope_bits & 3) << CAB_FLAG_HI_SLOPE_SH);
+    }
+    pub fn dual_ir_mix(&self) -> bool {
+        (self.flags & CAB_FLAG_DUAL_IR_MIX) != 0
+    }
+    pub fn set_dual_ir_mix(&mut self, on: bool) {
+        if on { self.flags |= CAB_FLAG_DUAL_IR_MIX; } else { self.flags &= !CAB_FLAG_DUAL_IR_MIX; }
+    }
     pub fn default_for(unit: usize) -> Self {
         if unit == 0 {
             TonexCabMicCfg {
@@ -509,6 +727,7 @@ impl TonexCabMicCfg {
                 mic_blend: 44, // 65% SM57 / 35% R-121
                 mic2_phase: 0,
                 room_mix: 18,
+                flags: 0,
             }
         } else {
             TonexCabMicCfg {
@@ -523,6 +742,7 @@ impl TonexCabMicCfg {
                 mic_blend: 48,
                 mic2_phase: 0,
                 room_mix: 18,
+                flags: 0,
             }
         }
     }
@@ -554,6 +774,8 @@ pub struct TonexFxState {
     pub knobs: Option<[u8; 16]>,
     /// EQ block Low Cut / High Cut (Firmware v1.2.11+; `None` from older firmware).
     pub eq_cuts: Option<[u8; 2]>,
+    /// Delay/Reverb cuts + Kill Dry + Gate Clean-Input Sidechain (Firmware v1.3.28+; `None` from older).
+    pub fx_tone: Option<TonexFxToneCfg>,
     pub blocks: [TonexFxBlock; FX_NUM_BLOCKS],
 }
 
@@ -576,6 +798,9 @@ pub const CC_TRAILS: u8 = 29;
 pub const CC_TUNER: u8 = 30;
 pub const CC_TUNER_HOLD: u8 = 31;
 pub const CC_TUNER_MUTE: u8 = 32;
+pub const CC_FREEZE: u8 = 33;
+pub const CC_STOMP_HOLD_ACT: u8 = 34;
+pub const CC_PB_FOCUS: u8 = 35;
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -648,8 +873,9 @@ pub enum TonexEvent {
     /// Live levels, 25 times a second. `comp`: the compressor meters of each assignable slot
     /// (fx_slot_index order: Gate, Comp, Drive, EQ, Mod, Delay, Reverb, Pitch, Filter, Mod 2
     /// slots) as sent: `[gain, in, out]`, decoded by `tonex_comp::CompMeter::from_wire`; all
-    /// neutral (`[64, 0, 0]`) from firmware before v1.3.8.
-    Meters { in_db7: u8, out_db7: u8, comp: [[u8; 3]; 10] },
+    /// neutral (`[64, 0, 0]`) from firmware before v1.3.8; `looper` holds per-loop peak dB7
+    /// (0..127) from FW v1.3.36+ (`[0; 3]` on older firmware).
+    Meters { in_db7: u8, out_db7: u8, comp: [[u8; 3]; 10], looper: [u8; 3] },
     Tuner { active: bool, note: u8, cents: i8, locked: bool },
     Cc { cc: u8, value: u8 },
     ProgramChange(u8),
@@ -668,6 +894,21 @@ pub enum TonexEvent {
     FlashWriteEndAck { ok: bool, sha256: [u8; 32] },
     /// Answer to [`TonexMidi::request_installed_match`] (Firmware v1.2.14+).
     InstalledFirmware(InstalledFirmware),
+    /// Answer to [`TonexMidi::request_sdram_status`] (Firmware v1.3.19+).
+    SdramStatus { ok: bool, free_bytes: u32, march_errs: u32 },
+    /// Answer to [`TonexMidi::request_cold_ping`] (Firmware v1.3.19+).
+    ColdPing { result: u8, token: u32 },
+    /// Three-loop SDRAM looper state (Firmware v1.3.20+).
+    /// `state`: 0 empty, 1 recording, 2 playing, 3 muted.
+    /// Each loop is `(state, output level, input level, length in 0.1 s)`; `tone` is each loop's
+    /// Bass / Mid / Treble 0..127, 64 = flat (all 64 before firmware v1.3.41).
+    LooperState {
+        selected: u8,
+        mem_pct: u8,
+        restart: bool,
+        loops: [(u8, u8, u8, u16); 3],
+        tone: [[u8; 3]; 3],
+    },
     /// Answer to [`TonexMidi::save_midi_map`] (Firmware v1.2.15+).
     MidiMapSaved(MidiMapSave),
     /// Answer to [`TonexMidi::request_midi_map_entry`] (Firmware v1.3.0+): the pedal's table has
@@ -761,6 +1002,27 @@ struct TxMsg {
     barrier: Option<u8>,
 }
 
+/// Returns the final index to send when coalescing consecutive unpaced CC messages for the same CC
+/// starting at `start`. Paced messages (`pace_us > 0`, e.g. `TonexMidi::pulse_cc` for Audio Freeze
+/// Latch `0 -> 127 -> 0`) are never coalesced so every edge reaches the pedal in order.
+fn coalesce_cc_end(pending: &[TxMsg], start: usize) -> usize {
+    let msg = &pending[start].bytes;
+    if pending[start].pace_us != 0 || msg.len() != 3 || (msg[0] & 0xF0) != 0xB0 {
+        return start;
+    }
+    let cc = msg[1];
+    let mut last = start;
+    while last + 1 < pending.len()
+        && pending[last + 1].pace_us == 0
+        && pending[last + 1].bytes.len() == 3
+        && (pending[last + 1].bytes[0] & 0xF0) == 0xB0
+        && pending[last + 1].bytes[1] == cc
+    {
+        last += 1;
+    }
+    last
+}
+
 /// Barrier tokens are MIDI-map read requests (0x36 sub 5) for entries 100..=127. The pedal's map
 /// holds 64, so it answers each with a short `0x76 5 <token> <count>` that nothing else asks for.
 const BARRIER_TOKEN_FIRST: u8 = 100;
@@ -820,24 +1082,11 @@ impl AsyncMidiOut {
                 while let Ok(more) = rx.try_recv() {
                     pending.push(more);
                 }
-                // Coalesce consecutive CC updates for the same CC number (e.g. rapid Volume drags)
-                // so we never flood Windows WinMM with stale intermediate slider values!
+                // Coalesce consecutive unpaced CC updates for the same CC number (e.g. rapid
+                // slider drags) while NEVER coalescing paced edge pulses (e.g. Audio Freeze Latch).
                 let mut i = 0;
                 while i < pending.len() {
-                    let msg = &pending[i].bytes;
-                    if pending[i].pace_us == 0 && msg.len() == 3 && (msg[0] & 0xF0) == 0xB0 {
-                        let cc = msg[1];
-                        let mut last = i;
-                        while last + 1 < pending.len()
-                            && pending[last + 1].pace_us == 0
-                            && pending[last + 1].bytes.len() == 3
-                            && (pending[last + 1].bytes[0] & 0xF0) == 0xB0
-                            && pending[last + 1].bytes[1] == cc
-                        {
-                            last += 1;
-                        }
-                        i = last;
-                    }
+                    i = coalesce_cc_end(&pending, i);
                     if pending[i].barrier.is_some() {
                         // Tokens repeat every 28 barriers, so an old echo must not release this one; and an
                         // echo that came after its wait timed out still shows the firmware answers.
@@ -1069,6 +1318,15 @@ impl TonexMidi {
         self.output.send(&[0xB0, cc & 0x7F, value & 0x7F]).map_err(|e| anyhow!("{e}"))
     }
 
+    /// Sends a non-coalesced `0 -> 127 -> 0` pulse on `cc` (2 ms between edges) for edge-triggered
+    /// latches like Audio Freeze, bypassing `AsyncMidiOut`'s slider-drag CC coalescer.
+    pub fn pulse_cc(&mut self, cc: u8) -> Result<()> {
+        let c = cc & 0x7F;
+        self.output.send_paced(&[0xB0, c, 0], 2000)?;
+        self.output.send_paced(&[0xB0, c, 127], 2000)?;
+        self.output.send_paced(&[0xB0, c, 0], 2000)
+    }
+
     pub fn save_slot_params(&mut self, slot: u8) -> Result<()> {
         self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x20, slot & 0x0F, 0xF7]).map_err(|e| anyhow!("{e}"))
     }
@@ -1176,7 +1434,7 @@ impl TonexMidi {
                 m.mic_blend & 0x7F,
                 m.mic2_phase & 1,
                 m.room_mix & 0x7F,
-                0,
+                m.flags & 0x7F,
             ]);
         }
         msg.push(0xF7);
@@ -1202,7 +1460,26 @@ impl TonexMidi {
             m.mic_blend & 0x7F,
             m.mic2_phase & 1,
             m.room_mix & 0x7F,
-            0,
+            m.flags & 0x7F,
+            0xF7,
+        ];
+        self.output.send(&msg).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Sets per-slot (`0..=15`) or live (`0x7F`) Delay/Reverb Low & High Cut, Kill Dry, and Gate Sidechain (`0x3F`).
+    pub fn set_fx_tone(&mut self, slot_or_live: u8, t: &TonexFxToneCfg) -> Result<()> {
+        let msg = [
+            0xF0,
+            0x7D,
+            0x4E,
+            0x32,
+            0x3F,
+            slot_or_live & 0x7F,
+            t.dly_lo_cc & 0x7F,
+            t.dly_hi_cc & 0x7F,
+            t.rev_lo_cc & 0x7F,
+            t.rev_hi_cc & 0x7F,
+            t.flags & 0x7F,
             0xF7,
         ];
         self.output.send(&msg).map_err(|e| anyhow!("{e}"))
@@ -1231,10 +1508,45 @@ impl TonexMidi {
         self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x4A, 0xF7]).map_err(|e| anyhow!("{e}"))
     }
 
+    /// SDRAM status & march check (Firmware v1.3.19+).
+    pub fn request_sdram_status(&mut self) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x09, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Call SDRAM cold-code ping stub (Firmware v1.3.19+).
+    pub fn request_cold_ping(&mut self) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x0A, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// On-pedal SDRAM 3-loop looper control (Firmware v1.3.20+): `op` is one of the `LOOPER_*`
+    /// constants, `a` a loop 0..2 (3 = the selected one), `b` a level 0..127.
+    pub fn looper_cmd(&mut self, op: u8, a: u8, b: u8) -> Result<()> {
+        self.output
+            .send(&[0xF0, 0x7D, 0x4E, 0x32, 0x0B, op & 0x7F, a & 0x7F, b & 0x7F, 0xF7])
+            .map_err(|e| anyhow!("{e}"))
+    }
+
     /// Marks `slot` as holding unsaved edits in the pedal's RAM (`true`) or saved (`false`): a
     /// flash save then keeps the slot's saved copy (Firmware v1.2.12+; ignored by older firmware).
     pub fn set_slot_draft(&mut self, slot: u8, draft: bool) -> Result<()> {
         self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x3E, slot & 0x0F, draft as u8, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Sets the persistent Stomp Lock bitmask (bit `blk` = preserve that block's ON/OFF state across
+    /// preset switches; persisted on pedal, Firmware v1.3.27+).
+    pub fn set_stomp_lock_mask(&mut self, mask: u16) -> Result<()> {
+        self.output
+            .send(&[
+                0xF0,
+                0x7D,
+                0x4E,
+                0x32,
+                0x3D,
+                (mask & 0x7F) as u8,
+                ((mask >> 7) & 0x7F) as u8,
+                0xF7,
+            ])
+            .map_err(|e| anyhow!("{e}"))
     }
 
     /// Sets a slot's (0..15) or the live preset's (0x7F) knob assignments (Firmware v1.2.10+;
@@ -1461,6 +1773,12 @@ impl TonexMidi {
 
     pub fn reboot_to_sdp(&mut self) -> Result<()> {
         self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x7F, 0x53, 0x44, 0x50, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Leaves firmware running from RAM for the firmware installed on the pedal, OpenRig or stock,
+    /// as a replug would (Firmware v1.3.41+). The pedal drops off USB and comes back.
+    pub fn reboot_to_installed(&mut self) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x7F, 0x52, 0x55, 0x4E, 0xF7]).map_err(|e| anyhow!("{e}"))
     }
 
     /// Streams 1,871 float32 NAM A2-Lite weights into `slot` (unit 0 = NAM 1 Amp, unit 1 = NAM 2 Pedal/2nd Amp).
@@ -1892,6 +2210,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
         let mut eq_ext_parsed = None;
         let mut knobs_parsed = None;
         let mut cuts_parsed = None;
+        let mut fx_tone_parsed = None;
         if bytes.len() >= mo + 24 + 1 {
             for u in 0..2 {
                 let b = mo + u * 12;
@@ -1907,6 +2226,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
                     mic_blend: bytes[b + 8] & 0x7F,
                     mic2_phase: bytes[b + 9] & 1,
                     room_mix: bytes[b + 10] & 0x7F,
+                    flags: bytes[b + 11] & 0x7F,
                 };
             }
             let eo = mo + 24;
@@ -1925,6 +2245,16 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
                     if bytes.len() >= ko + 15 + 4 + 1 {
                         k[12..16].copy_from_slice(&bytes[ko + 15..ko + 19]);
                     }
+                    // Firmware v1.3.28+: 5 bytes for Delay/Reverb cuts + Kill Dry + Gate SC (ko + 19..24).
+                    if bytes.len() >= ko + 19 + 5 + 1 {
+                        fx_tone_parsed = Some(TonexFxToneCfg {
+                            dly_lo_cc: bytes[ko + 19] & 0x7F,
+                            dly_hi_cc: bytes[ko + 20] & 0x7F,
+                            rev_lo_cc: bytes[ko + 21] & 0x7F,
+                            rev_hi_cc: bytes[ko + 22] & 0x7F,
+                            flags: bytes[ko + 23] & 0x7F,
+                        });
+                    }
                     knobs_parsed = Some(k);
                 }
             }
@@ -1942,6 +2272,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
             eq_ext: eq_ext_parsed,
             knobs: knobs_parsed,
             eq_cuts: cuts_parsed,
+            fx_tone: fx_tone_parsed,
             blocks,
         });
     }
@@ -1958,8 +2289,13 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
         eq_ext: None,
         knobs: None,
         eq_cuts: None,
+        fx_tone: None,
         blocks,
     });
+}
+
+fn unpack_u32_7(bytes: &[u8]) -> u32 {
+    bytes.iter().take(5).enumerate().fold(0u32, |v, (i, b)| v | ((*b as u32) & 0x7F) << (7 * i))
 }
 
 fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
@@ -2035,10 +2371,16 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                         *m = [bytes[7 + i] & 0x7F, bytes[17 + i] & 0x7F, bytes[27 + i] & 0x7F];
                     }
                 }
+                let looper = if bytes.len() >= 41 {
+                    [bytes[37] & 0x7F, bytes[38] & 0x7F, bytes[39] & 0x7F]
+                } else {
+                    [0u8; 3]
+                };
                 return Some(TonexEvent::Meters {
                     in_db7: bytes[5] & 0x7F,
                     out_db7: bytes[6] & 0x7F,
                     comp,
+                    looper,
                 });
             }
             0x49 if bytes.len() >= 10 => {
@@ -2126,6 +2468,43 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                 if let Some(st) = parse_fx_state(bytes) {
                     return Some(TonexEvent::FxState(st));
                 }
+            }
+            0x59 if bytes.len() >= 17 => {
+                return Some(TonexEvent::SdramStatus {
+                    ok: bytes[5] & 1 == 1,
+                    free_bytes: unpack_u32_7(&bytes[6..11]),
+                    march_errs: unpack_u32_7(&bytes[11..16]),
+                });
+            }
+            0x5A if bytes.len() >= 12 => {
+                return Some(TonexEvent::ColdPing {
+                    result: bytes[5] & 0x7F,
+                    token: unpack_u32_7(&bytes[6..11]),
+                });
+            }
+            0x5C if bytes.len() >= 21 => {
+                let mut loops = [(0u8, 0u8, 127u8, 0u16); 3];
+                for i in 0..3 {
+                    let o = 8 + i * 4;
+                    let tenths = (bytes[o + 2] as u16) | ((bytes[o + 3] as u16) << 7);
+                    let inn = if bytes.len() >= 24 { bytes[20 + i] & 0x7F } else { 127 };
+                    loops[i] = (bytes[o] & 7, bytes[o + 1] & 0x7F, inn, tenths);
+                }
+                let mut tone = [[LOOP_TONE_FLAT; 3]; 3];
+                if bytes.len() >= 33 {
+                    for (i, t) in tone.iter_mut().enumerate() {
+                        for (b, v) in t.iter_mut().enumerate() {
+                            *v = bytes[23 + i * 3 + b] & 0x7F;
+                        }
+                    }
+                }
+                return Some(TonexEvent::LooperState {
+                    selected: bytes[5] & 3,
+                    mem_pct: bytes[6] & 0x7F,
+                    restart: bytes[7] & 1 == 1,
+                    loops,
+                    tone,
+                });
             }
             0x62 if bytes.len() >= 10 => {
                 return Some(TonexEvent::AutosaveState(AutosaveState {
@@ -2221,6 +2600,36 @@ pub fn extract_a2lite_weights(path: &Path) -> Result<(String, Vec<f32>)> {
     Ok((e.name, e.weights))
 }
 
+/// Looper commands ([`TonexMidi::looper_cmd`], firmware `looper.h`). Firmware v1.3.20+ unless noted.
+pub const LOOPER_SELECT: u8 = 1;
+/// The stomp press, on the selected loop.
+pub const LOOPER_PRESS: u8 = 2;
+pub const LOOPER_CLEAR_SELECTED: u8 = 3;
+pub const LOOPER_STOP_ALL: u8 = 4;
+pub const LOOPER_LEVEL: u8 = 5;
+pub const LOOPER_STATE: u8 = 6;
+pub const LOOPER_STOP_ONE: u8 = 7;
+pub const LOOPER_IN_LEVEL: u8 = 8;
+/// Select loop `a` and tap the stomp on it (Firmware v1.3.40+).
+pub const LOOPER_TAP: u8 = 9;
+/// Clear loop `a` (Firmware v1.3.40+).
+pub const LOOPER_CLEAR_LOOP: u8 = 10;
+/// Loop number meaning every loop at once (Firmware v1.3.40+; also ALT's fourth stop).
+pub const ALL_LOOPS: u8 = 3;
+/// Loop `a`'s Bass; Mid and Treble are the next two ops, `b` = 0..127, 64 = flat, -12..+12 dB
+/// (Firmware v1.3.41+).
+pub const LOOPER_TONE_BASS: u8 = 11;
+/// A loop tone band's value that leaves it flat.
+pub const LOOP_TONE_FLAT: u8 = 64;
+/// The loop tone bands, in op / band order.
+pub const LOOP_TONE_BANDS: [&str; 3] = ["Bass", "Mid", "Treble"];
+
+/// A loop tone value (0..127) in dB, as the firmware hears it (`loop_eq.h`).
+pub fn loop_tone_db(v: u8) -> f32 {
+    let d = (v & 0x7F) as f32 - 64.0;
+    if d <= 0.0 { d * 12.0 / 64.0 } else { d * 12.0 / 63.0 }
+}
+
 /// How many MIDI mappings the pedal holds and runs without the app.
 pub const PEDAL_MIDI_MAP_MAX: usize = 64;
 
@@ -2234,11 +2643,20 @@ pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
         Target::TonexTuner => Some((3, 0, 0)),
         Target::TonexTrails => Some((4, 0, 0)),
         Target::TonexToggleBlock { block } => Some((5, (*block as u8) & 0x0F, 0)),
+        Target::TonexFxParam { block, pidx } => Some((6, (*block as u8) & 0x0F, (*pidx as u8) & 3)),
         Target::TonexParam { cc } => Some((7, cc & 0x7F, 0)),
-        Target::TonexStompMode { mode } => Some((8, mode & 3, 0)),
+        Target::TonexStompMode { mode } => Some((8, (*mode).min(4), 0)),
         Target::TonexSave => Some((11, 0, 0)),
         Target::TonexSplitBlend => Some((12, 0, 0)),
         Target::TonexSplitToggle => Some((13, 0, 0)),
+        Target::TonexFreezeTrigger => Some((14, 0, 0)),
+        Target::TonexDelayKillDry => Some((15, 0, 0)),
+        Target::TonexLoopTap { index } => Some((16, (*index).min(ALL_LOOPS), 0)),
+        Target::TonexLoopStop { index } => Some((17, (*index).min(ALL_LOOPS), 0)),
+        Target::TonexLoopClear { index } => Some((18, (*index).min(ALL_LOOPS), 0)),
+        Target::TonexLoopLevel { index } => Some((19, (*index).min(ALL_LOOPS), 0)),
+        Target::TonexAutosave => Some((20, 0, 0)),
+        Target::TonexLoopTone { index, band } => Some((21, (*index).min(ALL_LOOPS), (*band).min(2))),
         _ => None,
     }
 }
@@ -2260,11 +2678,20 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         3 => Target::TonexTuner,
         4 => Target::TonexTrails,
         5 => Target::TonexToggleBlock { block: (e.arg0 & 0x0F) as usize },
+        6 => Target::TonexFxParam { block: (e.arg0 & 0x0F) as usize, pidx: (e.arg1 & 3) as usize },
         7 => Target::TonexParam { cc: e.arg0 & 0x7F },
-        8 => Target::TonexStompMode { mode: e.arg0 & 3 },
+        8 => Target::TonexStompMode { mode: e.arg0.min(4) },
         11 => Target::TonexSave,
         12 => Target::TonexSplitBlend,
         13 => Target::TonexSplitToggle,
+        14 => Target::TonexFreezeTrigger,
+        15 => Target::TonexDelayKillDry,
+        16 => Target::TonexLoopTap { index: e.arg0.min(ALL_LOOPS) },
+        17 => Target::TonexLoopStop { index: e.arg0.min(ALL_LOOPS) },
+        18 => Target::TonexLoopClear { index: e.arg0.min(ALL_LOOPS) },
+        19 => Target::TonexLoopLevel { index: e.arg0.min(ALL_LOOPS) },
+        20 => Target::TonexAutosave,
+        21 => Target::TonexLoopTone { index: e.arg0.min(ALL_LOOPS), band: e.arg1.min(2) },
         _ => return None,
     };
     let light = (e.flags & 1 != 0).then_some(Light { on: e.on & 0x7F, off: e.off & 0x7F });
@@ -2281,6 +2708,11 @@ pub struct TonexLedState {
     pub fx_enabled: [bool; FX_NUM_BLOCKS],
     pub stomp_mode: u8,
     pub split: bool,
+    pub freeze: bool,
+    pub delay_kill_dry: bool,
+    /// Per looper loop: recording or playing.
+    pub loops_on: [bool; 3],
+    pub autosave: bool,
 }
 
 /// Is the function of `target` on? `None` when it has no on/off state (continuous values,
@@ -2296,6 +2728,11 @@ pub fn target_is_on(target: &crate::map::Target, s: &TonexLedState) -> Option<bo
         Target::TonexToggleBlock { block } => *s.fx_enabled.get(*block)?,
         Target::TonexStompMode { mode } => *mode == s.stomp_mode,
         Target::TonexSplitToggle => s.split,
+        Target::TonexFreezeTrigger => s.freeze,
+        Target::TonexDelayKillDry => s.delay_kill_dry,
+        Target::TonexLoopTap { index } if *index == ALL_LOOPS => s.loops_on.iter().any(|&on| on),
+        Target::TonexLoopTap { index } => *s.loops_on.get(*index as usize)?,
+        Target::TonexAutosave => s.autosave,
         _ => return None,
     })
 }
@@ -2695,6 +3132,28 @@ pub fn nam_level_cc_for_db(db: f32) -> (u8, f32) {
 mod tests {
     use super::*;
 
+    /// User request 2026-12-07: Factory ALT Mid is the compressor, as printed on the pedal (firmware
+    /// v1.3.43); the label follows the pedal's firmware.
+    #[test]
+    fn pb_position_leds_match_the_firmware() {
+        // The same table as fw/tests/test_pedalboard_leds.c (WANT_LIT / WANT_COL): keep them equal.
+        const LIT: [u8; 14] = [1, 2, 4, 7, 1, 2, 4, 7, 1, 2, 4, 7, 1, 2];
+        const COL: [u8; 14] = [0, 0, 0, 0, 3, 3, 3, 3, 5, 5, 5, 5, 1, 1];
+        assert_eq!(FX_NUM_BLOCKS, 14);
+        for pos in 0..FX_NUM_BLOCKS {
+            assert_eq!(pb_position_leds(pos), (LIT[pos], COL[pos]), "position {}", pos + 1);
+        }
+    }
+
+    #[test]
+    fn alt_mid_built_in_job_follows_the_firmware() {
+        assert_eq!(knob_builtin_job(1, 1, Some((1, 3, 43))), "Compressor");
+        assert_eq!(knob_builtin_job(1, 1, None), "Compressor");
+        assert_eq!(knob_builtin_job(1, 1, Some((1, 3, 42))), "Delay mix");
+        assert_eq!(knob_builtin_job(1, 0, Some((1, 3, 42))), "Gate threshold");
+        assert_eq!(knob_builtin_job(0, 1, Some((1, 3, 42))), "Mid");
+    }
+
     /// A state dump laid out the way the firmware's send_fx_state builds it.
     fn state_dump(opcode: u8, slot: u8, scalars: Option<[u8; 7]>) -> Vec<u8> {
         let mut v = vec![0xF0, 0x7D, 0x4E, 0x32, opcode, slot, 1, 0, FX_NUM_BLOCKS as u8];
@@ -2783,6 +3242,33 @@ mod tests {
         }
         assert!(!pedal_map_full_for(&small, &Target::TonexParam { cc: 5 }));
         assert!(pedal_map_full_for(&small, &Target::TonexBypass));
+    }
+
+    /// Firmware v1.3.41 appends each loop's Bass / Mid / Treble to the looper state; older
+    /// firmware's shorter reply reads as flat.
+    #[test]
+    fn parses_looper_state_with_and_without_loop_tone() {
+        let mut b = vec![0xF0, 0x7D, 0x4E, 0x32, 0x5C, 1, 20, 0];
+        b.extend([2, 100, 10, 0, 1, 127, 5, 0, 0, 127, 0, 0]);
+        b.extend([127, 90, 127]);
+        let old = [b.clone(), vec![0xF7]].concat();
+        b.extend([10, 64, 64, 64, 20, 64, 64, 64, 127]);
+        b.push(0xF7);
+        match parse_incoming(&b) {
+            Some(TonexEvent::LooperState { selected, loops, tone, .. }) => {
+                assert_eq!(selected, 1);
+                assert_eq!(loops[1], (1, 127, 90, 5));
+                assert_eq!(tone, [[10, 64, 64], [64, 20, 64], [64, 64, 127]]);
+            }
+            e => panic!("{e:?}"),
+        }
+        match parse_incoming(&old) {
+            Some(TonexEvent::LooperState { tone, .. }) => assert_eq!(tone, [[LOOP_TONE_FLAT; 3]; 3]),
+            e => panic!("{e:?}"),
+        }
+        assert_eq!(loop_tone_db(64), 0.0);
+        assert_eq!(loop_tone_db(127), 12.0);
+        assert_eq!(loop_tone_db(0), -12.0);
     }
 
     #[test]
@@ -2911,8 +3397,12 @@ mod tests {
         println!("Live telemetry: {t:?}");
         assert_eq!(t.fw_major, 1);
 
-        let namb = std::path::Path::new(r"C:\AIdev\ToneX One\nam-a2\deps\tone3000-embedded\weights\a2lite.namb");
-        let (name, weights) = extract_a2lite_weights(namb).expect("parse a2lite.namb");
+        // tonex-one/nam-a2 sits next to the software workspace (same layout in the public mirror).
+        let namb = std::env::var_os("OPENRIG_A2LITE_NAMB").map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../nam-a2/deps/tone3000-embedded/weights/a2lite.namb")
+        });
+        let (name, weights) = extract_a2lite_weights(&namb).expect("parse a2lite.namb");
         assert_eq!(weights.len(), A2LITE_WEIGHT_COUNT);
         let t0 = std::time::Instant::now();
         dev.upload_capture(4, &name, &weights, 72, 64, 68, 70, 64, 4).expect("upload capture to slot 4");
@@ -3065,11 +3555,24 @@ mod tests {
             Target::TonexTuner,
             Target::TonexTrails,
             Target::TonexToggleBlock { block: FX_REVERB },
+            Target::TonexFxParam { block: FX_DELAY, pidx: 2 },
             Target::TonexParam { cc: CC_GAIN },
             Target::TonexStompMode { mode: 2 },
+            Target::TonexStompMode { mode: 4 },
             Target::TonexSave,
             Target::TonexSplitBlend,
             Target::TonexSplitToggle,
+            Target::TonexFreezeTrigger,
+            Target::TonexDelayKillDry,
+            Target::TonexLoopTap { index: 2 },
+            Target::TonexLoopStop { index: 1 },
+            Target::TonexLoopClear { index: 0 },
+            Target::TonexLoopLevel { index: 2 },
+            Target::TonexAutosave,
+            Target::TonexLoopTap { index: ALL_LOOPS },
+            Target::TonexLoopClear { index: ALL_LOOPS },
+            Target::TonexLoopTone { index: 1, band: 2 },
+            Target::TonexLoopTone { index: ALL_LOOPS, band: 0 },
         ];
         for (i, t) in targets.iter().enumerate() {
             let (action, arg0, arg1) = pedal_map_entry(t).expect("the pedal can store it");
@@ -3094,9 +3597,23 @@ mod tests {
         assert_eq!(target_is_on(&Target::TonexBypass, &s), Some(false));
         s.fx_enabled[FX_DELAY] = true;
         assert_eq!(target_is_on(&Target::TonexToggleBlock { block: FX_DELAY }, &s), Some(true));
+        assert_eq!(target_is_on(&Target::TonexDelayKillDry, &s), Some(false));
+        s.delay_kill_dry = true;
+        assert_eq!(target_is_on(&Target::TonexDelayKillDry, &s), Some(true));
         assert_eq!(target_is_on(&Target::TonexStompMode { mode: 0 }, &s), Some(true));
         assert_eq!(target_is_on(&Target::TonexParam { cc: CC_GAIN }, &s), None, "continuous: no light");
         assert!(!target_has_state(&Target::TonexSave));
+        // Looper: a loop's tap button is lit while it records or plays (firmware v1.3.40 mapping_state).
+        s.loops_on[1] = true;
+        assert_eq!(target_is_on(&Target::TonexLoopTap { index: 1 }, &s), Some(true));
+        assert_eq!(target_is_on(&Target::TonexLoopTap { index: 0 }, &s), Some(false));
+        assert_eq!(target_is_on(&Target::TonexLoopTap { index: ALL_LOOPS }, &s), Some(true), "all: any loop on");
+        assert_eq!(target_is_on(&Target::TonexLoopTap { index: 9 }, &s), None);
+        assert!(!target_has_state(&Target::TonexLoopStop { index: 0 }));
+        assert!(!target_has_state(&Target::TonexLoopLevel { index: 0 }));
+        assert_eq!(target_is_on(&Target::TonexAutosave, &s), Some(false));
+        s.autosave = true;
+        assert_eq!(target_is_on(&Target::TonexAutosave, &s), Some(true));
     }
 
     #[test]
@@ -3288,5 +3805,134 @@ mod tests {
         assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5, 9, 4, 0xF7]), None);
         assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 3, 12, 1, 0xF7]), None);
         assert_eq!(barrier_echo(&[0xF0, 0x7D, 0x4E, 0x32, 0x76, 5]), None);
+    }
+
+    #[test]
+    fn extended_knob_map_wire_round_trip() {
+        let mut map = TonexKnobMap::default();
+        let ext = |pidx| TonexKnobTarget { block: KNOB_BLK_EXT, pidx };
+        map.assign(0, 0, ext(KNOB_EXT_SPLIT_BLEND));
+        map.assign(0, 1, ext(KNOB_EXT_INPUT_TRIM));
+        map.assign(0, 2, ext(KNOB_EXT_CAB1_MIC1_POS));
+        map.assign(0, 3, ext(KNOB_EXT_VOLUME));
+        map.assign(1, 0, ext(23)); // EQ Band 1 Gain
+        map.assign(1, 2, ext(32)); // EQ Band 10 Gain
+        map.assign(1, 3, ext(KNOB_EXT_HP_BOOST));
+
+        let wire = map.to_wire();
+        let decoded = TonexKnobMap::from_wire(&wire);
+        assert_eq!(decoded, map);
+
+        // Out-of-range extended pidx (>= KNOB_EXT_COUNT) is sanitized to built-in (None).
+        let mut bad = wire;
+        bad[0] = KNOB_BLK_EXT;
+        bad[1] = KNOB_EXT_COUNT;
+        let clean = TonexKnobMap::from_wire(&bad);
+        assert_eq!(clean.layers[0][0], None);
+        assert_eq!(clean.layers[1][3], Some(ext(KNOB_EXT_HP_BOOST)));
+    }
+
+    #[test]
+    fn sdram_delay_curve_and_fx_tone_flags() {
+        assert!((delay_time_ms_sdram(0, 0) - 20.0).abs() < 0.1);
+        assert!((delay_time_ms_sdram(0, 127) - 2000.0).abs() < 0.5);
+        for target in [40.0, 250.0, 600.0, 1250.0, 1950.0] {
+            let p0 = delay_p0_for_ms_sdram(0, target);
+            let got = delay_time_ms_sdram(0, p0);
+            assert!((got - target).abs() < 30.0, "target={target} p0={p0} got={got}");
+        }
+        assert!((delay_time_ms_sdram(5, 127) - 150.0).abs() < 0.1);
+        let mut tone = TonexFxToneCfg::default();
+        assert!(!tone.dly_kill_dry() && !tone.gate_sidechain());
+        assert_eq!(tone.eq_lo_slope(), 0);
+        assert_eq!(tone.eq_hi_slope(), 0);
+        tone.set_dly_kill_dry(true);
+        tone.set_gate_sidechain(true);
+        tone.set_eq_lo_slope(3); // 24 dB/oct
+        tone.set_eq_hi_slope(1); // 6 dB/oct
+        assert!(tone.dly_kill_dry() && tone.gate_sidechain());
+        assert_eq!(tone.eq_lo_slope(), 3);
+        assert_eq!(tone.eq_hi_slope(), 1);
+        assert_eq!(tone.flags & 0x80, 0);
+
+        let mut mic = TonexCabMicCfg::default_for(0);
+        assert_eq!(mic.lo_slope(), 0);
+        assert_eq!(mic.hi_slope(), 0);
+        assert!(!mic.dual_ir_mix());
+        mic.set_lo_slope(2);
+        mic.set_hi_slope(3);
+        mic.set_dual_ir_mix(true);
+        mic.flags |= CAB_FLAG_MIC1_MUTE;
+        assert_eq!(mic.lo_slope(), 2);
+        assert_eq!(mic.hi_slope(), 3);
+        assert!(mic.dual_ir_mix());
+        assert_ne!(mic.flags & CAB_FLAG_MIC1_MUTE, 0);
+        assert_eq!(mic.flags & 0x80, 0);
+    }
+
+    #[test]
+    fn midi_coalescer_merges_slider_drags_but_preserves_freeze_latch_pulses() {
+        let send_seq = |batch: &[TxMsg]| -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < batch.len() {
+                i = coalesce_cc_end(batch, i);
+                out.push(batch[i].bytes.clone());
+                i += 1;
+            }
+            out
+        };
+
+        // Rapid unpaced Volume slider drags coalesce to the final value.
+        let drags = vec![
+            TxMsg { bytes: vec![0xB0, CC_VOLUME, 10], pace_us: 0, barrier: None },
+            TxMsg { bytes: vec![0xB0, CC_VOLUME, 40], pace_us: 0, barrier: None },
+            TxMsg { bytes: vec![0xB0, CC_VOLUME, 95], pace_us: 0, barrier: None },
+        ];
+        assert_eq!(send_seq(&drags), vec![vec![0xB0, CC_VOLUME, 95]]);
+
+        // Audio Freeze Latch pulse_cc(CC_FREEZE): 0 -> 127 -> 0 with pace_us = 2000 must NEVER coalesce.
+        let freeze_pulse = vec![
+            TxMsg { bytes: vec![0xB0, CC_FREEZE, 0], pace_us: 2000, barrier: None },
+            TxMsg { bytes: vec![0xB0, CC_FREEZE, 127], pace_us: 2000, barrier: None },
+            TxMsg { bytes: vec![0xB0, CC_FREEZE, 0], pace_us: 2000, barrier: None },
+        ];
+        assert_eq!(
+            send_seq(&freeze_pulse),
+            vec![
+                vec![0xB0, CC_FREEZE, 0],
+                vec![0xB0, CC_FREEZE, 127],
+                vec![0xB0, CC_FREEZE, 0],
+            ]
+        );
+    }
+
+    #[test]
+    fn meters_sysex_parses_legacy_and_looper_peaks() {
+        // Legacy 38-byte 0x42 packet (pre-v1.3.36): looper peaks default to [0, 0, 0].
+        let mut legacy = vec![0xF0, 0x7D, 0x4E, 0x32, 0x42, 90, 82];
+        legacy.extend_from_slice(&[64; 10]);
+        legacy.extend_from_slice(&[50; 10]);
+        legacy.extend_from_slice(&[48; 10]);
+        legacy.push(0xF7);
+        assert_eq!(legacy.len(), 38);
+        match parse_incoming(&legacy) {
+            Some(TonexEvent::Meters { in_db7, out_db7, looper, .. }) => {
+                assert_eq!((in_db7, out_db7), (90, 82));
+                assert_eq!(looper, [0, 0, 0]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // FW v1.3.36+ 41-byte 0x42 packet appends 3 per-loop peak dB7 values.
+        let mut ext = legacy[..37].to_vec();
+        ext.extend_from_slice(&[105, 74, 0, 0xF7]);
+        assert_eq!(ext.len(), 41);
+        match parse_incoming(&ext) {
+            Some(TonexEvent::Meters { looper, .. }) => {
+                assert_eq!(looper, [105, 74, 0]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

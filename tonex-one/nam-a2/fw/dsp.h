@@ -2,6 +2,7 @@
 #define TONEX_DSP_H
 
 #include <stdint.h>
+#include "cold.h"
 #include "fx.h"
 #include "amp_sim.h"
 #include "cab_ir.h"
@@ -27,13 +28,15 @@ typedef struct {
 
 /* Per-preset knob assignments: Bass, Mid, Treble, and the Main knob on both the Main and ALT
  * layers can each control a block setting instead of their built-in job (Main: Bass / Mid /
- * Treble / Volume; ALT: Gate threshold / Delay mix / Reverb mix / Amp gain).
+ * Treble / Volume; ALT: Gate threshold / Compressor amount / Reverb mix / Amp gain).
  * Main-knob targets are packed into the 3 trailing bytes of knob_map_t (v1.3.10+) so the 16-byte
  * flash slot stays binary-compatible with presets saved by older firmware. */
 #define KNOB_COUNT        3u    /* 0 = Bass, 1 = Mid, 2 = Treble (legacy wire prefix) */
 #define KNOB_ALL_COUNT    4u    /* 0 = Bass, 1 = Mid, 2 = Treble, 3 = Main */
 #define KNOB_LAYERS       2u    /* 0 = Main, 1 = ALT */
 #define KNOB_BUILTIN      0x7Fu /* target.block: the knob's built-in job */
+#define KNOB_BLK_EXT      14u   /* virtual block for non-FX parameters (Input/Output/Split/Cab Mics/EQ) */
+#define KNOB_EXT_COUNT    33u   /* pidx 0..32 under KNOB_BLK_EXT */
 #define KNOB_MAP_MAGIC    0x4Bu /* 'K' */
 #define KNOB_MAIN_MAGIC   0x4Du /* 'M': main_packed[0..1] valid (v1.3.10+) */
 #define KNOB_PACK_BUILTIN 0x7Fu /* packed 7-bit target = built-in job */
@@ -118,11 +121,14 @@ typedef struct {
     uint8_t    ext_led_mode;    /* 0=Off (level meter), 1=1-of-4 + Bank Color (4/bank), 2=1-of-4 + All-4 (5/bank), 3=Binary */
     uint8_t    ext_bank_colors[4]; /* Palette index 0..6 for Banks 1..4 */
     uint8_t    ext_step;        /* Active step index (0..ext_count-1) in Extended Cycle mode */
-    uint8_t    alt_layer;       /* 0 = Main knobs (Vol/B/M/T), 1 = ALT knobs (Gain/Gate/Dly/Rev) */
+    uint8_t    alt_layer;       /* 0 = Main knobs (Vol/B/M/T), 1 = ALT knobs (Gain/Gate/Comp/Rev) */
     uint8_t    trails_en;       /* 1 = Delay & Reverb Spillover/Trails + Gapless switching (default ON) */
-    uint8_t    tuner_hold_en;   /* 1 = Hold Stomp 3.0s activates onboard Chromatic Tuner (CC 31, default ON) */
-    uint8_t    tuner_mute;      /* 1 = Mute guitar output while Tuner is active (CC 32, default ON) */
-    uint8_t    nam1_ready;      /* 1 if NAM 1 engine has a loaded capture */
+    uint8_t    tuner_hold_en;     /* 1 = Hold Stomp 3.0s runs stomp_hold_action (CC 31, default ON) */
+    uint8_t    tuner_mute;        /* 1 = Mute guitar output while Tuner is active (CC 32, default ON) */
+    uint8_t    stomp_hold_action; /* 0 = Tuner (default), 1 = Bypass (CC 34, persisted) */
+    uint8_t    pb_focus;          /* 0..FX_NUM_BLOCKS-1: focused block in Mode 4 (Pedalboard Mode, CC 35) */
+    uint16_t   stomp_lock_mask;   /* bit blk = preserve fx[blk].enabled across preset switches (SysEx 0x3D) */
+    uint8_t    nam1_ready;        /* 1 if NAM 1 engine has a loaded capture */
     uint8_t    nam2_ready;      /* 1 if NAM 2 engine has a loaded capture */
     uint8_t    cab1_ir_ready;   /* 1 if CAB 1 has a custom .wav IR loaded */
     uint8_t    cab2_ir_ready;   /* 1 if CAB 2 has a custom .wav IR loaded */
@@ -134,6 +140,7 @@ typedef struct {
     eq_ext_cfg_t  eq_ext;
     knob_map_t    knobs;            /* active preset's knob assignments */
     eq_cut_cfg_t  eq_cut;           /* active preset's EQ Low Cut / High Cut */
+    fx_tone_cfg_t fx_tone;          /* active preset's Delay/Reverb cuts + Kill Dry + Gate Sidechain */
     fx_block_t    fx[FX_NUM_BLOCKS];
     uint32_t   last_block_cycles;
     uint32_t   cpu_pct_x10;     /* e.g. 310 = 31.0% */
@@ -146,39 +153,39 @@ typedef struct {
 void dsp_init(void);
 
 /* Load a .namb buffer into a slot's NAM unit (nam_unit: 0=NAM1, 1=NAM2) */
-int  dsp_load_namb_to_slot(int slot, const void *namb_data, uint32_t namb_len, const char *name);
+COLD_TEXT int  dsp_load_namb_to_slot(int slot, const void *namb_data, uint32_t namb_len, const char *name);
 
 /* Load raw 1871 float32 weights into a slot's NAM1 (unit=0) or NAM2 (unit=1).
  * _ex returns: 0 = error, 1 = loaded new weights, 2 = unchanged (identical weights already in RAM).
  * When silent != 0, does not force FX_NAM1/2 enabled (caller applies exact FX state via cmd 0x35). */
-int  dsp_load_raw_weights_to_slot(int slot, const float *weights, int count, const char *name);
-int  dsp_load_raw_weights_unit(int slot, int nam_unit, const float *weights, int count, const char *name);
-int  dsp_load_raw_weights_unit_ex(int slot, int nam_unit, const float *weights, int count, const char *name, int silent);
+COLD_TEXT int  dsp_load_raw_weights_to_slot(int slot, const float *weights, int count, const char *name);
+COLD_TEXT int  dsp_load_raw_weights_unit(int slot, int nam_unit, const float *weights, int count, const char *name);
+COLD_TEXT int  dsp_load_raw_weights_unit_ex(int slot, int nam_unit, const float *weights, int count, const char *name, int silent);
 
 /* Unload/clear NAM2 on a slot */
-void dsp_clear_nam2(int slot);
+COLD_TEXT void dsp_clear_nam2(int slot);
 
 /* Load a 1024-sample int16 + scale custom Cab IR into a slot's CAB unit (0=CAB1, 1=CAB2) */
-int  dsp_load_ir_unit(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name);
-int  dsp_load_ir_unit_ex(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name, int silent);
+COLD_TEXT int  dsp_load_ir_unit(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name);
+COLD_TEXT int  dsp_load_ir_unit_ex(int slot, int cab_unit, const int16_t pcm[CAB_IR_SAMPLES], float scale, const char *name, int silent);
 /* Load a 2048-sample int16 + scale long IR into a slot's CAB 1; its second half takes the slot's
  * CAB 2 IR entry and CAB 2 passes audio through (switched off unless `silent`). */
-int  dsp_load_ir_long_ex(int slot, const int16_t pcm[CAB_LONG_SAMPLES], float scale, const char *name, int silent);
-void dsp_clear_ir_unit(int slot, int cab_unit);
+COLD_TEXT int  dsp_load_ir_long_ex(int slot, const int16_t pcm[CAB_LONG_SAMPLES], float scale, const char *name, int silent);
+COLD_TEXT void dsp_clear_ir_unit(int slot, int cab_unit);
 
 /* Switch active preset slot (loads NAM1 + optional NAM2 + custom IRs into DTCM & restores FX chain) */
-int  dsp_select_slot(int slot);
+COLD_TEXT int  dsp_select_slot(int slot);
 
 /* Save current live params + FX chain + order + split into a slot */
-void dsp_save_params_to_slot(int slot);
+COLD_TEXT void dsp_save_params_to_slot(int slot);
 
 /* Like dsp_save_params_to_slot, but the slot keeps the bypass state it was saved with (auto-save:
  * stepping on bypass is not an edit of the preset). */
-void dsp_save_edits_to_slot(int slot);
+COLD_TEXT void dsp_save_edits_to_slot(int slot);
 
 /* `out` = the live state with slot `slot`'s stored preset in place of the active one (sound,
  * FX chain, split, mics, EQ, knob map; engine readiness stays the live one). 0 = no such preset. */
-int  dsp_slot_view(int slot, dsp_state_t *out);
+COLD_TEXT int  dsp_slot_view(int slot, dsp_state_t *out);
 
 /* Output hold: 1 fades everything the pedal plays to silence in 8 ms, 0 fades it back in. */
 void dsp_set_output_hold(int hold);
@@ -186,11 +193,11 @@ void dsp_set_output_hold(int hold);
 int  dsp_output_silent(void);
 
 /* Clone a full slot (NAM1/2 + CAB1/2 IRs + FX chain + split) on-device in <1 ms */
-int  dsp_clone_slot(int src_slot, int dst_slot);
+COLD_TEXT int  dsp_clone_slot(int src_slot, int dst_slot);
 
 /* Silently write a slot's full metadata + FX chain + order + optional split/lanes/mics without interrupting live audio.
  * If defer_live != 0, only updates SLOTS[slot] so caller can perform a single clickless dsp_select_slot(slot). */
-int  dsp_write_slot_state(int slot, float gain, float bass, float mid, float treble, float volume,
+COLD_TEXT int  dsp_write_slot_state(int slot, float gain, float bass, float mid, float treble, float volume,
                           uint8_t color_idx, uint8_t route_mode,
                           const uint8_t order[FX_NUM_BLOCKS], const fx_block_t fx[FX_NUM_BLOCKS],
                           const uint8_t *lanes_opt, const split_cfg_t *split_opt,
@@ -204,10 +211,12 @@ void dsp_set_cab_mic(int unit, const cab_mic_cfg_t *cfg);
 
 /* Overwrites slot `slot`'s records (preset, EQ cuts, knobs, EQ) in `sector0`, a copy of the 4 KB
  * pool sector at 0x20248000, with the copies saved in flash (pool image at QSPI `flash_pool_off`). */
-int dsp_restore_saved_slot_records(uint8_t *sector0, uint32_t flash_pool_off, int slot);
+COLD_TEXT int dsp_restore_saved_slot_records(uint8_t *sector0, uint32_t flash_pool_off, int slot);
 
 /* Set a slot's (0..15) or the live preset's (0x7F; also stored in the active slot, like EQ) EQ cuts. */
 void dsp_set_eq_cut(int slot_or_live, uint8_t lo_cc, uint8_t hi_cc);
+/* Set a slot's (0..15) or the live preset's (-1) Delay/Reverb cuts + Kill Dry + Gate Sidechain. */
+void dsp_set_fx_tone(int slot_or_live, const fx_tone_cfg_t *cfg);
 
 /* Knob assignments: all built-in; validate (bad entries -> built-in); wire format (12 + 4 bytes, 7-bit). */
 void knob_map_default(knob_map_t *m);
@@ -228,7 +237,7 @@ int  dsp_eq_knob(uint8_t knob, float pos, int fresh);
 void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *cfg);
 
 /* Configure Extended Cycle mode (step count 2..16, 4-LED indicator mode, 4 bank colors, ordered slots) */
-void dsp_set_ext_stomp_cfg(uint8_t count, uint8_t led_mode, const uint8_t bank_colors[4], const uint8_t slots[16]);
+COLD_TEXT void dsp_set_ext_stomp_cfg(uint8_t count, uint8_t led_mode, const uint8_t bank_colors[4], const uint8_t slots[16]);
 
 /* Live FX chain editing */
 void dsp_set_fx_param(uint8_t block, uint8_t pidx, uint8_t val);
@@ -257,6 +266,11 @@ void dsp_on_usb_audio_rx(const int16_t *stereo_in, int num_frames);
 void dsp_on_usb_audio_tx(int16_t *stereo_out, int num_frames);
 
 /* Main hardware audio block (48 frames @ 48 kHz = 1 ms) */
+/* Preset-switch work that must stay out of the audio block (spare-engine warm-up, putting the new
+ * preset in place): one slice of at most ~0.45 ms. The main loop calls it whenever no audio block
+ * is waiting. Returns 1 while more work is pending. */
+int dsp_background_step(void);
+
 void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP_BLOCK_SIZE],
                           float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]);
 

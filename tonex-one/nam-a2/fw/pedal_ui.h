@@ -1,0 +1,43 @@
+/* Physical pedal UI state machine for OpenRig ToneX One:
+ *   - 4 physical knobs (two-tier anti-jitter pickup + layer anti-jump)
+ *   - Physical ALT button (layer toggle, 5x auto-save, hold + stomp mode cycle, controller learn)
+ *   - Physical Stomp footswitch (Modes 0..3: A/B Dual, Stomp Bypass, Extended Cycle, Looper)
+ *   - 4 RGB LEDs (tuner display, extended-cycle indicator, looper status, stomp/ALT cues)
+ *
+ * Kept decoupled from main.c via pedal_ui_host_t so new footswitch modes (e.g. Mode 4 Pedalboard)
+ * and hold behaviors can be added cleanly without growing main.c. */
+#ifndef TONEX_PEDAL_UI_H
+#define TONEX_PEDAL_UI_H
+
+#include <stdint.h>
+#include "board.h"
+#include "dsp.h"
+
+typedef struct {
+    void (*send_midi_cc)(uint8_t cc, uint8_t val);
+    void (*send_tuner_sysex)(void);
+    void (*send_fx_state_reply)(void);
+    void (*select_slot_and_notify)(int slot);
+    void (*select_next_valid_slot)(void);
+    void (*select_prev_valid_slot)(void);
+    void (*knob_turned)(dsp_state_t *st, uint8_t knob, float pos, int fresh);
+    uint8_t (*persist_save_header_settings)(void);
+    int  (*controller_ready)(void);
+    void (*autosave_toggle_on_pedal)(void);
+    void (*autosave_chase_draw)(void);
+} pedal_ui_host_t;
+
+void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_ctrl);
+
+/* 100 Hz control & LED tick. Set skip_leds != 0 while a backup rainbow or LED_SET override owns the LEDs. */
+void pedal_ui_tick(const board_controls_t *cur, uint32_t tick_count, int skip_leds);
+
+/* Momentary cyan/white flash on one or all LEDs (ticks at 100 Hz). */
+void pedal_ui_flash_led(int led, uint8_t ticks);
+void pedal_ui_flash_all(uint8_t ticks);
+
+/* ALT-hold controller-learn coordination with main.c's USB-host MIDI callback. */
+int  pedal_ui_alt_held(void);
+void pedal_ui_mark_alt_learned(void);
+
+#endif /* TONEX_PEDAL_UI_H */

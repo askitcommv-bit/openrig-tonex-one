@@ -37,8 +37,10 @@ enum {
     FXCAT_MOD     = 6,
     FXCAT_MOD2    = 7,
     FXCAT_PITCH   = 8,
-    FXCAT_DELAY   = 9,
-    FXCAT_REVERB  = 10
+    FXCAT_DELAY    = 9,
+    FXCAT_REVERB   = 10,
+    FXCAT_ACOUSTIC = 11, /* Body sim: voice in bits 0..2 (0 dread, 1 jumbo, 2 parlor, 3 nylon, 4 12-str dread, 5 12-str jumbo) */
+    FXCAT_FREEZE   = 12  /* SDRAM Audio Freeze: 0=Latch, 1=Momentary */
 };
 
 #define FX_ASSIGNABLE_SLOTS 10
@@ -51,7 +53,31 @@ enum {
 #define EQ_EXT_MAX_BANDS   10
 #define EQ_FLAG_LOW_SHELF  0x01u
 #define EQ_FLAG_HIGH_SHELF 0x02u
+#define EQ_FLAG_PARAM5     0x04u /* With EQ sub-model 6/7: run 5-band parametric */
 #define EQ_FLAG_VALID      0x40u
+
+/* Per-preset Delay/Reverb Low & High Cuts + Delay Kill Dry + Gate Clean-Input Sidechain
+ * + EQ Low/High Cut Slopes (8 B).
+ * flags bitfield (7-bit clean):
+ *   bit 0 (0x01): Delay Kill Dry (0% dry)
+ *   bit 1 (0x02): Gate Clean-Input Sidechain
+ *   bits 2..3 (0x0C): EQ Low Cut Slope  (0=12 dB/oct default, 1=6 dB, 2=18 dB, 3=24 dB)
+ *   bits 4..5 (0x30): EQ High Cut Slope (0=12 dB/oct default, 1=6 dB, 2=18 dB, 3=24 dB) */
+#define FX_TONE_MAGIC          0x54u /* 'T' */
+#define FX_TONE_FLAG_KILL_DRY  0x01u /* Delay: output wet repeats only (0% dry) */
+#define FX_TONE_FLAG_GATE_SC   0x02u /* Gate: detect envelope from pre-chain clean Guitar In */
+#define FX_TONE_EQ_LO_SLOPE_SH 2u
+#define FX_TONE_EQ_HI_SLOPE_SH 4u
+typedef struct {
+    uint8_t magic;      /* FX_TONE_MAGIC when valid */
+    uint8_t dly_lo_cc;  /* 0 = Off, 1..127 -> 20..1000 Hz Delay wet Low Cut */
+    uint8_t dly_hi_cc;  /* 127 = Off, 0..126 -> 800..16000 Hz Delay wet High Cut */
+    uint8_t rev_lo_cc;  /* 0 = Off, 1..127 -> 20..1000 Hz Reverb wet Low Cut */
+    uint8_t rev_hi_cc;  /* 127 = Off, 0..126 -> 800..16000 Hz Reverb wet High Cut */
+    uint8_t flags;      /* FX_TONE_FLAG_* */
+    uint8_t rsv0;
+    uint8_t rsv1;
+} fx_tone_cfg_t; /* 8 B */
 
 typedef struct {
     uint8_t freq_cc; /* 0..127 -> 20 Hz .. 20 kHz logarithmic */
@@ -118,7 +144,7 @@ static inline uint8_t fx_effective_cat(uint8_t blk, uint8_t raw_model) {
     uint8_t def = fx_default_cat(blk);
     if (def == 0u) return 0u;
     uint8_t ov = (raw_model >> 3) & 0x0Fu;
-    if (ov >= FXCAT_GATE && ov <= FXCAT_REVERB) return ov;
+    if (ov >= FXCAT_GATE && ov <= FXCAT_FREEZE) return ov;
     return def;
 }
 
@@ -126,15 +152,49 @@ static inline uint8_t fx_sub_model(uint8_t raw_model) {
     return raw_model & 0x07u;
 }
 
+/* Phase-locked SOLA dual-tap pitch shifter voice state (shared with Acoustic 12-String) */
+typedef struct {
+    float   ph;
+    float   d1;
+    float   d2;
+    uint8_t inited;
+    uint8_t dir_up;
+} fx_pitch_voice_t;
+
+float fx_pitch_voice_step(const int16_t *buf, uint32_t mask, uint32_t wr,
+                          fx_pitch_voice_t *v, float win_len, float ratio);
+
 void fx_init(void);
 void fx_reset_state(void);
+/* fx_reset_state in steps, for preset switches: each call clears at most `max_bytes` (or, last,
+ * resets the small state) and returns 1 once everything fx_reset_state does is done. Nothing may
+ * run the time effects until it returns 1. Start with a zeroed job. */
+typedef struct { uint32_t region, off; } fx_reset_job_t;
+int  fx_reset_state_step(fx_reset_job_t *job, uint32_t max_bytes);
+/* Clears up to max_samples of SDRAM delay memory a delay no longer uses (turned off or shortened),
+ * so a delay that starts later clears nothing inside an audio block. Returns 1 if it did some.
+ * Not while a fx_reset_state_step job is running (it sizes its work from the same marks). */
+int  fx_background_step(uint32_t max_samples);
 void fx_reset_pre_time_state(void); /* Reset pre-Delay/Reverb transient filters at 0.0 without touching trails! */
 void fx_reset_slot_state(int slot_idx); /* Clear a single assignable slot's DSP state when its category changes */
+
+/* A gate's detector level, gain and hold. A preset switch hands the outgoing preset's gate state
+ * to the incoming preset's gate, so the gate stays as closed (or open) as it was instead of
+ * reopening at the switch and being heard closing on the noise again (GitHub #24). */
+typedef struct { float env, gain; uint32_t hold; } fx_gate_state_t;
+/* The slot index of the first enabled gate along `order` (a chain order) in `fx`, or -1. */
+int  fx_first_gate_slot(const fx_block_t fx[FX_NUM_BLOCKS], const uint8_t order[FX_NUM_BLOCKS]);
+void fx_gate_save(int slot_idx, fx_gate_state_t *out);
+void fx_gate_restore(int slot_idx, const fx_gate_state_t *in);
 /* EQ block Low Cut / High Cut (12 dB/oct, every voicing; FW v1.2.11+).
  * lo_cc: 0 = off, 1..127 = 20..600 Hz.  hi_cc: 127 = off, 0..126 = 1.5..20 kHz. */
 #define EQ_CUT_LO_OFF 0u
 #define EQ_CUT_HI_OFF 127u
 void fx_set_eq_cut(uint8_t lo_cc, uint8_t hi_cc);
+void fx_tone_default(fx_tone_cfg_t *cfg);
+void fx_set_tone_cfg(const fx_tone_cfg_t *cfg);
+void fx_set_gate_sidechain(const float *dry_mono); /* Pre-chain clean guitar buffer (48 samples) */
+int  fx_delay_sdram_ready(void); /* 1 when each delay instance owns its own 2000 ms SDRAM stereo ring */
 
 /* Gain already applied to the signal reaching Delay / Reverb (see dsp.c volume_before_time_fx). */
 void fx_set_time_fx_level(float g);
@@ -170,10 +230,8 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
 void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block_t *b, int input_en);
 int  fx_delay_has_tail(int inst);
 int  fx_reverb_has_tail(int inst);
-/* Request a tank wipe on the next audio block (enable rising edge / model change).
- * Honored inside fx_process_reverb_trails so the clear stays on the DSP thread. */
+/* Request a tank / ring wipe on the next audio block (enable rising edge / model change). */
 void fx_reverb_request_clear(int inst);
-/* Same idea for Delay: wipe that instance's ring (+ slew state) on the next process. */
 void fx_delay_request_clear(int inst);
 
 #endif /* TONEX_FX_H */

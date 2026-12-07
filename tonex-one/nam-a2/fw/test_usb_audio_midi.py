@@ -290,7 +290,8 @@ def main():
     midi.send_short(0xB0, 22, 0)   # Back to Clean Stereo Windows Playback to 1/4" HP!
 
     # 4. Live Capture Upload over USB MIDI SysEx into Slot 3!
-    namb_path = r"C:\AIdev\ToneX One\nam-a2\deps\tone3000-embedded\weights\a2lite.namb"
+    namb_path = os.environ.get("OPENRIG_A2LITE_NAMB") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "deps", "tone3000-embedded", "weights", "a2lite.namb")
     namb = open(namb_path, "rb").read()
     weights_raw = namb[len(namb) - 4 - 1871 * 4 : len(namb) - 4]
     assert len(weights_raw) == 7484

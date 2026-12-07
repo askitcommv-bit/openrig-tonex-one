@@ -155,15 +155,16 @@ pub fn clicked_inside(ui: &egui::Ui, resp: &egui::Response) -> bool {
 }
 
 /// Fixed-width flush-left label vertically centred to match adjacent sliders / controls.
-pub fn left_label(ui: &mut egui::Ui, width: f32, text: RichText) {
+pub fn left_label(ui: &mut egui::Ui, width: f32, text: RichText) -> egui::Response {
     let widget_text: egui::WidgetText = text.into();
     let galley = widget_text.into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body);
     let row_h = ui.spacing().interact_size.y.max(galley.size().y);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
     if ui.is_rect_visible(rect) {
         let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(pos, galley, ui.visuals().text_color());
     }
+    resp
 }
 
 /// The first number in a value readout ("217 ms" -> 217, "+3.0 dB" -> 3, "L 30" -> 30) and the
@@ -213,8 +214,9 @@ fn typable_readout(ui: &mut egui::Ui, id: egui::Id, width: f32, shown: String, s
     let editing: Option<String> = ui.data(|d| d.get_temp(id));
     let Some(mut text) = editing else {
         let widget_text: egui::WidgetText = style(shown.clone()).into();
-        let galley = widget_text.into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body);
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h.max(galley.size().y)), Sense::click());
+        // `width` is the least it takes: a longer value ("Pent Minor", "50% (Dual)") widens it rather than being cut.
+        let galley = widget_text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+        let (rect, resp) = ui.allocate_exact_size(vec2(width.max(galley.size().x), row_h.max(galley.size().y)), Sense::click());
         if ui.is_rect_visible(rect) {
             let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
             if resp.hovered() {
@@ -315,6 +317,79 @@ pub fn primary_slider<'a, Num: egui::emath::Numeric>(
     if Num::INTEGRAL { slf.integer() } else { slf }
 }
 
+#[derive(Clone, Copy, Default)]
+struct SliderDblClick {
+    last_press_t: f64,
+    last_press_pos: egui::Pos2,
+    snapped_until_release: bool,
+}
+
+/// Resets `value` to `default` when the user double-clicks the slider with the primary button.
+/// Uses per-slider primary-press timing (480 ms / 10 px, matching Windows double-click cadence)
+/// and holds `default` until Click 2 releases so `egui::Slider`'s drag sense can't pull the thumb
+/// back to the cursor mid-click.
+pub fn reset_on_double_click<Num: Copy + PartialEq>(
+    ui: &egui::Ui,
+    response: &mut egui::Response,
+    value: &mut Num,
+    default: Num,
+) -> bool {
+    let key = response.id.with("dbl_reset");
+    let mut state: SliderDblClick = ui.ctx().data(|d| d.get_temp(key)).unwrap_or_default();
+    let (now, pressed, down, press_pos, egui_dbl) = ui.input(|i| {
+        let pos = i.pointer.interact_pos().or_else(|| i.pointer.hover_pos());
+        (
+            i.time,
+            i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.button_down(egui::PointerButton::Primary),
+            pos,
+            i.pointer.button_double_clicked(egui::PointerButton::Primary),
+        )
+    });
+    let in_rect = press_pos.is_some_and(|p| response.rect.expand(4.0).contains(p));
+    let mut snapped = false;
+
+    if state.snapped_until_release {
+        if *value != default {
+            *value = default;
+            response.mark_changed();
+        }
+        snapped = true;
+        if !down {
+            state.snapped_until_release = false;
+        }
+    }
+
+    if pressed && in_rect {
+        let p = press_pos.unwrap();
+        if state.last_press_t > 0.0
+            && (now - state.last_press_t) <= 0.48
+            && p.distance(state.last_press_pos) <= 10.0
+        {
+            if *value != default {
+                *value = default;
+                response.mark_changed();
+            }
+            state.last_press_t = 0.0;
+            state.snapped_until_release = true;
+            snapped = true;
+        } else {
+            state.last_press_t = now;
+            state.last_press_pos = p;
+        }
+    } else if response.double_clicked_by(egui::PointerButton::Primary) || (in_rect && egui_dbl) {
+        if *value != default {
+            *value = default;
+            response.mark_changed();
+        }
+        state.last_press_t = 0.0;
+        snapped = true;
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(key, state));
+    snapped
+}
+
 /// egui's [`Slider`] treats a secondary-button press as a value edit. Right-click menus
 /// (Pedal knob / MIDI map) need the value left alone — call this after `ui.add(Slider…)`
 /// and only apply the change when it returns `true`.
@@ -390,6 +465,31 @@ mod typable_tests {
         assert_eq!(value_for_typed("", 0..=127, &ms), None);
         assert_eq!(value_for_typed("abc", 0..=127, &ms), None);
         assert_eq!(value_for_typed("9999", 0..=56, &ms), Some(56), "clamps to the slider's range");
+    }
+
+    /// The width a readout of `shown` takes in a 64-wide value column.
+    fn readout_width(shown: &str) -> f32 {
+        let ctx = egui::Context::default();
+        let mut w = 0.0;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let mut v = 64u8;
+                    let before = ui.cursor().left();
+                    typable_u8(ui, "t", 64.0, &mut v, 0..=127, |_| shown.to_string(), |t: String| RichText::new(t).monospace().size(11.5));
+                    w = ui.cursor().left() - before;
+                });
+            });
+        });
+        w
+    }
+
+    #[test]
+    fn a_long_value_widens_its_readout_instead_of_being_cut() {
+        let short = readout_width("50%");
+        let long = readout_width("Momentary (Hold to Sustain)");
+        assert!(long > short + 40.0, "short {short}, long {long}");
+        assert!((readout_width("A") - short).abs() < 0.5, "short values keep the column's width");
     }
 }
 
@@ -601,5 +701,57 @@ mod tests {
         );
         assert!(val > 100, "left-click should move slider toward right edge, got {val}");
         assert!(changed);
+    }
+
+    #[test]
+    fn double_click_resets_slider_to_default() {
+        let ctx = egui::Context::default();
+        let mut val: u8 = 110;
+        let mut t = 1.0_f64;
+        let mut step = |v: &mut u8, dt: f64, events: Vec<egui::Event>| -> (egui::Rect, bool) {
+            t += dt;
+            let mut rect = egui::Rect::NOTHING;
+            let mut changed = false;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut r = ui.add(primary_slider(ui, v, 0..=127).show_value(false));
+                    reset_on_double_click(ui, &mut r, v, 64);
+                    rect = r.rect;
+                    changed = r.changed();
+                });
+            });
+            (rect, changed)
+        };
+        let (r, _) = step(&mut val, 0.05, vec![]);
+        let far_right = egui::pos2(r.right() - 6.0, r.center().y);
+        let jittered = egui::pos2(far_right.x - 4.0, far_right.y + 1.0);
+        // Click 1 press + release
+        let _ = step(&mut val, 0.05, vec![
+            egui::Event::PointerMoved(far_right),
+            egui::Event::PointerButton { pos: far_right, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        let _ = step(&mut val, 0.06, vec![
+            egui::Event::PointerButton { pos: far_right, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        // Click 2 press 340 ms after Click 1 with 4 px mouse jitter (normal Windows double-click)
+        let (_, changed) = step(&mut val, 0.28, vec![
+            egui::Event::PointerMoved(jittered),
+            egui::Event::PointerButton { pos: jittered, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        assert_eq!(val, 64, "primary double-click should reset slider to default 64");
+        assert!(changed);
+        // Holding Click 2 for another frame with mouse still at right edge must keep default 64!
+        let _ = step(&mut val, 0.05, vec![egui::Event::PointerMoved(far_right)]);
+        assert_eq!(val, 64, "holding Click 2 must not drag slider back off default");
+        let _ = step(&mut val, 0.05, vec![
+            egui::Event::PointerButton { pos: far_right, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        assert_eq!(val, 64);
     }
 }

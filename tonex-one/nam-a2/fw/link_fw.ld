@@ -5,6 +5,13 @@ MEMORY {
                                                            flash slot holding this image is 136 KB (0x3000..0x25000) */
   USBDMA(rwx) : ORIGIN = 0x20241800, LENGTH = 0x06800   /*  26 KB USB1 DMA buffers & dQH/dTD (~25.1 KB used; dQH 2 KB aligned) */
   SLOTS (rwx) : ORIGIN = 0x20248000, LENGTH = 0x38000   /* 224 KB Preset / Capture / IR Pools */
+  /* External SDRAM CS0: cold code VMA. First 64 KB is reserved so the bump
+   * allocator starts after the window. */
+  SDRAM (rwx) : ORIGIN = 0x80000000, LENGTH = 0x10000   /* 64 KB cold window (exp); more later if needed */
+  /* Load address for .text.cold only. Not in the OCRAM boot image: objcopy
+   * removes the section. Keeping the LMA out of OCRAM is what lets this window
+   * grow — the 134 KB OCRAM region is already full. */
+  COLDLMA (r) : ORIGIN = 0x90000000, LENGTH = 0x10000
 }
 
 ENTRY(_start)
@@ -14,8 +21,8 @@ SECTIONS {
   .text.boot 0x20220040 : {
     KEEP(*(.text.startup))
     *(.text.boot*)
-    *(EXCLUDE_FILE(*nam_a2lite.o) .text*)
-    *(EXCLUDE_FILE(*nam_a2lite.o) .rodata*)
+    *(EXCLUDE_FILE(*nam_a2lite.o *qspi_ro.o *namb_reader.o) .text*)
+    *(EXCLUDE_FILE(*nam_a2lite.o *qspi_ro.o *namb_reader.o) .rodata*)
     . = ALIGN(4);
   } > OCRAM
 
@@ -61,4 +68,20 @@ SECTIONS {
     . = ALIGN(32);
     __usbdma_end = .;
   } > USBDMA
+
+  /* Cold code executes from SDRAM. LMA is COLDLMA so the bytes are not charged
+   * against the full OCRAM region. build_and_boot.py extracts this section and
+   * parks it in OCRAM; the firmware copies it here after SEMC init. Do not
+   * objcopy the whole ELF to a raw bin: COLDLMA would pad a huge gap. */
+  .text.cold : {
+    __cold_start = .;
+    LONG(0x444C4F43);                 /* COLD_MAGIC at window base */
+    KEEP(*(.coldtext*))
+    KEEP(*(.coldrodata*))
+    *qspi_ro.o(.text* .rodata*)
+    *namb_reader.o(.text* .rodata*)
+    . = ALIGN(4);
+    __cold_end = .;
+  } > SDRAM AT > COLDLMA
+  __cold_lma = LOADADDR(.text.cold);
 }

@@ -47,7 +47,7 @@ impl RigModule for TonexOneRig {
                 "Local\\ToneXOneSoftware_SingleInstance_v1".into()
             },
             window_title_match: PRODUCT_NAME.into(),
-            data_dir_name: "pod-hd-open".into(),
+            data_dir_name: "openrig/tonex-one".into(),
             window_state_file: "tonex_window_state.json".into(),
             min_window_size: [900.0, 560.0],
             default_window_size: [1280.0, 800.0],
@@ -126,6 +126,7 @@ impl RigModule for TonexOneRig {
             shell.demo_mode = true;
             crate::demo_scenes::apply(
                 &scene,
+                &cc.egui_ctx,
                 &mut rig.tonex,
                 &mut rig.fw_boot,
                 &mut shell.updater,
@@ -222,7 +223,7 @@ impl RigModule for TonexOneRig {
         let mut out = Vec::new();
         self.key_map.publish(ctx);
 
-        let router = self.midi.as_ref().map(MidiSurface::router);
+        let router = self.midi.as_ref().map(MidiSurface::router).or(self.ui.demo_midi.as_ref());
         let learning = router.and_then(|r| r.learning());
         if learning.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             out.push(Intent::MidiCancelLearn);
@@ -243,7 +244,11 @@ impl RigModule for TonexOneRig {
             }
         }
 
-        let midi_for_bar = self.midi.as_ref().map(|m| (m.name(), Some(m.router()), m.just_pressed()));
+        let midi_for_bar = self
+            .midi
+            .as_ref()
+            .map(|m| (m.name(), Some(m.router()), m.just_pressed()))
+            .or(self.ui.demo_midi.as_ref().map(|r| (crate::demo_scenes::DEMO_MIDI_NAME, Some(r), None)));
         views::top_bar::show(
             ctx,
             shell,
@@ -293,6 +298,10 @@ impl RigModule for TonexOneRig {
         for intent in out {
             self.apply(intent, shell);
         }
+    }
+
+    fn before_app_update(&mut self, _shell: &mut CoreShell) {
+        self.tonex.create_auto_backup("pre-app-update");
     }
 }
 
@@ -401,7 +410,7 @@ impl TonexOneRig {
                 self.tone3000.rescan();
             }
             Intent::Tonex(ti) => self.tonex.apply(ti),
-            Intent::TogglePanel(panel) => self.tonex.toggle_panel(&panel),
+            Intent::ControlAction(a) => self.tonex.apply_midi_action(a),
             Intent::OpenFirmware => {
                 self.fw_boot.refresh_backup_status();
                 self.fw_boot.sdp_present = crate::sdp::is_sdp_present();
@@ -419,6 +428,7 @@ impl TonexOneRig {
                         "The installed {ver} can't switch the pedal to SDP mode by itself (v1.2.16 and later can). Unplug USB-C, press and hold the stomp footswitch, plug USB-C back in, release the footswitch once the ALT light turns blue, then click Step 1 again."
                     ));
                 } else {
+                    self.tonex.create_auto_backup("pre-fw-boot");
                     if was_connected {
                         self.tonex.apply(crate::tonex::TonexIntent::RebootToSdp);
                     }

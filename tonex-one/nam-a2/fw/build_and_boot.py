@@ -38,20 +38,26 @@ COMMON_FLAGS = [
 SOURCES = [
     ("main.c",    os.path.join(SCRIPT_DIR, "main.c"),    ["-Os"]),
     ("board.c",   os.path.join(SCRIPT_DIR, "board.c"),   ["-Os"]),
+    ("sdram.c",   os.path.join(SCRIPT_DIR, "sdram.c"),   ["-Os"]),
+    ("cold_stub.c", os.path.join(SCRIPT_DIR, "cold_stub.c"), ["-Os"]),
     ("codec.c",   os.path.join(SCRIPT_DIR, "codec.c"),   ["-Os"]),
     ("usb_dev.c", os.path.join(SCRIPT_DIR, "usb_dev.c"), ["-Os"]),
     ("usb_host.c", os.path.join(SCRIPT_DIR, "usb_host.c"), ["-Os"]),
     ("usb_role.c", os.path.join(SCRIPT_DIR, "usb_role.c"), ["-Os"]),
-    ("qspi_ro.c", os.path.join(SCRIPT_DIR, "qspi_ro.c"), ["-Os"]),
+    ("qspi_ro.c", os.path.join(SCRIPT_DIR, "qspi_ro.c"), ["-Os", "-mlong-calls"]),
     ("autosave.c", os.path.join(SCRIPT_DIR, "autosave.c"), ["-Os"]),
+    ("pedal_ui.c", os.path.join(SCRIPT_DIR, "pedal_ui.c"), ["-Os"]),
     ("fx.c",      os.path.join(SCRIPT_DIR, "fx.c"),      ["-O3", "-ffast-math"]),
     ("comp.c",    os.path.join(SCRIPT_DIR, "comp.c"),    ["-O2", "-ffast-math"]),  # -O3 unrolls it to 4.5 KB for no gain
     ("amp_sim.c", os.path.join(SCRIPT_DIR, "amp_sim.c"), ["-O3", "-ffast-math"]),
+    ("acoustic.c", os.path.join(SCRIPT_DIR, "acoustic.c"), ["-O3", "-ffast-math"]),
+    ("freeze.c", os.path.join(SCRIPT_DIR, "freeze.c"), ["-O3", "-ffast-math"]),
+    ("looper.c", os.path.join(SCRIPT_DIR, "looper.c"), ["-O3", "-ffast-math"]),
     ("cab_ir.c",  os.path.join(SCRIPT_DIR, "cab_ir.c"),  ["-O3", "-ffast-math"]),
     ("tuner.c",   os.path.join(SCRIPT_DIR, "tuner.c"),   ["-O3", "-ffast-math"]),
     ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-O3", "-ffast-math"]),
-    ("nam_loader.c", os.path.join(SCRIPT_DIR, "nam_loader.c"), ["-Os"]),
-    ("namb_reader.c", os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "namb", "namb_reader.c"), ["-Os"]),
+    ("nam_loader.c", os.path.join(SCRIPT_DIR, "nam_loader.c"), ["-Os", "-mlong-calls"]),
+    ("namb_reader.c", os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "namb", "namb_reader.c"), ["-Os", "-mlong-calls"]),
     ("nam_a2lite.c",  os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "engines", "cortex-m7", "a2lite", "nam_a2lite.c"),
      ["-O3", "-ffast-math", "-include", FMAXF_H]),
 ]
@@ -132,10 +138,16 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
 
     elf = os.path.join(build_dir, f"{name}.elf")
     bin_path = os.path.join(build_dir, f"{name}.bin")
+    cold_path = os.path.join(build_dir, f"{name}.cold.bin")
     print(f"LD {name}.elf")
     run([GCC] + COMMON_FLAGS + ["-nostdlib", "-Wl,--gc-sections", "-T", LINK_LD] + objs + ["-o", elf])
-    run([OBJCOPY, "-O", "binary", elf, bin_path])
-    run([SIZE, elf])
+    # Drop .text.cold from the OCRAM image. Its VMA is SDRAM and its LMA is a
+    # dummy region, so a whole-ELF objcopy would be huge. The boot path parks
+    # tonex_nam_a2.cold.bin in OCRAM; the firmware copies it after SEMC init.
+    run([OBJCOPY, "-O", "binary", "--remove-section=.text.cold", elf, bin_path])
+    run([OBJCOPY, "-O", "binary", "--only-section=.text.cold", elf, cold_path])
+    run([SIZE, "-A", elf])
+    print(f"OCRAM bin {os.path.getsize(bin_path)} bytes, cold {os.path.getsize(cold_path)} bytes")
     return bin_path
 
 
@@ -163,12 +175,32 @@ def maybe_reboot_running_fw_to_sdp():
         pass
 
 
+# OCRAM window the RAM image is allowed to occupy (link_fw.ld). Past this is USB DMA.
+OCRAM_IMAGE_MAX = 0x21800
+# Must match COLD_STAGING_ADDR / COLD_PRELOAD_FLAG_ADDR / COLD_MAGIC in fw/cold.h.
+# Staging sits in the capture pool, which dsp_init fills only after sdram_init copies it out.
+# Do not run the stock DCD here: it rewrites PLL_USB1, PFD_480 and CBCDR's AHB divider.
+COLD_STAGING_ADDR = 0x20260000
+COLD_STAGING_MAX = 0x2027D000 - COLD_STAGING_ADDR
+COLD_PRELOAD_FLAG_ADDR = 0x2027C020
+COLD_MAGIC = 0x444C4F43
+
+
 def boot(bin_path: str):
     from fast_sdp import FastSDP
     code = open(bin_path, "rb").read()
+    cold_path = bin_path.replace(".bin", ".cold.bin")
+    cold = open(cold_path, "rb").read() if os.path.exists(cold_path) else b""
     namb = open(NAMB_PATH, "rb").read()
     img  = build_ivt(code)
-    print(f"Image size: {len(img)} bytes, default a2lite.namb: {len(namb)} bytes")
+    print(f"Image size: {len(img)} bytes, cold: {len(cold)} bytes, a2lite.namb: {len(namb)} bytes")
+    if len(img) > OCRAM_IMAGE_MAX:
+        raise SystemExit(
+            f"refusing RAM boot: image is {len(img)} bytes, OCRAM slot is {OCRAM_IMAGE_MAX}"
+        )
+    # The cold blob is written to SDRAM, never appended into this OCRAM image.
+    if cold and cold in code:
+        raise SystemExit("refusing RAM boot: cold bytes are still inside the OCRAM image")
 
     sdp = FastSDP()
     if not sdp.open(timeout_s=0.6):
@@ -176,10 +208,23 @@ def boot(bin_path: str):
         if not sdp.open(timeout_s=6.0):
             print("ERROR: ToneX One not in SDP mode (1FC9:0135).")
             return 1
-    print(f"Connected to SDP (HAB=0x{sdp.read_status():08X}). Uploading a2lite.namb + firmware to RAM...")
+    print(f"Connected to SDP (HAB=0x{sdp.read_status():08X}).")
+
+    if cold:
+        if len(cold) > COLD_STAGING_MAX:
+            raise SystemExit(
+                f"refusing RAM boot: cold blob is {len(cold)} bytes, staging holds {COLD_STAGING_MAX}"
+            )
+        sdp.write_file(COLD_STAGING_ADDR, cold)
+        print(f"Parked cold blob at 0x{COLD_STAGING_ADDR:08X} ({len(cold)} bytes); firmware copies it after SEMC init")
+
+    print("Uploading a2lite.namb + firmware to OCRAM (zero flash writes)...")
     sdp.write_file(NAMB_ADDR, namb)
     sdp.write_file(BASE_ADDR, img)
-    print("Jumping to ToneX One NAM A2-Lite firmware! (Zero flash writes)")
+    if cold:
+        # Last, so the ROM stack cannot wipe it during the big uploads.
+        sdp.write_file(COLD_PRELOAD_FLAG_ADDR, struct.pack("<I", COLD_MAGIC))
+    print("Jumping to ToneX One NAM A2-Lite firmware!")
     sdp.jump_and_run(BASE_ADDR)
     sdp.close()
     print("Booted! Waiting 2.5s for Windows USB Audio + USB MIDI enumeration...")

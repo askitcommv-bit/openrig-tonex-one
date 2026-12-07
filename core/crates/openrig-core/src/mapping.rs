@@ -80,6 +80,25 @@ pub fn attach_mapping_menu(resp: &egui::Response, info: &MappingInfo, extra: imp
     picked
 }
 
+/// Screenshot scenes: draws `resp`'s context menu open, as if it had just been right-clicked in its
+/// middle (unless another context menu is open). Call it each frame before the `context_menu` /
+/// [`attach_mapping_menu`] call on `resp`; the menu follows `resp` if the layout moves.
+pub fn show_context_menu_open(resp: &egui::Response) {
+    use egui::menu::{BarState, MenuRoot};
+    // egui keeps every context menu under this id (`egui::menu::CONTEXT_MENU_ID_STR`, crate-private).
+    let menu_id = egui::Id::new("__egui::context_menu");
+    let anchor_id = egui::Id::new("openrig_shown_context_menu_at");
+    let at = resp.rect.center();
+    let mut bar = BarState::load(&resp.ctx, menu_id);
+    let open_here = bar.as_ref().is_some_and(|root| root.id == resp.id);
+    let moved = resp.ctx.data(|d| d.get_temp::<egui::Pos2>(anchor_id)) != Some(at);
+    if bar.is_none() || (open_here && moved) {
+        **bar = Some(MenuRoot::new(at, resp.id));
+        bar.store(&resp.ctx, menu_id);
+        resp.ctx.data_mut(|d| d.insert_temp(anchor_id, at));
+    }
+}
+
 /// One mapping listed in a pill: what triggers it and what it does.
 #[derive(Debug, Clone)]
 pub struct MappingRow {
@@ -360,4 +379,56 @@ pub fn device_memory_full_prompt(ctx: &egui::Context, mem: &DeviceMidiMemory) ->
         answer = Some(false);
     }
     answer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Draws buttons A and B (B `offset` lower) with mapping menus, B's shown open; returns the
+    /// "Learn MIDI…" item's rect, if drawn, and B's rect.
+    fn frame(ctx: &egui::Context, t: f64, offset: f32) -> (Option<egui::Rect>, egui::Rect) {
+        let info = MappingInfo { midi_connected: true, ..Default::default() };
+        let mut item = None;
+        let mut b_rect = egui::Rect::NOTHING;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+            time: Some(t),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let a = ui.button("A");
+                ui.add_space(offset);
+                let b = ui.button("B");
+                b_rect = b.rect;
+                show_context_menu_open(&b);
+                attach_mapping_menu(&a, &info, |_| {});
+                attach_mapping_menu(&b, &info, |ui| {
+                    item = Some(ui.button("item").rect);
+                });
+                assert!(!a.context_menu_opened());
+            });
+        });
+        (item, b_rect)
+    }
+
+    #[test]
+    fn a_scene_shows_a_context_menu_open_without_a_click() {
+        let ctx = egui::Context::default();
+        assert!(frame(&ctx, 0.0, 20.0).0.is_some(), "the menu is drawn on the first frame (egui sizes it unseen)");
+        let (item, b) = frame(&ctx, 0.1, 20.0);
+        let item = item.expect("and stays open");
+        assert!(item.top() >= b.center().y - 1.0, "the menu opens at the control: {item:?} vs {b:?}");
+    }
+
+    #[test]
+    fn the_shown_menu_follows_its_control_when_the_layout_moves() {
+        let ctx = egui::Context::default();
+        let _ = frame(&ctx, 0.0, 20.0);
+        let (item, b) = frame(&ctx, 0.1, 120.0);
+        let (item2, _) = frame(&ctx, 0.2, 120.0);
+        let item = item2.or(item).expect("still open");
+        assert!(item.top() >= b.center().y - 1.0, "moved with B: {item:?} vs {b:?}");
+    }
 }

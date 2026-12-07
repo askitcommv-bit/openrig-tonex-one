@@ -20,11 +20,16 @@ pub const SDP_PID: u16 = 0x0135;
 
 pub const FW_BASE_ADDR: u32 = 0x2022_0000;
 pub const NAMB_ADDR: u32 = 0x2027_D000;
-pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 3, 18);
-pub const BUNDLED_FW_VERSION: &str = "v1.3.18";
+/// OCRAM image must stay inside this window. Past it is the USB DMA region.
+const OCRAM_IMAGE_MAX: usize = 0x2_1800;
+pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 3, 45);
+pub const BUNDLED_FW_VERSION: &str = "v1.3.45";
 
 /// Compiled ToneX One Open Firmware binary (`nam-a2/fw/build/tonex_nam_a2.bin`) bundled in RAM.
 pub const BUNDLED_FW_BIN: &[u8] = include_bytes!("../../assets/firmware/tonex_nam_a2.bin");
+/// SDRAM cold-code blob (`nam-a2/fw/build/tonex_nam_a2.cold.bin`), staged in OCRAM on RAM boot
+/// and written to QSPI `0x2_8000` on Step 3 install so cold flash boots load it directly via AHB.
+pub const BUNDLED_COLD_BIN: &[u8] = include_bytes!("../../assets/firmware/tonex_nam_a2.cold.bin");
 /// Default NAM A2-Lite capture weights loaded into OCRAM alongside the firmware.
 pub const BUNDLED_NAMB_BIN: &[u8] = include_bytes!("../../assets/firmware/a2lite.namb");
 /// NXP i.MX RT1061 XIP ARM Thumb RAM-copy boot stub (`nam-a2/fw/build/boot_stub.bin`).
@@ -243,6 +248,23 @@ pub fn boot_ram_firmware_with_timeout(
     let hab = dev.read_status()?;
 
     let img = build_ivt(fw_bin);
+    if img.len() > OCRAM_IMAGE_MAX {
+        bail!(
+            "Refusing RAM boot: firmware image is {} bytes and the OCRAM slot is {OCRAM_IMAGE_MAX}.",
+            img.len()
+        );
+    }
+    if !BUNDLED_COLD_BIN.is_empty() {
+        if BUNDLED_COLD_BIN.len() > 0x1_0000 {
+            bail!("Cold blob ({} B) exceeds the 64 KB SDRAM cold window.", BUNDLED_COLD_BIN.len());
+        }
+        if fw_bin.windows(BUNDLED_COLD_BIN.len()).any(|w| w == BUNDLED_COLD_BIN) {
+            bail!("Refusing RAM boot: the cold-code bytes are still inside the OCRAM image.");
+        }
+        // Park in OCRAM staging (0x2026_0000). The firmware copies it into SDRAM after SEMC init.
+        on_progress(0.10, "Parking SDRAM cold code in RAM staging…");
+        dev.write_file(0x2026_0000, BUNDLED_COLD_BIN, |_| {})?;
+    }
     let total_bytes = (namb_bin.len() + img.len()).max(1) as f32;
 
     on_progress(0.12, &format!("Uploading default NAM weights ({} B) to RAM…", namb_bin.len()));
@@ -263,6 +285,9 @@ pub fn boot_ram_firmware_with_timeout(
         );
     })?;
 
+    if !BUNDLED_COLD_BIN.is_empty() {
+        dev.write_file(0x2027_C020, &0x444C_4F43u32.to_le_bytes(), |_| {})?;
+    }
     on_progress(0.97, "Jumping to Open Firmware in RAM (zero flash writes)…");
     dev.jump_and_run(FW_BASE_ADDR)?;
     drop(dev);

@@ -244,15 +244,16 @@ static void board_halt_with_color(uint8_t r, uint8_t g, uint8_t b) {
 void board_fault_isr(void)      { board_halt_with_color(0u, 0u, 63u); }  /* HardFault/MemManage/Bus/Usage: blue */
 void board_unexpected_isr(void) { board_halt_with_color(63u, 0u, 63u); } /* IRQ with no handler: magenta */
 
-void board_reboot_to_sdp(void) {
+/* Hands the chip to the boot ROM with `arg` (ROM API runBootloader: tag 0xEB, boot mode in
+ * bits 23..20, serial interface in bits 19..16). In this file, not in the SDRAM cold image: a
+ * failed cold start must still be able to hand the chip back to the ROM. */
+static void board_rom_boot(uint32_t arg) {
     /* Cleanly stop SAI1 IRQ and restore QSPI pins before detaching USB */
     codec_shutdown();
-    /* Detach USB cleanly so Windows drops the audio/MIDI device before SDP re-enumerates */
+    /* Detach USB cleanly so Windows drops the audio/MIDI device before the ROM re-enumerates */
     USB1_USBCMD &= ~USB_USBCMD_RS;
     board_delay_ms(60);
-    /* A reset alone only lands in SDP when the pedal was powered up in SDP mode (stomp held): the
-     * boot pins are latched at power-up, so a pedal started from flash would boot OpenRig again.
-     * Hand over to the ROM's serial downloader instead, with every interrupt masked (it runs polled). */
+    /* Every interrupt masked: the ROM runs polled. */
     for (uint32_t i = 0; i < 8u; i++) {
         ((volatile uint32_t *)0xE000E180u)[i] = 0xFFFFFFFFu; /* NVIC_ICER */
         ((volatile uint32_t *)0xE000E280u)[i] = 0xFFFFFFFFu; /* NVIC_ICPR */
@@ -260,10 +261,29 @@ void board_reboot_to_sdp(void) {
     *(volatile uint32_t *)0xE000E010u = 0u;           /* SysTick off */
     *(volatile uint32_t *)0xE000ED08u = 0x00200000u;  /* VTOR -> ROM vectors */
     __asm__ volatile("dsb\nisb" ::: "memory");
-    rom_enter_serial_downloader();
-    /* ROM API missing: plain reset as before */
+    {
+        typedef struct { uint32_t version; const char *copyright; void (*runBootloader)(void *arg); } tree_t;
+        const tree_t *tree = *(const tree_t *const *)0x0020001Cu;
+        static uint32_t rom_arg;
+        if (tree && tree->runBootloader) {
+            rom_arg = arg;
+            tree->runBootloader(&rom_arg);
+        }
+    }
+    /* ROM API missing: plain reset */
     __asm__ volatile("dsb" ::: "memory");
     SCB_AIRCR = 0x05FA0004u;
     __asm__ volatile("dsb\nisb" ::: "memory");
     for (;;) {}
 }
+
+/* A reset alone only lands in SDP when the pedal was powered up in SDP mode (stomp held): the
+ * boot pins are latched at power-up, so a pedal started from flash would boot OpenRig again.
+ * Ask the ROM for its USB serial downloader instead. */
+void board_reboot_to_sdp(void) { board_rom_boot(0xEB110000u); }
+
+/* Leaves a firmware running from RAM for the one installed in flash (OpenRig or stock), the
+ * way a replug would: ROM boot mode 0 = the normal boot device. Verified on a pedal powered up
+ * normally (2026-12-07); after a power-up in SDP mode (stomp held) it should do the same, since
+ * the ROM call overrides the latched boot mode, but that case is untested. */
+void board_reboot_to_flash(void) { board_rom_boot(0xEB000000u); }

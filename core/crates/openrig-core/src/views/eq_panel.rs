@@ -25,8 +25,17 @@ pub const ISO_10_LABELS: [&str; EQ_MAX_BANDS] = [
     "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
 ];
 
+/// Classic Mesa Boogie Mark-series 5-band graphic EQ center frequencies (Hz).
+pub const MESA_5_FREQS_HZ: [f32; 5] = [80.0, 240.0, 750.0, 2200.0, 6600.0];
+
+/// Short labels for the 5-band Mesa Mark graphic EQ faders.
+pub const MESA_5_LABELS: [&str; 5] = ["80", "240", "750", "2.2k", "6.6k"];
+
 /// Default 3-band parametric center frequencies (Hz): Low, Mid, High.
 pub const PARAM_3_DEFAULT_FREQS_HZ: [f32; 3] = [120.0, 800.0, 4000.0];
+
+/// Default 5-band parametric center frequencies (Hz).
+pub const PARAM_5_DEFAULT_FREQS_HZ: [f32; 5] = [80.0, 250.0, 800.0, 2400.0, 6500.0];
 
 /// Distinct, readable band accent palette for parametric nodes & pills.
 const BAND_COLORS: [Color32; EQ_MAX_BANDS] = [
@@ -47,18 +56,21 @@ pub enum EqPanelMode {
     Parametric3,
     Graphic10,
     Parametric10,
+    Graphic5Mesa,
+    Parametric5,
 }
 
 impl EqPanelMode {
     pub fn active_bands(self) -> usize {
         match self {
             Self::Parametric3 => 3,
+            Self::Graphic5Mesa | Self::Parametric5 => 5,
             Self::Graphic10 | Self::Parametric10 => 10,
         }
     }
 
     pub fn is_parametric(self) -> bool {
-        !matches!(self, Self::Graphic10)
+        !matches!(self, Self::Graphic10 | Self::Graphic5Mesa)
     }
 }
 
@@ -99,8 +111,57 @@ pub fn high_cut_hz(cc: u8) -> Option<f32> {
     (cc < HIGH_CUT_OFF).then(|| 1500.0 * (20_000.0_f32 / 1500.0).powf(cc as f32 / 126.0))
 }
 
+/// Butterworth Low/High Cut filter slope (wire-encoded in 2 bits: 0=12 dB default, 1=6, 2=18, 3=24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CutSlope {
+    Db6,
+    Db12,
+    Db18,
+    Db24,
+}
+
+impl CutSlope {
+    pub const ALL: [CutSlope; 4] = [Self::Db6, Self::Db12, Self::Db18, Self::Db24];
+
+    pub fn from_bits(bits: u8) -> Self {
+        match bits & 3 {
+            1 => Self::Db6,
+            2 => Self::Db18,
+            3 => Self::Db24,
+            _ => Self::Db12,
+        }
+    }
+
+    pub fn to_bits(self) -> u8 {
+        match self {
+            Self::Db12 => 0,
+            Self::Db6 => 1,
+            Self::Db18 => 2,
+            Self::Db24 => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Db6 => "6 dB/oct",
+            Self::Db12 => "12 dB/oct",
+            Self::Db18 => "18 dB/oct",
+            Self::Db24 => "24 dB/oct",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Db6 => "6 dB",
+            Self::Db12 => "12 dB",
+            Self::Db18 => "18 dB",
+            Self::Db24 => "24 dB",
+        }
+    }
+}
+
 /// Hardware-agnostic multi-band EQ configuration: 10 bands + output trim + shelf flags (the
-/// 32-byte block of [`Self::to_bytes`]), plus a 12 dB/oct Low Cut and High Cut.
+/// 32-byte block of [`Self::to_bytes`]), plus Low Cut / High Cut frequencies and slopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultiBandEqCfg {
     pub bands: [EqBandCfg; EQ_MAX_BANDS],
@@ -112,6 +173,12 @@ pub struct MultiBandEqCfg {
     /// See [`high_cut_hz`]. Not part of the 32-byte block.
     #[serde(default = "high_cut_off")]
     pub high_cut_cc: u8,
+    /// Low Cut slope bits (`CutSlope::to_bits`: 0=12 dB default, 1=6, 2=18, 3=24).
+    #[serde(default)]
+    pub low_cut_slope: u8,
+    /// High Cut slope bits (`CutSlope::to_bits`: 0=12 dB default, 1=6, 2=18, 3=24).
+    #[serde(default)]
+    pub high_cut_slope: u8,
 }
 
 impl Default for MultiBandEqCfg {
@@ -137,6 +204,8 @@ impl MultiBandEqCfg {
             flags: EQ_FLAG_VALID,
             low_cut_cc: LOW_CUT_OFF,
             high_cut_cc: HIGH_CUT_OFF,
+            low_cut_slope: 0,
+            high_cut_slope: 0,
         }
     }
 
@@ -159,6 +228,34 @@ impl MultiBandEqCfg {
             gain_cc: 64,
             q_cc: 24, // Q ≈ 0.71 shelf
         };
+        cfg.flags = EQ_FLAG_VALID | EQ_FLAG_LOW_SHELF | EQ_FLAG_HIGH_SHELF;
+        cfg
+    }
+
+    /// Flat 5-band Mesa Mark graphic layout in bands `0..5` (`80 / 240 / 750 / 2200 / 6600 Hz`).
+    pub fn default_5band_mesa() -> Self {
+        let mut cfg = Self::default_10band();
+        for (i, &hz) in MESA_5_FREQS_HZ.iter().enumerate() {
+            cfg.bands[i] = EqBandCfg {
+                freq_cc: hz_to_freq_cc(hz),
+                gain_cc: 64,
+                q_cc: 50,
+            };
+        }
+        cfg.flags = EQ_FLAG_VALID;
+        cfg
+    }
+
+    /// Flat 5-band parametric layout in bands `0..5` (Low Shelf, 3 Bells, High Shelf).
+    pub fn default_5band_parametric() -> Self {
+        let mut cfg = Self::default_10band();
+        for (i, &hz) in PARAM_5_DEFAULT_FREQS_HZ.iter().enumerate() {
+            cfg.bands[i] = EqBandCfg {
+                freq_cc: hz_to_freq_cc(hz),
+                gain_cc: 64,
+                q_cc: if i == 0 || i == 4 { 24 } else { 42 },
+            };
+        }
         cfg.flags = EQ_FLAG_VALID | EQ_FLAG_LOW_SHELF | EQ_FLAG_HIGH_SHELF;
         cfg
     }
@@ -207,6 +304,8 @@ impl MultiBandEqCfg {
             flags: (raw[31] | EQ_FLAG_VALID) & 0x7F,
             low_cut_cc: LOW_CUT_OFF,
             high_cut_cc: HIGH_CUT_OFF,
+            low_cut_slope: 0,
+            high_cut_slope: 0,
         }
     }
 }
@@ -294,11 +393,26 @@ impl BiquadCoeffs {
         a2: 0.0,
     };
 
-    /// 12 dB/oct Butterworth high-pass (`highpass`) or low-pass at `freq_hz` (matches the hardware cuts).
-    pub fn butterworth(highpass: bool, freq_hz: f32, fs: f32) -> Self {
+    /// 1st-order (6 dB/oct) bilinear high-pass (`highpass`) or low-pass at `freq_hz`.
+    pub fn first_order(highpass: bool, freq_hz: f32, fs: f32) -> Self {
         let w0 = 2.0 * PI * freq_hz.clamp(10.0, fs * 0.45) / fs;
         let (sin_w, cos_w) = w0.sin_cos();
-        let alpha = sin_w * std::f32::consts::FRAC_1_SQRT_2;
+        let k = sin_w / (1.0 + cos_w);
+        let inv = 1.0 / (1.0 + k);
+        Self {
+            b0: if highpass { inv } else { k * inv },
+            b1: if highpass { -inv } else { k * inv },
+            b2: 0.0,
+            a1: (k - 1.0) * inv,
+            a2: 0.0,
+        }
+    }
+
+    /// 2nd-order high-pass (`highpass`) or low-pass with custom `q` at `freq_hz`.
+    pub fn second_order_q(highpass: bool, freq_hz: f32, q: f32, fs: f32) -> Self {
+        let w0 = 2.0 * PI * freq_hz.clamp(10.0, fs * 0.45) / fs;
+        let (sin_w, cos_w) = w0.sin_cos();
+        let alpha = sin_w / (2.0 * q);
         let k = if highpass { 1.0 + cos_w } else { 1.0 - cos_w };
         let inv_a0 = 1.0 / (1.0 + alpha);
         Self {
@@ -307,6 +421,27 @@ impl BiquadCoeffs {
             b2: 0.5 * k * inv_a0,
             a1: -2.0 * cos_w * inv_a0,
             a2: (1.0 - alpha) * inv_a0,
+        }
+    }
+
+    /// 12 dB/oct Butterworth high-pass (`highpass`) or low-pass at `freq_hz`.
+    pub fn butterworth(highpass: bool, freq_hz: f32, fs: f32) -> Self {
+        Self::second_order_q(highpass, freq_hz, std::f32::consts::FRAC_1_SQRT_2, fs)
+    }
+
+    /// 6 / 12 / 18 / 24 dB/oct Butterworth cut sections (1 or 2 cascaded biquads).
+    pub fn cut_sections(highpass: bool, freq_hz: f32, slope_bits: u8, fs: f32) -> (Self, Option<Self>) {
+        match CutSlope::from_bits(slope_bits) {
+            CutSlope::Db6 => (Self::first_order(highpass, freq_hz, fs), None),
+            CutSlope::Db12 => (Self::butterworth(highpass, freq_hz, fs), None),
+            CutSlope::Db18 => (
+                Self::second_order_q(highpass, freq_hz, 1.0, fs),
+                Some(Self::first_order(highpass, freq_hz, fs)),
+            ),
+            CutSlope::Db24 => (
+                Self::second_order_q(highpass, freq_hz, 0.541_196_1, fs),
+                Some(Self::second_order_q(highpass, freq_hz, 1.306_563, fs)),
+            ),
         }
     }
 
@@ -389,7 +524,8 @@ pub fn band_params(cfg: &MultiBandEqCfg, mode: EqPanelMode, idx: usize) -> (Band
     let gain_db = gain_cc_to_db(b.gain_cc);
     match mode {
         EqPanelMode::Graphic10 => (BandKind::Peak, ISO_10_FREQS_HZ[idx], gain_db, 1.414),
-        EqPanelMode::Parametric3 | EqPanelMode::Parametric10 => {
+        EqPanelMode::Graphic5Mesa => (BandKind::Peak, MESA_5_FREQS_HZ[idx.min(4)], gain_db, 1.414),
+        EqPanelMode::Parametric3 | EqPanelMode::Parametric5 | EqPanelMode::Parametric10 => {
             let last = mode.active_bands() - 1;
             let kind = if idx == 0 && (cfg.flags & EQ_FLAG_LOW_SHELF) != 0 {
                 BandKind::LowShelf
@@ -428,8 +564,10 @@ pub fn show_multiband_eq_panel(
     let base_id = ui.make_persistent_id(id_salt);
 
     match mode {
-        EqPanelMode::Graphic10 => show_graphic_10_ui(ui, base_id, cfg, accent),
-        EqPanelMode::Parametric3 | EqPanelMode::Parametric10 => {
+        EqPanelMode::Graphic10 | EqPanelMode::Graphic5Mesa => {
+            show_graphic_ui(ui, base_id, mode, cfg, accent);
+        }
+        EqPanelMode::Parametric3 | EqPanelMode::Parametric5 | EqPanelMode::Parametric10 => {
             show_parametric_ui(ui, base_id, mode, cfg, accent);
         }
     }
@@ -534,13 +672,21 @@ fn paint_response_canvas(
         }
     }
     let trim_db = gain_cc_to_db(cfg.level_cc);
-    let cuts: Vec<BiquadCoeffs> = [
-        low_cut_hz(cfg.low_cut_cc).map(|f| BiquadCoeffs::butterworth(true, f, 48_000.0)),
-        high_cut_hz(cfg.high_cut_cc).map(|f| BiquadCoeffs::butterworth(false, f, 48_000.0)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let mut cuts: Vec<BiquadCoeffs> = Vec::with_capacity(4);
+    if let Some(f) = low_cut_hz(cfg.low_cut_cc) {
+        let (s0, s1) = BiquadCoeffs::cut_sections(true, f, cfg.low_cut_slope, 48_000.0);
+        cuts.push(s0);
+        if let Some(b) = s1 {
+            cuts.push(b);
+        }
+    }
+    if let Some(f) = high_cut_hz(cfg.high_cut_cc) {
+        let (s0, s1) = BiquadCoeffs::cut_sections(false, f, cfg.high_cut_slope, 48_000.0);
+        cuts.push(s0);
+        if let Some(b) = s1 {
+            cuts.push(b);
+        }
+    }
 
     // One point per 2 px: the response is exact at every point, and narrow (high-Q) bands need
     // this density to draw as curves rather than corners.
@@ -598,23 +744,55 @@ fn paint_response_canvas(
     );
 }
 
-fn show_graphic_10_ui(
+fn show_graphic_ui(
     ui: &mut egui::Ui,
     base_id: egui::Id,
+    mode: EqPanelMode,
     cfg: &mut MultiBandEqCfg,
     accent: Color32,
 ) {
+    let n_bands = mode.active_bands();
+    let is_mesa = mode == EqPanelMode::Graphic5Mesa;
+    let labels: &[&str] = if is_mesa { &MESA_5_LABELS } else { &ISO_10_LABELS };
+
     // 1. Live frequency-response preview strip
     let graph_w = ui.available_width().max(320.0);
     let (graph_rect, _) = ui.allocate_exact_size(vec2(graph_w, 66.0), Sense::hover());
-    paint_response_canvas(ui, graph_rect, cfg, EqPanelMode::Graphic10, None, accent, true);
+    paint_response_canvas(ui, graph_rect, cfg, mode, None, accent, true);
+
+    if is_mesa {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            eq_inline_label(ui, RichText::new("Mark Presets:").size(11.0).color(theme::MUTED));
+            if ui.small_button("Classic V-Scoop").on_hover_text("80Hz +6 dB · 240Hz +2 dB · 750Hz -8 dB · 2.2kHz +3 dB · 6.6kHz +5 dB").clicked() {
+                for (i, db) in [6.0, 2.0, -8.0, 3.0, 5.0].into_iter().enumerate() {
+                    cfg.bands[i].gain_cc = db_to_gain_cc(db);
+                }
+            }
+            if ui.small_button("Lead Mid Punch").on_hover_text("80Hz +2 dB · 240Hz +1 dB · 750Hz +4 dB · 2.2kHz +3 dB · 6.6kHz +1 dB").clicked() {
+                for (i, db) in [2.0, 1.0, 4.0, 3.0, 1.0].into_iter().enumerate() {
+                    cfg.bands[i].gain_cc = db_to_gain_cc(db);
+                }
+            }
+            if ui.small_button("Tight Rhythm").on_hover_text("80Hz +3 dB · 240Hz -2 dB · 750Hz -4 dB · 2.2kHz +4 dB · 6.6kHz +2 dB").clicked() {
+                for (i, db) in [3.0, -2.0, -4.0, 4.0, 2.0].into_iter().enumerate() {
+                    cfg.bands[i].gain_cc = db_to_gain_cc(db);
+                }
+            }
+        });
+    }
 
     ui.add_space(8.0);
 
-    // 2. 10 crisp vertical ISO faders (31 Hz .. 16 kHz)
+    // Track which band was explicitly clicked so scrolling the inspector page never accidentally
+    // moves a GEQ fader under the cursor (mouse wheel only edits the selected band).
+    let active_band_id = base_id.with("geq_active_band");
+    let mut active_band: Option<usize> = ui.ctx().data(|d| d.get_temp(active_band_id));
+
+    // 2. Crisp vertical graphic EQ faders (5 or 10 bands)
     let fader_h = 128.0_f32;
     let total_w = ui.available_width().max(380.0);
-    let col_w = ((total_w - 36.0) / EQ_MAX_BANDS as f32).clamp(34.0, 68.0);
+    let col_w = ((total_w - 36.0) / n_bands as f32).clamp(34.0, 86.0);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -629,7 +807,7 @@ fn show_graphic_10_ui(
         sp.text(pos2(scale_rect.right() - 4.0, mid_y), egui::Align2::RIGHT_CENTER, "0", FontId::monospace(9.5), theme::TEXT);
         sp.text(pos2(scale_rect.right() - 4.0, bot_y), egui::Align2::RIGHT_CENTER, "-12", FontId::monospace(9.5), theme::MUTED);
 
-        for i in 0..EQ_MAX_BANDS {
+        for i in 0..n_bands {
             let (col_rect, _) = ui.allocate_exact_size(vec2(col_w, fader_h + 34.0), Sense::hover());
             let track_rect = Rect::from_min_max(
                 pos2(col_rect.left() + 2.0, col_rect.top() + 18.0),
@@ -639,8 +817,10 @@ fn show_graphic_10_ui(
 
             if resp.double_clicked() {
                 cfg.bands[i].gain_cc = 64;
+                active_band = Some(i);
                 resp.mark_changed();
             } else if resp.dragged() || resp.clicked() {
+                active_band = Some(i);
                 if let Some(ptr) = resp.interact_pointer_pos() {
                     let norm = (1.0 - (ptr.y - track_rect.top()) / track_rect.height().max(1.0)).clamp(0.0, 1.0);
                     let db = -12.0 + norm * 24.0;
@@ -648,7 +828,10 @@ fn show_graphic_10_ui(
                     resp.mark_changed();
                 }
             }
-            apply_wheel_u8(ui, &mut resp, &mut cfg.bands[i].gain_cc, 0..=127, 1);
+            // Only wheel-edit the band after clicking it (prevents accidental edits when scrolling page).
+            if active_band == Some(i) {
+                apply_wheel_u8(ui, &mut resp, &mut cfg.bands[i].gain_cc, 0..=127, 1);
+            }
 
             let db = gain_cc_to_db(cfg.bands[i].gain_cc);
             let cx = track_rect.center().x;
@@ -661,9 +844,9 @@ fn show_graphic_10_ui(
             p.text(
                 pos2(cx, col_rect.top() + 7.0),
                 egui::Align2::CENTER_CENTER,
-                ISO_10_LABELS[i],
+                labels[i],
                 FontId::proportional(11.0),
-                if db.abs() >= 0.1 { theme::TEXT } else { theme::MUTED },
+                if active_band == Some(i) || db.abs() >= 0.1 { theme::TEXT } else { theme::MUTED },
             );
 
             // Track groove + center tick
@@ -687,7 +870,7 @@ fn show_graphic_10_ui(
             let cap = Rect::from_center_size(pos2(cx, thumb_y), vec2(22.0, 11.0));
             let cap_fill = if resp.dragged() {
                 accent
-            } else if resp.hovered() {
+            } else if active_band == Some(i) || resp.hovered() {
                 Color32::from_rgb(76, 84, 100)
             } else {
                 Color32::from_rgb(54, 60, 74)
@@ -696,7 +879,14 @@ fn show_graphic_10_ui(
             p.rect_stroke(
                 cap,
                 CornerRadius::same(3),
-                Stroke::new(1.0_f32, if db.abs() >= 0.1 || resp.hovered() { accent } else { Color32::from_rgb(90, 96, 112) }),
+                Stroke::new(
+                    1.0_f32,
+                    if active_band == Some(i) || db.abs() >= 0.1 || resp.hovered() {
+                        accent
+                    } else {
+                        Color32::from_rgb(90, 96, 112)
+                    },
+                ),
                 egui::StrokeKind::Inside,
             );
             p.line_segment(
@@ -715,14 +905,21 @@ fn show_graphic_10_ui(
             );
 
             resp.on_hover_text(format!(
-                "{} Hz: {} · Drag or scroll wheel to fine-tune · Double-click to reset to 0.0 dB",
-                ISO_10_LABELS[i],
+                "{} Hz: {} · Drag to adjust · Click then scroll/arrows to fine-tune · Double-click to reset to 0.0 dB",
+                labels[i],
                 fmt_db(db)
             ));
         }
     });
+    ui.ctx().data_mut(|d| {
+        if let Some(b) = active_band {
+            d.insert_temp(active_band_id, b);
+        }
+    });
 
     ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
     show_eq_footer_controls(ui, cfg, accent);
 }
 
@@ -881,21 +1078,27 @@ fn show_parametric_ui(
         }
     });
 
-    // 3. Selected band fine sliders (Frequency, Gain, Q — flush-left + mouse-wheel!)
+    // 3. Selected band fine sliders (Frequency, Gain, Q — flush-left + mouse-wheel + double-click reset!)
     let bcol = BAND_COLORS[sel % BAND_COLORS.len()];
+    let def_hz = if mode == EqPanelMode::Parametric3 {
+        PARAM_3_DEFAULT_FREQS_HZ[sel]
+    } else if mode == EqPanelMode::Parametric5 {
+        MESA_5_FREQS_HZ[sel]
+    } else {
+        ISO_10_FREQS_HZ[sel]
+    };
+    let def_q = if mode == EqPanelMode::Parametric3 { 38 } else { 50 };
     ui.horizontal(|ui| {
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Freq", sel + 1)).size(12.0).color(bcol));
         let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.bands[sel].freq_cc, 0..=127).show_value(false));
+        crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.bands[sel].freq_cc, hz_to_freq_cc(def_hz));
         apply_wheel_u8(ui, &mut r, &mut cfg.bands[sel].freq_cc, 0..=127, 1);
         crate::rig::typable_u8(ui, ("eq_freq", sel), 72.0, &mut cfg.bands[sel].freq_cc, 0..=127, |v| fmt_freq_hz(freq_cc_to_hz(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
     });
     ui.horizontal(|ui| {
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Gain", sel + 1)).size(12.0));
         let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.bands[sel].gain_cc, 0..=127).show_value(false));
-        if r.double_clicked() {
-            cfg.bands[sel].gain_cc = 64;
-            r.mark_changed();
-        }
+        crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.bands[sel].gain_cc, 64);
         apply_wheel_u8_distinct(ui, &mut r, &mut cfg.bands[sel].gain_cc, 0..=127, |v| {
             fmt_db(gain_cc_to_db(v))
         });
@@ -904,6 +1107,7 @@ fn show_parametric_ui(
     ui.horizontal(|ui| {
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Q (Width)", sel + 1)).size(12.0));
         let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.bands[sel].q_cc, 0..=127).show_value(false));
+        crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.bands[sel].q_cc, def_q);
         apply_wheel_u8(ui, &mut r, &mut cfg.bands[sel].q_cc, 0..=127, 1);
         crate::rig::typable_u8(ui, ("eq_q", sel), 72.0, &mut cfg.bands[sel].q_cc, 0..=127, |v| format!("{:.2}", q_cc_to_q(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
     });
@@ -920,26 +1124,34 @@ fn cut_label(hz: Option<f32>) -> String {
     }
 }
 
-/// Low Cut and High Cut sliders (double-click: off). Returns true when either changed. Drawn in
-/// the multi-band panels' footer; apps call it for other EQ voicings that have the same cuts.
+/// Low Cut and High Cut sliders with 6 / 12 / 18 / 24 dB/oct slope selectors (double-click: off).
+/// Returns true when either cutoff or slope changed.
 pub fn cut_sliders(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg) -> bool {
-    let prev = (cfg.low_cut_cc, cfg.high_cut_cc);
-    for (label, hint, value, off, fmt) in [
-        ("Low Cut", "Removes lows below this (12 dB/oct) · double-click: Off", &mut cfg.low_cut_cc, LOW_CUT_OFF, low_cut_hz as fn(u8) -> Option<f32>),
-        ("High Cut", "Removes highs above this (12 dB/oct) · double-click: Off", &mut cfg.high_cut_cc, HIGH_CUT_OFF, high_cut_hz as fn(u8) -> Option<f32>),
+    let prev = (cfg.low_cut_cc, cfg.high_cut_cc, cfg.low_cut_slope, cfg.high_cut_slope);
+    for (label, hint, value, slope_bits, off, fmt) in [
+        ("Low Cut", "Removes lows below this · double-click: Off", &mut cfg.low_cut_cc, &mut cfg.low_cut_slope, LOW_CUT_OFF, low_cut_hz as fn(u8) -> Option<f32>),
+        ("High Cut", "Removes highs above this · double-click: Off", &mut cfg.high_cut_cc, &mut cfg.high_cut_slope, HIGH_CUT_OFF, high_cut_hz as fn(u8) -> Option<f32>),
     ] {
         ui.horizontal(|ui| {
             eq_left_label(ui, 128.0, RichText::new(label).size(12.0));
             let mut r = ui.add(crate::rig::primary_slider(ui, value, 0..=127).show_value(false)).on_hover_text(hint);
-            if r.double_clicked() {
-                *value = off;
-                r.mark_changed();
-            }
+            crate::rig::reset_on_double_click(ui, &mut r, value, off);
             apply_wheel_u8_distinct(ui, &mut r, value, 0..=127, |v| cut_label(fmt(v)));
-            crate::rig::typable_u8(ui, ("eq_cut", label), 72.0, value, 0..=127, |v| cut_label(fmt(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
+            crate::rig::typable_u8(ui, ("eq_cut", label), 64.0, value, 0..=127, |v| cut_label(fmt(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
+            let cur_slope = CutSlope::from_bits(*slope_bits);
+            egui::ComboBox::from_id_salt(("eq_cut_slope", label))
+                .selected_text(cur_slope.short_label())
+                .width(64.0)
+                .show_ui(ui, |ui| {
+                    for s in CutSlope::ALL {
+                        if ui.selectable_label(cur_slope == s, s.label()).clicked() {
+                            *slope_bits = s.to_bits();
+                        }
+                    }
+                });
         });
     }
-    prev != (cfg.low_cut_cc, cfg.high_cut_cc)
+    prev != (cfg.low_cut_cc, cfg.high_cut_cc, cfg.low_cut_slope, cfg.high_cut_slope)
 }
 
 fn show_eq_footer_controls(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, _accent: Color32) {
@@ -947,10 +1159,7 @@ fn show_eq_footer_controls(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, _accent:
     ui.horizontal(|ui| {
         eq_left_label(ui, 128.0, RichText::new("Output Level").size(12.0));
         let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.level_cc, 0..=127).show_value(false));
-        if r.double_clicked() {
-            cfg.level_cc = 64;
-            r.mark_changed();
-        }
+        crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.level_cc, 64);
         apply_wheel_u8_distinct(ui, &mut r, &mut cfg.level_cc, 0..=127, |v| {
             fmt_db(gain_cc_to_db(v))
         });
@@ -1071,5 +1280,23 @@ mod tests {
         assert_eq!(gain_cc_to_db(127), 12.0);
         assert_eq!(db_to_gain_cc(0.0), 64);
         assert!((freq_cc_to_hz(hz_to_freq_cc(1000.0)) - 1000.0).abs() < 30.0);
+    }
+
+    #[test]
+    fn butterworth_cut_slopes_match_6_12_18_24_db_per_octave() {
+        let eval_lp = |slope: CutSlope, hz: f32| {
+            let (s0, s1) = BiquadCoeffs::cut_sections(false, 2000.0, slope.to_bits(), 48_000.0);
+            s0.mag_db(hz, 48_000.0) + s1.map_or(0.0, |b| b.mag_db(hz, 48_000.0))
+        };
+        // All 4 slopes cross -3.0 dB right at the cutoff frequency (2000 Hz)
+        for s in CutSlope::ALL {
+            assert!((eval_lp(s, 2000.0) - (-3.01)).abs() < 0.15, "slope={s:?}");
+        }
+        // 1 octave above cutoff (4000 Hz): 6 < 12 < 18 < 24 dB/oct attenuation
+        let d6 = eval_lp(CutSlope::Db6, 4000.0);
+        let d12 = eval_lp(CutSlope::Db12, 4000.0);
+        let d18 = eval_lp(CutSlope::Db18, 4000.0);
+        let d24 = eval_lp(CutSlope::Db24, 4000.0);
+        assert!(d6 > d12 + 4.0 && d12 > d18 + 4.0 && d18 > d24 + 4.0, "d6={d6} d12={d12} d18={d18} d24={d24}");
     }
 }

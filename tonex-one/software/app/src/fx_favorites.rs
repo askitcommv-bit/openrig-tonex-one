@@ -2,8 +2,8 @@
 //! User favorites persist in `pod_store::data_dir()/tonex_fx_favorites.json`.
 
 use pod_midi::tonex::{
-    FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_EQ, FX_FILTER, FX_GATE, FX_MOD, FX_MOD2,
-    FX_NAM1, FX_NAM2, FX_PITCH, FX_REVERB,
+    FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_EQ, FX_FILTER, FX_FREEZE, FX_GATE, FX_MOD,
+    FX_MOD2, FX_NAM1, FX_NAM2, FX_PITCH, FX_REVERB,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -25,9 +25,11 @@ pub struct FactoryFxPreset {
 pub fn factory_presets(block: usize) -> &'static [FactoryFxPreset] {
     match block {
         FX_GATE => &[
-            FactoryFxPreset { name: "Tight Djent Chug",   model: 1, p: [62, 18, 12,  0] },
-            FactoryFxPreset { name: "Classic Rock Gate",  model: 0, p: [42, 34, 24,  0] },
-            FactoryFxPreset { name: "Gentle Clean Damp",  model: 0, p: [28, 52, 36, 32] },
+            FactoryFxPreset { name: "Sentry/Zuul Tight Expander", model: 2, p: [58, 92, 24, 18] },
+            FactoryFxPreset { name: "Smooth Natural Expander",    model: 2, p: [46, 48, 64, 52] },
+            FactoryFxPreset { name: "Tight Djent Chug",           model: 1, p: [62, 18, 12,  0] },
+            FactoryFxPreset { name: "Classic Rock Gate",          model: 0, p: [42, 34, 24,  0] },
+            FactoryFxPreset { name: "Gentle Clean Damp",          model: 0, p: [28, 52, 36, 32] },
         ],
         FX_COMP => &[
             FactoryFxPreset { name: "Nashville Chicken Pickin'", model: 2, p: [80, 52,  0, 64] },
@@ -46,8 +48,11 @@ pub fn factory_presets(block: usize) -> &'static [FactoryFxPreset] {
             FactoryFxPreset { name: "12-String Shimmer (+1)",  model: 1, p: [62, 112, 98, 44] },
             FactoryFxPreset { name: "Cathedral Organ (-1/+1)", model: 2, p: [80,  76, 98, 86] },
             FactoryFxPreset { name: "80s Eventide Doubler",    model: 3, p: [34,  76, 64, 96] },
-            FactoryFxPreset { name: "Drop-Tune (-2 Semi)",     model: 4, p: [53, 127, 94, 48] },
-            FactoryFxPreset { name: "5th Harmony (+7 Semi)",   model: 4, p: [101, 64, 92, 48] },
+            FactoryFxPreset { name: "Drop Eb (-1 Semi)",        model: 5, p: [11, 32, 108, 127] },
+            FactoryFxPreset { name: "Drop D Standard (-2 Semi)",model: 5, p: [21, 36, 108, 127] },
+            FactoryFxPreset { name: "Drop C# (-3 Semi)",        model: 5, p: [32, 42, 104, 127] },
+            FactoryFxPreset { name: "Drop C (-4 Semi)",         model: 5, p: [42, 48, 100, 127] },
+            FactoryFxPreset { name: "5th Harmony (+7 Semi)",    model: 4, p: [101, 64, 92, 48] },
         ],
         FX_FILTER => &[
             FactoryFxPreset { name: "70s Funk Auto-Wah",       model: 0, p: [74, 84, 68, 112] },
@@ -121,6 +126,11 @@ pub fn factory_presets(block: usize) -> &'static [FactoryFxPreset] {
             FactoryFxPreset { name: "Fender '65 Twin 2x12 (Jensen C12K)",      model: 8,  p: [28, 108, 64, 0] },
             FactoryFxPreset { name: "Vox AC30 2x12 (Celestion Alnico Blue)",   model: 9,  p: [32, 100, 64, 0] },
             FactoryFxPreset { name: "Ampeg SVT-810E 8x10 Fridge (Bass)",       model: 15, p: [12, 82, 66, 0] },
+        ],
+        FX_FREEZE => &[
+            FactoryFxPreset { name: "Ambient Organ Pad (Latch)", model: 0, p: [96, 42, 72, 74] },
+            FactoryFxPreset { name: "Instant Chord Hold (Latch)", model: 0, p: [92, 14, 48, 96] },
+            FactoryFxPreset { name: "Momentary Sustain Swell",   model: 1, p: [100, 32, 60, 82] },
         ],
         _ => &[],
     }

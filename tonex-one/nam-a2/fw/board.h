@@ -28,6 +28,7 @@ void board_led_pwm_tick(void);
 void board_read_controls(board_controls_t *out);
 void board_delay_ms(uint32_t ms);
 void board_reboot_to_sdp(void);
+void board_reboot_to_flash(void); /* run the installed firmware (leaves a RAM boot) */
 /* Vector-table handlers that halt with a visible LED colour instead of silently looping:
  * board_fault_isr = all LEDs blue (CPU fault), board_unexpected_isr = all LEDs magenta (unhandled IRQ). */
 void board_fault_isr(void);

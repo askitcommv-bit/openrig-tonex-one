@@ -50,6 +50,18 @@ enum {
     MIC_COUNT = 8
 };
 
+/* cab_mic_cfg_t.reserved bitfield (7-bit clean):
+ *   bit 0 (0x01): Mute Mic 1 / Custom IR 1
+ *   bit 1 (0x02): Mute Mic 2 / Custom IR 2
+ *   bits 2..3 (0x0C): Low Cut Slope  (0=12 dB/oct default, 1=6 dB, 2=18 dB, 3=24 dB)
+ *   bits 4..5 (0x30): High Cut Slope (0=12 dB/oct default, 1=6 dB, 2=18 dB, 3=24 dB)
+ *   bit 6 (0x40): Dual 1024-sample Custom IR Mix on Cab 1 (blends slot's IR 1 + IR 2 via mic_blend/phase/mute) */
+#define CAB_FLAG_MIC1_MUTE     0x01u
+#define CAB_FLAG_MIC2_MUTE     0x02u
+#define CAB_FLAG_LO_SLOPE_SH   2u
+#define CAB_FLAG_HI_SLOPE_SH   4u
+#define CAB_FLAG_DUAL_IR_MIX   0x40u
+
 /* Dual-Mic & Position configuration per Cab unit (12 compact 7-bit bytes!) */
 typedef struct {
     uint8_t mic1_type;   /* 0..7 (MIC_SM57 .. MIC_M160) */
@@ -63,7 +75,7 @@ typedef struct {
     uint8_t mic_blend;   /* 0..127 (0 = 100% Mic 1, 64 = 50/50, 127 = 100% Mic 2) */
     uint8_t mic2_phase;  /* 0 = Normal (0 deg), 1 = Invert Mic 2 (180 deg) */
     uint8_t room_mix;    /* 0..127 Studio Room Early Reflections Ambience */
-    uint8_t reserved;    /* 0 */
+    uint8_t reserved;    /* CAB_FLAG_* */
 } cab_mic_cfg_t;
 
 /* Shared IR pool slot in OCRAM2 (20 x 2080 B = 41,600 B) */
@@ -82,6 +94,10 @@ void cab_ir_reset_all(void);
 /* Load a 1024-sample float / int16 custom IR into active unit (0=CAB1, 1=CAB2) */
 void cab_ir_load_float(int unit, const float ir[CAB_IR_SAMPLES]);
 void cab_ir_load_i16(int unit, const int16_t pcm[CAB_IR_SAMPLES], float scale);
+/* Blend two 1024-sample custom IRs directly into CAB 1 using cfg->mic_blend, mic2_phase & mute bits. */
+void cab_ir_load_dual_i16(const int16_t pcm1[CAB_IR_SAMPLES], float scale1,
+                          const int16_t pcm2[CAB_IR_SAMPLES], float scale2,
+                          const cab_mic_cfg_t *cfg);
 
 /* Long (2048-sample) IR on CAB 1, as two 1024-sample halves sharing `scale`. It uses both units'
  * memory: CAB 2 passes audio through until a 1024-sample IR or built-in cab loads into CAB 1. */
@@ -95,6 +111,14 @@ void cab_ir_get_mic_cfg(int unit, cab_mic_cfg_t *out);
 
 /* Load one of the 16 built-in speaker cabs (1..16) with current Mic 1 + Mic 2 positioning */
 void cab_ir_load_builtin(int unit, uint8_t model);
+
+/* Preset switch, at 0.0 with the chain not running (dsp.c commit_step): stores the unit's mic
+ * setup and queues the built-in cab it needs for block model `fx_model`, built in slices by
+ * cab_ir_switch_step, so cab_ir_process finds it ready. Load the preset's custom IRs first, and
+ * begin unit 0 before unit 1. */
+void cab_ir_switch_begin(int unit, const cab_mic_cfg_t *cfg, uint8_t fx_model);
+/* One slice of the queued builds (~0.25 ms at most); returns 1 when nothing is left. */
+int  cab_ir_switch_step(void);
 
 /* Process 48-sample stereo block through Cab unit (0=CAB1, 1=CAB2):
  *   b->model: 0=Custom .wav IR, 1..16=Built-in Cab + Dual-Mic Studio Positioning

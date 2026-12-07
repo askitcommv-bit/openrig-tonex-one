@@ -2,7 +2,8 @@
 //! router and intents: right-click Keyboard / MIDI menus, mapping badges and the Keys / MIDI pills.
 
 use crate::intent::Intent;
-use eframe::egui;
+use crate::theme;
+use eframe::egui::{self, RichText};
 use openrig_core::mapping::{
     attach_mapping_menu, device_memory_full_prompt, mapping_pills_with_lights, DeviceMidiMemory, MappingAction, MappingInfo, MappingRow, MappingSummary,
     MidiLight, MidiRows, PillAction,
@@ -10,9 +11,85 @@ use openrig_core::mapping::{
 use pod_midi::map::{Control, Light, MidiMap, Target};
 use pod_midi::tonex::{pedal_map_full_for, pedal_stored, target_has_state, PEDAL_MIDI_MAP_MAX};
 use pod_midi::router::Router;
+use std::sync::Arc;
 
 /// What the views need to know about MIDI: the router, if a controller is connected.
 pub type Midi<'a> = Option<&'a Router>;
+
+#[derive(Clone)]
+struct PublishedMidi {
+    map: Option<Arc<MidiMap>>,
+}
+
+fn published_id() -> egui::Id {
+    egui::Id::new("tonex_midi_map_published")
+}
+
+/// Publishes the active controller's MIDI map into `ctx` for this frame so slider helpers
+/// (`fx_slider`) can attach MIDI Learn menus & badges without threading `Midi` through every call.
+pub fn publish(ctx: &egui::Context, midi: Midi) {
+    let p = Arc::new(PublishedMidi {
+        map: midi.map(|r| Arc::new(r.map().clone())),
+    });
+    ctx.data_mut(|d| d.insert_temp(published_id(), p));
+}
+
+fn published(ctx: &egui::Context) -> Option<Arc<PublishedMidi>> {
+    ctx.data(|d| d.get_temp::<Arc<PublishedMidi>>(published_id()))
+}
+
+/// How `target` is mapped right now (using the per-frame published MIDI map).
+pub fn info_published(ctx: &egui::Context, target: &Target) -> MappingInfo {
+    let p = published(ctx);
+    let map = p.as_ref().and_then(|pm| pm.map.as_ref());
+    let control = map.and_then(|m| m.control_of(target));
+    MappingInfo {
+        key_mappable: target.is_key_mappable(),
+        key: crate::key_map::label_for(ctx, target),
+        midi_connected: map.is_some(),
+        midi: control.map(short),
+        midi_long: control.map(describe),
+    }
+}
+
+fn shown_open_id() -> egui::Id {
+    egui::Id::new("tonex_midi_menu_shown_open")
+}
+
+/// Screenshot scenes: the Keyboard / MIDI menu of `target`'s slider is drawn open.
+pub fn show_menu_open_for(ctx: &egui::Context, target: Target) {
+    ctx.data_mut(|d| d.insert_temp(shown_open_id(), target));
+}
+
+/// Adds the Keyboard / MIDI context menu (plus `extra` items above) using the published MIDI map.
+pub fn attach_with_published(
+    resp: &egui::Response,
+    target: Target,
+    out: &mut Vec<Intent>,
+    extra: impl FnOnce(&mut egui::Ui, &mut Vec<Intent>),
+) {
+    if resp.ctx.data(|d| d.get_temp::<Target>(shown_open_id())).as_ref() == Some(&target) {
+        openrig_core::mapping::show_context_menu_open(resp);
+    }
+    let info = info_published(&resp.ctx, &target);
+    let picked = attach_mapping_menu(resp, &info, |ui| extra(ui, out));
+    if let Some(a) = picked {
+        out.push(intent(target, a));
+    }
+}
+
+/// Compact amber badge after a slider when a MIDI controller CC/note is mapped to `target`.
+pub fn badge_published(ui: &mut egui::Ui, target: &Target) {
+    let info = info_published(ui.ctx(), target);
+    if let Some(m) = info.midi {
+        let hover = info
+            .midi_long
+            .map(|l| format!("Controlled by MIDI {l}"))
+            .unwrap_or_else(|| format!("Controlled by MIDI {m}"));
+        ui.label(RichText::new(m).size(10.5).strong().color(theme::WARN))
+            .on_hover_text(hover);
+    }
+}
 
 /// How `target` is mapped right now (menu section and badges).
 pub fn info(ctx: &egui::Context, target: &Target, midi: Midi) -> MappingInfo {
@@ -117,8 +194,24 @@ pub fn pills(ui: &mut egui::Ui, device: Option<&str>, midi: Midi, pressed: Optio
         .unwrap_or_default();
     let lit = pod_midi::device::lit_velocity(device.unwrap_or(""));
     let mine: Vec<&pod_midi::map::Mapping> = midi.map(|r| r.map().mappings.iter().filter(|m| m.target.is_tonex()).collect()).unwrap_or_default();
-    let midi_rows: Vec<(MappingRow, Target)> =
-        mine.iter().map(|m| (MappingRow { trigger: short(m.control), action: m.target.label() }, m.target.clone())).collect();
+    let midi_rows: Vec<(MappingRow, Target)> = mine
+        .iter()
+        .map(|m| {
+            let action = match &m.target {
+                Target::TonexFxParam { block, pidx } => {
+                    if let Some(sname) = super::knob_menu::setting_name(ui.ctx(), *block, *pidx) {
+                        let base = m.target.label();
+                        let prefix = base.split(" · ").next().unwrap_or(&base);
+                        format!("{prefix} · {sname}")
+                    } else {
+                        m.target.label()
+                    }
+                }
+                _ => m.target.label(),
+            };
+            (MappingRow { trigger: short(m.control), action }, m.target.clone())
+        })
+        .collect();
     let summary = MappingSummary {
         keys: keys.iter().map(|(r, _)| r.clone()).collect(),
         midi_device: device.map(str::to_string),

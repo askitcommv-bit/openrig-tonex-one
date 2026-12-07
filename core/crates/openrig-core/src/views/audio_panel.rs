@@ -138,10 +138,8 @@ pub fn show_dual_rig_panel(
             -24.0..=24.0,
             0.1,
         );
-        if slider_resp.double_clicked() {
-            cfg.monitor_gain_db = 0.0;
-            resp.config_changed = true;
-        } else if slider_resp.changed() {
+        crate::rig::reset_on_double_click(ui, &mut slider_resp, &mut cfg.monitor_gain_db, 0.0);
+        if slider_resp.changed() {
             resp.config_changed = true;
         }
         if crate::rig::typable_f32(ui, "monitor_gain", 58.0, &mut cfg.monitor_gain_db, -24.0..=24.0, |db| format!("{db:+.1} dB"), |n| n as f32, |t: String| {

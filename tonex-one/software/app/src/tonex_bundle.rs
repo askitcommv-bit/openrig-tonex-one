@@ -62,6 +62,12 @@ pub enum BundlePayload {
         tuner_mute: bool,
         #[serde(default)]
         auto_level_nam: bool,
+        #[serde(default)]
+        stomp_hold_action: u8,
+        #[serde(default)]
+        stomp_lock_mask: u16,
+        #[serde(default)]
+        global_knobs: pod_midi::tonex::TonexKnobMap,
     },
 }
 

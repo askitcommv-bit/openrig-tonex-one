@@ -38,10 +38,24 @@ pub enum Target {
     TonexTapTempo,
     TonexSplitToggle,
     TonexSplitBlend,
+    TonexFreezeTrigger,
+    TonexDelayKillDry,
     TonexDiRec,
     TonexDiPlay,
     TonexParam { cc: u8 },
+    TonexFxParam { block: usize, pidx: usize },
     TonexTogglePanel { panel: String },
+    /// Looper loop `index` (0..2): select it and tap the stomp on it (record, play, mute, play).
+    /// Index 3 in all four looper targets = every loop at once (tap: stop all / start all).
+    TonexLoopTap { index: u8 },
+    TonexLoopStop { index: u8 },
+    TonexLoopClear { index: u8 },
+    /// Looper loop `index`'s playback level (continuous).
+    TonexLoopLevel { index: u8 },
+    /// Looper loop `index`'s Bass / Mid / Treble (`band` 0 / 1 / 2, continuous, firmware v1.3.41+).
+    TonexLoopTone { index: u8, band: u8 },
+    /// The pedal's auto-save of edits made on it, on/off.
+    TonexAutosave,
 }
 
 impl Target {
@@ -61,15 +75,32 @@ impl Target {
                 | Target::TonexTapTempo
                 | Target::TonexSplitToggle
                 | Target::TonexSplitBlend
+                | Target::TonexFreezeTrigger
+                | Target::TonexDelayKillDry
                 | Target::TonexDiRec
                 | Target::TonexDiPlay
                 | Target::TonexParam { .. }
+                | Target::TonexFxParam { .. }
                 | Target::TonexTogglePanel { .. }
+                | Target::TonexLoopTap { .. }
+                | Target::TonexLoopStop { .. }
+                | Target::TonexLoopClear { .. }
+                | Target::TonexLoopLevel { .. }
+                | Target::TonexLoopTone { .. }
+                | Target::TonexAutosave
         )
     }
 
     pub fn is_key_mappable(&self) -> bool {
-        !matches!(self, Target::Param { .. } | Target::TonexParam { .. } | Target::TonexSplitBlend)
+        !matches!(
+            self,
+            Target::Param { .. }
+                | Target::TonexParam { .. }
+                | Target::TonexFxParam { .. }
+                | Target::TonexSplitBlend
+                | Target::TonexLoopLevel { .. }
+                | Target::TonexLoopTone { .. }
+        )
     }
 
     pub fn label(&self) -> String {
@@ -103,7 +134,9 @@ impl Target {
                 let nm = match *mode {
                     0 => "A/B Dual",
                     1 => "Stomp Bypass",
-                    _ => "Extended Cycle",
+                    2 => "Extended Cycle",
+                    3 => "Looper",
+                    _ => "Pedalboard",
                 };
                 format!("ToneX mode: {nm}")
             }
@@ -111,8 +144,27 @@ impl Target {
             Target::TonexTapTempo => "ToneX tap tempo".into(),
             Target::TonexSplitToggle => "ToneX Split A/B on/off".into(),
             Target::TonexSplitBlend => "ToneX Split A/B blend".into(),
+            Target::TonexFreezeTrigger => "ToneX Audio Freeze hold/latch".into(),
+            Target::TonexDelayKillDry => "ToneX Delay Kill Dry on/off".into(),
             Target::TonexDiRec => "ToneX DI loop record/stop".into(),
             Target::TonexDiPlay => "ToneX DI loop play/stop".into(),
+            Target::TonexLoopTap { index: 3.. } => "ToneX looper: all loops play/stop".into(),
+            Target::TonexLoopStop { index: 3.. } => "ToneX looper: all loops stop".into(),
+            Target::TonexLoopClear { index: 3.. } => "ToneX looper: all loops clear".into(),
+            Target::TonexLoopLevel { index: 3.. } => "ToneX looper: all loops volume".into(),
+            Target::TonexLoopTap { index } => format!("ToneX looper: loop {} record/play/mute", index + 1),
+            Target::TonexLoopStop { index } => format!("ToneX looper: loop {} stop", index + 1),
+            Target::TonexLoopClear { index } => format!("ToneX looper: loop {} clear", index + 1),
+            Target::TonexLoopLevel { index } => format!("ToneX looper: loop {} volume", index + 1),
+            Target::TonexLoopTone { index, band } => {
+                let b = crate::tonex::LOOP_TONE_BANDS.get(*band as usize).copied().unwrap_or("tone");
+                if *index >= 3 {
+                    format!("ToneX looper: all loops {}", b.to_lowercase())
+                } else {
+                    format!("ToneX looper: loop {} {}", index + 1, b.to_lowercase())
+                }
+            }
+            Target::TonexAutosave => "ToneX auto-save on/off".into(),
             Target::TonexTogglePanel { panel } => {
                 let nm = match panel.as_str() {
                     "tonex_library" => "Setlists & Presets",
@@ -130,9 +182,31 @@ impl Target {
                     crate::tonex::CC_MID => "Mid",
                     crate::tonex::CC_TREBLE => "Treble",
                     crate::tonex::CC_VOLUME => "Volume",
+                    crate::tonex::CC_INPUT_TRIM => "Input Trim",
+                    crate::tonex::CC_HP_BOOST => "Headphone Boost",
                     _ => "Param",
                 };
                 format!("ToneX {nm}")
+            }
+            Target::TonexFxParam { block, pidx } => {
+                let nm = match *block {
+                    crate::tonex::FX_GATE => "Noise Gate",
+                    crate::tonex::FX_COMP => "Compressor",
+                    crate::tonex::FX_DRIVE => "Overdrive",
+                    crate::tonex::FX_NAM1 => "Amp / NAM 1",
+                    crate::tonex::FX_NAM2 => "Amp / NAM 2",
+                    crate::tonex::FX_EQ => "Equalizer",
+                    crate::tonex::FX_MOD => "Modulation 1",
+                    crate::tonex::FX_DELAY => "Stereo Delay",
+                    crate::tonex::FX_REVERB => "Stereo Reverb",
+                    crate::tonex::FX_PITCH => "Pitch / Octave",
+                    crate::tonex::FX_FILTER => "Filter / Wah",
+                    crate::tonex::FX_MOD2 => "Modulation 2",
+                    crate::tonex::FX_CAB1 => "Cabinet & Mics 1",
+                    crate::tonex::FX_CAB2 => "Cabinet & Mics 2",
+                    _ => "FX Block",
+                };
+                format!("ToneX {nm} · param {}", pidx + 1)
             }
             _ => "External target".into(),
         }

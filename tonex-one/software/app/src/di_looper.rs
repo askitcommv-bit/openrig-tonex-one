@@ -88,6 +88,8 @@ struct SharedState {
     os_volume: Option<OsVolume>,
     /// Slider position the UI asked for, applied by the worker.
     set_os_volume: Option<f32>,
+    /// Screenshot scenes: a demo loop at 100% OS volume; the worker leaves the real device alone.
+    demo: bool,
 }
 
 impl Default for SharedState {
@@ -106,6 +108,7 @@ impl Default for SharedState {
             auto_finished_rec: false,
             os_volume: None,
             set_os_volume: None,
+            demo: false,
         }
     }
 }
@@ -159,6 +162,8 @@ impl DiLooper {
             .collect();
         g.mode = LooperMode::Playing;
         g.note = Some(format!("Looping \"{name}\" (6.0 s) -> ToneX One USB Re-Amp"));
+        g.demo = true;
+        g.os_volume = Some(OsVolume { level: 1.0, db: 0.0, muted: false });
     }
 
     pub fn snapshot(&self) -> LooperSnapshot {
@@ -536,6 +541,9 @@ impl VolumeWatch {
 
     fn poll(&mut self, shared: &Mutex<SharedState>) {
         use io::{find_tonex_endpoint, EndpointVolume, Flow};
+        if shared.lock().map(|g| g.demo).unwrap_or(false) {
+            return; // a screenshot's demo loop: neither read nor set this PC's volume
+        }
         let now = Instant::now();
         if self.endpoint.is_none() && now >= self.next_open {
             self.next_open = now + Self::RETRY_EVERY;
@@ -544,9 +552,7 @@ impl VolumeWatch {
         }
         let pending = shared.lock().ok().and_then(|mut g| g.set_os_volume.take());
         let Some(ep) = self.endpoint.as_ref() else {
-            if let Ok(mut g) = shared.lock() {
-                g.os_volume = None;
-            }
+            publish_os_volume(shared, None);
             return;
         };
         if let Some(level) = pending {
@@ -560,12 +566,20 @@ impl VolumeWatch {
             self.next_read = now + Self::READ_EVERY;
             match ep.get() {
                 Ok(v) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.os_volume = Some(OsVolume { level: v.level, db: v.db, muted: v.muted });
-                    }
+                    publish_os_volume(shared, Some(OsVolume { level: v.level, db: v.db, muted: v.muted }));
                 }
                 Err(_) => self.endpoint = None,
             }
+        }
+    }
+}
+
+/// Stores a volume read from the OS, unless a screenshot's demo loop owns the value: the scene can
+/// turn demo on while a read is already under way, and that read must not land on the faked 100%.
+fn publish_os_volume(shared: &Mutex<SharedState>, v: Option<OsVolume>) {
+    if let Ok(mut g) = shared.lock() {
+        if !g.demo {
+            g.os_volume = v;
         }
     }
 }
@@ -738,5 +752,59 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
                 thread::sleep(Duration::from_millis(3));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A looper with no worker thread, so a test drives the volume watch itself.
+    fn idle_looper() -> DiLooper {
+        DiLooper {
+            stop: Arc::new(AtomicBool::new(false)),
+            shared: Arc::new(Mutex::new(SharedState::default())),
+            loops_dir: std::env::temp_dir(),
+            saved_riffs: Vec::new(),
+            worker: None,
+        }
+    }
+
+    #[test]
+    fn the_demo_loop_shows_full_os_volume() {
+        let looper = idle_looper();
+        looper.set_demo_playing("Blues_Riff_112bpm.wav");
+        let snap = looper.snapshot();
+        assert_eq!(snap.mode, LooperMode::Playing);
+        let v = snap.os_volume.expect("a demo loop shows the volume row");
+        assert_eq!((v.level, v.db, v.muted), (1.0, 0.0, false));
+    }
+
+    #[test]
+    fn a_volume_read_in_flight_never_lands_on_the_demo_loop() {
+        let looper = idle_looper();
+        looper.set_demo_playing("Blues_Riff_112bpm.wav");
+        // The worker began reading this PC's volume before the scene turned demo on
+        publish_os_volume(&looper.shared, Some(OsVolume { level: 0.16, db: -28.0, muted: false }));
+        publish_os_volume(&looper.shared, None);
+        assert_eq!(looper.snapshot().os_volume.map(|v| v.level), Some(1.0));
+    }
+
+    #[test]
+    fn the_demo_loop_never_opens_or_sets_the_real_device() {
+        let looper = idle_looper();
+        looper.set_demo_playing("Blues_Riff_112bpm.wav");
+        looper.set_os_volume(0.3);
+        let mut watch = VolumeWatch::new();
+        watch.poll(&looper.shared);
+        assert!(watch.endpoint.is_none(), "demo mode must not open the OS endpoint");
+        assert_eq!(looper.shared.lock().unwrap().set_os_volume, Some(0.3), "the slider move is never applied");
+    }
+
+    #[test]
+    fn outside_demo_a_read_is_stored() {
+        let looper = idle_looper();
+        publish_os_volume(&looper.shared, Some(OsVolume { level: 0.5, db: -6.0, muted: false }));
+        assert_eq!(looper.snapshot().os_volume.map(|v| v.level), Some(0.5));
     }
 }

@@ -2,6 +2,8 @@
 #include <stddef.h>
 #include "../deps/imxrt.h"
 #include "board.h"
+#include "sdram.h"
+#include "cold.h"
 #include "codec.h"
 #include "usb_dev.h"
 #include "usb_role.h"
@@ -9,6 +11,9 @@
 #include "tuner.h"
 #include "qspi_ro.h"
 #include "autosave.h"
+#include "looper.h"
+#include "freeze.h"
+#include "pedal_ui.h"
 
 extern uint32_t __itcm_start, __itcm_end, __itcm_lma;
 extern uint32_t __data_start, __data_end, __data_lma;
@@ -100,7 +105,15 @@ enum {
     MM_ACT_PREV_SLOT       = 10,
     MM_ACT_SAVE_SLOT       = 11,
     MM_ACT_SET_SPLIT_BLEND = 12, /* continuous CC: A/B parallel split blend 0..127 */
-    MM_ACT_TOGGLE_SPLIT    = 13  /* toggle 2-path parallel split ON/OFF */
+    MM_ACT_TOGGLE_SPLIT    = 13, /* toggle 2-path parallel split ON/OFF */
+    MM_ACT_FREEZE_TRIGGER  = 14, /* hold/latch SDRAM Audio Freeze trigger (tracks press + release) */
+    MM_ACT_TOGGLE_KILL_DRY = 15, /* toggle Delay Kill Dry (100% Wet) ON/OFF */
+    MM_ACT_LOOPER_TAP      = 16, /* arg0 = loop 0..2: select it + a stomp tap (v1.3.40) */
+    MM_ACT_LOOPER_STOP     = 17, /* arg0 = loop 0..2 */
+    MM_ACT_LOOPER_CLEAR    = 18, /* arg0 = loop 0..2 */
+    MM_ACT_LOOPER_LEVEL    = 19, /* arg0 = loop 0..2 (continuous CC!) */
+    MM_ACT_TOGGLE_AUTOSAVE = 20, /* auto-save edits made on the pedal ON/OFF */
+    MM_ACT_LOOPER_TONE     = 21  /* arg0 = loop 0..2, arg1 = band 0..2 bass/mid/treble (continuous CC!, v1.3.41) */
 };
 typedef struct {
     uint8_t msg_type; /* 1=Note, 2=CC, 3=PC */
@@ -126,8 +139,6 @@ typedef struct {
 static midi_fb_t g_midi_fb[MIDI_MAP_MAX];
 static void controller_feedback_invalidate(void);
 
-/* Visual flash timers (in ~10ms control loop ticks) */
-static uint8_t  g_flash_ticks[4];
 static uint8_t  g_silent_active_dirty = 0u; /* Set if silent upload changed weights on active_slot; applied once on cmd 0x35 */
 
 /* Latched GPIO transition tracker (eliminates timing race when catching button presses!) */
@@ -141,6 +152,9 @@ static volatile uint8_t  g_led_override_color = 7;  /* palette index (0-7) */
 static volatile uint16_t g_led_override_ticks = 0;  /* countdown in 10ms ticks */
 static volatile uint8_t  g_led_override_active = 0; /* 1 = override on, 0 = normal */
 
+/* The main loop's 100 Hz tick, for handlers outside it (looper double taps). */
+static volatile uint32_t g_ui_tick;
+
 static inline uint8_t f_to_cc(float v) {
     if (v <= 0.0f) return 0u;
     if (v >= 1.0f) return 127u;
@@ -149,24 +163,6 @@ static inline uint8_t f_to_cc(float v) {
 
 static inline float cc_to_f(uint8_t v) {
     return (float)(v & 0x7Fu) * (1.0f / 127.0f);
-}
-
-/* Two-tier physical knob pickup/tracking:
- *   - Idle:   1.2% threshold prevents ADC jitter from overriding presets/MIDI
- *   - Active: 0.25% precision for 600 ms while turning so fine slow sweeps feel silky-smooth
- *   - Ends:   ALWAYS snaps cleanly to exact 0.000 (dead mute!) or 1.000 even on ultra-slow turns! */
-static int knob_moved(float cur, float *prev, uint8_t *active_ticks) {
-    if (*active_ticks > 0u) (*active_ticks)--;
-    float th = (*active_ticks > 0u) ? 0.0025f : 0.012f;
-    float d  = cur - *prev;
-    if (d < 0.0f) d = -d;
-    int hit_end = ((cur <= 0.001f && *prev > 0.001f) || (cur >= 0.999f && *prev < 0.999f));
-    if (d > th || hit_end) {
-        *prev = cur;
-        *active_ticks = 60u;
-        return 1;
-    }
-    return 0;
 }
 
 static void send_midi_cc(uint8_t cc, uint8_t val) {
@@ -192,16 +188,21 @@ static uint8_t peak_to_db7(float pk) {
 }
 
 /* 0x42: F0 7D 4E 32 42 <in> <out> [v1.3.8+, per assignable slot in fx_slot_index order:
- *       <comp gain x 10: 64 + 2 dB> <comp in x 10> <comp out x 10>] F7  (levels as peak_to_db7) */
+ *       <comp gain x 10: 64 + 2 dB> <comp in x 10> <comp out x 10>] [v1.3.36+: <loop pk x 3>] F7 */
 static void send_meters_sysex(void) {
     float pk_in = 0.0f, pk_out = 0.0f;
     float c_in[FX_ASSIGNABLE_SLOTS], c_out[FX_ASSIGNABLE_SLOTS];
+    float lp[3];
     dsp_take_peaks(&pk_in, &pk_out);
-    uint8_t msg[8 + 3u * FX_ASSIGNABLE_SLOTS] = { 0xF0, 0x7D, 0x4E, 0x32, 0x42, peak_to_db7(pk_in), peak_to_db7(pk_out) };
+    looper_take_peaks(lp);
+    uint8_t msg[8 + 3u * FX_ASSIGNABLE_SLOTS + 3u] = { 0xF0, 0x7D, 0x4E, 0x32, 0x42, peak_to_db7(pk_in), peak_to_db7(pk_out) };
     fx_take_comp_meters(&msg[7], c_in, c_out);
     for (unsigned i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
         msg[7u + FX_ASSIGNABLE_SLOTS + i]      = peak_to_db7(c_in[i]);
         msg[7u + 2u * FX_ASSIGNABLE_SLOTS + i] = peak_to_db7(c_out[i]);
+    }
+    for (unsigned i = 0; i < 3u; i++) {
+        msg[7u + 3u * FX_ASSIGNABLE_SLOTS + i] = peak_to_db7(lp[i]);
     }
     msg[sizeof(msg) - 1u] = 0xF7;
     usb_midi_send_sysex(msg, sizeof(msg));
@@ -248,7 +249,7 @@ static void send_ping_reply(void) {
         st->bypass & 1u,
         st->route_mode & 0x7Fu,
         st->color_idx & 7u,
-        18,                                    /* patch = 18 -> v1.3.18 */
+        45,                                    /* patch = 45 -> v1.3.45 Pedalboard LEDs show where the focused block is in the chain */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
         0xF7
     };
@@ -287,7 +288,7 @@ static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars) {
      *   knob_map since v1.2.10: {block, pidx} for Main Bass/Mid/Treble, ALT Bass/Mid/Treble
      *   eq_cut since v1.2.11: EQ block Low Cut (0 = off) / High Cut (127 = off), then cab1_ir_long
      *   knob_main since v1.3.10: {block, pidx} for Main knob (Main layer), Main knob (ALT layer) */
-    uint8_t out[5 + 4 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + FX_NUM_BLOCKS + 9 + 2 + 24 + 32 + KNOB_MAP_WIRE + 2 + 1 + 4 + 7 + 2];
+    uint8_t out[5 + 4 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + FX_NUM_BLOCKS + 9 + 2 + 24 + 32 + KNOB_MAP_WIRE + 2 + 1 + 4 + 5 + 7 + 2];
     int k = 0;
     out[k++] = 0xF0; out[k++] = 0x7D; out[k++] = 0x4E; out[k++] = 0x32; out[k++] = opcode;
     out[k++] = st->active_slot & 0x0Fu;
@@ -325,7 +326,7 @@ static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars) {
         out[k++] = m->mic_blend  & 0x7Fu;
         out[k++] = m->mic2_phase & 1u;
         out[k++] = m->room_mix   & 0x7Fu;
-        out[k++] = 0u;
+        out[k++] = m->reserved   & 0x7Fu; /* bit0=mic1_mute, bit1=mic2_mute */
     }
     for (int i = 0; i < EQ_EXT_MAX_BANDS; i++) {
         out[k++] = st->eq_ext.bands[i].freq_cc & 0x7Fu;
@@ -341,6 +342,11 @@ static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars) {
     out[k++] = st->cab1_ir_long & 1u;
     knob_map_main_to_wire(&st->knobs, &out[k]);
     k += 4;
+    out[k++] = st->fx_tone.dly_lo_cc & 0x7Fu;
+    out[k++] = st->fx_tone.dly_hi_cc & 0x7Fu;
+    out[k++] = st->fx_tone.rev_lo_cc & 0x7Fu;
+    out[k++] = st->fx_tone.rev_hi_cc & 0x7Fu;
+    out[k++] = st->fx_tone.flags     & 0x7Fu;
     if (scalars) {
         out[k++] = f_to_cc(st->gain);
         out[k++] = f_to_cc(st->bass);
@@ -360,6 +366,7 @@ static int fx_param_is_mix(uint8_t blk, uint8_t pidx) {
     uint8_t cat = fx_effective_cat(blk, dsp_state()->fx[blk].model);
     switch (cat) {
     case FXCAT_MOD: case FXCAT_MOD2: case FXCAT_DELAY: case FXCAT_REVERB: return pidx == 2u;
+    case FXCAT_ACOUSTIC: return pidx == 0u;
     case FXCAT_FILTER: return pidx == 3u;
     default: return 0;
     }
@@ -368,9 +375,94 @@ static int fx_param_is_mix(uint8_t blk, uint8_t pidx) {
 /* Physical knob moved to `pos` (0..1) on the current layer (0=Bass, 1=Mid, 2=Treble, 3=Main):
  * drives the setting the active preset assigned to it, or the knob's built-in job (`fresh` = this
  * turn of the knob just started). */
+static void apply_ext_knob(dsp_state_t *st, uint8_t pidx, uint8_t v, float pos) {
+    switch (pidx) {
+    case 0u: /* Master Volume */
+        st->volume = pos;
+        if (!st->vol_follow_knob) autosave_note_edit(st->active_slot);
+        send_midi_cc(18u, v);
+        codec_set_tx_volume(pos);
+        break;
+    case 1u: /* Input Trim */
+        dsp_set_input_trim_cc(v);
+        send_midi_cc(25u, v);
+        break;
+    case 2u: { /* Headphone Boost */
+        st->hp_boost_cc = v;
+        uint8_t steps = (uint8_t)(((uint32_t)v * 24u + 63u) / 127u);
+        codec_set_hp_boost_steps(steps);
+        send_midi_cc(24u, v);
+        break;
+    }
+    case 3u: st->split.blend_cc = v; autosave_note_edit(st->active_slot); send_fx_state_reply(); break;
+    case 4u: st->split.xover_cc = v; autosave_note_edit(st->active_slot); send_fx_state_reply(); break;
+    case 5u: st->split.level_a  = v; autosave_note_edit(st->active_slot); send_fx_state_reply(); break;
+    case 6u: st->split.level_b  = v; autosave_note_edit(st->active_slot); send_fx_state_reply(); break;
+    case 7u: st->split.pan_a    = v; autosave_note_edit(st->active_slot); send_fx_state_reply(); break;
+    case 8u: st->split.pan_b    = v; autosave_note_edit(st->active_slot); send_fx_state_reply(); break;
+    case 9u: /* EQ Low Cut */
+        dsp_set_eq_cut(-1, v, st->eq_cut.hi_cc);
+        autosave_note_edit(st->active_slot);
+        send_fx_state_reply();
+        break;
+    case 10u: /* EQ High Cut */
+        dsp_set_eq_cut(-1, st->eq_cut.lo_cc, v);
+        autosave_note_edit(st->active_slot);
+        send_fx_state_reply();
+        break;
+    case 11u: case 12u: case 13u: case 14u: case 15u: case 16u:
+    case 17u: case 18u: case 19u: case 20u: case 21u: case 22u: {
+        int unit = (pidx >= 17u) ? 1 : 0;
+        uint8_t field = (uint8_t)(unit ? (pidx - 17u) : (pidx - 11u));
+        cab_mic_cfg_t cfg = st->cab_mic[unit];
+        switch (field) {
+        case 0u: cfg.mic1_pos  = v; break;
+        case 1u: cfg.mic1_dist = v; break;
+        case 2u: cfg.mic2_pos  = v; break;
+        case 3u: cfg.mic2_dist = v; break;
+        case 4u: cfg.mic_blend = v; break;
+        default: cfg.room_mix  = v; break;
+        }
+        dsp_set_cab_mic(unit, &cfg);
+        autosave_note_edit(st->active_slot);
+        send_fx_state_reply();
+        break;
+    }
+    default:
+        if (pidx >= 23u && pidx < 33u) {
+            uint8_t bi = (uint8_t)(pidx - 23u);
+            eq_ext_cfg_t cfg = st->eq_ext;
+            cfg.bands[bi].gain_cc = v;
+            dsp_set_eq_ext(-1, &cfg);
+            autosave_note_edit(st->active_slot);
+            send_fx_state_reply();
+        }
+        break;
+    }
+}
+
 static void knob_turned(dsp_state_t *st, uint8_t knob, float pos, int fresh) {
-    knob_target_t t = knob_map_get(&st->knobs, st->alt_layer ? 1u : 0u, knob);
     uint8_t v = f_to_cc(pos);
+    /* Mode 4 Pedalboard Mode (#12): Bass/Mid/Treble/Main directly tweak focused slot's p[0..3]
+     * (ALT layer Main stays Master Volume so stage volume is always one tap away). */
+    if (st->stomp_mode == 4u) {
+        if (knob == 3u && st->alt_layer) {
+            apply_ext_knob(st, 0u, v, pos);
+            return;
+        }
+        uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
+        if (knob < 4u) {
+            autosave_note_edit(st->active_slot);
+            dsp_set_fx_param(blk, knob, v);
+            send_fx_state_reply();
+            return;
+        }
+    }
+    knob_target_t t = knob_map_get(&st->knobs, st->alt_layer ? 1u : 0u, knob);
+    if (t.block == KNOB_BLK_EXT && t.pidx < KNOB_EXT_COUNT) {
+        apply_ext_knob(st, t.pidx, v, pos);
+        return;
+    }
     if (t.block < FX_NUM_BLOCKS && t.pidx < 4u) {
         autosave_note_edit(st->active_slot);
         if (fx_param_is_mix(t.block, t.pidx)) dsp_set_fx_enable(t.block, (v > 2u) ? 1u : 0u);
@@ -408,9 +500,10 @@ static void knob_turned(dsp_state_t *st, uint8_t knob, float pos, int fresh) {
         send_midi_cc((uint8_t)(15u + knob), v);
         return;
     }
-    /* ALT layer: Gate threshold / Delay mix / Reverb mix (switching the block on and off) */
-    static const uint8_t ALT_BLOCK[KNOB_COUNT] = { FX_GATE, FX_DELAY, FX_REVERB };
-    static const uint8_t ALT_PIDX[KNOB_COUNT]  = { 0u, 2u, 2u };
+    /* ALT layer, as printed on the pedal (the stock firmware's jobs): Gate threshold / Compressor
+     * amount (v1.3.43; was Delay mix) / Reverb mix, switching the block on and off */
+    static const uint8_t ALT_BLOCK[KNOB_COUNT] = { FX_GATE, FX_COMP, FX_REVERB };
+    static const uint8_t ALT_PIDX[KNOB_COUNT]  = { 0u, 0u, 2u };
     dsp_set_fx_enable(ALT_BLOCK[knob], (v > 2u) ? 1u : 0u);
     dsp_set_fx_param(ALT_BLOCK[knob], ALT_PIDX[knob], v);
     send_fx_state_reply();
@@ -419,6 +512,7 @@ static void knob_turned(dsp_state_t *st, uint8_t knob, float pos, int fresh) {
 /* Preset switch asked for on the pedal (footswitch, controller, program change): edits of the outgoing
  * preset that auto-save hasn't written yet stay in its slot. */
 static int switch_preset(int slot) {
+    if (!cold_code_ready()) return 0;
     autosave_before_switch(dsp_state()->active_slot);
     return dsp_select_slot(slot);
 }
@@ -428,7 +522,7 @@ static void select_slot_and_notify(int slot) {
         send_midi_pc((uint8_t)slot);
         send_ping_reply();
         send_fx_state_reply();
-        for (int l = 0; l < 4; l++) g_flash_ticks[l] = 15;
+        pedal_ui_flash_all(15u);
     }
 }
 
@@ -581,7 +675,8 @@ static int qspi_ensure_ready(void) {
 #define FW_IMAGE_FLASH 0x60003000u /* where the installer puts it in flash (boot_meta fw_src) */
 static struct {
     uint8_t  active;
-    uint32_t pos, len;
+    uint8_t  stage; /* 0 = OCRAM FW image, 1 = SDRAM cold blob */
+    uint32_t pos, len, cold_len;
     uint32_t mux10, pad10, mux11, pad11;
 } g_fwcmp;
 
@@ -610,7 +705,9 @@ static void fw_compare_start(void) {
     uint32_t meta[4];
     if (!qspi_ro_read(QSPI_OPENRIG_MAGIC_OFF, (uint8_t *)meta, sizeof(meta))) { fw_compare_finish(3u); return; }
     g_fwcmp.len = fw_image_len();
+    g_fwcmp.cold_len = cold_code_ready() ? (uint32_t)((uintptr_t)&__cold_end - (uintptr_t)&__cold_start) : 0u;
     if (meta[1] != FW_IMAGE_FLASH || meta[2] != FW_IMAGE_RAM || meta[3] != g_fwcmp.len) { fw_compare_finish(1u); return; }
+    g_fwcmp.stage = 0u;
     g_fwcmp.pos = 0u;
     g_fwcmp.active = 1u;
 }
@@ -618,12 +715,28 @@ static void fw_compare_start(void) {
 static void fw_compare_step(void) {
     if (!g_fwcmp.active) return;
     uint8_t buf[512];
-    uint32_t n = g_fwcmp.len - g_fwcmp.pos;
-    if (n > sizeof(buf)) n = sizeof(buf);
-    if (!qspi_ro_read((FW_IMAGE_FLASH - 0x60000000u) + g_fwcmp.pos, buf, n)) { fw_compare_finish(3u); return; }
-    if (memcmp(buf, (const void *)(uintptr_t)(FW_IMAGE_RAM + g_fwcmp.pos), n) != 0) { fw_compare_finish(1u); return; }
-    g_fwcmp.pos += n;
-    if (g_fwcmp.pos >= g_fwcmp.len) fw_compare_finish(0u);
+    if (g_fwcmp.stage == 0u) {
+        uint32_t n = g_fwcmp.len - g_fwcmp.pos;
+        if (n > sizeof(buf)) n = sizeof(buf);
+        if (!qspi_ro_read((FW_IMAGE_FLASH - 0x60000000u) + g_fwcmp.pos, buf, n)) { fw_compare_finish(3u); return; }
+        if (memcmp(buf, (const void *)(uintptr_t)(FW_IMAGE_RAM + g_fwcmp.pos), n) != 0) { fw_compare_finish(1u); return; }
+        g_fwcmp.pos += n;
+        if (g_fwcmp.pos >= g_fwcmp.len) {
+            if (g_fwcmp.cold_len > 0u) {
+                g_fwcmp.stage = 1u;
+                g_fwcmp.pos = 0u;
+            } else {
+                fw_compare_finish(0u);
+            }
+        }
+    } else {
+        uint32_t n = g_fwcmp.cold_len - g_fwcmp.pos;
+        if (n > sizeof(buf)) n = sizeof(buf);
+        if (!qspi_ro_read(COLD_FLASH_OFFSET + g_fwcmp.pos, buf, n)) { fw_compare_finish(3u); return; }
+        if (memcmp(buf, (const void *)(uintptr_t)(SDRAM_BASE + g_fwcmp.pos), n) != 0) { fw_compare_finish(1u); return; }
+        g_fwcmp.pos += n;
+        if (g_fwcmp.pos >= g_fwcmp.cold_len) fw_compare_finish(0u);
+    }
 }
 
 /* ── Persistent 16-Slot Onboard Storage (QSPI 0x100000 header + 0x110000 pool) ── */
@@ -674,9 +787,13 @@ typedef struct {
 } openrig_persist_sector_t;
 
 static void persist_ext_fill(openrig_persist_ext_t *x, uint8_t mc) {
+    dsp_state_t *st = dsp_state();
     memset(x, 0, sizeof(*x));
     x->magic = PERSIST_EXT_MAGIC;
     x->count = mc;
+    x->reserved[0] = st->stomp_hold_action & 1u;
+    x->reserved[1] = (uint8_t)(st->stomp_lock_mask & 0xFFu);
+    x->reserved[2] = (uint8_t)((st->stomp_lock_mask >> 8) & 0xFFu);
     memcpy(x->fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t));
     x->crc32 = qspi_crc32((const uint8_t *)x, (uint32_t)offsetof(openrig_persist_ext_t, crc32));
 }
@@ -693,39 +810,85 @@ static int persist_ext_valid(const openrig_persist_ext_t *x, uint8_t mc) {
 static uint8_t  g_boot_autosave_en;
 static uint16_t g_boot_autosave_saved;
 
+COLD_TEXT static void persist_restore_presets(int from_flash);
+
+__attribute__((optimize("Os")))
 static void persist_load_from_flash(void) {
-    /* On RAM-only SDP boot, boot_stub did not run -> never touch FlexSPI at boot!
-     * On cold QSPI boot, NXP Boot ROM already configured FlexSPI1 AHB @ 0x6000_0000,
-     * so we read persisted header + 212 KB pool directly from AHB in ~5 ms with ZERO ROM API call! */
+    /* On cold QSPI boot ("FLSH" stamped by boot_stub), FlexSPI1 AHB @ 0x6000_0000 is already live
+     * from NXP Boot ROM -> fast direct AHB memcpy (~5 ms).
+     * On RAM-only SDP boot (Step 1 firmware update or RAM test), probe QSPI read-only via
+     * qspi_ensure_ready() + qspi_ro_read(): if OpenRig is already installed with a CRC-valid preset
+     * bank at 0x100000/0x110000, load the user's real 16 saved presets into RAM immediately so
+     * updating or RAM-testing NEVER drops back to Factory Default Slot 0. Zero flash writes happen
+     * here, and g_booted_from_flash stays 0 on RAM boot. */
     volatile uint32_t *flag = (volatile uint32_t *)COLD_FLASH_FLAG_ADDR;
-    if (*flag != COLD_FLASH_FLAG_MAGIC) return;
-    *flag = 0u;
-    g_booted_from_flash = 1u;
-
-    const volatile uint32_t *orbg = (const volatile uint32_t *)(0x60000000u + QSPI_OPENRIG_MAGIC_OFF);
-    if (*orbg != QSPI_OPENRIG_MAGIC) return;
-
-    openrig_persist_hdr_t hdr;
-    memcpy(&hdr, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF), sizeof(hdr));
-    if (hdr.magic != PERSIST_HDR_MAGIC ||
-        hdr.version != PERSIST_HDR_VERSION ||
-        hdr.pool_size != QSPI_PERSIST_POOL_LEN) {
-        return;
+    int from_flash = (*flag == COLD_FLASH_FLAG_MAGIC);
+    if (from_flash) {
+        *flag = 0u;
+        g_booted_from_flash = 1u;
     }
-    uint32_t calc_hdr_crc = qspi_crc32((const uint8_t *)&hdr,
-                                       (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
-    if (calc_hdr_crc != hdr.hdr_crc32) return;
+    /* Preset restore runs from SDRAM (as do the flash helpers it calls). */
+    if (cold_code_ready()) persist_restore_presets(from_flash);
+}
 
+/* Persistence code runs a few times per session and only from SDRAM (COLD_TEXT), leaving the
+ * on-chip code space to what runs every audio block. */
+COLD_TEXT static void persist_restore_presets(int from_flash) {
+    openrig_persist_hdr_t hdr;
+    openrig_persist_ext_t ext;
     uint8_t *pool = (uint8_t *)0x20248000u;
-    memcpy(pool, (const void *)(0x60000000u + QSPI_PERSIST_POOL_OFF), QSPI_PERSIST_POOL_LEN);
-    if (qspi_crc32(pool, QSPI_PERSIST_POOL_LEN) != hdr.pool_crc32) {
-        /* Pool corrupted: restore clean Factory A2-Lite defaults! */
-        dsp_init();
-        return;
+
+    if (from_flash) {
+        const volatile uint32_t *orbg = (const volatile uint32_t *)(0x60000000u + QSPI_OPENRIG_MAGIC_OFF);
+        if (*orbg != QSPI_OPENRIG_MAGIC) return;
+
+        memcpy(&hdr, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF), sizeof(hdr));
+        if (hdr.magic != PERSIST_HDR_MAGIC ||
+            hdr.version != PERSIST_HDR_VERSION ||
+            hdr.pool_size != QSPI_PERSIST_POOL_LEN) {
+            return;
+        }
+        uint32_t calc_hdr_crc = qspi_crc32((const uint8_t *)&hdr,
+                                           (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
+        if (calc_hdr_crc != hdr.hdr_crc32) return;
+
+        memcpy(pool, (const void *)(0x60000000u + QSPI_PERSIST_POOL_OFF), QSPI_PERSIST_POOL_LEN);
+        if (qspi_crc32(pool, QSPI_PERSIST_POOL_LEN) != hdr.pool_crc32) {
+            /* Pool corrupted: restore clean Factory A2-Lite defaults! */
+            dsp_init();
+            return;
+        }
+        memcpy(&ext, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, ext)), sizeof(ext));
+    } else {
+        if (!qspi_ensure_ready() || qspi_is_openrig_installed() != 1) return;
+        if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)&hdr, (uint32_t)sizeof(hdr))) return;
+        if (hdr.magic != PERSIST_HDR_MAGIC ||
+            hdr.version != PERSIST_HDR_VERSION ||
+            hdr.pool_size != QSPI_PERSIST_POOL_LEN) {
+            return;
+        }
+        uint32_t calc_hdr_crc = qspi_crc32((const uint8_t *)&hdr,
+                                           (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
+        if (calc_hdr_crc != hdr.hdr_crc32) return;
+
+        for (uint32_t off = 0u; off < QSPI_PERSIST_POOL_LEN; off += 4096u) {
+            if (!qspi_ro_read(QSPI_PERSIST_POOL_OFF + off, pool + off, 4096u)) {
+                dsp_init();
+                return;
+            }
+        }
+        if (qspi_crc32(pool, QSPI_PERSIST_POOL_LEN) != hdr.pool_crc32) {
+            dsp_init();
+            return;
+        }
+        if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, ext),
+                          (uint8_t *)&ext, (uint32_t)sizeof(ext))) {
+            memset(&ext, 0, sizeof(ext));
+        }
     }
 
     dsp_state_t *st = dsp_state();
-    st->stomp_mode      = (hdr.stomp_mode <= 2u) ? hdr.stomp_mode : 0u;
+    st->stomp_mode      = (hdr.stomp_mode <= 4u) ? hdr.stomp_mode : 0u;
     st->ab_slot_a       = hdr.ab_slot_a & 0x0Fu;
     st->ab_slot_b       = hdr.ab_slot_b & 0x0Fu;
     st->vol_follow_knob = hdr.vol_follow_knob ? 1u : 0u;
@@ -743,11 +906,11 @@ static void persist_load_from_flash(void) {
     if (mc > 0u) {
         memcpy(g_midi_map, hdr.midi_map, (size_t)mc * sizeof(midi_map_entry_t));
     }
-    {
-        openrig_persist_ext_t ext;
-        memcpy(&ext, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, ext)), sizeof(ext));
-        memset(g_midi_fb, 0, sizeof(g_midi_fb));
-        if (persist_ext_valid(&ext, mc)) memcpy(g_midi_fb, ext.fb, (size_t)mc * sizeof(midi_fb_t));
+    memset(g_midi_fb, 0, sizeof(g_midi_fb));
+    if (persist_ext_valid(&ext, mc)) {
+        memcpy(g_midi_fb, ext.fb, (size_t)mc * sizeof(midi_fb_t));
+        st->stomp_hold_action = ext.reserved[0] & 1u;
+        st->stomp_lock_mask   = (uint16_t)(ext.reserved[1] | ((uint16_t)ext.reserved[2] << 8));
     }
 
     uint8_t target = hdr.active_slot & 0x0Fu;
@@ -774,11 +937,17 @@ static void persist_load_from_flash(void) {
  * (flash) records for them, so saving one preset never saves another preset's unsaved edits. */
 static uint16_t g_draft_mask = 0u;
 
-/* Was a pool saved to flash before (so it holds a saved copy of every slot)? */
+/* Was a CRC-valid pool saved to flash before (so it holds a saved copy of every slot)? */
 static int persist_flash_pool_valid(void) {
     openrig_persist_hdr_t h;
-    if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)&h, 16u)) return 0;
-    return h.magic == PERSIST_HDR_MAGIC && h.version == PERSIST_HDR_VERSION && h.pool_size == QSPI_PERSIST_POOL_LEN;
+    if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)&h, (uint32_t)sizeof(h))) return 0;
+    if (h.magic != PERSIST_HDR_MAGIC ||
+        h.version != PERSIST_HDR_VERSION ||
+        h.pool_size != QSPI_PERSIST_POOL_LEN) {
+        return 0;
+    }
+    return qspi_crc32((const uint8_t *)&h,
+                      (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32)) == h.hdr_crc32;
 }
 
 /* SD_B1_10/11 mux/pad, shared by the QSPI and the AK4619VN bit-banged I2C: saved before a flash
@@ -812,7 +981,7 @@ static int persist_hdr_autosave_same(const openrig_persist_hdr_t *h) {
            want.autosave_saved[1] == h->autosave_saved[1];
 }
 
-static int persist_save_to_flash(void) {
+COLD_TEXT static int persist_save_to_flash(void) {
     codec_pins_t pins = codec_pins_save();
     int ok = 0;
     if (qspi_ensure_ready() && qspi_is_openrig_installed() == 1) {
@@ -897,7 +1066,7 @@ static int persist_save_to_flash(void) {
  * firmware started from flash with a saved header (never a RAM test over an install). Writes
  * only when something changed.
  * Returns 0 saved, 1 unchanged, 2 not possible here (RAM boot / nothing saved yet), 3 write failed. */
-static uint8_t persist_save_header_settings(void) {
+COLD_TEXT static uint8_t persist_save_header_settings(void) {
     if (!g_booted_from_flash) return 2u;
     codec_pins_t pins = codec_pins_save();
     uint8_t res = 2u;
@@ -911,7 +1080,11 @@ static uint8_t persist_save_header_settings(void) {
         uint8_t mc = (g_midi_map_count <= MIDI_MAP_MAX) ? g_midi_map_count : (uint8_t)MIDI_MAP_MAX;
         if (hdr->stomp_mode == dsp_state()->stomp_mode && persist_hdr_autosave_same(hdr) &&
             hdr->midi_map_count == mc && memcmp(hdr->midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t)) == 0 &&
-            persist_ext_valid(&sec.ext, mc) && memcmp(sec.ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0) {
+            persist_ext_valid(&sec.ext, mc) &&
+            sec.ext.reserved[0] == (dsp_state()->stomp_hold_action & 1u) &&
+            sec.ext.reserved[1] == (uint8_t)(dsp_state()->stomp_lock_mask & 0xFFu) &&
+            sec.ext.reserved[2] == (uint8_t)((dsp_state()->stomp_lock_mask >> 8) & 0xFFu) &&
+            memcmp(sec.ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0) {
             res = 1u;
         } else {
             hdr->stomp_mode = dsp_state()->stomp_mode;
@@ -958,7 +1131,9 @@ static void send_flash_chunk_reply(uint32_t offset, uint32_t len) {
     usb_midi_flush_tx(200u);
 }
 
-static void handle_sysex(const uint8_t *buf, int len) {
+static void autosave_apply_and_chase(int enabled);
+
+COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
     /* Expect: F0 7D 4E 32 <cmd> ... F7 */
     if (len < 6) return;
     if (buf[0] != 0xF0u || buf[1] != 0x7Du || buf[2] != 0x4Eu || buf[3] != 0x32u) return;
@@ -969,6 +1144,53 @@ static void handle_sysex(const uint8_t *buf, int len) {
     if (cmd == 0x01u) { /* PING / INFO */
         autosave_host_ping(); /* the OpenRig app is connected: it owns saving */
         send_ping_reply();
+    } else if (cmd == 0x09u) {
+        /* SDRAM_STATUS (exp branch): reply 0x59
+         *   <ok 0|1>
+         *   <free_bytes as 5×7-bit LE>
+         *   <march_errs as 5×7-bit LE>  optional payload: <off_5B7> <len_5B7>;
+         *     default march = 64 KB at 64 KB (the cold window is not marchable).
+         *     UINT32_MAX → all-ones 7-bit digits. */
+        uint32_t off = SDRAM_SIZE - 0x10000u, len = 0x10000u;
+        if (plen >= 10) {
+            off = (uint32_t)(p[0] & 0x7Fu) | ((uint32_t)(p[1] & 0x7Fu) << 7) |
+                  ((uint32_t)(p[2] & 0x7Fu) << 14) | ((uint32_t)(p[3] & 0x7Fu) << 21) |
+                  ((uint32_t)(p[4] & 0x7Fu) << 28);
+            len = (uint32_t)(p[5] & 0x7Fu) | ((uint32_t)(p[6] & 0x7Fu) << 7) |
+                  ((uint32_t)(p[7] & 0x7Fu) << 14) | ((uint32_t)(p[8] & 0x7Fu) << 21) |
+                  ((uint32_t)(p[9] & 0x7Fu) << 28);
+        }
+        uint32_t free_b = (uint32_t)sdram_bytes_free();
+        uint32_t errs = sdram_ok() ? sdram_march(off, len) : 0xFFFFFFFFu;
+        uint8_t msg[18];
+        int k = 0;
+        msg[k++] = 0xF0; msg[k++] = 0x7D; msg[k++] = 0x4E; msg[k++] = 0x32; msg[k++] = 0x59;
+        msg[k++] = (uint8_t)(sdram_ok() ? 1u : 0u);
+        for (int i = 0; i < 5; i++) msg[k++] = (uint8_t)((free_b >> (7 * i)) & 0x7Fu);
+        for (int i = 0; i < 5; i++) msg[k++] = (uint8_t)((errs >> (7 * i)) & 0x7Fu);
+        msg[k++] = 0xF7;
+        usb_midi_send_sysex(msg, k);
+    } else if (cmd == 0x0Au) {
+        /* COLD_PING (exp): call the SDRAM stub only. Reply 0x5A
+         *   <result 0=not ready, 1=called, 2=symbol outside window>
+         *   <pc token as 5×7-bit LE>  PC must fall in 0x80000000..0x80010000.
+         * A fault in the stub halts blue (RAM image only; power-cycle restores flash). */
+        uint32_t token = 0;
+        int ran = cold_exec_ping(&token);
+        uint8_t msg[13];
+        int k = 0;
+        msg[k++] = 0xF0; msg[k++] = 0x7D; msg[k++] = 0x4E; msg[k++] = 0x32; msg[k++] = 0x5A;
+        msg[k++] = (uint8_t)(ran & 0x7Fu);
+        for (int i = 0; i < 5; i++) msg[k++] = (uint8_t)((token >> (7 * i)) & 0x7Fu);
+        msg[k++] = 0xF7;
+        usb_midi_send_sysex(msg, k);
+    } else if (cmd == 0x0Bu) {
+        /* LOOPER: <op> [a] [b], ops in looper.h (1 select .. 13 treble). Reply 0x5C. */
+        uint8_t op = (plen >= 1) ? (p[0] & 0x7Fu) : 6u;
+        uint8_t a = (plen >= 2) ? (p[1] & 0x7Fu) : 0u;
+        uint8_t b = (plen >= 3) ? (p[2] & 0x7Fu) : 0u;
+        looper_cmd(op, a, b, g_ui_tick);
+        if (op != 6u) looper_send_state();
     } else if (cmd == 0x02u) { /* CODEC_DIAG: pack codec_stats + tx_buf + 21 AK4619 regs (nibble-encoded) */
         const codec_stats_t *cs = codec_stats();
         uint32_t raw_words[11] = {
@@ -1013,7 +1235,7 @@ static void handle_sysex(const uint8_t *buf, int len) {
         g_ul_name[ni] = '\0';
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x50, g_ul_slot, 0x00, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
-        g_flash_ticks[LED_ALT] = 15;
+        pedal_ui_flash_led(LED_ALT, 15u);
     } else if (cmd == 0x13u && plen >= 2) { /* UPLOAD_BEGIN_NAM: <slot> <nam_unit 0|1> [name...] */
         g_ul_slot = p[0] & 0x0Fu;
         g_ul_nam_unit = p[1] & 1u;
@@ -1026,7 +1248,7 @@ static void handle_sysex(const uint8_t *buf, int len) {
         g_ul_name[ni] = '\0';
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x50, g_ul_slot, g_ul_nam_unit, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
-        g_flash_ticks[LED_ALT] = 15;
+        pedal_ui_flash_led(LED_ALT, 15u);
     } else if (cmd == 0x14u && plen >= 1) { /* CLEAR_NAM2: <slot> */
         uint8_t slot = p[0] & 0x0Fu;
         dsp_clear_nam2(slot);
@@ -1044,7 +1266,7 @@ static void handle_sysex(const uint8_t *buf, int len) {
         g_ul_name[ni] = '\0';
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x55, g_ul_slot, g_ul_nam_unit, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
-        g_flash_ticks[LED_ALT] = 15;
+        pedal_ui_flash_led(LED_ALT, 15u);
     } else if (cmd == 0x16u && plen >= 2) { /* UPLOAD_COMMIT_IR: <slot | (silent?0x40:0)> <cab_unit 0|1 | 2 = long> */
         uint8_t slot   = p[0] & 0x0Fu;
         uint8_t silent = (p[0] & 0x40u) ? 1u : 0u;
@@ -1065,7 +1287,7 @@ static void handle_sysex(const uint8_t *buf, int len) {
         uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x56, slot, unit, (uint8_t)(ok ? 0 : 1), 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
         if (!silent) {
-            for (int l = 0; l < 4; l++) g_flash_ticks[l] = 12;
+            pedal_ui_flash_all(12u);
         }
     } else if (cmd == 0x17u && plen >= 2) { /* CLEAR_IR: <slot> <cab_unit 0|1> */
         uint8_t slot = p[0] & 0x0Fu;
@@ -1086,7 +1308,7 @@ static void handle_sysex(const uint8_t *buf, int len) {
                 }
             }
         }
-        g_flash_ticks[LED_MID] = 6;
+        pedal_ui_flash_led(LED_MID, 6u);
     } else if (cmd == 0x12u && plen >= 1) {
         /* UPLOAD_COMMIT: <slot | (silent?0x40:0)>
          *   NAM1: [gain bass mid treb vol color [block_level]]  (v1.3.18+: optional level CC)
@@ -1102,24 +1324,56 @@ static void handle_sysex(const uint8_t *buf, int len) {
             if (ok) {
                 dsp_state_t *st = dsp_state();
                 if (!silent) {
+                    /* Preserve unsaved live edits (Split/Cab/FX/EQ/Tone) on the active slot without
+                     * silently overwriting the stored slot's saved FX/Split settings. */
+                    int keep_live = (slot == st->active_slot);
+                    dsp_state_t prev_live;
+                    if (keep_live) prev_live = *st;
                     dsp_select_slot(slot);
-                    if (g_ul_nam_unit == 0u && plen >= 7) {
-                        float saved_live_vol = st->volume;
-                        st->gain      = cc_to_f(p[1]);
-                        st->bass      = cc_to_f(p[2]);
-                        st->mid       = cc_to_f(p[3]);
-                        st->treble    = cc_to_f(p[4]);
-                        st->volume    = cc_to_f(p[5]);
-                        st->color_idx = p[6] & 7u;
-                        dsp_sync_legacy_knobs_to_fx();
+                    if (keep_live) {
+                        st->split      = prev_live.split;
+                        st->cab_mic[0] = prev_live.cab_mic[0];
+                        st->cab_mic[1] = prev_live.cab_mic[1];
+                        st->eq_ext     = prev_live.eq_ext;
+                        st->eq_cut     = prev_live.eq_cut;
+                        st->fx_tone    = prev_live.fx_tone;
+                        st->knobs      = prev_live.knobs;
+                        st->route_mode = prev_live.route_mode;
+                        st->bypass     = prev_live.bypass;
+                        for (int b = 0; b < FX_NUM_BLOCKS; b++) {
+                            st->chain_order[b] = prev_live.chain_order[b];
+                            st->block_lane[b]  = prev_live.block_lane[b];
+                            st->fx[b]          = prev_live.fx[b];
+                        }
+                        fx_set_eq_ext(&st->eq_ext);
+                        fx_set_eq_cut(st->eq_cut.lo_cc, st->eq_cut.hi_cc);
+                        fx_set_tone_cfg(&st->fx_tone);
+                    }
+                    if (g_ul_nam_unit == 0u) {
+                        st->fx[FX_NAM1].enabled = 1u;
+                        if (!keep_live && plen >= 7) {
+                            float saved_live_vol = st->volume;
+                            st->gain      = cc_to_f(p[1]);
+                            st->bass      = cc_to_f(p[2]);
+                            st->mid       = cc_to_f(p[3]);
+                            st->treble    = cc_to_f(p[4]);
+                            st->volume    = cc_to_f(p[5]);
+                            st->color_idx = p[6] & 7u;
+                            dsp_sync_legacy_knobs_to_fx();
+                            if (st->vol_follow_knob) st->volume = saved_live_vol;
+                        }
                         if (plen >= 8) {
                             st->fx[FX_NAM1].p[1] = p[7] & 0x7Fu; /* Block Level after Auto-Match */
                         }
-                        dsp_save_params_to_slot(slot);
-                        if (st->vol_follow_knob) st->volume = saved_live_vol;
-                    } else if (g_ul_nam_unit == 1u && plen >= 2) {
-                        st->fx[FX_NAM2].p[1] = p[1] & 0x7Fu;
-                        dsp_save_params_to_slot(slot);
+                        if (!keep_live) {
+                            dsp_save_params_to_slot(slot);
+                        }
+                    } else if (g_ul_nam_unit == 1u) {
+                        st->fx[FX_NAM2].enabled = 1u;
+                        if (plen >= 2) st->fx[FX_NAM2].p[1] = p[1] & 0x7Fu;
+                        if (!keep_live) {
+                            dsp_save_params_to_slot(slot);
+                        }
                     }
                 } else if (slot == st->active_slot && res == 1) {
                     /* Weights genuinely changed on active slot during silent sync: defer reload
@@ -1131,7 +1385,7 @@ static void handle_sysex(const uint8_t *buf, int len) {
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x52, slot, (uint8_t)(ok ? 0 : 1), 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
         if (!silent) {
-            for (int l = 0; l < 4; l++) g_flash_ticks[l] = 20;
+            pedal_ui_flash_all(20u);
         }
     } else if (cmd == 0x20u && plen >= 1) { /* SAVE_PARAMS: <slot> */
         uint8_t slot = p[0] & 0x0Fu;
@@ -1215,7 +1469,7 @@ static void handle_sysex(const uint8_t *buf, int len) {
                     mic_buf[u].mic_blend  = p[b + 8] & 0x7Fu;
                     mic_buf[u].mic2_phase = p[b + 9] & 1u;
                     mic_buf[u].room_mix   = p[b + 10] & 0x7Fu;
-                    mic_buf[u].reserved   = 0u;
+                    mic_buf[u].reserved   = p[b + 11] & 0x7Fu;
                 }
                 mics_ptr = mic_buf;
             }
@@ -1334,7 +1588,7 @@ static void handle_sysex(const uint8_t *buf, int len) {
         m.mic_blend  = p[9]  & 0x7Fu;
         m.mic2_phase = p[10] & 1u;
         m.room_mix   = p[11] & 0x7Fu;
-        m.reserved   = 0u;
+        m.reserved   = p[12] & 0x7Fu;
         dsp_set_cab_mic((int)unit, &m);
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x79, unit, 0x00, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
@@ -1380,18 +1634,35 @@ static void handle_sysex(const uint8_t *buf, int len) {
         dsp_set_knob_map((target < DSP_NUM_SLOTS) ? (int)target : -1, &m);
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7C, target, 0x00, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
+    } else if (cmd == 0x3Du && plen >= 2) { /* STOMP_LOCK_MASK (#7): <lo7> <hi7> -> reply 0x7D */
+        uint16_t mask = (uint16_t)((p[0] & 0x7Fu) | ((uint16_t)(p[1] & 0x7Fu) << 7));
+        dsp_state()->stomp_lock_mask = mask;
+        (void)persist_save_header_settings();
+        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7D, (uint8_t)(mask & 0x7Fu), (uint8_t)((mask >> 7) & 0x7Fu), 0xF7 };
+        usb_midi_send_sysex(ack, sizeof(ack));
     } else if (cmd == 0x3Eu && plen >= 2) { /* SLOT_DRAFT: <slot> <1 = holds unsaved edits | 0 = saved> */
         uint8_t slot = p[0] & 0x0Fu;
         if (p[1] & 1u) g_draft_mask |= (uint16_t)(1u << slot);
         else g_draft_mask &= (uint16_t)~(1u << slot);
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7E, slot, (uint8_t)(p[1] & 1u), 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
+    } else if (cmd == 0x3Fu && plen >= 6) { /* FX_SET_TONE: <slot|0x7F> <dly_lo> <dly_hi> <rev_lo> <rev_hi> <flags> */
+        uint8_t target = p[0] & 0x7Fu;
+        fx_tone_cfg_t t;
+        fx_tone_default(&t);
+        t.dly_lo_cc = p[1] & 0x7Fu;
+        t.dly_hi_cc = p[2] & 0x7Fu;
+        t.rev_lo_cc = p[3] & 0x7Fu;
+        t.rev_hi_cc = p[4] & 0x7Fu;
+        t.flags     = p[5] & 0x7Fu;
+        int slot_arg = (target < DSP_NUM_SLOTS) ? (int)target : -1;
+        dsp_set_fx_tone(slot_arg, &t);
+        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7F, target, 0x00, 0xF7 };
+        usb_midi_send_sysex(ack, sizeof(ack));
     } else if (cmd == 0x22u) { /* AUTOSAVE_GET (v1.3.6): reply 0x62 */
         send_autosave_state();
-    } else if (cmd == 0x23u && plen >= 1) { /* AUTOSAVE_SET: <0 off | 1 on>, kept in flash; reply 0x62 */
-        autosave_set_enabled(p[0] & 1u);
-        (void)persist_save_header_settings();
-        send_autosave_state();
+    } else if (cmd == 0x23u && plen >= 1) { /* AUTOSAVE_SET: <0 off | 1 on>, kept in flash + LED chase; reply 0x62 */
+        autosave_apply_and_chase((p[0] & 1u) != 0u);
     } else if (cmd == 0x24u && plen >= 3) { /* AUTOSAVE_TAKEN: <mask lo7 mid7 hi2> OpenRig took these in; reply 0x62 */
         uint16_t m = (uint16_t)((p[0] & 0x7Fu) | ((uint16_t)(p[1] & 0x7Fu) << 7) | ((uint16_t)(p[2] & 0x03u) << 14));
         autosave_clear_saved(m);
@@ -1672,7 +1943,13 @@ static void handle_sysex(const uint8_t *buf, int len) {
                     if (qspi_ro_init(NULL)) {
                         if (prev_mode != QSPI_MODE_QUAD) (void)qspi_ro_set_mode(prev_mode);
                         qspi_save_pins();
-                        (void)persist_save_to_flash();
+                        /* First-time OpenRig install over stock firmware: initialize flash preset
+                         * bank from RAM. Updating an existing OpenRig install ONLY writes firmware
+                         * sectors 0x00000..0x38000 — NEVER overwrite an existing CRC-valid preset
+                         * bank at 0x100000/0x110000 with volatile RAM! */
+                        if (!persist_flash_pool_valid()) {
+                            (void)persist_save_to_flash();
+                        }
                     }
                     /* Restore AK4619VN I2C pins so live audio/input trim resumes immediately without reboot! */
                     codec_restore_i2c_pins();
@@ -1830,6 +2107,9 @@ static void handle_sysex(const uint8_t *buf, int len) {
     } else if (cmd == 0x7Fu && plen >= 3 && p[0] == 0x53u && p[1] == 0x44u && p[2] == 0x50u) {
         /* REBOOT TO SDP ("SDP") */
         board_reboot_to_sdp();
+    } else if (cmd == 0x7Fu && plen >= 3 && p[0] == 0x52u && p[1] == 0x55u && p[2] == 0x4Eu) {
+        /* RUN INSTALLED ("RUN", v1.3.41): leave a RAM boot for the firmware in flash */
+        board_reboot_to_flash();
     }
 }
 
@@ -1843,7 +2123,18 @@ static void sysex_push(uint8_t b) {
         if (b == 0xF7u) {
             if (!g_sysex_ovf && g_sysex_len < (int)sizeof(g_sysex_buf)) {
                 g_sysex_buf[g_sysex_len++] = b;
-                handle_sysex(g_sysex_buf, g_sysex_len);
+                /* Editor, backup and preset commands run from SDRAM. SDP reboot
+                 * stays here so a failed memory start can still be replaced. */
+                if (!cold_code_ready()) {
+                    /* Editor commands live in SDRAM. SDP reboot stays here so a
+                     * failed copy can still be replaced. Power-cycle also returns
+                     * the installed firmware. */
+                    if (g_sysex_len >= 9 && g_sysex_buf[4] == 0x7Fu &&
+                        g_sysex_buf[5] == 0x53u && g_sysex_buf[6] == 0x44u && g_sysex_buf[7] == 0x50u)
+                        board_reboot_to_sdp();
+                } else {
+                    handle_sysex(g_sysex_buf, g_sysex_len);
+                }
             }
             g_in_sysex = 0;
             g_sysex_ovf = 0;
@@ -1860,11 +2151,11 @@ static void apply_builtin_cc(uint8_t cc, uint8_t val) {
     dsp_state_t *st = dsp_state();
     if ((cc >= 14u && cc <= 17u) || cc == 20u || cc == 21u || (cc == 18u && !st->vol_follow_knob)) controller_edit();
     switch (cc) {
-    case 14: st->gain       = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); g_flash_ticks[LED_ALT]  = 10; break;
-    case 15: st->bass       = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); g_flash_ticks[LED_BASS] = 10; break;
-    case 16: st->mid        = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); g_flash_ticks[LED_MID]  = 10; break;
-    case 17: st->treble     = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); g_flash_ticks[LED_TREB] = 10; break;
-    case 18: st->volume     = cc_to_f(val); g_flash_ticks[LED_ALT]  = 10; break;
+    case 14: st->gain       = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); pedal_ui_flash_led(LED_ALT,  10u); break;
+    case 15: st->bass       = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); pedal_ui_flash_led(LED_BASS, 10u); break;
+    case 16: st->mid        = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); pedal_ui_flash_led(LED_MID,  10u); break;
+    case 17: st->treble     = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); pedal_ui_flash_led(LED_TREB, 10u); break;
+    case 18: st->volume     = cc_to_f(val); pedal_ui_flash_led(LED_ALT, 10u); break;
     case 19: st->bypass     = (val >= 64u) ? 1u : 0u; break;
     case 20: st->route_mode = (val < 32u) ? 0u : ((val < 96u) ? 1u : 2u); break;
     case 21: st->color_idx       = val & 7u; break;
@@ -1877,13 +2168,23 @@ static void apply_builtin_cc(uint8_t cc, uint8_t val) {
         break;
     }
     case 25: dsp_set_input_trim_cc(val); break;
-    case 26: st->stomp_mode = (val < 43u) ? 0u : ((val < 85u) ? 1u : 2u); break;
+    case 26:
+        st->stomp_mode = (val < 30u) ? 0u : ((val < 60u) ? 1u : ((val < 88u) ? 2u : ((val < 114u) ? 3u : 4u)));
+        break;
     case 27: st->ab_slot_a  = val & 0x0Fu; break;
     case 28: st->ab_slot_b  = val & 0x0Fu; break;
     case 29: st->trails_en     = (val >= 64u) ? 1u : 0u; break;
     case 30: tuner_set_active(val >= 64u ? 1 : 0); send_tuner_sysex(); break;
     case 31: st->tuner_hold_en = (val >= 64u) ? 1u : 0u; break;
     case 32: st->tuner_mute    = (val >= 64u) ? 1u : 0u; break;
+    case 33: freeze_set_trigger(val >= 64u ? 1 : 0); break;
+    case 34: st->stomp_hold_action = (val >= 64u) ? 1u : 0u; (void)persist_save_header_settings(); break;
+    case 35: if (val < FX_NUM_BLOCKS) st->pb_focus = val; break;
+    case 36:
+        if (val >= 64u) st->fx_tone.flags |= FX_TONE_FLAG_KILL_DRY;
+        else            st->fx_tone.flags &= (uint8_t)~FX_TONE_FLAG_KILL_DRY;
+        send_fx_state_reply();
+        break;
     default: break;
     }
 }
@@ -1909,6 +2210,16 @@ static int dispatch_midi_map(uint8_t msg_type, uint8_t ch, uint8_t num, uint8_t 
         case MM_ACT_SET_SPLIT_BLEND:
             st->split.blend_cc = val & 0x7Fu;
             controller_edit();
+            return 1;
+        case MM_ACT_FREEZE_TRIGGER:
+            freeze_set_trigger(pressed ? 1 : 0);
+            if (pressed) pedal_ui_flash_led(LED_MID, 8u);
+            return 1;
+        case MM_ACT_LOOPER_LEVEL:
+            looper_cmd(5u, e->arg0, val, g_ui_tick);
+            return 1;
+        case MM_ACT_LOOPER_TONE:
+            if (e->arg1 < 3u) looper_cmd((uint8_t)(11u + e->arg1), e->arg0, val, g_ui_tick);
             return 1;
         default:
             if (!pressed) return 1; /* matched discrete button release — ignore without falling through */
@@ -1941,14 +2252,16 @@ static int dispatch_midi_map(uint8_t msg_type, uint8_t ch, uint8_t num, uint8_t 
                 dsp_set_fx_enable(blk, st->fx[blk].enabled ? 0u : 1u);
                 controller_edit();
                 send_fx_state_reply();
-                g_flash_ticks[LED_MID] = 10;
+                pedal_ui_flash_led(LED_MID, 10u);
             }
             return 1;
         }
-        case MM_ACT_SET_STOMP:
-            st->stomp_mode = (e->arg0 <= 2u) ? e->arg0 : 0u;
-            send_midi_cc(26u, (st->stomp_mode == 0u) ? 0u : ((st->stomp_mode == 1u) ? 64u : 127u));
+        case MM_ACT_SET_STOMP: {
+            st->stomp_mode = (e->arg0 <= 4u) ? e->arg0 : 0u;
+            static const uint8_t mode_cc[5] = { 0u, 45u, 75u, 100u, 127u };
+            send_midi_cc(26u, mode_cc[st->stomp_mode]);
             return 1;
+        }
         case MM_ACT_NEXT_SLOT:
             select_next_valid_slot();
             return 1;
@@ -1960,13 +2273,30 @@ static int dispatch_midi_map(uint8_t msg_type, uint8_t ch, uint8_t num, uint8_t 
             dsp_save_params_to_slot((int)st->active_slot);
             if (g_midi_from_controller) autosave_note_saved_on_pedal(st->active_slot);
             (void)persist_save_to_flash();
-            for (int l = 0; l < 4; l++) g_flash_ticks[l] = 15;
+            pedal_ui_flash_all(15u);
             return 1;
         case MM_ACT_TOGGLE_SPLIT:
             st->split.enabled = st->split.enabled ? 0u : 1u;
             controller_edit();
             send_fx_state_reply();
-            g_flash_ticks[LED_MID] = 10;
+            pedal_ui_flash_led(LED_MID, 10u);
+            return 1;
+        case MM_ACT_TOGGLE_KILL_DRY:
+            st->fx_tone.flags ^= FX_TONE_FLAG_KILL_DRY;
+            controller_edit();
+            send_fx_state_reply();
+            pedal_ui_flash_led(LED_MID, 8u);
+            return 1;
+        case MM_ACT_LOOPER_TAP:
+        case MM_ACT_LOOPER_STOP:
+        case MM_ACT_LOOPER_CLEAR: {
+            static const uint8_t op[3] = { 9u, 7u, 10u };
+            looper_cmd(op[e->action - MM_ACT_LOOPER_TAP], e->arg0, 0u, g_ui_tick);
+            looper_send_state();
+            return 1;
+        }
+        case MM_ACT_TOGGLE_AUTOSAVE:
+            autosave_apply_and_chase(!autosave_enabled());
             return 1;
         default:
             return 1;
@@ -2010,7 +2340,7 @@ static void on_midi_rx(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
         if (switch_preset(slot)) {
             send_ping_reply();
             send_fx_state_reply();
-            for (int l = 0; l < 4; l++) g_flash_ticks[l] = 12;
+            pedal_ui_flash_all(12u);
         }
         return;
     }
@@ -2021,8 +2351,6 @@ static void on_midi_rx(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
 
 /* ── Controller plugged into the pedal (USB host mode, v1.3.0) ── */
 
-static volatile uint8_t g_alt_held;    /* physical ALT button, updated by the 100 Hz loop */
-static volatile uint8_t g_alt_learned; /* a controller button was bound during this ALT hold */
 static uint8_t  g_fb_sent[MIDI_MAP_MAX]; /* LED value last sent per mapping, 0xFF = send again */
 static uint32_t g_fb_generation;
 
@@ -2044,9 +2372,10 @@ static int controller_ready(void) {
  *  - while ALT is held with a controller ready: Bass / Mid / Treble flash green (learn mode, until a
  *    pad is bound, which shows the solid green confirmation instead);
  *  - while ALT is held after a stomp press (or with no controller): the footswitch mode in white,
- *    Bass A/B Dual, Mid Stomp Bypass, Treble Extended Cycle;
- *  - while the stomp switch is held: what releasing it will do (chase = next preset, all blinking =
- *    bypass, steady cyan = tuner). */
+ *    Bass A/B Dual, Mid Stomp Bypass, Treble Extended Cycle, all three Looper, none Pedalboard;
+ *  - while the stomp switch is held: what releasing it will do (chase = next preset, reverse chase =
+ *    previous preset, all blinking = bypass or the focused block, steady cyan = tuner; Looper mode
+ *    shows no cue). */
 /* Auto-save on / off chase on Bass / Mid / Treble (ALT keeps its own light): green runs Treble ->
  * Bass (counterclockwise, unlocking), red runs Bass -> Treble (clockwise, locking), 5 times. */
 #define AUTOSAVE_CHASE_STEP_TICKS 7u                                /* 70 ms per light */
@@ -2055,12 +2384,16 @@ static int controller_ready(void) {
 static uint8_t g_autosave_chase;    /* ticks left */
 static uint8_t g_autosave_chase_on; /* 1 = green (turned on), 0 = red (turned off) */
 
-static void autosave_toggle_on_pedal(void) {
-    autosave_set_enabled(!autosave_enabled());
+static void autosave_apply_and_chase(int enabled) {
+    autosave_set_enabled(enabled);
     g_autosave_chase_on = autosave_enabled() ? 1u : 0u;
     g_autosave_chase = (uint8_t)AUTOSAVE_CHASE_TICKS;
     (void)persist_save_header_settings(); /* survives power-off (installed firmware only) */
     send_autosave_state();                /* OpenRig, when connected, shows the new setting */
+}
+
+static void autosave_toggle_on_pedal(void) {
+    autosave_apply_and_chase(!autosave_enabled());
 }
 
 static void autosave_chase_draw(void) {
@@ -2084,51 +2417,6 @@ static void autosave_write(void) {
     if (autosave_host_present()) send_autosave_state();
 }
 
-static uint8_t  g_ready_blink;
-static uint32_t g_ready_generation;
-static uint8_t  g_alt_learn_mode;
-static uint8_t  g_alt_show_mode;    /* ALT held: Bass / Mid / Treble show the footswitch mode */
-/* While the stomp switch is held: what releasing it will do (v1.3.1, actions run on release). */
-enum { STOMP_CUE_NONE = 0, STOMP_CUE_NEXT, STOMP_CUE_PREV, STOMP_CUE_BYPASS, STOMP_CUE_TUNER };
-static uint8_t  g_stomp_cue;
-static uint8_t  g_alt_mode_changed; /* the mode changed during this ALT hold: save on release */
-static uint32_t g_cue_ticks;
-static void pedal_led_cues_tick(void) {
-    g_cue_ticks++;
-    uint32_t gen = usb_host_midi_generation();
-    if (gen != g_ready_generation) {
-        g_ready_generation = gen;
-        g_ready_blink = 90u; /* 3 x (150 ms blue + 150 ms off) */
-    }
-    if (g_backup_led_mode != 0u || g_led_override_active) return;
-    if (g_stomp_cue != STOMP_CUE_NONE) {
-        /* stomp switch held: release now = chase Bass->Treble -> next preset, Treble->Bass -> previous,
-         * blink -> bypass, cyan -> tuner */
-        for (int l = LED_BASS; l <= LED_TREB; l++) {
-            uint8_t c = 7u;
-            if (g_stomp_cue == STOMP_CUE_NEXT)        c = ((int)((g_cue_ticks / 8u) % 3u) == l) ? 6u : 7u;
-            else if (g_stomp_cue == STOMP_CUE_PREV)   c = ((int)(2u - (g_cue_ticks / 8u) % 3u) == l) ? 6u : 7u;
-            else if (g_stomp_cue == STOMP_CUE_BYPASS) c = ((g_cue_ticks / 12u) & 1u) ? 6u : 7u;
-            else                                      c = 4u; /* cyan */
-            board_led_color_idx(l, c);
-        }
-    } else if (g_alt_learn_mode) {
-        uint8_t c = ((g_cue_ticks / 12u) & 1u) ? 0u /* green */ : 7u /* off */;
-        board_led_color_idx(LED_BASS, c);
-        board_led_color_idx(LED_MID, c);
-        board_led_color_idx(LED_TREB, c);
-    } else if (g_alt_show_mode) {
-        /* white = footswitch mode: Bass A/B Dual, Mid Stomp Bypass, Treble Extended Cycle */
-        uint8_t mode_led = (dsp_state()->stomp_mode <= 2u) ? dsp_state()->stomp_mode : 0u;
-        for (int l = LED_BASS; l <= LED_TREB; l++) board_led_color_idx(l, (l == mode_led) ? 6u /* white */ : 7u);
-    }
-    if (g_ready_blink) {
-        g_ready_blink--;
-        board_led_color_idx(LED_ALT, ((g_ready_blink / 15u) & 1u) ? 1u /* blue */ : 7u /* off */);
-    }
-    autosave_chase_draw();
-}
-
 /* What a mapping's LED shows: 1 on, 0 off, -1 nothing (momentary or continuous functions).
  * Bypass is "on" while the pedal plays, lit like a stompbox LED. OpenRig's target_is_on()
  * (pod-midi) answers the same when the controller is plugged into the computer. */
@@ -2142,6 +2430,10 @@ static int mapping_state(const midi_map_entry_t *e) {
     case MM_ACT_TOGGLE_FX:     return (e->arg0 < FX_NUM_BLOCKS) ? (st->fx[e->arg0].enabled != 0u) : -1;
     case MM_ACT_SET_STOMP:     return st->stomp_mode == e->arg0;
     case MM_ACT_TOGGLE_SPLIT:  return st->split.enabled != 0u;
+    case MM_ACT_FREEZE_TRIGGER: return freeze_is_active();
+    case MM_ACT_TOGGLE_KILL_DRY: return (st->fx_tone.flags & FX_TONE_FLAG_KILL_DRY) != 0u;
+    case MM_ACT_LOOPER_TAP:    return looper_loop_on((int)e->arg0);
+    case MM_ACT_TOGGLE_AUTOSAVE: return autosave_enabled() != 0;
     default:                   return -1;
     }
 }
@@ -2174,7 +2466,7 @@ static void controller_feedback_tick(void) {
  * with LED feedback). A button already mapped is moved to the current preset. Returns 1 when the
  * message belongs to the gesture (it then does nothing else). */
 static int controller_learn(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
-    if (!g_alt_held) return 0;
+    if (!pedal_ui_alt_held()) return 0;
     uint8_t type;
     if (cin == 0x09u && b2 != 0u)      type = MM_TYPE_NOTE;
     else if (cin == 0x0Bu && b2 >= 64u) type = MM_TYPE_CC;
@@ -2186,7 +2478,7 @@ static int controller_learn(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
         const midi_map_entry_t *e = &g_midi_map[i];
         if (e->msg_type == type && e->number == num && (e->channel == ch || e->channel == 127u)) { idx = (int)i; break; }
     }
-    g_alt_learned = 1u;
+    pedal_ui_mark_alt_learned();
     if (idx < 0) {
         if (g_midi_map_count >= MIDI_MAP_MAX) { led_confirm(2u /* red: memory full */); return 1; }
         idx = (int)g_midi_map_count++;
@@ -2261,6 +2553,9 @@ void fw_main(void) {
 
     board_init_clocks_600mhz();
     board_init_io();
+    /* External 16 MB SDRAM (SEMC). Failure is non-fatal: audio keeps working;
+     * looper / cold-code / Acoustic Sim / Freeze / Align Delay simply stay unavailable. */
+    (void)sdram_init();
 
     /* Boot animation: quick cyan sweep across LEDs */
     for (int l = 0; l < 4; l++) {
@@ -2269,8 +2564,10 @@ void fw_main(void) {
         board_led_set(l, 0, 0, 0);
     }
 
-    /* Init NAM A2-Lite DSP engine (loads Factory A2-Lite capture into Slot 0) */
+    /* Init NAM A2-Lite DSP engine first so fixed SDRAM buffers (Freeze + NAM Align Delay)
+     * reserve their space before looper_init() claims the rest of SDRAM. */
     dsp_init();
+    looper_init();
 
     /* On cold QSPI boot ("FLSH" flag set by boot_stub), load persisted 16 slots directly via AHB (0 ROM calls!)
      * On RAM-only SDP boot, this returns immediately without touching FlexSPI! */
@@ -2284,7 +2581,7 @@ void fw_main(void) {
     /* Init onboard AKM AK4619VN audio codec + SAI1 48 kHz full-duplex (stays muted until below). */
     codec_init();
 
-    /* Apply persisted HP Boost / Input Trim while still muted, then unmute (#18 boot hit). */
+    /* Apply persisted HP Boost / Input Trim while still muted, then unmute. */
     {
         dsp_state_t *st = dsp_state();
         if (st->hp_boost_cc != 0u) {
@@ -2297,19 +2594,23 @@ void fw_main(void) {
     }
     codec_unmute();
 
-    /* Initial knob baseline so knobs don't overwrite MIDI/preset until user physically moves them */
-    board_controls_t prev_ctrl, cur_ctrl;
-    board_read_controls(&prev_ctrl);
-    uint8_t knob_active[4] = { 0u, 0u, 0u, 0u };
-    int prev_stomp = prev_ctrl.stomp_pressed;
-    uint32_t stomp_hold_ticks = 0;
-
-    int stomp_mode_press = 0; /* this press changed the footswitch mode (ALT held): no other action */
-    int prev_alt = prev_ctrl.alt_pressed;
-    uint32_t alt_hold_ticks = 0;
-    uint8_t  alt_taps = 0u;      /* quick ALT taps in a row (5 = auto-save on / off) */
-    uint32_t alt_last_tap = 0u;
-    int alt_long_fired = 0;
+    /* Initial knob/button baseline delegated to pedal_ui */
+    board_controls_t init_ctrl, cur_ctrl;
+    board_read_controls(&init_ctrl);
+    static const pedal_ui_host_t ui_host = {
+        .send_midi_cc                 = send_midi_cc,
+        .send_tuner_sysex             = send_tuner_sysex,
+        .send_fx_state_reply          = send_fx_state_reply,
+        .select_slot_and_notify       = select_slot_and_notify,
+        .select_next_valid_slot       = select_next_valid_slot,
+        .select_prev_valid_slot       = select_prev_valid_slot,
+        .knob_turned                  = knob_turned,
+        .persist_save_header_settings = persist_save_header_settings,
+        .controller_ready             = controller_ready,
+        .autosave_toggle_on_pedal     = autosave_toggle_on_pedal,
+        .autosave_chase_draw          = autosave_chase_draw,
+    };
+    pedal_ui_init(&ui_host, &init_ctrl);
 
     uint32_t last_tick_cyc = board_cycles();
     uint32_t tick_count = 0;
@@ -2327,6 +2628,9 @@ void fw_main(void) {
             codec_read_48(hw_l, hw_r);
             dsp_process_hw_block(hw_l, hw_r, dac_l, dac_r);
             codec_write_48(dac_l, dac_r);
+        } else {
+            /* Preset-switch work, a short slice per pass, so USB is polled in between */
+            dsp_background_step();
         }
 
         /* 100 Hz (every 10 ms = 6,000,000 cycles @ 600 MHz) control & LED update */
@@ -2334,6 +2638,7 @@ void fw_main(void) {
         if ((uint32_t)(now - last_tick_cyc) >= 6000000u) {
             last_tick_cyc = now;
             tick_count++;
+            g_ui_tick = tick_count;
 
             board_read_controls(&cur_ctrl);
             controller_feedback_tick();
@@ -2351,177 +2656,7 @@ void fw_main(void) {
             }
             dsp_state_t *st = dsp_state();
 
-            /* Physical ALT button (GPIO_SD_B1_04, active-LOW):
-             *   Short tap (<1.2s): Toggle Main knobs <-> ALT knobs (Gain / Gate / Delay / Reverb), blinking ALT LED!
-             *   Held + stomp press: next footswitch mode (A/B Dual -> Stomp Bypass -> Extended Cycle), shown
-             *         in white on Bass / Mid / Treble; saved when ALT is released (v1.3.1, replaces the 1.2 s
-             *         hold A/B <-> Stomp toggle). Without a controller, holding ALT shows the current mode.
-             *   Held + a button on a controller plugged into the pedal: that button selects this preset (v1.3.0;
-             *         Bass / Mid / Treble flash green while a controller is ready). */
-            g_alt_held = (uint8_t)(cur_ctrl.alt_pressed ? 1u : 0u);
-            if (cur_ctrl.alt_pressed) {
-                if (!prev_alt) {
-                    alt_hold_ticks = 0;
-                    alt_long_fired = 0;
-                    g_alt_learned = 0u;
-                    g_alt_mode_changed = 0u;
-                } else {
-                    if (g_alt_learned || g_alt_mode_changed) alt_long_fired = 1; /* used for a gesture: not a tap */
-                    alt_hold_ticks++;
-                }
-            } else if (prev_alt) {
-                if (!alt_long_fired && alt_hold_ticks >= 2u && alt_hold_ticks < 120u) {
-                    st->alt_layer ^= 1u;
-                    prev_ctrl = cur_ctrl; /* anti-jump when switching knob layer */
-                    knob_active[0] = knob_active[1] = knob_active[2] = knob_active[3] = 0u;
-                    g_flash_ticks[LED_ALT] = 10;
-                    /* 5 quick taps (each within 0.6 s of the last): auto-save on / off (v1.3.6). The
-                     * fifth tap puts the knob layer back where it was before the first. */
-                    alt_taps = (alt_taps > 0u && (uint32_t)(tick_count - alt_last_tap) <= 60u) ? (uint8_t)(alt_taps + 1u) : 1u;
-                    alt_last_tap = tick_count;
-                    if (alt_taps >= 5u) {
-                        alt_taps = 0u;
-                        st->alt_layer ^= 1u;
-                        autosave_toggle_on_pedal();
-                    }
-                } else {
-                    alt_taps = 0u;
-                }
-                if (g_alt_mode_changed) {
-                    g_alt_mode_changed = 0u;
-                    (void)persist_save_header_settings(); /* the new footswitch mode survives power-off */
-                }
-            }
-            {
-                /* ALT held: learn mode while a controller is ready (green), until a stomp press switches
-                 * the mode (white = the new mode); without a controller, white shows the current mode. */
-                int held = cur_ctrl.alt_pressed && alt_hold_ticks >= 15u;
-                int ready = controller_ready();
-                g_alt_learn_mode = (uint8_t)(held && ready && !g_alt_learned && !g_alt_mode_changed);
-                g_alt_show_mode = (uint8_t)(cur_ctrl.alt_pressed && (g_alt_mode_changed || (held && !ready)));
-            }
-            prev_alt = cur_ctrl.alt_pressed;
-
-            /* 4 Physical Knobs: Main layer = Vol/Bass/Mid/Treble, ALT layer = Gain/Gate/Delay/Reverb.
-             * All four knobs (Main, Bass, Mid, Treble) can be reassigned per preset on either layer. */
-            int fresh0 = (knob_active[0] == 0u);
-            if (knob_moved(cur_ctrl.bass, &prev_ctrl.bass, &knob_active[0])) {
-                knob_turned(st, 0u, cur_ctrl.bass, fresh0);
-                g_flash_ticks[LED_BASS] = 10;
-            }
-            int fresh1 = (knob_active[1] == 0u);
-            if (knob_moved(cur_ctrl.mid, &prev_ctrl.mid, &knob_active[1])) {
-                knob_turned(st, 1u, cur_ctrl.mid, fresh1);
-                g_flash_ticks[LED_MID] = 10;
-            }
-            int fresh2 = (knob_active[2] == 0u);
-            if (knob_moved(cur_ctrl.treble, &prev_ctrl.treble, &knob_active[2])) {
-                knob_turned(st, 2u, cur_ctrl.treble, fresh2);
-                g_flash_ticks[LED_TREB] = 10;
-            }
-            int fresh3 = (knob_active[3] == 0u);
-            if (knob_moved(cur_ctrl.volume, &prev_ctrl.volume, &knob_active[3])) {
-                knob_turned(st, 3u, cur_ctrl.volume, fresh3);
-                g_flash_ticks[LED_ALT] = 10;
-            }
-
-            /* Configurable Stomp Footswitch (CC 26, or ALT + stomp on the pedal):
-             *   Mode 0 (A/B Dual - Stock default): Tap = Slot A <-> Slot B, Hold 0.6s = Bypass, Hold 3.0s = TUNER
-             *   Mode 1 (Stomp Bypass):             Tap = Bypass toggle,     Hold 0.6s = Next,   Hold 3.0s = TUNER
-             *   Mode 2 (Extended Cycle A/B/C...):  Tap = Next cycle step,   Hold 0.6s = Bypass, Hold 3.0s = TUNER
-             *   v1.3.1: nothing happens while the switch is held; the action runs on release, chosen by how
-             *   long it was held. While held, Bass / Mid / Treble show what releasing will do (stomp_cue):
-             *   a chase Bass->Treble = next preset (Treble->Bass = previous, when ALT is blinking: knobs on
-             *   the ALT layer), all three blinking = bypass, steady cyan = tuner.
-             *   While in TUNER: releasing the switch (any length) exits the tuner.
-             *   With ALT held: a press steps the footswitch mode (A/B -> Stomp -> Cycle) and does nothing else. */
-            if (cur_ctrl.stomp_pressed) {
-                if (!prev_stomp) {
-                    stomp_hold_ticks = 0;
-                    stomp_mode_press = 0;
-                    if (cur_ctrl.alt_pressed) { /* ALT + stomp: next footswitch mode (v1.3.1) */
-                        stomp_mode_press = 1;
-                        st->stomp_mode = (uint8_t)((st->stomp_mode + 1u) % 3u);
-                        send_midi_cc(26, (st->stomp_mode == 0u) ? 0u : ((st->stomp_mode == 1u) ? 64u : 127u));
-                        g_alt_mode_changed = 1u;
-                    }
-                } else if (!stomp_mode_press && stomp_hold_ticks < 0xFFFFu) {
-                    stomp_hold_ticks++;
-                }
-                g_stomp_cue = STOMP_CUE_NONE;
-                if (!stomp_mode_press && !tuner_state()->active) {
-                    if (st->tuner_hold_en && stomp_hold_ticks >= 300u)  g_stomp_cue = STOMP_CUE_TUNER;
-                    else if (stomp_hold_ticks >= 60u)
-                        g_stomp_cue = (st->stomp_mode != 1u) ? STOMP_CUE_BYPASS : (st->alt_layer ? STOMP_CUE_PREV : STOMP_CUE_NEXT);
-                }
-            } else if (prev_stomp) {
-                g_stomp_cue = STOMP_CUE_NONE;
-                if (stomp_mode_press) {
-                    /* the press changed the footswitch mode: nothing else */
-                } else if (tuner_state()->active) {
-                    tuner_set_active(0);
-                    send_midi_cc(30, 0u);
-                    send_tuner_sysex();
-                } else if (st->tuner_hold_en && stomp_hold_ticks >= 300u) {
-                    tuner_set_active(1);
-                    send_midi_cc(30, 127u);
-                    send_tuner_sysex();
-                } else if (stomp_hold_ticks >= 60u) { /* hold action */
-                    if (st->stomp_mode == 1u) {
-                        if (st->alt_layer) select_prev_valid_slot(); /* ALT blinking: back up the list */
-                        else select_next_valid_slot();
-                    } else {
-                        st->bypass ^= 1u;
-                        send_midi_cc(19, st->bypass ? 127u : 0u);
-                    }
-                } else { /* tap action */
-                    if (st->stomp_mode == 1u) {
-                        st->bypass ^= 1u;
-                        send_midi_cc(19, st->bypass ? 127u : 0u);
-                    } else if (st->stomp_mode == 2u) { /* Extended Cycle (A/B/C... up to 16 steps!) */
-                        if (st->bypass) {
-                            st->bypass = 0u;
-                            send_midi_cc(19, 0u);
-                        } else {
-                            uint16_t mask = dsp_valid_slot_mask();
-                            uint8_t cnt = (st->ext_count >= 2u && st->ext_count <= 16u) ? st->ext_count : 4u;
-                            int switched = 0;
-                            for (uint8_t step = 1u; step <= cnt; step++) {
-                                uint8_t idx = (uint8_t)((st->ext_step + step) % cnt);
-                                uint8_t cand = st->ext_slots[idx] & 0x0Fu;
-                                if (mask & (1u << cand)) {
-                                    st->ext_step = idx;
-                                    select_slot_and_notify((int)cand);
-                                    switched = 1;
-                                    break;
-                                }
-                            }
-                            if (!switched) select_next_valid_slot();
-                        }
-                    } else { /* Mode 0: A/B Dual */
-                        if (st->bypass) {
-                            st->bypass = 0u;
-                            send_midi_cc(19, 0u);
-                        } else {
-                            uint16_t mask = dsp_valid_slot_mask();
-                            uint8_t target = (st->active_slot == st->ab_slot_a) ? st->ab_slot_b : st->ab_slot_a;
-                            if (mask & (1u << target)) {
-                                select_slot_and_notify((int)target);
-                            } else {
-                                select_next_valid_slot();
-                            }
-                        }
-                    }
-                }
-            }
-            prev_stomp = cur_ctrl.stomp_pressed;
-
             if (autosave_tick(st->in_peak, st->out_peak)) autosave_write();
-
-            /* Update 4 RGB LEDs */
-            for (int l = 0; l < 4; l++) {
-                if (g_flash_ticks[l] > 0u) g_flash_ticks[l]--;
-            }
 
             const usb_stats_t *us = usb_dev_stats();
             /* Meter/tuner SysEx only while the OpenRig app is present (PING within ~4 s).
@@ -2558,118 +2693,8 @@ void fw_main(void) {
                     for (int l = 0; l < 4; l++) board_led_color_idx(l, g_led_override_color);
                 }
             }
-            if (g_backup_led_mode != 0u || g_led_override_active) {
-                /* skip normal LED logic */
-            } else if (tuner_state()->active) {
-                /* Built-In Chromatic Guitar Tuner 3-LED Display (Bass=Flat, Mid=IN TUNE, Treble=Sharp):
-                 *   ALT LED: slow pulsing Cyan so you always know Tuner is active (tap Stomp to exit)
-                 *   |cents| <= 4:  MID = bright GREEN (dead-on frequency!)
-                 *   -15..-5:       BASS = Yellow + MID = Green (almost in tune, slightly flat)
-                 *   < -15:         BASS = bright RED (flat -> tune UP)
-                 *   +5..+15:       MID = Green + TREBLE = Yellow (almost in tune, slightly sharp)
-                 *   > +15:         TREBLE = bright RED (sharp -> tune DOWN) */
-                const tuner_state_t *ts = tuner_state();
-                uint8_t alt_pulse = (uint8_t)(((tick_count & 63u) < 32u) ? (tick_count & 31u) : (63u - (tick_count & 63u)));
-                board_led_set_rgb15(LED_ALT, 0u, (uint8_t)(12u + alt_pulse), (uint8_t)(8u + (alt_pulse >> 1)));
 
-                if (!ts->locked) {
-                    board_led_set(LED_BASS, 0, 0, 0);
-                    board_led_set(LED_MID,  0, 0, 0);
-                    board_led_set(LED_TREB, 0, 0, 0);
-                } else {
-                    int c = (int)ts->cents;
-                    if (c >= -4 && c <= 4) {
-                        board_led_set(LED_BASS, 0, 0, 0);
-                        board_led_color_idx(LED_MID, 0u);  /* Bright GREEN = dead-on in tune! */
-                        board_led_set(LED_TREB, 0, 0, 0);
-                    } else if (c < -4 && c >= -15) {
-                        board_led_color_idx(LED_BASS, 3u); /* Yellow = slightly flat */
-                        board_led_color_idx(LED_MID,  0u); /* Green  = close! */
-                        board_led_set(LED_TREB, 0, 0, 0);
-                    } else if (c < -15) {
-                        board_led_color_idx(LED_BASS, 2u); /* Red = flat (tune up) */
-                        board_led_set(LED_MID,  0, 0, 0);
-                        board_led_set(LED_TREB, 0, 0, 0);
-                    } else if (c > 4 && c <= 15) {
-                        board_led_set(LED_BASS, 0, 0, 0);
-                        board_led_color_idx(LED_MID,  0u); /* Green  = close! */
-                        board_led_color_idx(LED_TREB, 3u); /* Yellow = slightly sharp */
-                    } else {
-                        board_led_set(LED_BASS, 0, 0, 0);
-                        board_led_set(LED_MID,  0, 0, 0);
-                        board_led_color_idx(LED_TREB, 2u); /* Red = sharp (tune down) */
-                    }
-                }
-            } else if (st->stomp_mode == 2u && st->ext_led_mode != 0u) {
-                /* Extended Cycle 4-LED Position Indicator (only when enabled in Extended mode!):
-                 *   Mode 1 (4/bank): A=Bass, B=Mid, C=Treble, D=Alt -> next bank color!
-                 *   Mode 2 (5/bank): A=Bass, B=Mid, C=Treble, D=Alt, E=ALL 4 -> next bank color!
-                 *   Mode 3 (Binary): 4-bit binary (1..15 in Bank 1 color, 16=ALL 4 in Bank 2 color) */
-                uint8_t step = st->ext_step;
-                uint8_t mask = 0u;
-                uint8_t col  = st->ext_bank_colors[0];
-                if (st->ext_led_mode == 1u) {
-                    uint8_t bank = (uint8_t)((step >> 2) & 3u);
-                    col  = st->ext_bank_colors[bank];
-                    mask = (uint8_t)(1u << (step & 3u));
-                } else if (st->ext_led_mode == 2u) {
-                    uint8_t bank = (uint8_t)((step / 5u) & 3u);
-                    uint8_t pos  = (uint8_t)(step % 5u);
-                    col  = st->ext_bank_colors[bank];
-                    mask = (pos < 4u) ? (uint8_t)(1u << pos) : 0x0Fu;
-                } else {
-                    uint8_t n = (uint8_t)(step + 1u);
-                    if (n <= 15u) {
-                        mask = n & 0x0Fu;
-                        col  = st->ext_bank_colors[0];
-                    } else {
-                        mask = 0x0Fu;
-                        col  = st->ext_bank_colors[1];
-                    }
-                }
-
-                for (int l = 0; l < 4; l++) {
-                    if (g_flash_ticks[l]) {
-                        board_led_set(l, (l == LED_ALT) ? 1 : 0, 1, 1);
-                    } else if (st->bypass) {
-                        board_led_set(l, 0, 0, 0);
-                    } else if (st->alt_layer && l == LED_ALT) {
-                        /* ALT layer: ALT blinks (v1.3.7), in the step's colour when it marks the step,
-                         * white otherwise; before, it only showed while ALT was the lit step. */
-                        if ((tick_count / 20u) & 1u) board_led_set(l, 0, 0, 0);
-                        else if (mask & (1u << l)) board_led_color_idx(l, col);
-                        else board_led_set(l, 1, 1, 1);
-                    } else if (mask & (1u << l)) {
-                        board_led_color_idx(l, col);
-                    } else {
-                        board_led_set(l, 0, 0, 0);
-                    }
-                }
-            } else {
-                /* Default Stock-compatible LEDs: ALT = preset color, Bass/Mid/Treble = live output meter */
-                if (g_flash_ticks[LED_ALT]) {
-                    board_led_set(LED_ALT, 1, 1, 1);
-                } else if (st->bypass) {
-                    board_led_set(LED_ALT, 0, 0, 0);
-                } else if (st->alt_layer && ((tick_count / 20u) & 1u)) {
-                    board_led_set(LED_ALT, 0, 0, 0);
-                } else if (st->route_mode == 2) {
-                    board_led_set(LED_ALT, 1, 1, ((tick_count / 15u) & 1u) ? 1 : 0);
-                } else {
-                    board_led_color_idx(LED_ALT, st->color_idx);
-                }
-
-                /* 3 small LEDs = live output level meter (or cyan flash when turning that knob) */
-                if (g_flash_ticks[LED_BASS]) board_led_set(LED_BASS, 0, 1, 1);
-                else board_led_set(LED_BASS, 0, (st->out_peak > 0.03f) ? 1 : 0, 0);
-
-                if (g_flash_ticks[LED_MID]) board_led_set(LED_MID, 0, 1, 1);
-                else board_led_set(LED_MID, (st->out_peak > 0.25f) ? 1 : 0, (st->out_peak > 0.25f) ? 1 : 0, 0);
-
-                if (g_flash_ticks[LED_TREB]) board_led_set(LED_TREB, 0, 1, 1);
-                else board_led_set(LED_TREB, (st->out_peak > 0.85f) ? 1 : 0, 0, 0);
-            }
-            pedal_led_cues_tick();
+            pedal_ui_tick(&cur_ctrl, tick_count, (g_backup_led_mode != 0u || g_led_override_active) ? 1 : 0);
         }
     }
 }

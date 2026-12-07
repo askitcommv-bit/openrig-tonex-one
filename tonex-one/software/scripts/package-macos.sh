@@ -17,6 +17,9 @@ set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+# Workspace root holding core/ and tonex-one/ (same layout in the public mirror).
+workspace=$(cd "$root/../.." && pwd)
+. "$workspace/core/packaging/release-hygiene.sh"
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 [ -n "$version" ] || { echo "No workspace version in Cargo.toml" >&2; exit 1; }
@@ -39,9 +42,14 @@ stem="OpenRig-for-ToneX-One-v$version-macOS"
 exe=tonex-one-software
 export MACOSX_DEPLOYMENT_TARGET=11.0
 
+release_path_remap "$workspace"
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
     rustup target add "$target" >/dev/null
-    cargo build --release --locked -p tonex-one-software --target "$target"
+    # Third-party build scripts and proc macros run during the build: never let them see the
+    # signing and notarization secrets (only the publishable TONE3000 key is compiled in).
+    env -u MACOS_SIGN_IDENTITY -u APPLE_ID -u APPLE_TEAM_ID -u APPLE_APP_PASSWORD \
+        -u MACOS_CERT_P12_BASE64 -u MACOS_CERT_PASSWORD \
+        cargo build --release --locked -p tonex-one-software --target "$target"
 done
 
 work="target/macos-package"
@@ -52,6 +60,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create -output "$app/Contents/MacOS/$exe" \
     "target/aarch64-apple-darwin/release/$exe" \
     "target/x86_64-apple-darwin/release/$exe"
+assert_no_local_paths "$workspace" "$app/Contents/MacOS/$exe"
 
 # Guard against issue #5: empty client_id when a key was supposed to be baked in.
 if [ -n "${TONE3000_PUBLISHABLE_KEY:-}" ]; then

@@ -2,6 +2,69 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.65] - 2026-12-07 (Bundled Firmware v1.3.45)
+
+Everything since the last published release, v1.4.33 (firmware v1.3.18). v1.4.34 to v1.4.64 were test builds and were not published. Names in brackets asked for it: GitHub issue numbers, r/tonex users (u/) and The Gear Forum thread #43 (laxu).
+
+### New: on the pedal
+- **Looper footswitch mode with three loops**: record, play and mute each loop, or all three at once (no overdub); about 82 s of stereo loop time shared between them. The knobs set the selected loop's level and its own Bass / Mid / Treble. Loops cross over seamlessly with no click at the seam. Every looper action can go on a key or a MIDI button. (u/mirapibe)
+- **Pedalboard footswitch mode**: the footswitch walks the signal chain one block at a time, tap to move, hold to switch the block on or off, and the knobs set that block's first four settings. In the app, the Footswitch drawer has a picker for the focused block, and the block shows a "PB" badge in the signal flow. Bass, Mid and Treble show where you are in the chain, counted in fours: Bass, Mid, Treble, all three, in green for blocks 1-4, then yellow, magenta and blue; they blink while the block is off. The picker shows each block's lights under it. (#22 @Castoneduck, u/Ismoketobaccoinabong)
+- **Choose what the 3-second stomp hold does**: Tuner (as before), Bypass or nothing. (#22, u/Ismoketobaccoinabong)
+- **Stomp Locks**: "Lock" on a block keeps it on or off when you change presets, so a delay stays on when you flip from clean to dirty. (u/quinistardust)
+- **Pedal knobs can take any setting**, also master volume, input trim, headphone boost and the A/B split's blend. A picker in the knob drawer shows what each knob does and lets you click to reassign it. (laxu, u/Ismoketobaccoinabong)
+- **ALT Mid sets the compressor**, as printed on the stock pedal (was delay mix). (laxu)
+
+### New: effects and sound
+- **Audio Freeze**: holds the last moment as a pad under your playing, latching or momentary, on a key, a MIDI button or CC 33. (u/Haunting-Low-1161)
+- **Intelligent harmonizer** that follows a key and scale. (u/Haunting-Low-1161)
+- **Two 2-second stereo delays**, each with its own memory (before: 435 ms shared). (hubula)
+- **4-Tap Modulated Stereo Delay**. (u/this_is_me_drunk)
+- **Low Cut and High Cut on delay and reverb**, and **Kill Dry (100% wet)** on the delay, which can go on a key, a MIDI button or CC 36. (laxu)
+- **Downward Expander gate** (ratio, soft knee, smooth closing). Every gate can listen to the guitar input instead of its own place in the chain. (u/Routine_Web2699, laxu)
+- **Drop Tune**: 0 to -12 semitones for alternate tunings. (u/mirapibe)
+- **SD-1 overdrive**. (laxu)
+- **EQ**: 5-Band Mesa Mark graphic EQ, a 5-band parametric EQ, low/high cut slopes from 6 to 24 dB/oct, and voicings picked from two rows, Tone stacks and Multi-band. Low/high cuts sit apart from the bands, and the mouse wheel only moves a band you clicked first. (laxu)
+- **Cab**: mix two custom IRs, mute one mic of a built-in cab, low/high cut slopes, and the IR folder and recent IRs are remembered. (laxu)
+- **Acoustic Simulator v2**: Dreadnought, Jumbo, Parlor, Nylon and two 12-strings, with a 12-string that no longer warbles like a chorus. (u/mirapibe)
+- **NAM**: input and output shown in dB, Auto-Level Match per preset and on NAM 2, and a 0-40 ms align delay to line up or double two amps. (u/rvsrene)
+- **Output Mode**: left side with the cab for front of house, right side without it for a stage amp. (u/howcoolwas69)
+
+### New: in the app
+- **MIDI Learn on every effect setting**, with a badge showing which CC controls it; mappings are kept on the pedal.
+- **Double-click any slider to reset it**. (laxu)
+- **A full backup is made by itself before every firmware update**.
+- **Pedal / PC banner**: says when what is on the pedal differs from what is on the PC, and lets you choose which to keep.
+- **Firmware window, Step 1**: "Back to the installed firmware" while a firmware runs from RAM.
+- **Auto-save** can go on a key or a MIDI button; the pedal's lights show it switching when you toggle it in the app.
+
+### Fixed
+- **Long values show in full** next to their sliders, for example Pent Minor and 50% (Dual) on the Intelligent Harmonizer. They were cut off.
+- **Preset switches no longer click**, also when scrolling quickly through presets and on the USB audio. Delay and reverb tails follow the Trails setting.
+- **The noise gate no longer restarts on a preset switch**: it stays closed instead of letting a burst of hiss through. ([#24](https://github.com/askitcommv-bit/openrig-tonex-one/issues/24) @jbrydges)
+- **Connecting no longer overwrites the pedal's presets** with the PC's setlist; unsaved edits survive preset switches and unplugging; saved presets survive running a firmware from RAM and firmware updates. ([#21](https://github.com/askitcommv-bit/openrig-tonex-one/issues/21) @ikaridubwarrior-prog)
+- **Block Settings no longer jumps back** when you click inside it while it has a scroll bar. ([#20](https://github.com/askitcommv-bit/openrig-tonex-one/issues/20) @jbrydges)
+- **Loading a TONE3000 capture keeps the rest of the preset** (cab, A/B split). (laxu)
+- **Level settings can be exactly 0.0 dB** (they stopped at +0.1). (laxu)
+- **Changing a custom IR marks the preset unsaved**. (laxu)
+- **Tempo sync on Slapback** offers only divisions that fit. (laxu)
+- **"Change effect type" says "Equalizer (EQ)"** instead of "Tone Stack EQ". (laxu)
+- **No pop when the pedal powers up or down** (the output fades in and out). ([#18](https://github.com/askitcommv-bit/openrig-tonex-one/issues/18) @robbah99)
+- **The pedal's looper knobs work from any position** (Volume did nothing on a loop at 100%).
+- **Keys for footswitch modes** send the right values, and Pedalboard mode is no longer stored as A/B Dual.
+- **Releasing a latched Audio Freeze** from a key or button works.
+- **The cab's mic distance preview** scales correctly in the front view.
+- **The firmware status** no longer shows a stale RAM / installed state.
+- **Five quick ALT taps (auto-save on / off) in Looper mode** leave the knob layer and the selected loop where they were (the knobs used to end up on the ALT layer).
+
+### Changed
+- **Your data and backups** move to `%APPDATA%\openrig\tonex-one` (macOS: `~/Library/Application Support/openrig/tonex-one`), copied over once from the old folder, which is left as it was.
+- **Looper card**: Loop 1 / 2 / 3 / All in its header, three aligned loop cards with meters, and each loop's tone; on older firmware a note says which version it needs.
+- **Firmware install**: the installed firmware now has a second part, copied into the pedal's SDRAM at start-up, which holds the looper, freeze, long delays, Acoustic Sim and NAM align.
+
+### Security
+- **The TONE3000 sign-in token only goes to tone3000.com over HTTPS**, never to another host a capture link names; the macOS build keeps signing secrets away from the build. (Richard_G, The Gear Forum #63)
+- **Release builds no longer contain paths from the build machine.**
+
 ## [v1.4.33] - 2026-12-06 (Bundled Firmware v1.3.18)
 
 ### Added

@@ -24,7 +24,8 @@ pub enum Intent {
     KeyForget(Target),
     KeyClear,
     Tonex(crate::tonex::TonexIntent),
-    TogglePanel(String),
+    /// What a mapped key does: the same as a MIDI button mapped to that function.
+    ControlAction(pod_midi::router::TonexAction),
     OpenFirmware,
     FirmwareBootRam,
     FirmwareBackupStock,
@@ -41,4 +42,6 @@ pub struct UiState {
     pub tone3000: crate::views::tone3000::Draft,
     /// A MIDI learn waiting on "the pedal's MIDI memory is full".
     pub midi_full_prompt: Option<Target>,
+    /// Screenshot scenes: a stand-in MIDI controller and its mappings (`OPENRIG_SHOT` only).
+    pub demo_midi: Option<pod_midi::router::Router>,
 }

@@ -3,18 +3,26 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Returns `<APPDATA | XDG_DATA_HOME | ~/.local/share>/<app_dir_name>`, or
-/// `~/Library/Application Support/<app_dir_name>` on macOS.
-#[cfg(target_os = "macos")]
-pub fn data_dir_for(app_dir_name: &str) -> PathBuf {
-    std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Library/Application Support"))
-        .unwrap_or_else(std::env::temp_dir)
-        .join(app_dir_name)
+fn join_rel(base: PathBuf, rel: &str) -> PathBuf {
+    rel.split('/')
+        .filter(|s| !s.is_empty())
+        .fold(base, |p, seg| p.join(seg))
 }
 
 /// Returns `<APPDATA | XDG_DATA_HOME | ~/.local/share>/<app_dir_name>`, or
 /// `~/Library/Application Support/<app_dir_name>` on macOS.
+/// Forward slashes in `app_dir_name` (e.g. `"openrig/tonex-one"`) become native path separators.
+#[cfg(target_os = "macos")]
+pub fn data_dir_for(app_dir_name: &str) -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Application Support"))
+        .unwrap_or_else(std::env::temp_dir);
+    join_rel(base, app_dir_name)
+}
+
+/// Returns `<APPDATA | XDG_DATA_HOME | ~/.local/share>/<app_dir_name>`, or
+/// `~/Library/Application Support/<app_dir_name>` on macOS.
+/// Forward slashes in `app_dir_name` (e.g. `"openrig/tonex-one"`) become native path separators.
 #[cfg(not(target_os = "macos"))]
 pub fn data_dir_for(app_dir_name: &str) -> PathBuf {
     let base = std::env::var_os("APPDATA")
@@ -22,7 +30,127 @@ pub fn data_dir_for(app_dir_name: &str) -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join(app_dir_name)
+    join_rel(base, app_dir_name)
+}
+
+/// Screenshot mode: points this process's per-user data folder ([`data_dir_for`]) at an empty
+/// folder `name` in the temp folder, emptied first. Nothing the user saved (setlists, key and MIDI
+/// maps, downloads, sign-ins, window size) shows up in a screenshot, and nothing of theirs is
+/// written over. Call it first thing in `main`, before any other thread starts. Returns the folder.
+pub fn use_empty_data_root(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::create_dir_all(&root);
+    std::env::set_var("APPDATA", &root);
+    std::env::set_var("XDG_DATA_HOME", &root);
+    #[cfg(target_os = "macos")]
+    std::env::set_var("HOME", &root);
+    root
+}
+
+const MIGRATION_MARKER: &str = ".migrated_from_legacy";
+
+fn copy_dir_missing(src: &Path, dst: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_dir_missing(&src_path, &dst_path)?;
+        } else if ty.is_file() && !dst_path.exists() {
+            let _ = std::fs::copy(&src_path, &dst_path);
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_json_dir_prefix(path: &Path, legacy_dir: &Path, dst_dir: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let old_s = legacy_dir.to_string_lossy();
+    let new_s = dst_dir.to_string_lossy();
+    if old_s.is_empty() || old_s == new_s {
+        return;
+    }
+    let old_esc = old_s.replace('\\', "\\\\");
+    let new_esc = new_s.replace('\\', "\\\\");
+    let old_fwd = old_s.replace('\\', "/");
+    let new_fwd = new_s.replace('\\', "/");
+
+    let mut updated = text.replace(&old_esc, &new_esc);
+    if old_fwd != old_esc {
+        updated = updated.replace(&old_fwd, &new_fwd);
+    }
+    if old_s != old_esc && old_s != old_fwd {
+        updated = updated.replace(old_s.as_ref(), new_s.as_ref());
+    }
+    if updated != text {
+        let _ = write_atomic(path, updated.as_bytes());
+    }
+}
+
+/// One-time non-destructive migration of selected files and subdirectories from a legacy
+/// data directory into a per-target OpenRig directory (e.g. `openrig/tonex-one`).
+///
+/// - Guarded by `<dst_dir>/.migrated_from_legacy`, so it runs at most once.
+/// - Never overwrites files that already exist in `dst_dir`.
+/// - Never modifies or removes anything in `legacy_dir` (kept intact as an extra safety net).
+/// - Rewrites embedded `legacy_dir` path prefixes inside newly copied `rewrite_json_paths` files.
+pub fn migrate_legacy_dir(
+    legacy_dir: &Path,
+    dst_dir: &Path,
+    files: &[&str],
+    dirs: &[&str],
+    rewrite_json_paths: &[&str],
+) -> io::Result<bool> {
+    if legacy_dir == dst_dir {
+        return Ok(false);
+    }
+    let marker = dst_dir.join(MIGRATION_MARKER);
+    if marker.exists() {
+        return Ok(false);
+    }
+    if !legacy_dir.is_dir() {
+        return Ok(false);
+    }
+
+    let mut copied_any = false;
+    let mut copied_files: Vec<&str> = Vec::new();
+    for &fname in files {
+        let src = legacy_dir.join(fname);
+        if src.is_file() {
+            std::fs::create_dir_all(dst_dir)?;
+            let dst = dst_dir.join(fname);
+            if !dst.exists() {
+                std::fs::copy(&src, &dst)?;
+                copied_any = true;
+                copied_files.push(fname);
+            }
+        }
+    }
+    for &dname in dirs {
+        let src = legacy_dir.join(dname);
+        if src.is_dir() {
+            std::fs::create_dir_all(dst_dir)?;
+            copy_dir_missing(&src, &dst_dir.join(dname))?;
+            copied_any = true;
+        }
+    }
+    for &jname in rewrite_json_paths {
+        if copied_files.contains(&jname) {
+            rewrite_json_dir_prefix(&dst_dir.join(jname), legacy_dir, dst_dir);
+        }
+    }
+
+    std::fs::create_dir_all(dst_dir)?;
+    let _ = write_atomic(
+        &marker,
+        format!("migrated_from={}\n", legacy_dir.display()).as_bytes(),
+    );
+    Ok(copied_any)
 }
 
 /// Path to a per-controller MIDI mapping JSON file inside `data_dir/midi/`.
@@ -174,5 +302,84 @@ mod tests {
     #[test]
     fn safe_file_name_sanitizes() {
         assert_eq!(safe_file_name("APC mini mk2 / Ch 1"), "APC_mini_mk2___Ch_1");
+    }
+
+    #[test]
+    fn data_dir_for_supports_nested_target_subfolders() {
+        let p = data_dir_for("openrig/tonex-one");
+        let comps: Vec<String> = p
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let n = comps.len();
+        assert!(n >= 2);
+        assert_eq!(comps[n - 2], "openrig");
+        assert_eq!(comps[n - 1], "tonex-one");
+    }
+
+    #[test]
+    fn migrate_legacy_dir_copies_selected_files_rewrites_json_paths_and_leaves_legacy_intact() {
+        let root = std::env::temp_dir().join(format!("openrig_mig_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let legacy = root.join("pod-hd-open");
+        let dst = root.join("openrig").join("tonex-one");
+        std::fs::create_dir_all(legacy.join("tone3000").join("amp1")).unwrap();
+        std::fs::create_dir_all(legacy.join("backups").join("auto")).unwrap();
+
+        let cap_in_legacy = legacy.join("tone3000").join("amp1").join("clean.nam");
+        std::fs::write(&cap_in_legacy, b"NAM_DATA").unwrap();
+        std::fs::write(legacy.join("backups").join("stock.bin"), b"STOCK").unwrap();
+        std::fs::write(legacy.join("library.bin"), b"POD_ONLY_DATA").unwrap();
+
+        let presets_json = serde_json::json!({
+            "nam_path": cap_in_legacy.to_string_lossy(),
+            "external_path": "D:\\External\\cab.wav"
+        })
+        .to_string();
+        std::fs::write(legacy.join("tonex_presets.json"), &presets_json).unwrap();
+
+        let migrated = migrate_legacy_dir(
+            &legacy,
+            &dst,
+            &["tonex_presets.json"],
+            &["tone3000", "backups"],
+            &["tonex_presets.json"],
+        )
+        .unwrap();
+        assert!(migrated);
+
+        // Selected files and subdirs copied; POD-only file skipped; legacy kept intact.
+        assert!(dst.join("tonex_presets.json").is_file());
+        assert!(dst.join("tone3000").join("amp1").join("clean.nam").is_file());
+        assert!(dst.join("backups").join("stock.bin").is_file());
+        assert!(!dst.join("library.bin").exists());
+        assert!(legacy.join("tonex_presets.json").is_file());
+        assert!(legacy.join("library.bin").is_file());
+
+        // Embedded path inside copied JSON points to the new `openrig/tonex-one` folder; external path untouched.
+        let new_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dst.join("tonex_presets.json")).unwrap())
+                .unwrap();
+        let expected_cap = dst.join("tone3000").join("amp1").join("clean.nam");
+        assert_eq!(new_json["nam_path"].as_str().unwrap(), expected_cap.to_string_lossy());
+        assert_eq!(new_json["external_path"].as_str().unwrap(), "D:\\External\\cab.wav");
+
+        // Second call is idempotent and never overwrites newer edits in `dst`.
+        std::fs::write(dst.join("tonex_presets.json"), r#"{"edited":true}"#).unwrap();
+        let second = migrate_legacy_dir(
+            &legacy,
+            &dst,
+            &["tonex_presets.json"],
+            &["tone3000", "backups"],
+            &["tonex_presets.json"],
+        )
+        .unwrap();
+        assert!(!second);
+        assert_eq!(
+            std::fs::read_to_string(dst.join("tonex_presets.json")).unwrap(),
+            r#"{"edited":true}"#
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

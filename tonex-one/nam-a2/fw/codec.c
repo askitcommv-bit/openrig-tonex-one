@@ -236,6 +236,17 @@ static void sai1_isr(void) {
     }
 }
 
+static uint8_t g_last_dac_reg  = 0x18u; /* default 0.0 dB */
+static uint8_t g_last_adc_reg  = 0x22u; /* default 0.0 dB (step 2) */
+static uint8_t g_codec_unmuted = 0u;    /* 0 while muted during boot so HP boost ramps in */
+
+static void codec_write_dac_vol(uint8_t reg_val) {
+    (void)i2c_write_reg(0x10u, 0x0Eu, reg_val);
+    (void)i2c_write_reg(0x10u, 0x0Fu, reg_val);
+    (void)i2c_write_reg(0x10u, 0x10u, reg_val);
+    (void)i2c_write_reg(0x10u, 0x11u, reg_val);
+}
+
 int codec_init(void) {
     memset(&g_cstats, 0, sizeof(g_cstats));
     g_hw_rx_wr = g_hw_rx_rd = 0;
@@ -364,10 +375,13 @@ int codec_init(void) {
     ok &= i2c_write_reg(0x10, 0x07, 0x30); /* ADC1R 0 dB digital vol */
     ok &= i2c_write_reg(0x10, 0x0B, 0x00); /* Differential analog input */
     ok &= i2c_write_reg(0x10, 0x0D, 0x00); /* ADC unmuted, HPF enabled */
-    ok &= i2c_write_reg(0x10, 0x0E, 0x18); /* DAC1L 0.0 dB default (adjustable 0..+12 dB via CC 24) */
-    ok &= i2c_write_reg(0x10, 0x0F, 0x18); /* DAC1R 0.0 dB */
-    ok &= i2c_write_reg(0x10, 0x10, 0x18); /* DAC2L 0.0 dB */
-    ok &= i2c_write_reg(0x10, 0x11, 0x18); /* DAC2R 0.0 dB */
+    /* Start DAC digital volume at -60 dB (0x90) while muted; codec_unmute() soft-ramps to target. */
+    g_codec_unmuted = 0u;
+    g_last_dac_reg  = 0x18u;
+    ok &= i2c_write_reg(0x10, 0x0E, 0x90); /* DAC1L soft-muted (-60 dB) until codec_unmute() */
+    ok &= i2c_write_reg(0x10, 0x0F, 0x90); /* DAC1R */
+    ok &= i2c_write_reg(0x10, 0x10, 0x90); /* DAC2L */
+    ok &= i2c_write_reg(0x10, 0x11, 0x90); /* DAC2R */
     ok &= i2c_write_reg(0x10, 0x12, 0x04); /* TDM128 stereo routing: DAC1=Slots 0/1, DAC2=Slots 2/3! */
     ok &= i2c_write_reg(0x10, 0x13, 0x05); /* De-emphasis OFF */
     ok &= i2c_write_reg(0x10, 0x14, 0x0A); /* DAC unmuted, short-delay sharp roll-off */
@@ -390,13 +404,24 @@ int codec_init(void) {
     g_cstats.last_adc_r_pk = 0;
     __asm__ volatile("cpsie i" ::: "memory");
 
-    /* Stay muted: caller applies persisted HP Boost / Input Trim, then codec_unmute() (#18). */
+    /* Stay muted: the caller applies HP Boost / Input Trim, then codec_unmute(). */
     return ok;
 }
 
 void codec_unmute(void) {
-    /* 1/4" Headphone/Line Output (GPIO_AD_B0_03 = LOW -> TP19 = 11 mV, exact Stock match!) */
+    /* 1. Release analog output mute (GPIO_AD_B0_03 = LOW) while DAC sits at -60 dB digital silence */
     GPIO1_DR &= ~(1u << 3);
+    board_delay_ms(8);
+    /* 2. Soft-ramp AK4619VN DAC digital volume up to target (~32 ms total) for pop-free headphones */
+    uint8_t target = g_last_dac_reg;
+    uint8_t v = 0x78u; /* -48.0 dB */
+    while (v > target) {
+        codec_write_dac_vol(v);
+        board_delay_ms(2);
+        v = (v > (uint8_t)(target + 6u)) ? (uint8_t)(v - 6u) : target;
+    }
+    codec_write_dac_vol(target);
+    g_codec_unmuted = 1u;
 }
 
 uint32_t codec_rx_available(void) {
@@ -495,18 +520,14 @@ void codec_set_tx_volume(float v) {
     g_tx_vol_q15 = (int32_t)(v * 32768.0f + 0.5f);
 }
 
-static uint8_t g_last_dac_reg = 0x18u; /* default 0.0 dB */
-static uint8_t g_last_adc_reg = 0x22u; /* default 0.0 dB (step 2) */
-
 void codec_set_hp_boost_steps(uint8_t steps) {
     if (steps > 24u) steps = 24u;
     uint8_t reg_val = (uint8_t)(0x18u - steps); /* 0x18 = 0.0 dB .. 0x00 = +12.0 dB (0.5 dB/step) */
     if (reg_val == g_last_dac_reg) return;
     g_last_dac_reg = reg_val;
-    (void)i2c_write_reg(0x10u, 0x0Eu, reg_val);
-    (void)i2c_write_reg(0x10u, 0x0Fu, reg_val);
-    (void)i2c_write_reg(0x10u, 0x10u, reg_val);
-    (void)i2c_write_reg(0x10u, 0x11u, reg_val);
+    if (g_codec_unmuted) {
+        codec_write_dac_vol(reg_val);
+    }
 }
 
 void codec_set_adc_gain_step(uint8_t step) {
@@ -549,6 +570,10 @@ void codec_resume_after_flash(void) {
 }
 
 void codec_shutdown(void) {
+    /* Soft-mute DAC digital volume before engaging analog mute (AD_B0_03 HIGH) */
+    g_codec_unmuted = 0u;
+    codec_write_dac_vol(0xFFu);
+    board_delay_ms(4);
     /* Engage anti-pop output mute (AD_B0_03 HIGH) before stopping SAI1 / AK4619VN */
     GPIO1_DR |= (1u << 3);
     board_delay_ms(10);
