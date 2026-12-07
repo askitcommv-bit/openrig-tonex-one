@@ -1,7 +1,7 @@
 # OpenRig adoption ledger
 
 Shared features that every OpenRig target should have, and which targets have them. Read this
-**before changing, building or bumping any target**. That rule is in `C:\AIdev\OpenRig\AGENTS.md`.
+**before changing, building or bumping any target**. That rule is in the workspace root's `AGENTS.md`.
 
 Targets: **ToneX** = OpenRig for ToneX One (`tonex-one/software`) · **POD** = OpenRig for POD HD Pro
 (`pod-hd-pro`) · **Standalone** = OpenRig Standalone (`standalone`).
