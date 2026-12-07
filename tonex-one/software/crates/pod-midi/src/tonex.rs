@@ -1897,7 +1897,7 @@ mod tests {
         println!("Live telemetry: {t:?}");
         assert_eq!(t.fw_major, 1);
 
-        let namb = std::path::Path::new(r"C:\AIdev\ToneX One\nam-a2\deps\tone3000-embedded\weights\a2lite.namb");
+        let namb = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../nam-a2/deps/tone3000-embedded/weights/a2lite.namb"));
         let (name, weights) = extract_a2lite_weights(namb).expect("parse a2lite.namb");
         assert_eq!(weights.len(), A2LITE_WEIGHT_COUNT);
         let t0 = std::time::Instant::now();
