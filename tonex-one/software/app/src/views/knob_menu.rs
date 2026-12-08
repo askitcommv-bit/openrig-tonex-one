@@ -290,6 +290,12 @@ fn default_param_labels(eff_blk: usize) -> [&'static str; 4] {
     }
 }
 
+/// The name of block `blk`'s setting `pidx` (0-3) while it runs `model`: the editor slider's
+/// label once a card has shown it, else the usual one for that kind of block.
+pub fn setting_label(ctx: &egui::Context, blk: usize, model: u8, pidx: usize) -> String {
+    setting_name(ctx, blk, pidx).unwrap_or_else(|| default_param_labels(fx_effective_block(blk, model))[pidx.min(3)].to_string())
+}
+
 fn param_label_for(ctx: &egui::Context, p: &Published, blk: usize, pidx: usize) -> String {
     if let Some(cached) = setting_name(ctx, blk, pidx) {
         return cached;

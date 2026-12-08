@@ -1793,7 +1793,7 @@ impl InspectorHost for TonexCards<'_, '_> {
     }
 }
 
-fn midi_note_label(note: u8) -> String {
+pub(super) fn midi_note_label(note: u8) -> String {
     const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
     let name = NAMES[(note % 12) as usize];
     let oct = (note as i32 / 12) - 1;
@@ -1852,7 +1852,7 @@ fn show_tuner_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
 
 /// Returns the LED color actually displayed on the physical ToneX One pedal for `slot`, plus
 /// `Some((cycle_step, led_mask))` when Extended Cycle 4-LED indicator mode governs that slot.
-fn slot_pedal_led_color(tonex: &TonexManager, slot: u8) -> (Color32, Option<(usize, u8)>) {
+pub(super) fn slot_pedal_led_color(tonex: &TonexManager, slot: u8) -> (Color32, Option<(usize, u8)>) {
     if tonex.stomp_mode == 2 && tonex.ext_led_mode != 0 {
         let count = (tonex.ext_count as usize).clamp(2, NUM_SLOTS);
         if let Some(step) = (0..count).find(|&i| tonex.ext_slots[i] == slot) {
@@ -1922,7 +1922,7 @@ fn preset_color_swatches(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
     }
 }
 
-fn looper_fold_label(tonex: &TonexManager, arrow: &str) -> (String, Color32) {
+pub(super) fn looper_fold_label(tonex: &TonexManager, arrow: &str) -> (String, Color32) {
     let recording = tonex.looper_loops.iter().any(|l| l.0 == 1);
     let playing = tonex.looper_loops.iter().any(|l| l.0 == 2);
     let muted = tonex.looper_loops.iter().any(|l| l.0 == 3);
@@ -3030,7 +3030,7 @@ fn output_inspector_card(
 }
 
 /// The model / capture name a block tile shows.
-fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
+pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
     let fb = tonex.fx[blk];
     let eff_blk = fx_effective_block(blk, fb.model);
     let sub_m = fx_sub_model(blk, fb.model);

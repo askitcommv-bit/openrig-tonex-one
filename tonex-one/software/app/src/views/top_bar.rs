@@ -130,6 +130,13 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                         }
                         shell.show_update_button(ui, ctx);
                         if ui
+                            .button("Stage")
+                            .on_hover_text("Stage view: full screen with the current preset, its notes and big previous / next buttons, for playing live (Esc to leave)")
+                            .clicked()
+                        {
+                            out.push(Intent::StageView(true));
+                        }
+                        if ui
                             .button("Reconnect")
                             .on_hover_text("Reconnect ToneX One USB MIDI")
                             .clicked()

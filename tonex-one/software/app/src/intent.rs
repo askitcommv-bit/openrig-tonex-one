@@ -41,6 +41,8 @@ pub enum Intent {
     KeyCancelLearn,
     KeyForget(Target),
     KeyClear,
+    /// Enter (`true`) or leave Stage view, the full-screen live screen.
+    StageView(bool),
     Tonex(crate::tonex::TonexIntent),
     /// What a mapped key does: the same as a MIDI button mapped to that function.
     ControlAction(pod_midi::router::TonexAction),
@@ -66,4 +68,8 @@ pub struct UiState {
     pub displays_open: bool,
     /// Screenshot scenes: a stand-in MIDI controller and its mappings (`OPENRIG_SHOT` only).
     pub demo_midi: Option<pod_midi::router::Router>,
+    /// Stage view (full screen, for playing live) is showing instead of the editor.
+    pub stage_view: bool,
+    /// The window was already full screen when Stage view opened.
+    pub was_fullscreen: bool,
 }

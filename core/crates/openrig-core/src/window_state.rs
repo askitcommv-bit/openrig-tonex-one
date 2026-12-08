@@ -54,7 +54,8 @@ impl WindowState {
     ) -> Option<WindowState> {
         ctx.input(|i| {
             let vp = i.viewport();
-            if vp.minimized == Some(true) {
+            // Minimized or full screen (e.g. a stage view): keep the normal window's size and place.
+            if vp.minimized == Some(true) || vp.fullscreen == Some(true) {
                 return prev.cloned();
             }
             let maximized = vp.maximized.unwrap_or(false);
