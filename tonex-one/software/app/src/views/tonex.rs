@@ -617,6 +617,7 @@ pub fn show_library(
                     let setlist_on_pedal = tonex.is_active_setlist_on_pedal();
                     let mask = if setlist_on_pedal { tonex.valid_mask } else { 0 };
                     let mut start_rename: Option<(u8, String)> = None;
+                    let mut start_notes: Option<u8> = None;
                     for s in 0..NUM_SLOTS {
                         let s_u8 = s as u8;
                         let is_active = setlist_on_pedal && active == s_u8;
@@ -625,6 +626,7 @@ pub fn show_library(
                         let is_renaming = tonex.renaming_slot.as_ref().is_some_and(|(rs, _, _)| *rs == s_u8);
                         let loaded_hw = (mask & (1u16 << s)) != 0;
                         let raw_name = tonex.presets()[s].name.clone();
+                        let notes = tonex.presets()[s].notes.trim().to_string();
                         let title = if raw_name.is_empty() {
                             if loaded_hw { format!("Slot {} (Loaded)", s + 1) } else { format!("Slot {} (Empty)", s + 1) }
                         } else {
@@ -665,9 +667,10 @@ pub fn show_library(
                         let (rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
                         let row_id = ui.make_persistent_id(("tonex_slot_row", s));
                         let row_sense = if is_renaming { Sense::hover() } else { Sense::click_and_drag() };
+                        let row_tip = "Click to select · Double-click to rename · Drag to swap · Right-click: Rename / Notes / Duplicate / Save / MIDI";
                         let resp = ui
                             .interact(rect, row_id, row_sense)
-                            .on_hover_text("Click to select · Double-click to rename · Drag to swap · Right-click: Rename / Duplicate / Save / MIDI");
+                            .on_hover_text(if notes.is_empty() { row_tip.to_owned() } else { format!("{notes}\n\n{row_tip}") });
                         if !is_renaming {
                             resp.dnd_set_drag_payload(DraggedTonexSlot(s_u8));
                         }
@@ -766,6 +769,10 @@ pub fn show_library(
                             if used > 0.0 {
                                 title_right = (title_right - used - 3.0).max(title_left);
                             }
+                            if !notes.is_empty() {
+                                painter.text(pos2(title_right, top_cy), egui::Align2::RIGHT_CENTER, "✎", egui::FontId::proportional(12.0), theme::MUTED);
+                                title_right = (title_right - 16.0).max(title_left);
+                            }
 
                             let title_rect = egui::Rect::from_min_max(
                                 pos2(title_left, rect.top() + 3.0),
@@ -843,6 +850,10 @@ pub fn show_library(
                                 start_rename = Some((s_u8, raw_name.clone()));
                                 ui.close_menu();
                             }
+                            if ui.button("Notes…").on_hover_text("Your own notes for this preset: song, cues, pickup… Shown in Stage view.").clicked() {
+                                start_notes = Some(s_u8);
+                                ui.close_menu();
+                            }
                             if ui.button("Duplicate to Slot…").clicked() {
                                 out.push(Intent::Tonex(TonexIntent::OpenDuplicateModal(s_u8)));
                                 ui.close_menu();
@@ -877,6 +888,9 @@ pub fn show_library(
                     }
                     if let Some((slot, name)) = start_rename {
                         tonex.renaming_slot = Some((slot, name, true));
+                    }
+                    if let Some(slot) = start_notes {
+                        tonex.editing_notes = Some((tonex.active_setlist, slot, tonex.presets()[slot as usize].notes.clone()));
                     }
                 });
             };
@@ -938,6 +952,54 @@ pub fn show_clear_slot_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mu
         Some(true) => out.push(Intent::Tonex(TonexIntent::ClearSlot(slot))),
         Some(false) => out.push(Intent::Tonex(TonexIntent::CancelClearSlot)),
         None => {}
+    }
+}
+
+/// Modal editor for a preset's notes (`TonexManager::editing_notes`).
+pub fn show_notes_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out: &mut Vec<Intent>) {
+    let Some((setlist, slot, mut draft)) = tonex.editing_notes.clone() else { return };
+    let idx = (slot as usize).min(NUM_SLOTS - 1);
+    let title = {
+        let n = tonex.setlists.get(setlist).and_then(|sl| sl.slots.get(idx)).map_or("", |p| p.name.as_str());
+        if n.is_empty() { format!("Slot {:02}", idx + 1) } else { format!("{:02} \"{n}\"", idx + 1) }
+    };
+    let mut close = false;
+
+    let modal = egui::Modal::new(egui::Id::new("tonex-notes-dialog")).show(ctx, |ui| {
+        ui.set_width(460.0);
+        ui.heading(format!("Notes · {title}"));
+        ui.add_space(4.0);
+        ui.label(RichText::new("Song, cues, capo, which pickup… Shown in Stage view. Saved with the preset and its exports; nothing goes to the pedal.").size(11.5).color(theme::MUTED));
+        ui.add_space(6.0);
+        let r = ui.add(
+            egui::TextEdit::multiline(&mut draft)
+                .desired_width(f32::INFINITY)
+                .desired_rows(8)
+                .char_limit(2000)
+                .hint_text("e.g. Capo 2 · neck pickup · solo after the 2nd chorus"),
+        );
+        if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+            r.request_focus();
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button(RichText::new("Save").strong().color(theme::OK)).clicked() {
+                out.push(Intent::Tonex(TonexIntent::SetSlotNotes { setlist, slot, notes: draft.trim_end().to_string() }));
+                close = true;
+            }
+            if ui.button("Cancel").clicked() {
+                close = true;
+            }
+        });
+    });
+
+    // Esc cancels; a stray click beside the dialog doesn't throw the typing away. (Read Esc before
+    // `should_close`, which consumes it.)
+    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if close || (modal.should_close() && esc) {
+        tonex.editing_notes = None;
+    } else {
+        tonex.editing_notes = Some((setlist, slot, draft));
     }
 }
 

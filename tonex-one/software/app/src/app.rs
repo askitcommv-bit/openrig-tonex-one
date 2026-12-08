@@ -325,6 +325,7 @@ impl RigModule for TonexOneRig {
             });
         views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
         views::tonex::show_clear_slot_popup(ctx, &self.tonex, &mut out);
+        views::tonex::show_notes_dialog(ctx, &mut self.tonex, &mut out);
         views::tonex::show_cpu_warn_popup(ctx, &mut self.tonex);
         views::tonex::show_limit_popup(ctx, &mut self.tonex);
         views::tonex::show_delay_cap_popup(ctx, &self.tonex, &mut out);

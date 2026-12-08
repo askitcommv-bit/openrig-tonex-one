@@ -177,6 +177,9 @@ pub struct TonexPreset {
     pub nam1_meta_note: String,
     #[serde(default)]
     pub nam2_meta_note: String,
+    /// The player's own notes for this preset (song, cues, pickup…): app-only, never sent to the pedal.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
     #[serde(default)]
     pub cab1_ir_path: Option<String>,
     #[serde(default)]
@@ -305,6 +308,7 @@ impl Default for TonexPreset {
             nam2_name: String::new(),
             nam1_meta_note: String::new(),
             nam2_meta_note: String::new(),
+            notes: String::new(),
             cab1_ir_path: None,
             cab1_ir_name: String::new(),
             cab2_ir_path: None,
@@ -636,6 +640,8 @@ pub enum TonexIntent {
     SetCc { cc: u8, value: u8 },
     ToggleBypass,
     RenameSlot { slot: u8, name: String },
+    /// Set a preset's notes (saved to the bank at once; app-only, nothing goes to the pedal).
+    SetSlotNotes { setlist: usize, slot: u8, notes: String },
     SaveSlot(u8),
     RevertSlot(u8),
     /// Save the pedal's stored preset for `slot` into `tonex_presets.json` (resolves PedalDiffersFromPc).
@@ -980,6 +986,8 @@ pub struct TonexManager {
     pub clear_prompt: Option<u8>,
     /// Inline preset rename state in the sidebar: `(slot, draft_text, just_opened)`.
     pub renaming_slot: Option<(u8, String, bool)>,
+    /// Preset notes editor: `(setlist, slot, draft_text)`.
+    pub editing_notes: Option<(usize, u8, String)>,
     pub nam1_ready: bool,
     pub nam2_ready: bool,
     pub cab1_ir_ready: bool,
@@ -1264,6 +1272,7 @@ impl TonexManager {
             dup_modal: None,
             clear_prompt: None,
             renaming_slot: None,
+            editing_notes: None,
             nam1_ready: true,
             nam2_ready: false,
             cab1_ir_ready: false,
@@ -3573,6 +3582,14 @@ impl TonexManager {
                     }
                 }
             }
+            TonexIntent::SetSlotNotes { setlist, slot, notes } => {
+                if let Some(p) = self.setlists.get_mut(setlist).and_then(|sl| sl.slots.get_mut(slot as usize)) {
+                    if p.notes != notes {
+                        p.notes = notes;
+                        self.save_bank();
+                    }
+                }
+            }
             TonexIntent::SaveSlot(slot) => {
                 let slot = slot & 0x0F;
                 let idx = (slot as usize).min(NUM_SLOTS - 1);
@@ -5847,6 +5864,18 @@ mod knob_mode_tests {
         assert_eq!(p.knob_mode(), KnobMode::Global);
         let json = serde_json::to_string(&TonexPreset::default()).unwrap();
         assert!(!json.contains("knob_mode"), "unset mode isn't written");
+    }
+
+    #[test]
+    fn notes_round_trip_and_old_presets_have_none() {
+        let mut p = TonexPreset::default();
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("notes"), "empty notes aren't written");
+        let old: TonexPreset = serde_json::from_str(&json).unwrap();
+        assert!(old.notes.is_empty());
+        p.notes = "Capo 2 · neck pickup\nSolo after 2nd chorus".into();
+        let back: TonexPreset = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.notes, p.notes);
     }
 }
 
