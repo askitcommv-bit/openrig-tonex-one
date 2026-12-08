@@ -2997,6 +2997,13 @@ impl TonexManager {
         PedalMapCheck::Ready(rb.learned.iter().filter_map(tonex::pedal_entry_mapping).collect())
     }
 
+    /// The pedal's MIDI table, read back on this connection, holds nothing (a fresh firmware install,
+    /// or never synced): the app's mappings can go there without replacing any. `false` while
+    /// reading, when the pedal didn't answer, and on firmware older than v1.3.0.
+    pub fn pedal_map_empty(&self) -> bool {
+        self.map_readback.as_ref().is_some_and(|rb| rb.done && rb.count == Some(0))
+    }
+
     fn on_pedal_map_entry(&mut self, index: u8, count: u8, entry: Option<tonex::PedalMapEntry>) {
         let Some(rb) = self.map_readback.as_mut().filter(|rb| !rb.done && rb.next == index) else { return };
         rb.count = Some(count);
@@ -3406,6 +3413,14 @@ impl TonexManager {
         on_pedal || preset_holds_something(&self.presets()[slot as usize])
     }
 
+    /// Why clicking `slot` does nothing, when it holds nothing to play: no name, capture or IR in the
+    /// app and no unsaved edits (never filled, or cleared). Only for a slot the pedal doesn't hold.
+    fn empty_slot_note(&self, slot: u8) -> Option<String> {
+        let idx = (slot & 0x0F) as usize;
+        let empty = !preset_holds_something(&self.presets()[idx]) && self.unsaved_drafts[idx].is_none();
+        empty.then(|| format!("Slot {} is empty. To fill it, right-click it > Save Current Rig Here.", idx + 1))
+    }
+
     /// Empties `slot` of the active setlist (GitHub #26): an empty preset in the app (no name, no
     /// capture or IR, default blocks), so a push skips it, and with firmware v1.3.49+ an empty
     /// slot on the pedal too, which the footswitch skips. The preset playing is left first.
@@ -3457,8 +3472,16 @@ impl TonexManager {
             TonexIntent::Reconnect => self.try_connect(),
             TonexIntent::SelectSlot(slot) => {
                 let slot = slot & 0x0F;
-                self.selected_slot = slot;
                 let loaded_hw = (self.valid_mask & (1u16 << slot)) != 0;
+                if !loaded_hw && self.device.is_some() {
+                    if let Some(note) = self.empty_slot_note(slot) {
+                        // Nothing to play, as on the pedal (its footswitch skips the slot): writing the
+                        // default preset there would fill it again (GitHub #26).
+                        self.status = Some(note);
+                        return;
+                    }
+                }
+                self.selected_slot = slot;
                 if slot == self.active_slot && (loaded_hw || self.device.is_none()) {
                     // Already on this slot — don't reload and wipe any unsaved live edits!
                     return;
@@ -6360,6 +6383,13 @@ mod preset_data_tests {
         assert_eq!(mgr.active_slot, 0, "the next preset with something in it, wrapping round");
         assert!(!preset_holds_something(&mgr.presets()[6]));
         assert_eq!(mgr.presets()[0].name, "Clean");
+
+        // Clicking a cleared slot with the pedal connected writes nothing (it would fill it again).
+        assert!(mgr.empty_slot_note(3).is_some_and(|n| n.contains("Slot 4 is empty")), "cleared");
+        assert!(mgr.empty_slot_note(5).is_some(), "never filled");
+        assert_eq!(mgr.empty_slot_note(0), None, "Clean plays");
+        mgr.unsaved_drafts[5] = Some(mgr.preset_snapshot(5));
+        assert_eq!(mgr.empty_slot_note(5), None, "unsaved edits there get pushed as before");
     }
 
     /// v1.3.46: the Feedbacker's Hold needs the trigger held and let go (127 / 0), not a tap, unless

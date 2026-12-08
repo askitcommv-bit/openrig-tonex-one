@@ -2,6 +2,12 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.77] - 2026-12-08 (Bundled Firmware v1.3.49)
+
+### Fixed
+- **MIDI mappings made without a controller on the computer reach the pedal, also after OpenRig restarts.** With the controller plugged into the pedal, mappings set up in OpenRig (Quick setup's "Map presets to Program Change 0-15", say) went to the pedal only if it was connected before OpenRig was closed; after an update or a firmware install they stayed in the app, and since firmware v1.3.46 has no MIDI built in, the controller did nothing. Now they wait for the pedal across restarts, and a pedal whose MIDI table is empty (a fresh firmware install) gets OpenRig's mappings as soon as it connects. A table set up elsewhere is still never replaced unless you change the mappings, and mappings made on the pedal (ALT + controller button) show up in OpenRig on every connect. (#25)
+- **Clicking an empty slot no longer fills it.** Clicking a slot you cleared (or one never filled) wrote a default preset there, so it showed "(Loaded)" and the footswitch stopped skipping it. Now nothing changes, like on the pedal, and the status says how to fill it: right-click > Save Current Rig Here. (#26)
+
 ## [v1.4.76] - 2026-12-08 (Bundled Firmware v1.3.49)
 
 ### New
@@ -108,7 +114,7 @@ The pedal also stopped sending CCs and Program Changes to the computer when you 
 - **Assign MIDI manually…** in every right-click menu, also with no controller connected: CC, note or Program Change, channel 1-16 or any channel, toggle or follow the value (latching and momentary switches), and what your controller has to send. (r/tonex)
 - **One button, several functions**: map the same CC, note or Program Change to more than one function and they all run, on the computer and on the pedal. The dialog warns "Also runs Tuner: both will run", and "Replace it instead" makes it run only the new one. A mapping on "any channel" and one on the exact channel both fire. MIDI Learn adds the same way and says what else the button runs.
 - **Quick setup** in the MIDI pill: presets on Program Change 0-15, or the classic CC chart, on any channel (see above).
-- **Tap or hold on one button**: a key or MIDI button can do one thing on a tap and another when you hold it 0.6 s, the same hold time as the footswitch. For example, tap a MIDI stomp for tap tempo and hold it for the tuner. Right-click anything and pick **Learn key: hold** or **Learn MIDI: hold**, or choose "Runs on: Tap / Hold" in Assign MIDI manually. The tap runs when you let go, the hold runs while you're still holding. It works for computer keys, controllers on the computer and controllers plugged into the pedal (the pedal times those itself).
+- **Tap or hold on one button**: a key or MIDI button can do one thing on a tap and another when you hold it 0.6 s, the same hold time as the footswitch. For example, hold a MIDI stomp for the tuner and tap it for tap tempo (tap tempo is app-only, so that half needs OpenRig running). Right-click anything and pick **Map Key for Hold…** or **Learn MIDI for Hold…**, or choose "Runs on: Tap / Hold" in Assign MIDI manually. The tap runs when you let go, the hold runs while you're still holding. It works for computer keys, controllers on the computer and controllers plugged into the pedal (the pedal times those itself).
 - **Send to controller displays**, in the MIDI pill: sends the preset name, its number, the setlist name and the on/off state of mapped buttons to any MIDI output, for controllers with a little display or lights. Nothing is built in for one brand: you write each message the way your controller's manual describes it (hex bytes with `{name:16}`, `{num}`, `{num1}`, `{setlist:12}`), see the exact bytes as you type, and press Test. Only changes are sent, and everything is sent again when the controller comes back. Note that some controllers only send MIDI over USB and ignore what they receive.
 - **An open protocol for controllers that plug into the pedal's USB port**, like the ESP32 touchscreen boards from the TonexOneController project: they can now pick presets with their names, set the knobs and settings, switch effect blocks and their settings, and show the tuner, meters and looper, all in SysEx. The protocol is documented and stays stable across firmware updates (`docs/sysex-protocol.md`, with every effect and its settings in `sysex-catalog.json`). OpenRig writes your preset names to the pedal when you save or rename, so a controller shows the same names. (r/tonex, The Gear Forum)
 - **Controllers plugged in while OpenRig runs are picked up** within 2 seconds, and an unplugged controller is noticed. The app no longer waits for a slow USB MIDI driver when it opens a controller.
@@ -119,7 +125,7 @@ The pedal also stopped sending CCs and Program Changes to the computer when you 
 - **Feedbacker effect type**: amp-style feedback that blooms out of a held note, at the fundamental, an octave, an octave and a fifth or two octaves, on its own (Auto) or on a button (Hold), with level, onset, sensitivity and drift. Six new factory presets. (r/tonex)
 
 ### New: looper and pedal
-- **Looper: reverse and half speed** per loop, or on all loops at once, from the loop cards, a key or a MIDI button (also following a latching switch), and on the pedal (hold ALT, turn Bass / Mid). (r/tonex)
+- **Looper: reverse and half speed** per loop, from the loop cards, a key or a MIDI button (also following a latching switch), and on the pedal: hold ALT and turn Bass / Mid, for the selected loop or every loop with All selected. (r/tonex)
 - **Extended Cycle: three lights plus the preset's colour on ALT**, and the preset colour is always one click away in the other cycle modes.
 
 ### New: in the app
@@ -130,6 +136,7 @@ The pedal also stopped sending CCs and Program Changes to the computer when you 
 - **A pedal button mapped on the pedal (ALT + button) no longer overwrites other functions on that button**: it now changes only that button's preset.
 - **A real Note Off now counts as a release** on the pedal, so hold and "follow the value" mappings work with controllers that send Note Off instead of Note On with velocity 0.
 - **Noise at power-on, and a burst when switching into a preset with a delay**: the long delay lines now start silent instead of playing whatever the pedal's memory held after power-up, which then died away through the feedback. (#25, r/tonex)
+- **Less reverb hiss, and true delay and reverb tails**: the reverb tanks and delay lines keep their signal in higher precision, so the reverb's noise floor drops from about -80 to -89 dBFS.
 
 ## [v1.4.65] - 2026-12-07 (Bundled Firmware v1.3.45)
 

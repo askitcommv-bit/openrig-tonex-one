@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 const NO_CONTROLLER_YET: &str = "MIDI controller";
 /// Remembers which controller's map was used last.
 const LAST_CONTROLLER_FILE: &str = "last_controller.txt";
+/// Present while the map has edits made without a controller that the pedal hasn't received yet,
+/// so they still go to the pedal after OpenRig restarts (an update, a firmware install).
+const PEDAL_PENDING_FILE: &str = "pedal_sync_pending";
 
 pub struct MidiSurface {
     controller: Option<Controller>,
@@ -28,8 +31,9 @@ pub struct MidiSurface {
     map_path: PathBuf,
     /// The control last pressed or moved on the controller, and when.
     last_pressed: Option<(pod_midi::map::Control, std::time::Instant)>,
-    /// The map was changed while no controller was connected (only then is it sent to the pedal
-    /// without one: a pedal map set up elsewhere is never replaced unasked).
+    /// The map was changed while no controller was connected and the pedal hasn't had it since
+    /// (only then is it sent to the pedal without one: a pedal map set up elsewhere is never
+    /// replaced unasked). Kept on disk ([`PEDAL_PENDING_FILE`]) until the pedal has it.
     edited_offline: bool,
     /// Something to tell the user (a learn, a controller plugged in or out), until [`MidiSurface::take_notice`].
     notice: Option<String>,
@@ -42,6 +46,10 @@ pub struct MidiSurface {
 
 fn last_controller_path(data_dir: &Path) -> PathBuf {
     data_dir.join("midi").join(LAST_CONTROLLER_FILE)
+}
+
+fn pedal_pending_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("midi").join(PEDAL_PENDING_FILE)
 }
 
 /// A controller's saved map; an unreadable one is set aside (shown in the banner), never saved over.
@@ -118,7 +126,7 @@ impl MidiSurface {
             router,
             map_path,
             last_pressed: None,
-            edited_offline: false,
+            edited_offline: pedal_pending_path(data_dir).exists(),
             notice: None,
             data_dir: data_dir.to_path_buf(),
             watch: None,
@@ -136,9 +144,31 @@ impl MidiSurface {
         self.controller.is_some()
     }
 
-    /// The map should go to the pedal: a controller is connected, or it was edited without one.
+    /// The map should go to the pedal: a controller is connected, or it was edited without one
+    /// (also before OpenRig was last closed) and the pedal hasn't had it since.
     pub fn syncs_to_pedal(&self) -> bool {
         self.is_connected() || self.edited_offline
+    }
+
+    /// The pedal has the map now: edits made without a controller are no longer waiting for it.
+    pub fn synced_to_pedal(&mut self) {
+        if self.edited_offline {
+            self.edited_offline = false;
+            let _ = std::fs::remove_file(pedal_pending_path(&self.data_dir));
+        }
+    }
+
+    /// Does the map hold anything the pedal can run by itself?
+    pub fn has_pedal_mappings(&self, fw: pod_midi::tonex::PedalFw) -> bool {
+        pod_midi::tonex::pedal_stored(self.router.map(), fw).contains(&true)
+    }
+
+    /// Takes in mappings made on the pedal (ALT + controller button). That is the pedal's own map,
+    /// not an edit for it, so it doesn't make the map go to the pedal by itself.
+    pub fn take_in_from_pedal(&mut self, learned: &[pod_midi::map::Mapping]) {
+        self.router.import(learned);
+        self.presses.clear();
+        self.save_changes(false);
     }
 
     pub fn router(&self) -> &Router {
@@ -260,8 +290,16 @@ impl MidiSurface {
     }
 
     fn save_if_changed(&mut self) {
+        self.save_changes(true);
+    }
+
+    /// Saves the map when it changed; `for_pedal`: a change the pedal should get (the user's own).
+    fn save_changes(&mut self, for_pedal: bool) {
         if self.router.take_changed() {
-            self.edited_offline |= self.controller.is_none();
+            if for_pedal && self.controller.is_none() && !self.edited_offline {
+                self.edited_offline = true;
+                let _ = pod_store::write_atomic(&pedal_pending_path(&self.data_dir), b"1");
+            }
             let _ = pod_store::write_atomic(&self.map_path, self.router.map().to_json().as_bytes());
         }
     }
@@ -323,6 +361,45 @@ mod tests {
         let note = learn_notice(s.router().map(), c, &Target::TonexTrails).expect("shares the control");
         assert!(note.contains("Also runs ToneX tuner on/off: both will run."), "{note}");
         assert_eq!(learn_notice(s.router().map(), Control::Note { channel: 0, note: 1 }, &Target::TonexSave), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GitHub #25: Quick setup with the controller plugged into the pedal, then OpenRig restarted
+    /// (an update, a firmware install) before the pedal was connected: the mappings must still go.
+    #[test]
+    fn edits_made_without_a_controller_still_reach_the_pedal_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("openrig-midi-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fw = pod_midi::tonex::PedalFw::CURRENT;
+
+        let mut s = MidiSurface::open_in(&dir, None);
+        assert!(!s.has_pedal_mappings(fw));
+        for program in 0..16u8 {
+            s.edit(|r| r.assign(Control::Pc { channel: 0, program }, Target::TonexPreset { slot: program }, false, Press::Any));
+        }
+        assert!(s.has_pedal_mappings(fw), "presets on Program Change run on the pedal");
+
+        let mut s = MidiSurface::open_in(&dir, None); // OpenRig restarted
+        assert!(s.syncs_to_pedal(), "still waiting for the pedal after a restart");
+        s.synced_to_pedal();
+        assert!(!s.syncs_to_pedal());
+        let mut s = MidiSurface::open_in(&dir, None);
+        assert!(!s.syncs_to_pedal(), "once the pedal has them, a restart doesn't send them again unasked");
+
+        // Mappings made on the pedal (ALT + button) are its own map: taking them in sends nothing.
+        let learned = pod_midi::map::Mapping {
+            control: Control::Cc { channel: 0, cc: 70 },
+            target: Target::TonexBypass,
+            ..s.router().map().mappings[0].clone()
+        };
+        s.take_in_from_pedal(&[learned]);
+        assert_eq!(s.router().map().control_of(&Target::TonexBypass), Some(Control::Cc { channel: 0, cc: 70 }));
+        assert!(!s.syncs_to_pedal());
+        assert!(!MidiSurface::open_in(&dir, None).syncs_to_pedal());
+
+        // The next edit of the user's own goes to the pedal again.
+        s.edit(|r| r.assign(Control::Cc { channel: 0, cc: 71 }, Target::TonexTuner, false, Press::Any));
+        assert!(s.syncs_to_pedal() && MidiSurface::open_in(&dir, None).syncs_to_pedal());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

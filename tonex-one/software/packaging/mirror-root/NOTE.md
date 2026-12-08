@@ -34,6 +34,13 @@ Edit the README **here**, never only in a clone of the public repo, or the next 
 5. `gh release create vX.Y.Z --target <full commit SHA> --latest` with the `.exe` and `.exe.sha256`
    (a short SHA is refused). Creating the release creates the tag, which starts the macOS workflow;
    it attaches the `.dmg` / `.zip` to the release when done.
+   The notes bundle **everything since the last published release** in one list, the way v1.4.65 and
+   v1.4.76 did, never one section per version: the User guide line, the Windows / macOS download line
+   (with the bundled firmware), "Everything since the last published release, vX (firmware vY). vA to
+   vB were test builds and were not published. Names in brackets asked for it: ...", then
+   `### New: on the pedal`, `### New: effects and sound`, `### New: MIDI`, `### New: in the app`,
+   `### Fixed`, `### Changed` (a breaking change first), bold lead + one or two sentences per bullet,
+   with who asked in brackets. Copy the previous release's body as the template.
    The notes end with `---` and then the support line (the same one on every release):
    `**❤️ [Support OpenRig](https://askit.fun/openrig/support/)**: OpenRig is free, with no ads and no
    tracking. If it's useful to you, a contribution keeps the app and the firmware going.`

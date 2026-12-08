@@ -177,7 +177,10 @@ impl RigModule for TonexOneRig {
             if let Some(note) = m.take_notice() {
                 shell.notice = Some(note);
             }
-            if self.tonex.is_connected() && m.syncs_to_pedal() {
+            // The map goes to the pedal when a controller is on the computer, when it was edited
+            // without one (also before a restart), or when the pedal's table is empty (a fresh
+            // firmware install): only a table set up elsewhere is never replaced unasked.
+            if self.tonex.is_connected() {
                 let ready = if self.tonex.midi_map_synced {
                     true
                 } else {
@@ -196,7 +199,7 @@ impl RigModule for TonexOneRig {
                                         mp
                                     })
                                     .collect();
-                                m.edit(|r| r.import(&learned));
+                                m.take_in_from_pedal(&learned);
                                 shell.notice = Some(format!(
                                     "Took in {} MIDI mapping(s) made on the pedal (ALT + controller button).",
                                     learned.len()
@@ -206,12 +209,18 @@ impl RigModule for TonexOneRig {
                         }
                     }
                 };
+                let wanted = m.syncs_to_pedal()
+                    || (self.tonex.pedal_map_empty() && m.has_pedal_mappings(self.tonex.pedal_fw()));
                 let cur_map = m.router().map();
                 if ready
+                    && wanted
                     && (!self.tonex.midi_map_synced || self.last_synced_midi_map.as_ref() != Some(cur_map))
                 {
                     self.tonex.sync_midi_map_to_device(cur_map, m.lit_velocity());
                     self.last_synced_midi_map = Some(cur_map.clone());
+                    if self.tonex.midi_map_synced {
+                        m.synced_to_pedal();
+                    }
                 }
             }
         }

@@ -2,7 +2,7 @@
 
 Reference for the user guide (askit website, `website/includes/openrig_pedal_guide.php`) and support answers. Written from the firmware source (`fw/main.c`, `fw/pedal_ui.c`, `fw/looper.c`, `fw/freeze.c`, `fw/dsp.c`, `fw/fx.c`, `fw/usb_role.c`, `fw/usb_host.c`), so it describes what the pedal really does. Keep it in step with the firmware: when a behaviour changes, change this file in the same commit, and the website guide with it.
 
-Versions: this describes firmware **v1.3.49**, which OpenRig **v1.4.76** installs. A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
+Versions: this describes firmware **v1.3.49**, which OpenRig **v1.4.77** installs. A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
 
 ## Footswitch (stomp)
 
@@ -16,7 +16,7 @@ The footswitch has five modes (Looper and Pedalboard added in **v1.3.27**). **To
 | **Looper** | record / play / mute the selected loop, **on press** (see "Looper") | hold 1 s, let go before 3 s: clear the selected loop | 3-second action* |
 | **Pedalboard** | focus the next block in the chain; previous with the ALT layer on (if bypassed: un-bypass only) | focused block on/off | 3-second action* |
 
-\* **v1.3.27, Stomp Hold choice:** the 3-second hold opens the **tuner** (default) or turns **bypass** on/off, set in OpenRig (Footswitch ▾ → "Hold Stomp 3s: Tuner · Bypass · Off"; CC 34, kept through power-off). "Off" means there is no 3-second action: any hold past 0.6 s does the 0.6 s action. In Looper mode, letting go after 3 s then does nothing (clearing a loop is a hold of 1 to 3 s). There is no gesture on the pedal for this choice.
+\* **v1.3.27, Stomp Hold choice:** the 3-second hold opens the **tuner** (default) or turns **bypass** on/off, set in OpenRig (Footswitch ▾ → "Hold Stomp 3s: Tuner · Bypass · Off"; kept through power-off; a mapped controller can set it, which before v1.3.46 was CC 34). "Off" means there is no 3-second action: any hold past 0.6 s does the 0.6 s action. In Looper mode, letting go after 3 s then does nothing (clearing a loop is a hold of 1 to 3 s). There is no gesture on the pedal for this choice.
 
 **Nothing happens while you hold the footswitch: the action runs when you let go** (firmware v1.3.2), picked by how long you held it. The exception is Looper mode, where a press acts at once. While you hold, Bass / Mid / Treble show what letting go will do:
 - a white light running **Bass → Mid → Treble** (80 ms each) = next preset (Stomp mode, 0.6 s); running **Treble → Mid → Bass** = previous preset (Stomp mode with ALT blinking: tap ALT first, tap it again afterwards to get the main knobs back);
@@ -65,7 +65,7 @@ Three stereo loops, shown on **Bass, Mid and Treble** (loop 1, 2, 3). Each has i
 |---|---|
 | off | empty |
 | red | recording |
-| green (a short white blip at each restart) | playing |
+| green (a short white blip at each restart) | playing; **v1.3.46:** magenta = reversed, cyan = half speed, blue = both |
 | yellow | muted |
 | alternating with white every 250 ms | the selected loop (not while recording); all three with **All loops** selected (v1.3.40) |
 | fast red blink (80 ms) | holding to clear the selected loop |
@@ -78,7 +78,7 @@ The footswitch walks the signal chain like a pedalboard, one block at a time.
 - **Tap:** focus the next block, in chain order (with the ALT layer on: the previous block). If the pedal is bypassed, the tap only un-bypasses it.
 - **Hold 0.6 s and let go:** switch the focused block on or off. Mid flashes cyan for 120 ms.
 - **Knobs:** Bass, Mid, Treble and Volume set the focused block's first four settings, overriding every knob assignment. On the ALT layer, Volume is the master volume instead. Turning a knob doesn't switch the block on.
-- The focus isn't saved: it starts on Drive at power-up. A controller can move it with CC 35 (block 0 to 13).
+- The focus isn't saved: it starts on Drive at power-up. A mapped controller can move it (block 0 to 13; before v1.3.46 this was CC 35).
 
 **Lights in Pedalboard mode:**
 
@@ -88,7 +88,7 @@ The footswitch walks the signal chain like a pedalboard, one block at a time.
 | Bass / Mid / Treble, before v1.3.45 | Mid = the focused block (green on, red off); Bass / Treble = the previous / next block (green on, unlit off) |
 | ALT | the focused block's colour: solid = on, blinking (240 ms) = off, off = pedal bypassed. A short white flash when the focus moves |
 
-Block colours: **yellow** amp, drive, Acoustic Sim · **blue** cab, Freeze · **red** gate · **green** compressor, filter · **white** EQ · **cyan** modulation, delay · **magenta** pitch, reverb.
+Block colours: **yellow** amp, drive, Boost / Fuzz, Acoustic Sim · **blue** cab, Freeze · **red** gate, Feedbacker · **green** compressor, filter · **white** EQ · **cyan** modulation, delay · **magenta** pitch, reverb.
 
 ## ALT button
 
@@ -143,7 +143,7 @@ With auto-save on, edits made on the pedal are saved to the preset by themselves
 | off | bypassed |
 | blinking | knobs are on the ALT layer (not in Pedalboard mode, where a blinking ALT means the focused block is off and no light shows the layer; in Looper mode ALT selects loops and has no layer). **v1.3.7:** also in Extended Cycle mode with the position lights on: in the step's colour when ALT marks the step, white otherwise |
 | slow pulsing cyan | tuner is on |
-| short white flash (100 ms) | the Volume knob was turned, or CC 14 / 18 changed gain / volume; an ALT tap; Pedalboard mode: the focus moved. A capture upload flashes it for 150 ms. Not in Looper mode |
+| short white flash (100 ms) | the Volume knob was turned, or a MIDI mapping changed gain / volume; an ALT tap; Pedalboard mode: the focus moved. A capture upload flashes it for 150 ms. Not in Looper mode |
 | **v1.3.0** three blue blinks | a controller plugged into the pedal is ready |
 | **v1.3.27** block colour (solid / blinking) | Pedalboard mode: the focused block is on / off (see "Pedalboard mode") |
 
@@ -213,7 +213,7 @@ Mappings that only the app can do (tap tempo, A/B compare, the DI looper, showin
 
 **v1.3.46: nothing is built in any more, and one button can do several things.** The pedal does only what is mapped: a controller that isn't set up does nothing, on any channel. OpenRig talks to the pedal in SysEx only, so every note, CC and Program Change on every channel is free to map (before, channel 1's program changes 0–15 and CC 14–36 were OpenRig's own and stayed app only). One note, CC or Program Change can run several functions, and they all run; a mapping on "any channel" and one on the exact channel both fire. When you learn or assign a button that already does something, OpenRig asks first: replace it (the default), add the new function so both run, or tap one and hold the other. A real Note Off counts as a release (hold and follow-the-value mappings), like Note On with velocity 0. ALT + controller button (binding a preset on the pedal) changes only that button's preset mapping, and leaves its other functions alone.
 
-**v1.3.46: tap or hold on one button.** A controller button can run one function on a tap and another on a hold, timed by the pedal itself, so it works without the computer: the hold runs once the button has been down **0.6 s** (the footswitch's hold time) while it's still held, and the tap runs on the release of a shorter press. For example: tap for tap tempo, hold for the tuner. Set it in OpenRig with **Learn MIDI: hold**, or "Runs on: Tap / Hold (0.6 s)" in Assign MIDI manually; a function already on that button "on press" becomes its tap. The button has to send a release (a momentary switch: 127 then 0, or Note On then Note Off). A mapping "on press" on the same button still runs at once, next to the tap or the hold. In the stored mapping, bits 1 and 2 of `arg1` hold the timing on button functions (0 on press, 1 tap, 2 hold); bit 0 is still "follow the value".
+**v1.3.46: tap or hold on one button.** A controller button can run one function on a tap and another on a hold, timed by the pedal itself, so it works without the computer: the hold runs once the button has been down **0.6 s** (the footswitch's hold time) while it's still held, and the tap runs on the release of a shorter press. For example: hold for the tuner, which the pedal runs itself; the tap can run an app-only function such as tap tempo, which then needs OpenRig running. Set it in OpenRig with **Learn MIDI for Hold…** (**Map Key for Hold…** for a computer key), or "Runs on: Tap / Hold (0.6 s)" in Assign MIDI manually; a function already on that button "on press" becomes its tap. The button has to send a release (a momentary switch: 127 then 0, or Note On then Note Off). A mapping "on press" on the same button still runs at once, next to the tap or the hold. In the stored mapping, bits 1 and 2 of `arg1` hold the timing on button functions (0 on press, 1 tap, 2 hold); bit 0 is still "follow the value".
 
 **v1.3.47: MMC transport buttons.** Controllers whose buttons send MIDI Machine Control (Play, Stop, Rewind, Fast Forward, Record…) can be mapped like any other button: Learn MIDI picks them up, and Assign MIDI manually has an "MMC" kind with the command list. A factory-fresh Line 6 FBV Shortboard MkII works out of the box this way: A sends CC 64, and B, C, D and Tap send Play, Stop, Rewind and Fast Forward. An MMC command is a press with no release, so it works like a Program Change: it flips on/off functions each time, and has no tap or hold. Any device id counts. It works plugged into the pedal and from the computer (a DAW's transport), and ALT + an MMC button binds it to the current preset. With firmware older than v1.3.47, OpenRig runs MMC mappings itself while it is open and marks them app only. In the stored mapping, `msg_type` 4 is MMC (1 note, 2 CC, 3 Program Change), with the command in `number`.
 

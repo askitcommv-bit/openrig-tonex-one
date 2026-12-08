@@ -23,11 +23,11 @@ Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite
 Get the latest version from **[Releases](https://github.com/askitcommv-bit/openrig-tonex-one/releases/latest)**.
 
 **Windows**
-- `OpenRig-for-ToneX-One-v1.4.76.exe`
-- `OpenRig-for-ToneX-One-v1.4.76.exe.sha256`
+- `OpenRig-for-ToneX-One-v1.4.77.exe`
+- `OpenRig-for-ToneX-One-v1.4.77.exe.sha256`
 
 **macOS 11 or later (experimental)**: one universal app for Apple Silicon and Intel, built on GitHub's Mac runners. It is attached to the release a few minutes after it's published.
-- `OpenRig-for-ToneX-One-v1.4.76-macOS.dmg` (or `.zip`), each with a `.sha256`
+- `OpenRig-for-ToneX-One-v1.4.77-macOS.dmg` (or `.zip`), each with a `.sha256`
 - The app isn't notarized yet, so macOS refuses it the first time: open **System Settings → Privacy & Security** and click **Open Anyway** once. The `.dmg` has a "Read Me First" with the steps.
 
 You might also need to run this command after you have allowed it in security settings;
