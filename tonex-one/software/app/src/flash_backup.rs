@@ -11,6 +11,7 @@
 //! - PC computes SHA-256 over the full image and requires exact match against MCU SHA-256
 //!   before saving `.bin` + `.sha256` and triggering the pedal's Victory Rainbow LED celebration!
 
+use crate::pedal_session::poll_flash;
 use pod_midi::tonex::{crc32_ieee, sha256_bytes, sha256_hex, TonexEvent, TonexFlashInfo, TonexMidi};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,7 +169,7 @@ fn run_backup_worker(
             .map_err(|e| format!("Failed to query flash chip: {e}"))?;
         let deadline = Instant::now() + Duration::from_millis(1200);
         while Instant::now() < deadline {
-            if let Some(TonexEvent::FlashInfo(fi)) = dev.poll_timeout(Duration::from_millis(80)) {
+            if let Some(TonexEvent::FlashInfo(fi)) = poll_flash(dev, Duration::from_millis(80))? {
                 info = Some(fi);
                 break;
             }
@@ -210,7 +211,7 @@ fn run_backup_worker(
         if cancel.load(Ordering::Relaxed) {
             return Err("Backup cancelled (read-only - nothing written to flash).".into());
         }
-        match dev.poll_timeout(Duration::from_millis(100)) {
+        match poll_flash(dev, Duration::from_millis(100))? {
             Some(TonexEvent::FlashSha256 { status, sha256 }) => {
                 if status == 2 {
                     return Err(format_sha_mismatch_error(&info, running_fw, &sha256));
@@ -264,7 +265,7 @@ fn run_backup_worker(
             return Err("Backup cancelled (read-only — nothing written to flash).".into());
         }
 
-        if let Some(ev) = dev.poll_timeout(Duration::from_millis(60)) {
+        if let Some(ev) = poll_flash(dev, Duration::from_millis(60))? {
             if let TonexEvent::FlashChunk { ok, offset, len, crc32, data } = ev {
                 if ok && data.len() == len as usize && !data.is_empty() && crc32_ieee(&data) == crc32 {
                     let off = offset as usize;

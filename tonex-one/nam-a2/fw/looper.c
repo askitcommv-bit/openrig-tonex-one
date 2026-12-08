@@ -34,6 +34,9 @@ typedef struct {
     uint16_t tail_xfd_len; /* non-zero while baking initial 8 ms live tail into [0..tail_xfd_len) */
     float    peak;         /* peak audio amplitude since last looper_take_peaks() */
     uint8_t  was_on;   /* playing (not muted) before stop-all */
+    uint8_t  rev;      /* plays backwards (v1.3.46) */
+    uint8_t  half;     /* plays at half speed, an octave down (v1.3.46) */
+    uint8_t  sub;      /* half speed: 1 on the in-between frame */
     uint8_t  tone_cc[LEQ_BANDS]; /* Bass / Mid / Treble 0..127, 64 = flat */
     float    tone[LEQ_BANDS];    /* the same 0..1, so relative knob turns don't round away */
     leq_t       eq;  /* playback tone, swapped whole with interrupts masked */
@@ -331,7 +334,7 @@ static inline float smoothstep_u(uint32_t k, uint32_t n) {
 
 /* Fallback 4 ms C1 edge fade-in/fade-out baked directly into SDRAM when a loop is
  * stopped into Muted before its 8 ms live continuation tail could be crossfaded in. */
-static void looper_fade_edges(loop_t *L) {
+COLD_TEXT static void looper_fade_edges(loop_t *L) {
     if (!g_pool || L->length < 16u) return;
     uint32_t n = L->length / 4u;
     if (n > EDGE_N) n = EDGE_N;
@@ -415,6 +418,7 @@ static void finish_rec(int i, uint32_t length) {
 
 COLD_TEXT static void stop_all(void);
 COLD_TEXT static void restart_all(void);
+COLD_TEXT static void set_mode(int i, int which, uint8_t b);
 COLD_TEXT static void stop_one(int i);
 
 /* Stops every loop; one still recording (closing on the cycle grid) stops where it is. */
@@ -517,7 +521,8 @@ COLD_TEXT static void stop_all(void) {
 COLD_TEXT static void restart_all(void) {
     for (int i = 0; i < LOOP_N; i++) {
         if (g_loop[i].length == 0u || g_loop[i].state == LOOP_EMPTY) continue;
-        g_loop[i].pos = 0;
+        g_loop[i].pos = g_loop[i].rev ? g_loop[i].length - 1u : 0u; /* from the top as heard */
+        g_loop[i].sub = 0;
         g_loop[i].gain = 0.0f;
         if (g_loop[i].was_on) g_loop[i].state = LOOP_PLAY;
         else g_loop[i].state = LOOP_MUTE;
@@ -684,8 +689,67 @@ COLD_TEXT void looper_cmd(uint8_t op, uint8_t a, uint8_t b, uint32_t now) {
     case 9: tap_loop((int)a, now); break;
     case 10: clear_one((int)a); break;
     case 11: case 12: case 13: set_tone_cmd(a <= SEL_ALL ? (int)a : (int)g_sel, (int)op - 11, b); break;
+    case 14: case 15: set_mode(a <= SEL_ALL ? (int)a : (int)g_sel, (int)op - 14, b); break;
     default: break;
     }
+}
+
+/* Loop i's playback mode `which` (0 = reverse, 1 = half speed): b = 0 off, 1 on, 2 flip. With all
+ * loops, a flip turns it on for every loop holding audio unless all of them already have it. */
+static uint8_t *mode_of(loop_t *L, int which) { return which ? &L->half : &L->rev; }
+
+COLD_TEXT static void set_mode(int i, int which, uint8_t b) {
+    if (which < 0 || which > 1) return;
+    if (i == SEL_ALL) {
+        if (b >= 2u) b = looper_mode_on(SEL_ALL, which) == 2 ? 0u : 1u;
+        for (int k = 0; k < LOOP_N; k++) set_mode(k, which, b);
+        return;
+    }
+    if (i < 0 || i >= LOOP_N) return;
+    uint8_t *m = mode_of(&g_loop[i], which);
+    uint8_t v = (b >= 2u) ? (uint8_t)!*m : (uint8_t)(b != 0u);
+    if (which == 1 && v != *m) g_loop[i].sub = 0;
+    *m = v;
+}
+
+/* 1 if loop i plays with mode `which` on; i = SEL_ALL: 2 if every loop holding audio has it,
+ * 1 if some do, 0 if none (or none holds audio). */
+int looper_mode_on(int i, int which) {
+    if (which < 0 || which > 1) return 0;
+    if (i == SEL_ALL) {
+        int with = 0, n = 0;
+        for (int k = 0; k < LOOP_N; k++) {
+            if (g_loop[k].state == LOOP_EMPTY) continue;
+            n++;
+            with += *mode_of(&g_loop[k], which) ? 1 : 0;
+        }
+        return with == 0 ? 0 : (with == n ? 2 : 1);
+    }
+    if (i < 0 || i >= LOOP_N) return 0;
+    return *mode_of(&g_loop[i], which) ? 1 : 0;
+}
+
+/* ALT held in Looper mode: Bass (knob 0) sets the selected loop's direction, Mid (knob 1) its
+ * speed. Turned back (counter-clockwise) by 8 % of its travel: reverse / half speed; turned up:
+ * forward / normal. Each step re-anchors, so turning back and forth flips it back and forth.
+ * The knob's own job (tone) only learns where the knob went, so nothing jumps after ALT. */
+static float g_alt_anchor[2] = { -1.0f, -1.0f };
+
+COLD_TEXT void looper_alt_begin(float bass, float mid) {
+    g_alt_anchor[0] = bass;
+    g_alt_anchor[1] = mid;
+}
+
+COLD_TEXT int looper_alt_turn(int knob, float pos) {
+    if (knob < 0 || knob > 1 || g_alt_anchor[knob] < 0.0f) return 0;
+    g_pick[knob].last = pos;
+    g_pick[knob].caught = 0;
+    float d = pos - g_alt_anchor[knob];
+    if (d < 0.08f && d > -0.08f) return 0;
+    g_alt_anchor[knob] = pos;
+    set_mode((int)g_sel, knob, d < 0.0f ? 1u : 0u);
+    looper_send_state();
+    return 1;
 }
 
 int looper_loop_on(int i) {
@@ -716,6 +780,8 @@ COLD_TEXT void looper_send_state(void) {
     for (int i = 0; i < LOOP_N; i++) msg[k++] = g_loop[i].in_cc & 0x7Fu;
     for (int i = 0; i < LOOP_N; i++)
         for (int b = 0; b < LEQ_BANDS; b++) msg[k++] = g_loop[i].tone_cc[b] & 0x7Fu; /* v1.3.41 */
+    for (int i = 0; i < LOOP_N; i++) /* v1.3.46: bit 0 reverse, bit 1 half speed */
+        msg[k++] = (uint8_t)((g_loop[i].rev ? 1u : 0u) | (g_loop[i].half ? 2u : 0u));
     msg[k++] = 0xF7;
     send_sysex(msg, k);
 }
@@ -764,6 +830,15 @@ void looper_sample(float *l, float *r) {
         uint32_t idx = (L->start + L->pos) * 2u;
         float sl = (float)g_pool[idx]      * (1.0f / 32768.0f);
         float sr = (float)g_pool[idx + 1u] * (1.0f / 32768.0f);
+        /* Reverse / half speed wait until the seam is baked (the first 8 ms after recording). */
+        int moded = (L->tail_xfd_len == 0u);
+        uint32_t next = L->pos + 1u < L->length ? L->pos + 1u : 0u;
+        if (moded && L->rev) next = L->pos ? L->pos - 1u : L->length - 1u;
+        if (moded && L->half && L->sub) { /* the frame halfway to the next one */
+            uint32_t j = (L->start + next) * 2u;
+            sl = 0.5f * (sl + (float)g_pool[j]      * (1.0f / 32768.0f));
+            sr = 0.5f * (sr + (float)g_pool[j + 1u] * (1.0f / 32768.0f));
+        }
         float out_l, out_r;
         if (L->tail_xfd_len > 0u && L->state == LOOP_PLAY) {
             uint32_t k = L->tail_xfd;
@@ -793,8 +868,11 @@ void looper_sample(float *l, float *r) {
             if (pr > p_out) p_out = pr;
             if (p_out > L->peak) L->peak = p_out;
         }
-        L->pos++;
-        if (L->pos >= L->length) L->pos = 0;
+        if (moded && L->half) {
+            L->sub ^= 1u;
+            if (L->sub) continue; /* stay on this frame for the in-between one */
+        }
+        L->pos = next;
     }
     *l = in_l + add_l;
     *r = in_r + add_r;
@@ -809,7 +887,11 @@ void looper_draw_leds(uint32_t tick) {
         int sel = (g_sel == SEL_ALL) || i == (int)g_sel;
         if (g_clear_arm && sel) color = ((tick / 8u) & 1u) ? 2 : 7;
         else if (st == LOOP_REC) color = 2;
-        else if (st == LOOP_PLAY) color = (g_loop[i].pos < 480u) ? 6 : 0;
+        else if (st == LOOP_PLAY) { /* green, purple reversed, cyan half speed, blue both */
+            static const uint8_t play_col[4] = { 0u, 5u, 4u, 1u };
+            int top = g_loop[i].rev ? (g_loop[i].pos + 480u >= g_loop[i].length) : (g_loop[i].pos < 480u);
+            color = top ? 6 : play_col[(g_loop[i].rev ? 1 : 0) | (g_loop[i].half ? 2 : 0)];
+        }
         else if (st == LOOP_MUTE) color = 3;
         if (sel && pulse && color != 2 && !g_clear_arm) color = 6;
         board_led_color_idx(led[i], color);

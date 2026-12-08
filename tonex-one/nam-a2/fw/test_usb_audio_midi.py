@@ -2,6 +2,7 @@
 """Live end-to-end test of ToneX One NAM A2-Lite USB Audio + USB MIDI + SysEx Capture Upload."""
 import ctypes, math, os, struct, sys, time
 from ctypes import wintypes
+from pedal_midi import select_slot_msg, set_param_msg
 
 sys.stdout.reconfigure(line_buffering=True)
 winmm = ctypes.windll.winmm
@@ -267,10 +268,10 @@ def main():
     print(f"PING OK! fw=v{ver}, slots={nslots}, active={active}, cpu={cpu_pct}%, valid_mask=0x{valid_mask:04X}, bypass={rep[18]}")
 
     # 2. Live USB Audio Loopback THROUGH NAM A2-Lite (Active! Enable CC 22 USB Re-Amp for test)
-    midi.send_short(0xB0, 22, 127) # USB Re-Amp ON
-    midi.send_short(0xB0, 19, 0)   # Bypass OFF
-    midi.send_short(0xB0, 14, 80)  # Gain slightly driven
-    midi.send_short(0xB0, 18, 64)  # Volume unity
+    midi.send_sysex(bytes(set_param_msg(22, 127))) # USB Re-Amp ON
+    midi.send_sysex(bytes(set_param_msg(19, 0)))   # Bypass OFF
+    midi.send_sysex(bytes(set_param_msg(14, 80)))  # Gain slightly driven
+    midi.send_sysex(bytes(set_param_msg(18, 64)))  # Volume unity
     time.sleep(0.05)
     n, pk, rms, h1, h2, h3 = test_audio_loopback(wo, wi)
     print(f"AUDIO ACTIVE (NAM A2-Lite): frames={n}, peak={pk:.4f}, rms={rms:.4f}, 220Hz={h1:.4f}, 440Hz(2nd)={h2:.4f}, 660Hz(3rd)={h3:.4f}")
@@ -282,12 +283,12 @@ def main():
         print(f"LIVE DSP CPU LOAD (while streaming USB audio): {rep2[9]}%")
 
     # 3. Live USB Audio Loopback BYPASSED (CC 19 = 127)
-    midi.send_short(0xB0, 19, 127) # Bypass ON
+    midi.send_sysex(bytes(set_param_msg(19, 127))) # Bypass ON
     time.sleep(0.05)
     n, pk, rms, h1, h2, h3 = test_audio_loopback(wo, wi)
     print(f"AUDIO BYPASS (Clean DI):    frames={n}, peak={pk:.4f}, rms={rms:.4f}, 220Hz={h1:.4f}, 440Hz(2nd)={h2:.4f}, 660Hz(3rd)={h3:.4f}")
-    midi.send_short(0xB0, 19, 0)   # Back to Active
-    midi.send_short(0xB0, 22, 0)   # Back to Clean Stereo Windows Playback to 1/4" HP!
+    midi.send_sysex(bytes(set_param_msg(19, 0)))   # Back to Active
+    midi.send_sysex(bytes(set_param_msg(22, 0)))   # Back to Clean Stereo Windows Playback to 1/4" HP!
 
     # 4. Live Capture Upload over USB MIDI SysEx into Slot 3!
     namb_path = os.environ.get("OPENRIG_A2LITE_NAMB") or os.path.join(
@@ -318,7 +319,7 @@ def main():
     print(f"LIVE CAPTURE UPLOAD TO SLOT {slot} PASSED in {ul_ms:.1f} ms! (7,484 bytes + hot-swap + prewarm!)")
 
     # Switch back to Slot 0 via standard MIDI Program Change!
-    midi.send_short(0xC0, 0)
+    midi.send_sysex(bytes(select_slot_msg(0)))
     rep3 = midi.wait_sysex(0x41, 1.0)
     if rep3:
         vm = rep3[10] | (rep3[11] << 7) | (rep3[12] << 14)

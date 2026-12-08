@@ -218,7 +218,7 @@ mod tests {
     /// Real hardware: a producer pushing 1 ms bursts of silence (like the POD hub's USB stream)
     /// into the default output for 3 s must run without a single xrun once settled.
     /// `cargo test -p openrig-audio push -- --ignored --nocapture`
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "alsa")))]
     #[test]
     #[ignore]
     fn pushes_into_default_output_without_xruns() {

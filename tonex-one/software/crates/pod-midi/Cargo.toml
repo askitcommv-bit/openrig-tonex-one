@@ -10,3 +10,10 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 midir = "0.10"
+# MMC (MIDI Machine Control) parsing and names, shared with every OpenRig app.
+openrig-midi.workspace = true
+
+[dev-dependencies]
+# tests/sysex_catalog.rs: checks the offered models against core's catalogue and writes the
+# public catalogue from it.
+openrig-fx.workspace = true

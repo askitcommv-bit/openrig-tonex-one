@@ -1,0 +1,11 @@
+[package]
+name = "openrig-midi"
+description = "Hardware-agnostic OpenRig MIDI controller support: input/output ports with stable ids, hot-plug on a background thread, message parsing (CC, notes, Program Change) and a generic MidiMap<T> with MIDI Learn"
+edition.workspace = true
+version = "0.3.0"
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+midir = "0.10"

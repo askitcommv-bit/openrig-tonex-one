@@ -127,11 +127,11 @@ for msg_type, num, action, arg0, arg1 in [(1, 60, 16, 0, 0), (1, 61, 18, 3, 0), 
 time.sleep(0.6)  # past the double-tap window
 out.send_message([0x90, 60, 100]); out.send_message([0x80, 60, 0]); time.sleep(0.05)
 s = state(); check("MIDI note -> tap loop 1: selected and muted", s["sel"] == 0 and s["loops"][0][0] == "mute", s)
-out.send_message([0xB0, 20, 30]); time.sleep(0.05)
+out.send_message([0xB0, 20, 30]); time.sleep(0.05)  # mapped CC, not a parameter
 s = state(); check("MIDI CC -> loop 2 level 30", s["loops"][1][1] == 30, s)
 out.send_message([0x90, 63, 100]); time.sleep(0.05)
 s = state(); check("MIDI note -> stop loop 2", s["loops"][1][0] == "mute", s)
-out.send_message([0xB0, 21, 100]); time.sleep(0.05)
+out.send_message([0xB0, 21, 100]); time.sleep(0.05)  # mapped CC
 s = state(); check("MIDI CC -> loop 3 mid 100", s["tone"][2][1] == 100, s["tone"])
 looper(12, 2, 64)
 

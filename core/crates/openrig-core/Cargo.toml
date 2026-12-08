@@ -2,11 +2,17 @@
 name = "openrig-core"
 description = "Hardware-agnostic OpenRig desktop core: shell, theme, low-latency audio UI, GitHub auto-updater, askit.fun support wall, window state, single-instance guard, and generic keyboard mapping"
 edition.workspace = true
-version = "1.17.1"
+version = "1.24.0"
 license.workspace = true
+
+[features]
+# `fx_card`: the effect inspector card, driven by the `openrig-fx` catalogue.
+fx = ["dep:openrig-fx"]
 
 [dependencies]
 openrig-audio.workspace = true
+openrig-midi.workspace = true
+openrig-fx = { path = "../openrig-fx", default-features = false, optional = true }
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 anyhow.workspace = true
 serde.workspace = true

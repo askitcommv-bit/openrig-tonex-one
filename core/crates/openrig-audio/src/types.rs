@@ -11,7 +11,9 @@ pub enum Flow {
     Recording,
 }
 
-/// Low-latency engine strategy (Windows WASAPI; mapped to Core Audio buffer sizes on macOS).
+/// Low-latency engine strategy (Windows WASAPI; mapped to Core Audio buffer sizes on macOS; on
+/// Linux the endpoint decides the path, `hw:` direct or the sound server, and the mode decides how
+/// deep the buffer is).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LatencyMode {
     /// **Recommended default.** Uses Windows 10/11 `IAudioClient3::InitializeSharedAudioStream`
@@ -42,7 +44,7 @@ impl LatencyMode {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn label(self) -> &'static str {
         match self {
             LatencyMode::SharedLowLatency => "Low-Latency Shared (Win10+)",
@@ -60,11 +62,36 @@ impl LatencyMode {
         }
     }
 
+    /// ALSA: `hw:` cards are always exclusive and the PipeWire / PulseAudio endpoints always shared,
+    /// so the mode picks the buffer depth: Exclusive 2 periods (lowest), Low-Latency 3 periods
+    /// (safer on USB), Standard 3 larger periods. An Exclusive request on a shared endpoint runs
+    /// shared and says why.
+    #[cfg(target_os = "linux")]
+    pub fn label(self) -> &'static str {
+        match self {
+            LatencyMode::SharedLowLatency => "Low-Latency (ALSA)",
+            LatencyMode::Exclusive => "Direct hardware (ALSA hw)",
+            LatencyMode::SharedStandard => "Standard (ALSA)",
+        }
+    }
+
+    /// Compact form for status lines ("Output requested X, fell back to Y").
+    #[cfg(not(target_os = "linux"))]
     pub fn short_label(self) -> &'static str {
         match self {
             LatencyMode::SharedLowLatency => "LL-Shared",
             LatencyMode::Exclusive => "Exclusive",
             LatencyMode::SharedStandard => "Shared",
+        }
+    }
+
+    /// Linux: "LL-Shared" would be wrong for a `hw:` card, which is never shared.
+    #[cfg(target_os = "linux")]
+    pub fn short_label(self) -> &'static str {
+        match self {
+            LatencyMode::SharedLowLatency => "Low-Latency",
+            LatencyMode::Exclusive => "Direct",
+            LatencyMode::SharedStandard => "Standard",
         }
     }
 }

@@ -7,6 +7,11 @@
 #include "codec.h"
 #include "usb_dev.h"
 #include "usb_role.h"
+#include "ext_cfg.h"
+#include "midi_map.h"
+#include "param_sysex.h"
+#include "controller_proto.h"
+#include "fw_version.h"
 #include "dsp.h"
 #include "tuner.h"
 #include "qspi_ro.h"
@@ -84,45 +89,7 @@ static uint32_t g_qspi_mux10 = 0u, g_qspi_pad10 = 0u;
 static uint32_t g_qspi_mux11 = 0u, g_qspi_pad11 = 0u;
 static uint8_t  g_qspi_pins_saved = 0u;
 
-/* On-device 64-entry MIDI Mapping Table (384 bytes in DTCM; synced from pod-edit via cmd 0x36!)
- * Allows any plugged-in USB-MIDI controller to control ToneX One standalone without a PC! */
-#define MIDI_MAP_MAX 64u
-enum {
-    MM_TYPE_NOTE = 1,
-    MM_TYPE_CC   = 2,
-    MM_TYPE_PC   = 3
-};
-enum {
-    MM_ACT_SELECT_SLOT   = 1, /* arg0 = slot 0..15 */
-    MM_ACT_TOGGLE_BYPASS = 2,
-    MM_ACT_TOGGLE_TUNER  = 3,
-    MM_ACT_TOGGLE_TRAILS = 4,
-    MM_ACT_TOGGLE_FX     = 5, /* arg0 = block 0..11 */
-    MM_ACT_SET_FX_PARAM  = 6, /* arg0 = block 0..11, arg1 = pidx 0..3 (continuous CC!) */
-    MM_ACT_SET_KNOB_CC   = 7, /* arg0 = built-in CC 14..32 (continuous CC!) */
-    MM_ACT_SET_STOMP     = 8, /* arg0 = mode 0..2 */
-    MM_ACT_NEXT_SLOT       = 9,
-    MM_ACT_PREV_SLOT       = 10,
-    MM_ACT_SAVE_SLOT       = 11,
-    MM_ACT_SET_SPLIT_BLEND = 12, /* continuous CC: A/B parallel split blend 0..127 */
-    MM_ACT_TOGGLE_SPLIT    = 13, /* toggle 2-path parallel split ON/OFF */
-    MM_ACT_FREEZE_TRIGGER  = 14, /* hold/latch SDRAM Audio Freeze trigger (tracks press + release) */
-    MM_ACT_TOGGLE_KILL_DRY = 15, /* toggle Delay Kill Dry (100% Wet) ON/OFF */
-    MM_ACT_LOOPER_TAP      = 16, /* arg0 = loop 0..2: select it + a stomp tap (v1.3.40) */
-    MM_ACT_LOOPER_STOP     = 17, /* arg0 = loop 0..2 */
-    MM_ACT_LOOPER_CLEAR    = 18, /* arg0 = loop 0..2 */
-    MM_ACT_LOOPER_LEVEL    = 19, /* arg0 = loop 0..2 (continuous CC!) */
-    MM_ACT_TOGGLE_AUTOSAVE = 20, /* auto-save edits made on the pedal ON/OFF */
-    MM_ACT_LOOPER_TONE     = 21  /* arg0 = loop 0..2, arg1 = band 0..2 bass/mid/treble (continuous CC!, v1.3.41) */
-};
-typedef struct {
-    uint8_t msg_type; /* 1=Note, 2=CC, 3=PC */
-    uint8_t channel;  /* 0..15, or 127 = Omni (any channel) */
-    uint8_t number;   /* note / CC / PC 0..127 */
-    uint8_t action;
-    uint8_t arg0;
-    uint8_t arg1;
-} midi_map_entry_t;
+/* The MIDI map (midi_map.h): the only way a controller reaches the pedal's functions (v1.3.46). */
 
 static midi_map_entry_t g_midi_map[MIDI_MAP_MAX] __attribute__((section(".dtcm")));
 static uint8_t          g_midi_map_count = 0u;
@@ -165,13 +132,28 @@ static inline float cc_to_f(uint8_t v) {
     return (float)(v & 0x7Fu) * (1.0f / 127.0f);
 }
 
-static void send_midi_cc(uint8_t cc, uint8_t val) {
-    usb_midi_send(0x0Bu, 0xB0u, cc & 0x7Fu, val & 0x7Fu);
+/* The USB host's session (controller_proto.h): its role (none / controller / editor), the streams
+ * it subscribed to and the block records it last heard. Ends at a USB reset, unplug or suspend. */
+static proto_session_t g_proto;
+
+/* A change made on the pedal, for the USB host (param_sysex.h). Before v1.3.46: CC <param> on
+ * channel 1. Parameters can move block settings too (Gain, Bass..), so block reports follow. */
+static void send_param_report(uint8_t param, uint8_t val) {
+    uint8_t msg[PARAM_REPORT_LEN];
+    param_report_sysex(msg, param, val);
+    usb_midi_send_sysex(msg, sizeof(msg));
+    g_proto.blocks_dirty = 1u;
 }
 
-static inline void send_midi_pc(uint8_t slot) {
-    usb_midi_send(0x0Cu, 0xC0u, slot & 0x7Fu, 0u);
+/* The preset selected on the pedal, for the USB host. Before v1.3.46: Program Change <slot>. */
+COLD_TEXT static void send_slot_report(uint8_t slot) {
+    uint8_t msg[SLOT_REPORT_LEN];
+    slot_report_sysex(msg, slot);
+    usb_midi_send_sysex(msg, sizeof(msg));
 }
+
+static void apply_param(uint8_t param, uint8_t val);
+COLD_TEXT static void dispatch_midi_map(const midi_map_msg_t *m);
 
 /* Fast IEEE-754 log2 -> 0..127 dB meter (-63.5 dB .. 0.0 dB, 0.5 dB/step) */
 static uint8_t peak_to_db7(float pk) {
@@ -208,7 +190,9 @@ static void send_meters_sysex(void) {
     usb_midi_send_sysex(msg, sizeof(msg));
 }
 
+/* 0x49 TUNER: to the editor, or to a host that subscribed to the tuner (controller_proto.h). */
 static void send_tuner_sysex(void) {
+    if (!proto_stream_on(&g_proto, PROTO_STREAM_TUNER)) return;
     const tuner_state_t *ts = tuner_state();
     int c64 = (int)ts->cents + 64;
     if (c64 < 0) c64 = 0;
@@ -227,14 +211,14 @@ static void send_tuner_sysex(void) {
 /* 1 when this firmware was started from flash (it is the installed one), 0 when loaded into RAM. */
 static uint8_t g_booted_from_flash = 0u;
 
-static void send_ping_reply(void) {
+COLD_TEXT static void send_ping_reply(void) {
     dsp_state_t *st = dsp_state();
     uint16_t mask = dsp_valid_slot_mask();
     uint8_t cpu_pct = (uint8_t)((st->cpu_pct_x10 + 5u) / 10u);
     if (cpu_pct > 127u) cpu_pct = 127u;
     uint8_t msg[24] = {
         0xF0, 0x7D, 0x4E, 0x32, 0x41,
-        1, 3,                                  /* firmware v1.3 (unified with OpenRig version; patch in byte 21) */
+        FW_VERSION_MAJOR, FW_VERSION_MINOR,    /* firmware v1.3 (unified with OpenRig version; patch in byte 21) */
         DSP_NUM_SLOTS,
         st->active_slot & 0x7Fu,
         cpu_pct,
@@ -249,7 +233,7 @@ static void send_ping_reply(void) {
         st->bypass & 1u,
         st->route_mode & 0x7Fu,
         st->color_idx & 7u,
-        45,                                    /* patch = 45 -> v1.3.45 Pedalboard LEDs show where the focused block is in the chain */
+        FW_VERSION_PATCH,                      /* patch (fw_version.h): 46 -> v1.3.46 delay lines cleared at start-up (no power-on noise); see CHANGELOG */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
         0xF7
     };
@@ -257,6 +241,53 @@ static void send_ping_reply(void) {
 }
 
 /* 0x62: F0 7D 4E 32 62 <on> <auto-saved mask lo7 mid7 hi2> <writable: 1 = installed firmware> F7 */
+COLD_TEXT static void send_mtap_state(uint8_t target);
+
+/* MTAP_SET payload -> live preset or slot, then MTAP_STATE back. */
+COLD_TEXT static void mtap_sysex_set(const uint8_t *p) {
+    uint8_t target = p[0] & 0x7Fu;
+    mtap_unit_t u;
+    u.block = p[2] & 0x7Fu;
+    u.flags = p[3] & 0x7Fu;
+    for (uint32_t t = 0; t < MTAP_TAPS; t++) {
+        const uint8_t *q = &p[4u + t * 5u];
+        u.tap[t].time_hi = q[0] & 0x7Fu; u.tap[t].time_lo = q[1] & 0x7Fu;
+        u.tap[t].fb_cc = q[2] & 0x7Fu; u.tap[t].pan_cc = q[3] & 0x7Fu; u.tap[t].lvl_cc = q[4] & 0x7Fu;
+    }
+    dsp_set_mtap((target < DSP_NUM_SLOTS) ? (int)target : -1, p[1] & 1u, &u);
+    send_mtap_state(target);
+}
+
+/* <1 = stored> 2 x (<block> <flags> 4 x <t_hi t_lo fb pan lvl>): 1 + 2 x MTAP_UNIT_WIRE bytes */
+COLD_TEXT static int mtap_to_wire(const mtap_cfg_t *c, uint8_t *w) {
+    int n = 0;
+    w[n++] = (c->magic == MTAP_MAGIC) ? 1u : 0u;
+    for (uint32_t k = 0; k < FX_TIME_INSTANCES; k++) {
+        const mtap_unit_t *u = &c->u[k];
+        w[n++] = u->block & 0x7Fu;
+        w[n++] = u->flags & 0x7Fu;
+        for (uint32_t t = 0; t < MTAP_TAPS; t++) {
+            w[n++] = u->tap[t].time_hi & 0x7Fu; w[n++] = u->tap[t].time_lo & 0x7Fu;
+            w[n++] = u->tap[t].fb_cc & 0x7Fu;   w[n++] = u->tap[t].pan_cc & 0x7Fu;
+            w[n++] = u->tap[t].lvl_cc & 0x7Fu;
+        }
+    }
+    return n;
+}
+
+/* MTAP_STATE 0x64: <slot|0x7F> then mtap_to_wire */
+COLD_TEXT static void send_mtap_state(uint8_t target) {
+    mtap_cfg_t c;
+    dsp_get_mtap((target < DSP_NUM_SLOTS) ? (int)target : -1, &c);
+    uint8_t r[7u + 1u + FX_TIME_INSTANCES * MTAP_UNIT_WIRE];
+    uint32_t n = 0;
+    r[n++] = 0xF0; r[n++] = 0x7D; r[n++] = 0x4E; r[n++] = 0x32; r[n++] = 0x64;
+    r[n++] = target;
+    n += (uint32_t)mtap_to_wire(&c, &r[n]);
+    r[n++] = 0xF7;
+    usb_midi_send_sysex(r, n);
+}
+
 static void send_autosave_state(void) {
     uint16_t m = autosave_saved_mask();
     uint8_t msg[11] = { 0xF0, 0x7D, 0x4E, 0x32, 0x62, (uint8_t)(autosave_enabled() ? 1u : 0u),
@@ -275,20 +306,29 @@ static void controller_edit(void) {
 
 /* The 0x73 state dump of `st` (the live preset, or a stored one through dsp_slot_view). With
  * `scalars`, the preset's Gain / Bass / Mid / Treble / Volume / colour / routing follow the dump. */
-static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars);
+COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars);
 
+/* The live preset's blocks changed (on the pedal, or as the editor asked): the editor gets the
+ * private 0x73 dump; any other host gets BLOCK (0x71) records for what changed (proto_tick). */
 static void send_fx_state_reply(void) {
-    send_fx_state(dsp_state(), 0x73u, 0);
+    if (g_proto.role != PROTO_ROLE_EDITOR) {
+        g_proto.blocks_dirty = 1u;
+        return;
+    }
+    if (cold_code_ready()) send_fx_state(dsp_state(), 0x73u, 0); /* an editor session implies it */
 }
 
-static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars) {
+COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars) {
     /* v2.3 format: F0 7D 4E 32 73 <slot> <n1> <n2> <num_blocks=14> <order[14]> <14 * {en, model7, p0..p3}>
      *              <lanes[14]> <split_cfg[9]> <cab1_ir_ready> <cab2_ir_ready> <cab_mic0[12]> <cab_mic1[12]> <eq_ext[32]>
      *              <knob_map[12]> <eq_cut lo, hi> <cab1_ir_long> <knob_main[4]> [scalars[7]] F7
      *   knob_map since v1.2.10: {block, pidx} for Main Bass/Mid/Treble, ALT Bass/Mid/Treble
      *   eq_cut since v1.2.11: EQ block Low Cut (0 = off) / High Cut (127 = off), then cab1_ir_long
-     *   knob_main since v1.3.10: {block, pidx} for Main knob (Main layer), Main knob (ALT layer) */
-    uint8_t out[5 + 4 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + FX_NUM_BLOCKS + 9 + 2 + 24 + 32 + KNOB_MAP_WIRE + 2 + 1 + 4 + 5 + 7 + 2];
+     *   knob_main since v1.3.10: {block, pidx} for Main knob (Main layer), Main knob (ALT layer)
+ *   fx_tone[5] since v1.3.28
+ *   mtap since v1.3.46: <1 = stored> 2 x (<block> <flags> 4 x <t_hi t_lo fb pan lvl>), before the scalars */
+    uint8_t out[5 + 4 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6 + FX_NUM_BLOCKS + 9 + 2 + 24 + 32 + KNOB_MAP_WIRE + 2 + 1 + 4 + 5
+                + 1 + FX_TIME_INSTANCES * MTAP_UNIT_WIRE + 7 + 2];
     int k = 0;
     out[k++] = 0xF0; out[k++] = 0x7D; out[k++] = 0x4E; out[k++] = 0x32; out[k++] = opcode;
     out[k++] = st->active_slot & 0x0Fu;
@@ -347,6 +387,7 @@ static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars) {
     out[k++] = st->fx_tone.rev_lo_cc & 0x7Fu;
     out[k++] = st->fx_tone.rev_hi_cc & 0x7Fu;
     out[k++] = st->fx_tone.flags     & 0x7Fu;
+    k += mtap_to_wire(&st->mtap, &out[k]);
     if (scalars) {
         out[k++] = f_to_cc(st->gain);
         out[k++] = f_to_cc(st->bass);
@@ -380,18 +421,18 @@ static void apply_ext_knob(dsp_state_t *st, uint8_t pidx, uint8_t v, float pos) 
     case 0u: /* Master Volume */
         st->volume = pos;
         if (!st->vol_follow_knob) autosave_note_edit(st->active_slot);
-        send_midi_cc(18u, v);
+        send_param_report(PARAM_VOLUME, v);
         codec_set_tx_volume(pos);
         break;
     case 1u: /* Input Trim */
         dsp_set_input_trim_cc(v);
-        send_midi_cc(25u, v);
+        send_param_report(PARAM_INPUT_TRIM, v);
         break;
     case 2u: { /* Headphone Boost */
         st->hp_boost_cc = v;
         uint8_t steps = (uint8_t)(((uint32_t)v * 24u + 63u) / 127u);
         codec_set_hp_boost_steps(steps);
-        send_midi_cc(24u, v);
+        send_param_report(PARAM_HP_BOOST, v);
         break;
     }
     case 3u: st->split.blend_cc = v; autosave_note_edit(st->active_slot); send_fx_state_reply(); break;
@@ -474,14 +515,14 @@ static void knob_turned(dsp_state_t *st, uint8_t knob, float pos, int fresh) {
         if (!st->alt_layer) {
             st->volume = pos;
             if (!st->vol_follow_knob) autosave_note_edit(st->active_slot); /* else not per preset */
-            send_midi_cc(18, f_to_cc(st->volume));
+            send_param_report(PARAM_VOLUME, f_to_cc(st->volume));
             /* Software amplitude scalar on test-tone TX samples (pure loudness, cannot alter pitch) */
             codec_set_tx_volume(pos);
         } else {
             st->gain = pos;
             autosave_note_edit(st->active_slot);
             dsp_sync_legacy_knobs_to_fx();
-            send_midi_cc(14, f_to_cc(st->gain));
+            send_param_report(PARAM_GAIN, f_to_cc(st->gain));
         }
         return;
     }
@@ -497,7 +538,7 @@ static void knob_turned(dsp_state_t *st, uint8_t knob, float pos, int fresh) {
         else if (knob == 1u) st->mid = pos;
         else st->treble = pos;
         dsp_sync_legacy_knobs_to_fx();
-        send_midi_cc((uint8_t)(15u + knob), v);
+        send_param_report((uint8_t)(PARAM_BASS + knob), v);
         return;
     }
     /* ALT layer, as printed on the pedal (the stock firmware's jobs): Gate threshold / Compressor
@@ -517,12 +558,20 @@ static int switch_preset(int slot) {
     return dsp_select_slot(slot);
 }
 
+COLD_TEXT static void preset_changed_reports(int pedal_slot);
+
 static void select_slot_and_notify(int slot) {
-    if (switch_preset(slot)) {
-        send_midi_pc((uint8_t)slot);
-        send_ping_reply();
-        send_fx_state_reply();
+    if (switch_preset(slot)) { /* 1 only with the cold code ready */
+        preset_changed_reports(slot);
         pedal_ui_flash_all(15u);
+    }
+}
+
+/* The USB host selected a preset (SysEx 0x27 SELECT_PRESET): no PRESET report back, it knows. */
+COLD_TEXT static void select_slot_for_app(int slot) {
+    if (switch_preset(slot)) {
+        preset_changed_reports(-1);
+        pedal_ui_flash_all(12u);
     }
 }
 
@@ -550,7 +599,7 @@ static void select_prev_valid_slot(void) {
     }
 }
 
-static int pack7_bytes(const uint8_t *src, int n, uint8_t *dst) {
+COLD_TEXT static int pack7_bytes(const uint8_t *src, int n, uint8_t *dst) {
     int out = 0, i = 0;
     while (i < n) {
         int grp = n - i;
@@ -654,7 +703,7 @@ static void qspi_save_pins(void) {
     g_qspi_pins_saved = 1u;
 }
 
-static int qspi_ensure_ready(void) {
+COLD_TEXT static int qspi_ensure_ready(void) {
     if (!qspi_ro_get_info()->ready ||
         (g_qspi_pins_saved &&
          (IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 != g_qspi_mux10 ||
@@ -786,7 +835,7 @@ typedef struct {
     openrig_persist_ext_t ext;
 } openrig_persist_sector_t;
 
-static void persist_ext_fill(openrig_persist_ext_t *x, uint8_t mc) {
+COLD_TEXT static void persist_ext_fill(openrig_persist_ext_t *x, uint8_t mc) {
     dsp_state_t *st = dsp_state();
     memset(x, 0, sizeof(*x));
     x->magic = PERSIST_EXT_MAGIC;
@@ -938,7 +987,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
 static uint16_t g_draft_mask = 0u;
 
 /* Was a CRC-valid pool saved to flash before (so it holds a saved copy of every slot)? */
-static int persist_flash_pool_valid(void) {
+COLD_TEXT static int persist_flash_pool_valid(void) {
     openrig_persist_hdr_t h;
     if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)&h, (uint32_t)sizeof(h))) return 0;
     if (h.magic != PERSIST_HDR_MAGIC ||
@@ -1101,7 +1150,7 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
     return res;
 }
 
-static void send_flash_chunk_reply(uint32_t offset, uint32_t len) {
+COLD_TEXT static void send_flash_chunk_reply(uint32_t offset, uint32_t len) {
     /* Max 512B raw -> 604B SysEx (fits safely inside Windows midir's 1024B WinMM SysEx buffer
      * AND blasts in ONE single g_mid_tx[2048] USB Bulk DMA transfer!) */
     if (len == 0u || len > 512u) len = 512u;
@@ -1131,17 +1180,218 @@ static void send_flash_chunk_reply(uint32_t offset, uint32_t len) {
     usb_midi_flush_tx(200u);
 }
 
+/* ── Public SysEx Controller Protocol v1 (controller_proto.h, docs/sysex-protocol.md) ──────────
+ * main.c reads the pedal's state for it and sends; the session, gate and message bytes live in
+ * controller_proto.c. All of it runs from SDRAM. */
+
+typedef char gate_knob_map_check[(KNOB_MAP_WIRE == 12u) ? 1 : -1]; /* GATE_KNOB_MAP_WIRE */
+typedef char proto_blocks_check[(PROTO_BLOCKS == FX_NUM_BLOCKS && PROTO_SLOTS == DSP_NUM_SLOTS) ? 1 : -1];
+typedef char proto_params_check[(PROTO_PARAM_FIRST == PARAM_FIRST &&
+                                 PROTO_PARAM_FIRST + PROTO_PARAM_COUNT - 1u == PARAM_LAST) ? 1 : -1];
+
+/* A firmware install, flash backup or install check is running (ERROR 4 for what would disturb it). */
+COLD_TEXT static int proto_busy(void) {
+    return g_fw_unlocked || g_fwcmp.active || g_backup_led_mode == 1u || g_backup_led_mode == 2u;
+}
+
+COLD_TEXT static void proto_send_error(uint8_t cmd, uint8_t code) {
+    uint8_t msg[PROTO_ERROR_LEN];
+    usb_midi_send_sysex(msg, proto_error_msg(msg, cmd, code));
+}
+
+COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
+    proto_hello_info_t h;
+    h.role        = wire_role;
+    h.fw_major    = FW_VERSION_MAJOR;
+    h.fw_minor    = FW_VERSION_MINOR;
+    h.fw_patch    = FW_VERSION_PATCH;
+    h.active_slot = dsp_state()->active_slot;
+    h.features    = (uint16_t)(PROTO_FEAT_TUNER | PROTO_FEAT_METERS | PROTO_FEAT_NAMES | PROTO_FEAT_BLOCKS |
+                               (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
+    h.installed   = g_booted_from_flash;
+    uint8_t msg[PROTO_HELLO_REPLY_LEN];
+    usb_midi_send_sysex(msg, proto_hello_reply_msg(msg, &h));
+}
+
+/* PARAMS 0x77: parameters 14..36 as SET_PARAM takes them (each reads back as the same setting). */
+COLD_TEXT static void proto_send_params(void) {
+    const dsp_state_t *st = dsp_state();
+    uint8_t v[PROTO_PARAM_COUNT];
+#define PV(param) v[(param) - PARAM_FIRST]
+#define ONOFF(x) ((x) ? 127u : 0u)
+    PV(PARAM_GAIN)             = f_to_cc(st->gain);
+    PV(PARAM_BASS)             = f_to_cc(st->bass);
+    PV(PARAM_MID)              = f_to_cc(st->mid);
+    PV(PARAM_TREBLE)           = f_to_cc(st->treble);
+    PV(PARAM_VOLUME)           = f_to_cc(st->volume);
+    PV(PARAM_BYPASS)           = ONOFF(st->bypass);
+    PV(PARAM_ROUTE)            = param_route_value(st->route_mode);
+    PV(PARAM_COLOR)            = st->color_idx & 7u;
+    PV(PARAM_USB_REAMP)        = ONOFF(st->usb_reamp);
+    PV(PARAM_VOL_FOLLOWS_KNOB) = ONOFF(st->vol_follow_knob);
+    PV(PARAM_HP_BOOST)         = st->hp_boost_cc & 0x7Fu;
+    PV(PARAM_INPUT_TRIM)       = st->input_trim_cc & 0x7Fu;
+    PV(PARAM_STOMP_MODE)       = param_stomp_mode_value(st->stomp_mode);
+    PV(PARAM_AB_SLOT_A)        = st->ab_slot_a & 0x0Fu;
+    PV(PARAM_AB_SLOT_B)        = st->ab_slot_b & 0x0Fu;
+    PV(PARAM_TRAILS)           = ONOFF(st->trails_en);
+    PV(PARAM_TUNER)            = ONOFF(tuner_state()->active);
+    PV(PARAM_TUNER_HOLD)       = ONOFF(st->tuner_hold_en);
+    PV(PARAM_TUNER_MUTE)       = ONOFF(st->tuner_mute);
+    PV(PARAM_FREEZE)           = ONOFF(freeze_trigger_held());
+    PV(PARAM_STOMP_HOLD)       = ONOFF(st->stomp_hold_action);
+    PV(PARAM_PB_FOCUS)         = st->pb_focus & 0x7Fu;
+    PV(PARAM_KILL_DRY)         = ONOFF(st->fx_tone.flags & FX_TONE_FLAG_KILL_DRY);
+#undef PV
+#undef ONOFF
+    uint8_t msg[PROTO_PARAMS_LEN];
+    usb_midi_send_sysex(msg, proto_params_msg(msg, v));
+}
+
+/* The live preset's 14 block records, by block id. */
+COLD_TEXT static void proto_read_blocks(uint8_t recs[PROTO_BLOCKS][PROTO_BLOCK_REC_LEN]) {
+    const dsp_state_t *st = dsp_state();
+    for (uint8_t id = 0; id < PROTO_BLOCKS; id++) {
+        int ready = 1;
+        if (id == FX_NAM1) ready = st->nam1_ready;
+        else if (id == FX_NAM2) ready = st->nam2_ready;
+        else if (id == FX_CAB1) ready = st->cab1_ir_ready;
+        else if (id == FX_CAB2) ready = st->cab2_ir_ready;
+        proto_block_record(recs[id], id, &st->fx[id], ready, st->cab1_ir_long);
+    }
+}
+
+/* BLOCKS 0x70: the whole chain; from then on the host knows every block. */
+COLD_TEXT static void proto_send_blocks(void) {
+    uint8_t recs[PROTO_BLOCKS][PROTO_BLOCK_REC_LEN];
+    proto_read_blocks(recs);
+    (void)proto_shadow_update(&g_proto, recs);
+    uint8_t msg[PROTO_BLOCKS_LEN];
+    usb_midi_send_sysex(msg, proto_blocks_msg(msg, dsp_state()->active_slot, recs, dsp_state()->chain_order));
+}
+
+/* BLOCK 0x71 for each block that changed since the host last heard (`send` 0: only take the
+ * current records as heard, for changes the host made itself). */
+COLD_TEXT static void proto_report_blocks(int send) {
+    uint8_t recs[PROTO_BLOCKS][PROTO_BLOCK_REC_LEN];
+    proto_read_blocks(recs);
+    uint16_t changed = proto_shadow_update(&g_proto, recs);
+    for (uint8_t id = 0; send && changed != 0u && id < PROTO_BLOCKS; id++) {
+        if (!((changed >> id) & 1u)) continue;
+        uint8_t msg[PROTO_BLOCK_LEN];
+        usb_midi_send_sysex(msg, proto_block_msg(msg, recs[id]));
+    }
+}
+
+/* PRESETS 0x66: the 16 slots with their display names. */
+COLD_TEXT static void proto_send_presets(void) {
+    const dsp_state_t *st = dsp_state();
+    uint16_t mask = dsp_valid_slot_mask();
+    proto_preset_t ps[PROTO_SLOTS];
+    for (int k = 0; k < (int)PROTO_SLOTS; k++) {
+        int filled = (mask >> k) & 1u;
+        ps[k].flags = filled ? PROTO_PRESET_FILLED : 0u;
+        ps[k].name  = filled ? dsp_slot_name(k) : NULL;
+    }
+    uint8_t a = st->active_slot & 0x0Fu;
+    if ((ps[a].flags & PROTO_PRESET_FILLED) && (((g_draft_mask >> a) & 1u) || dsp_live_differs_from_slot(a))) {
+        ps[a].flags |= PROTO_PRESET_EDITED;
+    }
+    uint8_t msg[PROTO_PRESETS_MAX];
+    usb_midi_send_sysex(msg, proto_presets_msg(msg, a, ps));
+}
+
+/* After any preset change: PRESET <slot> when it happened on the pedal, then what the new preset
+ * brings. The editor keeps getting its private 0x41 + 0x73 (byte for byte as before v1.3.46);
+ * any other host gets the public PARAMS + BLOCKS. */
+COLD_TEXT static void preset_changed_reports(int pedal_slot) {
+    if (pedal_slot >= 0) send_slot_report((uint8_t)pedal_slot);
+    if (g_proto.role == PROTO_ROLE_EDITOR) {
+        send_ping_reply();
+        send_fx_state_reply();
+    } else {
+        proto_send_params();
+        proto_send_blocks();
+    }
+}
+
+/* Looper state from the pedal's Looper mode (pedal_ui, 5 per second): the editor's stream. A
+ * subscribed controller gets the same from proto_tick, in every footswitch mode. */
+COLD_TEXT static void looper_report_editor(void) {
+    if (g_proto.role == PROTO_ROLE_EDITOR) looper_send_state();
+}
+
+/* A looper change made through a mapping: to whoever follows the looper. */
+COLD_TEXT static void looper_report_change(void) {
+    if (proto_stream_on(&g_proto, PROTO_STREAM_LOOPER)) looper_send_state();
+}
+
+/* 100 Hz while a host other than the editor is connected (fw_main): block reports for changes made
+ * on the pedal (at once when marked, and a 4 Hz sweep for what settles later, such as a capture
+ * finishing loading), and the streams it subscribed to, which end after 5 s without a message. */
+COLD_TEXT static void proto_tick(uint32_t now) {
+    uint8_t streams = proto_streams_live(&g_proto, now);
+    if (g_proto.blocks_dirty || (now % 25u) == 0u) proto_report_blocks(1);
+    if (streams == 0u || !usb_midi_tx_idle()) return;
+    if ((now & 3u) == 0u) {
+        if ((streams & PROTO_STREAM_TUNER) && tuner_state()->active) send_tuner_sysex();
+        else if (streams & PROTO_STREAM_METERS) send_meters_sysex();
+    } else if ((streams & PROTO_STREAM_LOOPER) && (now % 20u) == 2u && looper_ready()) {
+        looper_send_state();
+    }
+}
+
+/* The commands the protocol adds. Returns 0 for any other command (handle_sysex_cmd runs it). */
+COLD_TEXT static int handle_proto_cmd(uint8_t cmd, const uint8_t *p, int plen) {
+    switch (cmd) {
+    case PROTO_CMD_HELLO: {
+        int role = proto_on_hello(&g_proto, p, plen, g_ui_tick, proto_busy());
+        if (role < 0) {
+            proto_send_error(cmd, PROTO_ERR_BUSY);
+        } else {
+            if (role == PROTO_WIRE_EDITOR) autosave_host_ping(); /* like PING: the app owns saving */
+            proto_send_hello_reply((uint8_t)role);
+        }
+        return 1;
+    }
+    case PROTO_CMD_SUBSCRIBE:
+        proto_on_subscribe(&g_proto, p[0], g_ui_tick);
+        return 1;
+    case PROTO_CMD_PARAMS_GET:
+        proto_send_params();
+        return 1;
+    case PROTO_CMD_PRESETS_GET:
+        proto_send_presets();
+        return 1;
+    case PROTO_CMD_BLOCKS_GET:
+        proto_send_blocks();
+        return 1;
+    case PROTO_CMD_PRESET_SET_NAME: { /* editor: <slot> <name_len 0..19> <name>, stored in flash */
+        uint8_t slot;
+        char name[PROTO_NAME_MAX + 1u];
+        if (proto_parse_set_name(p, plen, &slot, name) != 0) {
+            proto_send_error(cmd, PROTO_ERR_SHORT);
+            return 1;
+        }
+        uint8_t status;
+        if (slot >= DSP_NUM_SLOTS || !dsp_set_slot_name((int)slot, name)) status = PROTO_NAME_SLOT_EMPTY;
+        else if (!g_booted_from_flash) status = PROTO_NAME_NOT_INSTALLED; /* RAM test: until power off */
+        else status = persist_save_to_flash() ? PROTO_NAME_STORED : PROTO_NAME_FLASH_FAILED;
+        uint8_t ack[PROTO_NAME_ACK_LEN];
+        usb_midi_send_sysex(ack, proto_name_ack_msg(ack, slot, status));
+        proto_send_presets();
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
 static void autosave_apply_and_chase(int enabled);
 
-COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
-    /* Expect: F0 7D 4E 32 <cmd> ... F7 */
-    if (len < 6) return;
-    if (buf[0] != 0xF0u || buf[1] != 0x7Du || buf[2] != 0x4Eu || buf[3] != 0x32u) return;
-    uint8_t cmd = buf[4];
-    int plen = len - 6; /* payload bytes between cmd and F7 */
-    const uint8_t *p = &buf[5];
-
-    if (cmd == 0x01u) { /* PING / INFO */
+COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) {
+    if (cmd == 0x01u) { /* PING / INFO: the OpenRig app, an editor session */
+        proto_on_ping(&g_proto);
         autosave_host_ping(); /* the OpenRig app is connected: it owns saving */
         send_ping_reply();
     } else if (cmd == 0x09u) {
@@ -1337,6 +1587,7 @@ COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
                         st->eq_ext     = prev_live.eq_ext;
                         st->eq_cut     = prev_live.eq_cut;
                         st->fx_tone    = prev_live.fx_tone;
+                        st->mtap       = prev_live.mtap;
                         st->knobs      = prev_live.knobs;
                         st->route_mode = prev_live.route_mode;
                         st->bypass     = prev_live.bypass;
@@ -1387,6 +1638,10 @@ COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
         if (!silent) {
             pedal_ui_flash_all(20u);
         }
+    } else if (cmd == SYSEX_SET_PARAM && plen >= 2) { /* SET_PARAM (v1.3.46): <param> <value> */
+        apply_param(p[0] & 0x7Fu, p[1] & 0x7Fu);
+    } else if (cmd == SYSEX_SELECT_SLOT && plen >= 1) { /* SELECT_PRESET (v1.3.46): <slot 0..15> */
+        if (p[0] < DSP_NUM_SLOTS) select_slot_for_app((int)p[0]);
     } else if (cmd == 0x20u && plen >= 1) { /* SAVE_PARAMS: <slot> */
         uint8_t slot = p[0] & 0x0Fu;
         g_draft_mask &= (uint16_t)~(1u << slot); /* saved now */
@@ -1401,10 +1656,32 @@ COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x61, dst, (uint8_t)(ok ? 0 : 1), 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
         if (ok) send_ping_reply();
-    } else if (cmd == 0x30u && plen >= 3) { /* FX_SET_PARAM: <block 0..8> <pidx 0..3> <val 0..127> */
-        dsp_set_fx_param(p[0] & 0x0Fu, p[1] & 0x03u, p[2] & 0x7Fu);
-    } else if (cmd == 0x31u && plen >= 2) { /* FX_SET_ENABLE: <block 0..8> <en 0|1> */
-        dsp_set_fx_enable(p[0] & 0x0Fu, p[1] & 1u);
+    } else if (cmd == PROTO_CMD_BLOCK_SET_PARAM && plen >= 3) { /* BLOCK_SET_PARAM: <block 0..13> <pidx 0..3> <val 0..127> */
+        if (p[0] < FX_NUM_BLOCKS) {
+            dsp_set_fx_param(p[0], p[1] & 0x03u, p[2] & 0x7Fu);
+            controller_edit();
+        }
+    } else if (cmd == PROTO_CMD_BLOCK_SET_ENABLE && plen >= 2) { /* BLOCK_SET_ENABLE: <block 0..13> <en 0|1> */
+        if (p[0] < FX_NUM_BLOCKS) {
+            dsp_set_fx_enable(p[0], p[1] & 1u);
+            controller_edit();
+        }
+    } else if (cmd == 0x4Du && plen >= 1) { /* CLEAR_SLOT (v1.3.49, #26): <slot>; reply 0x5B <slot> <status> */
+        /* status: 0 cleared and saved, 1 refused (slot 0 / the only preset), 2 cleared until power-off
+         * (RAM test: nothing is written), 3 cleared but the flash write failed. */
+        uint8_t slot = p[0] & 0x0Fu;
+        if (slot != 0u && slot == dsp_state()->active_slot) select_next_valid_slot();
+        uint8_t status = 1u;
+        if (dsp_clear_slot((int)slot)) {
+            g_draft_mask &= (uint16_t)~(1u << slot);
+            autosave_clear_saved((uint16_t)(1u << slot));
+            if (!g_booted_from_flash) status = 2u;
+            else status = persist_save_to_flash() ? 0u : 3u;
+        }
+        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x5B, slot, status, 0xF7 };
+        usb_midi_send_sysex(ack, sizeof(ack));
+        send_ping_reply();
+        proto_send_presets();
     } else if (cmd == 0x32u && plen >= FX_NUM_BLOCKS) { /* FX_SET_ORDER: <b0..b8> */
         uint8_t ord[FX_NUM_BLOCKS];
         for (int i = 0; i < FX_NUM_BLOCKS; i++) ord[i] = p[i] & 0x0Fu;
@@ -1413,11 +1690,9 @@ COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
         usb_midi_send_sysex(ack, sizeof(ack));
     } else if (cmd == 0x33u) { /* FX_GET_STATE: reply 0x73 with full 9-block chain + order + NAM1/2 flags */
         send_fx_state_reply();
-    } else if (cmd == 0x34u && plen >= 22) { /* STOMP_SET_EXT_CFG: <count> <led_mode> <c0..3> <s0..15> */
-        uint8_t cols[4], slots[16];
-        for (int i = 0; i < 4; i++) cols[i] = p[2 + i] & 7u;
-        for (int i = 0; i < 16; i++) slots[i] = p[6 + i] & 0x0Fu;
-        dsp_set_ext_stomp_cfg(p[0] & 0x7Fu, p[1] & 0x03u, cols, slots);
+    } else if (cmd == 0x34u && plen >= EXT_CFG_PAYLOAD_LEN) { /* STOMP_SET_EXT_CFG (ext_cfg.h) */
+        ext_cfg_t c = ext_cfg_from_sysex(p);
+        dsp_set_ext_stomp_cfg(c.count, c.led_mode, c.cols, c.slots);
         uint8_t ack[7] = { 0xF0, 0x7D, 0x4E, 0x32, 0x74, 0x00, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
     } else if (cmd == 0x35u && plen >= (8 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 6)) {
@@ -1487,7 +1762,8 @@ COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
     } else if (cmd == 0x36u && plen >= 1) {
         /* MIDI_MAP_SET: onboard 64-entry standalone MIDI mapping table!
          *   subcmd 0: clear all
-         *   subcmd 1: add/replace <type 1..3> <ch 0..15|127> <num> <action> <arg0> <arg1>
+         *   subcmd 1: add <type 1..3> <ch 0..15|127> <num> <action> <arg0> <arg1> (midi_map_put: several
+ *             functions per control since v1.3.46; the same control + function + arg0 updates it)
          *   subcmd 2: query count
          *   subcmd 3: save the table to flash (v1.2.15) -> ack carries a 4th byte, see persist_save_midi_map
          *   subcmd 4: LED feedback (v1.3.0) <type> <ch> <num> <flags> <on> <off> for that mapping
@@ -1544,21 +1820,9 @@ COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
             e.action   = p[4] & 0x7Fu;
             e.arg0     = p[5] & 0x7Fu;
             e.arg1     = p[6] & 0x7Fu;
-            int found = -1;
-            for (uint8_t i = 0; i < g_midi_map_count; i++) {
-                if (g_midi_map[i].msg_type == e.msg_type &&
-                    g_midi_map[i].channel  == e.channel &&
-                    g_midi_map[i].number   == e.number) {
-                    found = (int)i;
-                    break;
-                }
-            }
-            if (found >= 0) {
-                g_midi_map[found] = e; /* keeps its LED feedback */
-            } else if (g_midi_map_count < MIDI_MAP_MAX) {
-                memset(&g_midi_fb[g_midi_map_count], 0, sizeof(midi_fb_t));
-                g_midi_map[g_midi_map_count++] = e;
-            }
+            uint8_t before = g_midi_map_count;
+            int idx = midi_map_put(g_midi_map, &g_midi_map_count, (uint8_t)MIDI_MAP_MAX, &e);
+            if (idx >= (int)before) memset(&g_midi_fb[idx], 0, sizeof(midi_fb_t)); /* new: no LED feedback yet */
             controller_feedback_invalidate();
         }
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, g_midi_map_count & 0x7Fu, 0xF7 };
@@ -1659,6 +1923,11 @@ COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
         dsp_set_fx_tone(slot_arg, &t);
         uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x7F, target, 0x00, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
+    } else if (cmd == 0x4Bu && plen >= (int)(4u + MTAP_TAPS * 5u)) {
+        /* MTAP_SET (v1.3.46): <slot|0x7F> <unit 0/1> <block|0x7F> <flags> 4 x <t_hi t_lo fb pan lvl>; reply 0x64 */
+        mtap_sysex_set(p);
+    } else if (cmd == 0x4Cu && plen >= 1) { /* MTAP_GET (v1.3.46): <slot|0x7F>; reply 0x64 */
+        send_mtap_state(p[0] & 0x7Fu);
     } else if (cmd == 0x22u) { /* AUTOSAVE_GET (v1.3.6): reply 0x62 */
         send_autosave_state();
     } else if (cmd == 0x23u && plen >= 1) { /* AUTOSAVE_SET: <0 off | 1 on>, kept in flash + LED chase; reply 0x62 */
@@ -2113,6 +2382,37 @@ COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
     }
 }
 
+/* One OpenRig SysEx from the USB host: F0 7D 4E 32 <cmd> <payload> F7. The gate answers what the
+ * session's role may not run (controller_proto.h); a host that isn't the editor edits like the
+ * pedal's own controls do (g_midi_from_controller), so autosave keeps its edits, and what it changes
+ * itself is not reported back to it. */
+COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
+    if (len < 6) return;
+    if (buf[0] != 0xF0u || buf[1] != 0x7Du || buf[2] != 0x4Eu || buf[3] != 0x32u) return;
+    uint8_t cmd = buf[4];
+    int plen = len - 6; /* payload bytes between cmd and F7 */
+    const uint8_t *p = &buf[5];
+
+    proto_on_rx(&g_proto, g_ui_tick);
+    uint8_t verdict = proto_gate(cmd, plen, g_proto.role, proto_busy());
+    if (verdict == PROTO_GATE_IGNORE) return;
+    if (verdict != 0u) {
+        proto_send_error(cmd, verdict);
+        return;
+    }
+    if (g_proto.role == PROTO_ROLE_EDITOR) {
+        if (!handle_proto_cmd(cmd, p, plen)) handle_sysex_cmd(cmd, p, plen);
+        return;
+    }
+    int edits_blocks = proto_cmd_edits_blocks(cmd);
+    if (edits_blocks && g_proto.blocks_dirty) proto_report_blocks(1); /* the pedal's changes first */
+    uint8_t was = g_midi_from_controller;
+    g_midi_from_controller = 1u;
+    if (!handle_proto_cmd(cmd, p, plen)) handle_sysex_cmd(cmd, p, plen);
+    g_midi_from_controller = was;
+    if (edits_blocks && g_proto.role != PROTO_ROLE_EDITOR) proto_report_blocks(0); /* not echoed */
+}
+
 static void sysex_push(uint8_t b) {
     if (b == 0xF0u) {
         g_in_sysex = 1;
@@ -2129,11 +2429,18 @@ static void sysex_push(uint8_t b) {
                     /* Editor commands live in SDRAM. SDP reboot stays here so a
                      * failed copy can still be replaced. Power-cycle also returns
                      * the installed firmware. */
-                    if (g_sysex_len >= 9 && g_sysex_buf[4] == 0x7Fu &&
-                        g_sysex_buf[5] == 0x53u && g_sysex_buf[6] == 0x44u && g_sysex_buf[7] == 0x50u)
-                        board_reboot_to_sdp();
+                    if (sysex_is_sdp_reboot(g_sysex_buf, g_sysex_len)) board_reboot_to_sdp();
                 } else {
-                    handle_sysex(g_sysex_buf, g_sysex_len);
+                    uint8_t mmc = midi_mmc_cmd(g_sysex_buf, g_sysex_len);
+                    if (mmc) {
+                        /* An MMC command from the computer (a DAW's transport): the MIDI map, like a
+                         * Note or CC from the computer (v1.3.47). */
+                        midi_map_msg_t m;
+                        midi_map_mmc_msg(mmc, &m);
+                        dispatch_midi_map(&m);
+                    } else {
+                        handle_sysex(g_sysex_buf, g_sysex_len);
+                    }
                 }
             }
             g_in_sysex = 0;
@@ -2147,17 +2454,20 @@ static void sysex_push(uint8_t b) {
     }
 }
 
-static void apply_builtin_cc(uint8_t cc, uint8_t val) {
+/* Sets one pedal parameter (param_sysex.h): from OpenRig (SysEx 0x26 SET_PARAM) or a mapping
+ * (MM_ACT_SET_KNOB_CC). Before v1.3.46 any CC 14..36 on any channel landed here too. */
+static void apply_param(uint8_t param, uint8_t val) {
     dsp_state_t *st = dsp_state();
-    if ((cc >= 14u && cc <= 17u) || cc == 20u || cc == 21u || (cc == 18u && !st->vol_follow_knob)) controller_edit();
-    switch (cc) {
+    if ((param >= PARAM_GAIN && param <= PARAM_TREBLE) || param == PARAM_ROUTE || param == PARAM_COLOR
+        || (param == PARAM_VOLUME && !st->vol_follow_knob)) controller_edit();
+    switch (param) {
     case 14: st->gain       = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); pedal_ui_flash_led(LED_ALT,  10u); break;
     case 15: st->bass       = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); pedal_ui_flash_led(LED_BASS, 10u); break;
     case 16: st->mid        = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); pedal_ui_flash_led(LED_MID,  10u); break;
     case 17: st->treble     = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); pedal_ui_flash_led(LED_TREB, 10u); break;
     case 18: st->volume     = cc_to_f(val); pedal_ui_flash_led(LED_ALT, 10u); break;
     case 19: st->bypass     = (val >= 64u) ? 1u : 0u; break;
-    case 20: st->route_mode = (val < 32u) ? 0u : ((val < 96u) ? 1u : 2u); break;
+    case 20: st->route_mode = param_route_from_value(val); break;
     case 21: st->color_idx       = val & 7u; break;
     case 22: st->usb_reamp       = (val >= 64u) ? 1u : 0u; break;
     case 23: st->vol_follow_knob = (val >= 64u) ? 1u : 0u; break;
@@ -2169,7 +2479,7 @@ static void apply_builtin_cc(uint8_t cc, uint8_t val) {
     }
     case 25: dsp_set_input_trim_cc(val); break;
     case 26:
-        st->stomp_mode = (val < 30u) ? 0u : ((val < 60u) ? 1u : ((val < 88u) ? 2u : ((val < 114u) ? 3u : 4u)));
+        st->stomp_mode = param_stomp_mode_from_value(val);
         break;
     case 27: st->ab_slot_a  = val & 0x0Fu; break;
     case 28: st->ab_slot_b  = val & 0x0Fu; break;
@@ -2189,124 +2499,173 @@ static void apply_builtin_cc(uint8_t cc, uint8_t val) {
     }
 }
 
-/* Dispatch an incoming Note/CC/PC through the onboard 64-entry MIDI Map.
- * Returns 1 if matched and handled, 0 to fall through to default built-in behavior. */
-static int dispatch_midi_map(uint8_t msg_type, uint8_t ch, uint8_t num, uint8_t val, int pressed) {
-    dsp_state_t *st = dsp_state();
-    for (uint8_t i = 0; i < g_midi_map_count; i++) {
-        const midi_map_entry_t *e = &g_midi_map[i];
-        if (e->msg_type != msg_type) continue;
-        if (e->channel != 127u && e->channel != ch) continue;
-        if (e->number != num) continue;
+static int mapping_state(const midi_map_entry_t *e);
 
-        switch (e->action) {
-        case MM_ACT_SET_FX_PARAM:
-            dsp_set_fx_param(e->arg0, e->arg1, val);
-            controller_edit();
-            return 1;
-        case MM_ACT_SET_KNOB_CC:
-            apply_builtin_cc(e->arg0, val);
-            return 1;
-        case MM_ACT_SET_SPLIT_BLEND:
-            st->split.blend_cc = val & 0x7Fu;
-            controller_edit();
-            return 1;
-        case MM_ACT_FREEZE_TRIGGER:
-            freeze_set_trigger(pressed ? 1 : 0);
-            if (pressed) pedal_ui_flash_led(LED_MID, 8u);
-            return 1;
-        case MM_ACT_LOOPER_LEVEL:
-            looper_cmd(5u, e->arg0, val, g_ui_tick);
-            return 1;
-        case MM_ACT_LOOPER_TONE:
-            if (e->arg1 < 3u) looper_cmd((uint8_t)(11u + e->arg1), e->arg0, val, g_ui_tick);
-            return 1;
-        default:
-            if (!pressed) return 1; /* matched discrete button release — ignore without falling through */
+/* arg1 bit of an on/off entry (v1.3.46, MM_ARG1_BY_VALUE in midi_map.h): follow the value (127 / Note On = on,
+ * 0 / Note Off = off) instead of flipping on every press, for latching switches. Set by OpenRig per mapping. */
+static int mm_by_value(const midi_map_entry_t *e) {
+    switch (e->action) {
+    case MM_ACT_TOGGLE_BYPASS: case MM_ACT_TOGGLE_TUNER: case MM_ACT_TOGGLE_TRAILS: case MM_ACT_TOGGLE_FX:
+    case MM_ACT_TOGGLE_SPLIT: case MM_ACT_TOGGLE_KILL_DRY: case MM_ACT_TOGGLE_AUTOSAVE:
+    case MM_ACT_LOOPER_REVERSE: case MM_ACT_LOOPER_HALF:
+        return (e->arg1 & MM_ARG1_BY_VALUE) != 0u;
+    default:
+        return 0;
+    }
+}
+
+/* Only on incoming MIDI: SDRAM code (v1.3.46, room for the Feedbacker in OCRAM) */
+COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, int pressed) {
+    dsp_state_t *st = dsp_state();
+    switch (e->action) {
+    case MM_ACT_SET_FX_PARAM:
+        dsp_set_fx_param(e->arg0, e->arg1, val);
+        controller_edit();
+        return;
+    case MM_ACT_SET_KNOB_CC:
+        apply_param(e->arg0, val);
+        return;
+    case MM_ACT_SET_SPLIT_BLEND:
+        st->split.blend_cc = val & 0x7Fu;
+        controller_edit();
+        return;
+    case MM_ACT_FREEZE_TRIGGER:
+        freeze_set_trigger(pressed ? 1 : 0);
+        if (pressed) pedal_ui_flash_led(LED_MID, 8u);
+        return;
+    case MM_ACT_LOOPER_LEVEL:
+        looper_cmd(5u, e->arg0, val, g_ui_tick);
+        return;
+    case MM_ACT_LOOPER_TONE:
+        if (e->arg1 < 3u) looper_cmd((uint8_t)(11u + e->arg1), e->arg0, val, g_ui_tick);
+        return;
+    default:
+        if (mm_by_value(e)) {
+            /* on/off by value: flip below only when it isn't already what the value says
+             * ("on" as its LED shows: for Bypass, the pedal playing) */
+            int now = mapping_state(e);
+            if (now < 0 || now == (pressed ? 1 : 0)) return;
             break;
         }
+        if (!pressed) return; /* a button release: only the mappings above use it */
+        break;
+    }
 
-        switch (e->action) {
-        case MM_ACT_SELECT_SLOT:
-            select_slot_and_notify((int)(e->arg0 & 0x0Fu));
-            return 1;
-        case MM_ACT_TOGGLE_BYPASS:
-            st->bypass = st->bypass ? 0u : 1u;
-            send_midi_cc(19u, st->bypass ? 127u : 0u);
-            send_ping_reply();
-            return 1;
-        case MM_ACT_TOGGLE_TUNER: {
-            int next = tuner_state()->active ? 0 : 1;
-            tuner_set_active(next);
-            send_midi_cc(30u, next ? 127u : 0u);
-            send_tuner_sysex();
-            return 1;
-        }
-        case MM_ACT_TOGGLE_TRAILS:
-            st->trails_en = st->trails_en ? 0u : 1u;
-            send_midi_cc(29u, st->trails_en ? 127u : 0u);
-            return 1;
-        case MM_ACT_TOGGLE_FX: {
-            uint8_t blk = e->arg0;
-            if (blk < FX_NUM_BLOCKS) {
-                dsp_set_fx_enable(blk, st->fx[blk].enabled ? 0u : 1u);
-                controller_edit();
-                send_fx_state_reply();
-                pedal_ui_flash_led(LED_MID, 10u);
-            }
-            return 1;
-        }
-        case MM_ACT_SET_STOMP: {
-            st->stomp_mode = (e->arg0 <= 4u) ? e->arg0 : 0u;
-            static const uint8_t mode_cc[5] = { 0u, 45u, 75u, 100u, 127u };
-            send_midi_cc(26u, mode_cc[st->stomp_mode]);
-            return 1;
-        }
-        case MM_ACT_NEXT_SLOT:
-            select_next_valid_slot();
-            return 1;
-        case MM_ACT_PREV_SLOT:
-            select_prev_valid_slot();
-            return 1;
-        case MM_ACT_SAVE_SLOT:
-            g_draft_mask &= (uint16_t)~(1u << (st->active_slot & 0x0Fu));
-            dsp_save_params_to_slot((int)st->active_slot);
-            if (g_midi_from_controller) autosave_note_saved_on_pedal(st->active_slot);
-            (void)persist_save_to_flash();
-            pedal_ui_flash_all(15u);
-            return 1;
-        case MM_ACT_TOGGLE_SPLIT:
-            st->split.enabled = st->split.enabled ? 0u : 1u;
+    switch (e->action) {
+    case MM_ACT_SELECT_SLOT:
+        select_slot_and_notify((int)(e->arg0 & 0x0Fu));
+        return;
+    case MM_ACT_TOGGLE_BYPASS:
+        st->bypass = st->bypass ? 0u : 1u;
+        send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
+        if (g_proto.role == PROTO_ROLE_EDITOR) send_ping_reply();
+        return;
+    case MM_ACT_TOGGLE_TUNER: {
+        int next = tuner_state()->active ? 0 : 1;
+        tuner_set_active(next);
+        send_param_report(PARAM_TUNER, next ? 127u : 0u);
+        send_tuner_sysex();
+        return;
+    }
+    case MM_ACT_TOGGLE_TRAILS:
+        st->trails_en = st->trails_en ? 0u : 1u;
+        send_param_report(PARAM_TRAILS, st->trails_en ? 127u : 0u);
+        return;
+    case MM_ACT_TOGGLE_FX: {
+        uint8_t blk = e->arg0;
+        if (blk < FX_NUM_BLOCKS) {
+            dsp_set_fx_enable(blk, st->fx[blk].enabled ? 0u : 1u);
             controller_edit();
             send_fx_state_reply();
             pedal_ui_flash_led(LED_MID, 10u);
-            return 1;
-        case MM_ACT_TOGGLE_KILL_DRY:
-            st->fx_tone.flags ^= FX_TONE_FLAG_KILL_DRY;
-            controller_edit();
-            send_fx_state_reply();
-            pedal_ui_flash_led(LED_MID, 8u);
-            return 1;
-        case MM_ACT_LOOPER_TAP:
-        case MM_ACT_LOOPER_STOP:
-        case MM_ACT_LOOPER_CLEAR: {
-            static const uint8_t op[3] = { 9u, 7u, 10u };
-            looper_cmd(op[e->action - MM_ACT_LOOPER_TAP], e->arg0, 0u, g_ui_tick);
-            looper_send_state();
-            return 1;
         }
-        case MM_ACT_TOGGLE_AUTOSAVE:
-            autosave_apply_and_chase(!autosave_enabled());
-            return 1;
-        default:
-            return 1;
+        return;
+    }
+    case MM_ACT_SET_STOMP: {
+        st->stomp_mode = (e->arg0 <= 4u) ? e->arg0 : 0u;
+        send_param_report(PARAM_STOMP_MODE, param_stomp_mode_value(st->stomp_mode));
+        return;
+    }
+    case MM_ACT_NEXT_SLOT:
+        select_next_valid_slot();
+        return;
+    case MM_ACT_PREV_SLOT:
+        select_prev_valid_slot();
+        return;
+    case MM_ACT_SAVE_SLOT:
+        g_draft_mask &= (uint16_t)~(1u << (st->active_slot & 0x0Fu));
+        dsp_save_params_to_slot((int)st->active_slot);
+        if (g_midi_from_controller) autosave_note_saved_on_pedal(st->active_slot);
+        (void)persist_save_to_flash();
+        pedal_ui_flash_all(15u);
+        return;
+    case MM_ACT_TOGGLE_SPLIT:
+        st->split.enabled = st->split.enabled ? 0u : 1u;
+        controller_edit();
+        send_fx_state_reply();
+        pedal_ui_flash_led(LED_MID, 10u);
+        return;
+    case MM_ACT_TOGGLE_KILL_DRY:
+        st->fx_tone.flags ^= FX_TONE_FLAG_KILL_DRY;
+        controller_edit();
+        send_fx_state_reply();
+        pedal_ui_flash_led(LED_MID, 8u);
+        return;
+    case MM_ACT_LOOPER_TAP:
+    case MM_ACT_LOOPER_STOP:
+    case MM_ACT_LOOPER_CLEAR: {
+        static const uint8_t op[3] = { 9u, 7u, 10u };
+        looper_cmd(op[e->action - MM_ACT_LOOPER_TAP], e->arg0, 0u, g_ui_tick);
+        looper_report_change();
+        return;
+    }
+    case MM_ACT_TOGGLE_AUTOSAVE:
+        autosave_apply_and_chase(!autosave_enabled());
+        return;
+    case MM_ACT_LOOPER_REVERSE:
+    case MM_ACT_LOOPER_HALF:
+        looper_cmd((uint8_t)(14u + (e->action - MM_ACT_LOOPER_REVERSE)), e->arg0, 2u, g_ui_tick);
+        looper_report_change();
+        return;
+    default:
+        return;
+    }
+}
+
+static midi_press_t g_midi_presses[MIDI_PRESS_MAX]; /* buttons timed for tap / hold (midi_map.h) */
+
+/* origin: 1 = a controller plugged into the pedal (g_midi_from_controller), also for a hold fired later */
+COLD_TEXT static void run_midi_mapping_cb(const midi_map_entry_t *e, uint8_t val, int pressed, uint8_t origin, void *ctx) {
+    (void)ctx;
+    uint8_t was = g_midi_from_controller;
+    g_midi_from_controller = origin;
+    run_midi_mapping(e, val, pressed);
+    g_midi_from_controller = was;
+}
+
+/* Runs every mapping that answers `m`, in map order (v1.3.46: all of them, not only the first, so a
+ * control on any channel and one on its exact channel both fire). Nothing runs for a control that
+ * isn't mapped: the pedal has no built-in CC or Program Change behaviour. Tap and hold mappings
+ * are timed: a tap runs on the release, a hold once the button has been down 0.6 s (midi_map_dispatch). */
+COLD_TEXT static void dispatch_midi_map(const midi_map_msg_t *m) {
+    midi_map_dispatch(g_midi_map, g_midi_map_count, g_midi_presses, m, g_ui_tick, g_midi_from_controller, run_midi_mapping_cb, 0);
+}
+
+COLD_TEXT static void midi_press_fire(uint32_t now) {
+    midi_map_tick(g_midi_map, g_midi_map_count, g_midi_presses, now, run_midi_mapping_cb, 0);
+}
+
+/* 100 Hz: hold mappings of a button down for 0.6 s (v1.3.46). Only a check while nothing is held. */
+static void midi_press_tick(uint32_t now) {
+    for (uint8_t k = 0; k < MIDI_PRESS_MAX; k++) {
+        if (g_midi_presses[k].used && !g_midi_presses[k].held) {
+            midi_press_fire(now);
+            return;
         }
     }
-    return 0;
 }
 
 static void on_midi_rx(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
-    uint8_t ch = b0 & 0x0Fu;
     switch (cin) {
     case 0x04u: /* SysEx start or continue (3 bytes) */
         sysex_push(b0); sysex_push(b1); sysex_push(b2);
@@ -2320,32 +2679,11 @@ static void on_midi_rx(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
     case 0x07u: /* SysEx end (3 bytes) */
         sysex_push(b0); sysex_push(b1); sysex_push(b2);
         return;
-    case 0x09u: { /* Note On -> check onboard MIDI Map (e.g. pad/footswitch!) */
-        uint8_t note = b1 & 0x7Fu;
-        uint8_t vel  = b2 & 0x7Fu;
-        (void)dispatch_midi_map(MM_TYPE_NOTE, ch, note, vel, vel > 0u ? 1 : 0);
+    default: { /* Note, CC, Program Change: only what the MIDI map says (midi_map.h) */
+        midi_map_msg_t m;
+        if (midi_map_decode(cin, b0, b1, b2, &m)) dispatch_midi_map(&m);
         return;
     }
-    case 0x0Bu: { /* Control Change -> onboard MIDI Map first, then built-in CC 14..32 */
-        uint8_t cc  = b1 & 0x7Fu;
-        uint8_t val = b2 & 0x7Fu;
-        if (dispatch_midi_map(MM_TYPE_CC, ch, cc, val, val >= 64u ? 1 : 0)) return;
-        apply_builtin_cc(cc, val);
-        return;
-    }
-    case 0x0Cu: { /* Program Change -> onboard MIDI Map first, then direct Slot 0..15 */
-        uint8_t pc = b1 & 0x7Fu;
-        if (dispatch_midi_map(MM_TYPE_PC, ch, pc, 127u, 1)) return;
-        uint8_t slot = pc & 0x0Fu;
-        if (switch_preset(slot)) {
-            send_ping_reply();
-            send_fx_state_reply();
-            pedal_ui_flash_all(12u);
-        }
-        return;
-    }
-    default:
-        return;
     }
 }
 
@@ -2389,7 +2727,7 @@ static void autosave_apply_and_chase(int enabled) {
     g_autosave_chase_on = autosave_enabled() ? 1u : 0u;
     g_autosave_chase = (uint8_t)AUTOSAVE_CHASE_TICKS;
     (void)persist_save_header_settings(); /* survives power-off (installed firmware only) */
-    send_autosave_state();                /* OpenRig, when connected, shows the new setting */
+    if (g_proto.role == PROTO_ROLE_EDITOR) send_autosave_state(); /* OpenRig shows the new setting (private 0x62) */
 }
 
 static void autosave_toggle_on_pedal(void) {
@@ -2433,6 +2771,8 @@ static int mapping_state(const midi_map_entry_t *e) {
     case MM_ACT_FREEZE_TRIGGER: return freeze_is_active();
     case MM_ACT_TOGGLE_KILL_DRY: return (st->fx_tone.flags & FX_TONE_FLAG_KILL_DRY) != 0u;
     case MM_ACT_LOOPER_TAP:    return looper_loop_on((int)e->arg0);
+    case MM_ACT_LOOPER_REVERSE: return looper_mode_on((int)e->arg0, 0) == 2 || (e->arg0 < 3u && looper_mode_on((int)e->arg0, 0));
+    case MM_ACT_LOOPER_HALF:    return looper_mode_on((int)e->arg0, 1) == 2 || (e->arg0 < 3u && looper_mode_on((int)e->arg0, 1));
     case MM_ACT_TOGGLE_AUTOSAVE: return autosave_enabled() != 0;
     default:                   return -1;
     }
@@ -2454,7 +2794,7 @@ static void controller_feedback_tick(void) {
         if (on < 0) continue;
         uint8_t v = on ? g_midi_fb[i].on : g_midi_fb[i].off;
         if (g_fb_sent[i] == v) continue;
-        uint8_t ch = (e->channel == 127u) ? 0u : (e->channel & 0x0Fu);
+        uint8_t ch = (e->channel == MM_CHANNEL_ANY) ? 0u : (e->channel & 0x0Fu);
         int ok = (e->msg_type == MM_TYPE_NOTE) ? usb_host_midi_send(0x09u, (uint8_t)(0x90u | ch), e->number, v)
                                                : usb_host_midi_send(0x0Bu, (uint8_t)(0xB0u | ch), e->number, v);
         if (!ok) return; /* no controller with LEDs, or its queue is full: next tick */
@@ -2463,8 +2803,24 @@ static void controller_feedback_tick(void) {
 }
 
 /* ALT held + a controller button: that button now selects the current preset (stored on the pedal,
- * with LED feedback). A button already mapped is moved to the current preset. Returns 1 when the
- * message belongs to the gesture (it then does nothing else). */
+ * with LED feedback). A button already selecting a preset is moved to the current one; anything else
+ * mapped to it stays and keeps running too. */
+static void controller_learn_button(uint8_t type, uint8_t ch, uint8_t num) {
+    int added;
+    pedal_ui_mark_alt_learned();
+    int idx = midi_map_learn_slot(g_midi_map, &g_midi_map_count, (uint8_t)MIDI_MAP_MAX, type, ch, num,
+                                  dsp_state()->active_slot, &added);
+    if (idx < 0) { led_confirm(2u /* red: memory full */); return; }
+    if (added) memset(&g_midi_fb[idx], 0, sizeof(midi_fb_t));
+    if (!(g_midi_fb[idx].flags & MM_FB_SEND)) { g_midi_fb[idx].on = 127u; g_midi_fb[idx].off = 0u; }
+    g_midi_fb[idx].flags |= (uint8_t)(MM_FB_SEND | MM_FB_LEARNED);
+    (void)persist_save_header_settings(); /* only firmware started from flash writes */
+    controller_feedback_invalidate();
+    led_confirm(0u /* green */);
+}
+
+/* The ALT + button gesture for a channel message. Returns 1 when the message belongs to it (it then
+ * does nothing else). */
 static int controller_learn(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
     if (!pedal_ui_alt_held()) return 0;
     uint8_t type;
@@ -2472,36 +2828,30 @@ static int controller_learn(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
     else if (cin == 0x0Bu && b2 >= 64u) type = MM_TYPE_CC;
     else if (cin == 0x0Cu)              type = MM_TYPE_PC;
     else return 1; /* releases and fader moves while ALT is held */
-    uint8_t ch = b0 & 0x0Fu, num = b1 & 0x7Fu;
-    int idx = -1;
-    for (uint8_t i = 0; i < g_midi_map_count; i++) {
-        const midi_map_entry_t *e = &g_midi_map[i];
-        if (e->msg_type == type && e->number == num && (e->channel == ch || e->channel == 127u)) { idx = (int)i; break; }
-    }
-    pedal_ui_mark_alt_learned();
-    if (idx < 0) {
-        if (g_midi_map_count >= MIDI_MAP_MAX) { led_confirm(2u /* red: memory full */); return 1; }
-        idx = (int)g_midi_map_count++;
-        g_midi_map[idx].msg_type = type;
-        g_midi_map[idx].channel  = ch;
-        g_midi_map[idx].number   = num;
-        memset(&g_midi_fb[idx], 0, sizeof(midi_fb_t));
-    }
-    g_midi_map[idx].action = MM_ACT_SELECT_SLOT;
-    g_midi_map[idx].arg0   = dsp_state()->active_slot & 0x0Fu;
-    g_midi_map[idx].arg1   = 0u;
-    if (!(g_midi_fb[idx].flags & MM_FB_SEND)) { g_midi_fb[idx].on = 127u; g_midi_fb[idx].off = 0u; }
-    g_midi_fb[idx].flags |= (uint8_t)(MM_FB_SEND | MM_FB_LEARNED);
-    (void)persist_save_header_settings(); /* only firmware started from flash writes */
-    controller_feedback_invalidate();
-    led_confirm(0u /* green */);
+    controller_learn_button(type, b0 & 0x0Fu, b1 & 0x7Fu);
     return 1;
 }
 
+static midi_mmc_rx_t g_controller_mmc; /* MMC commands from a controller plugged into the pedal */
+
 /* Messages from a controller plugged into the pedal: handled exactly like MIDI from the computer
- * (onboard map, built-in CCs, program changes), but channel messages only: a controller never
+ * (the MIDI map, nothing built in), but channel messages and MMC commands only: a controller never
  * reaches the SysEx command set (saves, firmware, SDP). */
 static void on_controller_midi(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
+    if (cin >= 0x04u && cin <= 0x07u) { /* SysEx: only MMC transport commands (v1.3.47) */
+        uint8_t cmd = midi_mmc_feed(&g_controller_mmc, cin, b0, b1, b2);
+        if (!cmd) return;
+        if (pedal_ui_alt_held()) {
+            controller_learn_button(MM_TYPE_MMC, MM_CHANNEL_ANY, cmd);
+            return;
+        }
+        midi_map_msg_t m;
+        midi_map_mmc_msg(cmd, &m);
+        g_midi_from_controller = 1u;
+        dispatch_midi_map(&m);
+        g_midi_from_controller = 0u;
+        return;
+    }
     if (cin < 0x08u || cin > 0x0Eu) return;
     if (controller_learn(cin, b0, b1, b2)) return;
     g_midi_from_controller = 1u;
@@ -2598,7 +2948,7 @@ void fw_main(void) {
     board_controls_t init_ctrl, cur_ctrl;
     board_read_controls(&init_ctrl);
     static const pedal_ui_host_t ui_host = {
-        .send_midi_cc                 = send_midi_cc,
+        .send_param_report            = send_param_report,
         .send_tuner_sysex             = send_tuner_sysex,
         .send_fx_state_reply          = send_fx_state_reply,
         .select_slot_and_notify       = select_slot_and_notify,
@@ -2609,6 +2959,7 @@ void fw_main(void) {
         .controller_ready             = controller_ready,
         .autosave_toggle_on_pedal     = autosave_toggle_on_pedal,
         .autosave_chase_draw          = autosave_chase_draw,
+        .send_looper_state            = looper_report_editor,
     };
     pedal_ui_init(&ui_host, &init_ctrl);
 
@@ -2641,6 +2992,7 @@ void fw_main(void) {
             g_ui_tick = tick_count;
 
             board_read_controls(&cur_ctrl);
+            midi_press_tick(tick_count);
             controller_feedback_tick();
             {
                 uint32_t cur_psr[5] = { GPIO1_PSR, GPIO2_PSR, GPIO3_PSR, GPIO4_PSR, GPIO5_PSR };
@@ -2659,15 +3011,21 @@ void fw_main(void) {
             if (autosave_tick(st->in_peak, st->out_peak)) autosave_write();
 
             const usb_stats_t *us = usb_dev_stats();
-            /* Meter/tuner SysEx only while the OpenRig app is present (PING within ~4 s).
-             * Otherwise a USB-MIDI host (e.g. CME H4MIDI) sees continuous TX with no listener
-             * and may load the shared bus — GitHub issue #8. */
-            if (us->configured && g_backup_led_mode == 0u && ((tick_count & 3u) == 0u)
-                && usb_midi_tx_idle() && autosave_host_present()) {
-                if (tuner_state()->active) {
-                    send_tuner_sysex();  /* 25 fps live Chromatic Tuner pitch telemetry while tuning */
-                } else {
-                    send_meters_sysex(); /* 25 fps live Guitar In + ToneX Out meters (yields if busy)! */
+            proto_session_watch(&g_proto, us->configured, us->bus_resets + us->suspends);
+            if (us->configured && g_backup_led_mode == 0u) {
+                if (g_proto.role == PROTO_ROLE_EDITOR) {
+                    /* Meter/tuner SysEx only while the OpenRig app is present (PING within ~4 s).
+                     * Otherwise a USB-MIDI host (e.g. CME H4MIDI) sees continuous TX with no listener
+                     * and may load the shared bus — GitHub issue #8. */
+                    if ((tick_count & 3u) == 0u && usb_midi_tx_idle() && autosave_host_present()) {
+                        if (tuner_state()->active) {
+                            send_tuner_sysex();  /* 25 fps live Chromatic Tuner pitch telemetry while tuning */
+                        } else {
+                            send_meters_sysex(); /* 25 fps live Guitar In + ToneX Out meters (yields if busy)! */
+                        }
+                    }
+                } else if (cold_code_ready()) {
+                    proto_tick(tick_count); /* any other host: block reports, the streams it asked for */
                 }
             }
             /* Rainbow progress / celebration LED override during QSPI backup */

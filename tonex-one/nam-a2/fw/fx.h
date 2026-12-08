@@ -40,7 +40,9 @@ enum {
     FXCAT_DELAY    = 9,
     FXCAT_REVERB   = 10,
     FXCAT_ACOUSTIC = 11, /* Body sim: voice in bits 0..2 (0 dread, 1 jumbo, 2 parlor, 3 nylon, 4 12-str dread, 5 12-str jumbo) */
-    FXCAT_FREEZE   = 12  /* SDRAM Audio Freeze: 0=Latch, 1=Momentary */
+    FXCAT_FREEZE   = 12, /* SDRAM Audio Freeze: 0=Latch, 1=Momentary */
+    FXCAT_DRIVE2   = 13, /* Boost / Fuzz (v1.3.46): 0=RC Booster, 1=Fuzz Face Ge, 2=Fuzz Face Si */
+    FXCAT_FEEDBACK = 14  /* Feedbacker (v1.3.46, feedback.h): bits 0..1 harmonic, bit 2 Hold */
 };
 
 #define FX_ASSIGNABLE_SLOTS 10
@@ -78,6 +80,39 @@ typedef struct {
     uint8_t rsv0;
     uint8_t rsv1;
 } fx_tone_cfg_t; /* 8 B */
+
+/* 4-Tap Modulated per-tap settings (v1.3.46). A preset holds one unit per delay block (a preset
+ * can hold two delays); a delay block without a unit plays the original fixed taps (25 / 50 / 75 /
+ * 100 % of Time, fixed pans), so presets made before keep their sound exactly. 7-bit clean bytes,
+ * the same on the wire (SysEx 0x4B / 0x4C -> 0x64) as in the slot store. */
+#define MTAP_TAPS        4u
+#define MTAP_MAGIC       0x4Du  /* 'M' */
+#define MTAP_BLOCK_NONE  0x7Fu  /* unit not in use */
+#define MTAP_FLAG_FREE   0x01u  /* tap times in ms (Free) instead of shares of Time (Sync) */
+#define MTAP_SYNC_ONE    8192u  /* Sync: time14 / 8192 = share of Time (0 .. 2.0; 8192 = 100 %) */
+#define MTAP_FREE_MS_MAX 2000.0f /* Free: time14 * 2000 / 16383 ms */
+#define MTAP_LEVEL_MAX   0.6f    /* tap gain at level 127 (the original taps sit at 0.58 / 0.60) */
+typedef struct {
+    uint8_t time_hi, time_lo; /* 14-bit time (7 + 7 bits), see MTAP_SYNC_ONE / MTAP_FREE_MS_MAX */
+    uint8_t fb_cc;            /* 0..127: share of the block's Feedback this tap sends back (127 = all) */
+    uint8_t pan_cc;           /* 0 = left, 64 = centre, 127 = right */
+    uint8_t lvl_cc;           /* 0..127 -> 0 .. MTAP_LEVEL_MAX */
+} mtap_tap_t; /* 5 B */
+typedef struct {
+    uint8_t    block;  /* FX block (FX_GATE..) this unit belongs to, or MTAP_BLOCK_NONE */
+    uint8_t    flags;  /* MTAP_FLAG_* */
+    mtap_tap_t tap[MTAP_TAPS];
+} mtap_unit_t; /* 22 B */
+typedef struct {
+    uint8_t     magic; /* MTAP_MAGIC when valid */
+    uint8_t     rsv;
+    mtap_unit_t u[FX_TIME_INSTANCES];
+} mtap_cfg_t; /* 46 B */
+#define MTAP_UNIT_WIRE 22u
+void mtap_cfg_default(mtap_cfg_t *c);       /* valid, no units: every delay plays the original taps */
+void mtap_unit_default(mtap_unit_t *u, uint8_t block); /* the original taps as editable settings */
+const mtap_unit_t *mtap_find(const mtap_cfg_t *c, uint8_t block); /* NULL when the block has none */
+int  mtap_unit_valid(const mtap_unit_t *u);
 
 typedef struct {
     uint8_t freq_cc; /* 0..127 -> 20 Hz .. 20 kHz logarithmic */
@@ -144,7 +179,7 @@ static inline uint8_t fx_effective_cat(uint8_t blk, uint8_t raw_model) {
     uint8_t def = fx_default_cat(blk);
     if (def == 0u) return 0u;
     uint8_t ov = (raw_model >> 3) & 0x0Fu;
-    if (ov >= FXCAT_GATE && ov <= FXCAT_FREEZE) return ov;
+    if (ov >= FXCAT_GATE && ov <= FXCAT_FEEDBACK) return ov;
     return def;
 }
 
@@ -193,6 +228,9 @@ void fx_gate_restore(int slot_idx, const fx_gate_state_t *in);
 void fx_set_eq_cut(uint8_t lo_cc, uint8_t hi_cc);
 void fx_tone_default(fx_tone_cfg_t *cfg);
 void fx_set_tone_cfg(const fx_tone_cfg_t *cfg);
+/* Delay instance `inst` plays these taps when its block is 4-Tap Modulated (NULL = the original
+ * fixed taps). Call before fx_delay_need for that instance. */
+void fx_set_mtap(int inst, const mtap_unit_t *u);
 void fx_set_gate_sidechain(const float *dry_mono); /* Pre-chain clean guitar buffer (48 samples) */
 int  fx_delay_sdram_ready(void); /* 1 when each delay instance owns its own 2000 ms SDRAM stereo ring */
 
@@ -214,13 +252,14 @@ void fx_take_comp_meters(uint8_t gain[FX_ASSIGNABLE_SLOTS], float in_pk[FX_ASSIG
 void fx_process_pitch(int slot_idx, int inst, float l[48], float r[48], const fx_block_t *b);
 void fx_process_filter(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void fx_process_drive2(int slot_idx, float l[48], float r[48], const fx_block_t *b); /* FXCAT_DRIVE2 */
 void fx_process_eq(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_mod(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_mod2(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_delay(int inst, float l[48], float r[48], const fx_block_t *b);
 void fx_process_reverb(int inst, float l[48], float r[48], const fx_block_t *b);
 /* Delay line memory a delay with these settings needs (its time + margin), in samples. */
-uint32_t fx_delay_need(const fx_block_t *b);
+uint32_t fx_delay_need(const fx_block_t *b, int inst);
 /* What each delay instance needs now (0 = not playing): they share the delay line, A from the
  * start and B from the end, so together they get up to 435 ms. */
 void fx_set_delay_needs(uint32_t n0, uint32_t n1);

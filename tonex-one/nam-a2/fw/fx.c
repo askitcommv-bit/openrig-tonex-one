@@ -1,5 +1,6 @@
 #include "fx.h"
 #include "acoustic.h"
+#include "feedback.h"
 #include "cold.h"
 #include "comp.h"
 #include "dsp_math.h"
@@ -8,9 +9,21 @@
 
 extern void *memset(void *dst, int c, size_t n);
 
+/* Delay lines and reverb tanks store 16-bit floats (v1.3.46): the same memory as int16, but the
+ * rounding error follows the signal instead of sitting at a fixed -78 dBFS floor. With int16 and
+ * truncation inside the feedback loops a quiet guitar got audible hiss (about 40 dB below the
+ * playing) and tails died early; with half floats the error stays ~70 dB below the signal at any
+ * level, and tails decay as they should. The M7 converts f16 <-> f32 in one instruction (VCVTB).
+ * All-zero bits are 0.0, so memset still clears them. */
+#if defined(__ARM_FP16_FORMAT_IEEE)
+typedef __fp16 fxs_t;
+#else
+typedef _Float16 fxs_t; /* host unit tests */
+#endif
+
 /* ============================================================================
  * Free OCRAM2 FX Buffer Pool at 0x20200000 .. 0x2021FFFF (128 KB free post-boot!)
- *   - Stereo Delay:   2 x 21,000 int16 samples = 84,000 bytes (437.5 ms true stereo!)
+ *   - Stereo Delay:   2 x 21,000 half-float samples = 84,000 bytes (437.5 ms true stereo!)
  *   - Mod 1 Buffer:   2 x  1,024 int16 samples =  4,096 bytes (Chorus/Tri-Chorus/Flanger/Vibrato)
  *   - Mod 2 Buffer:   2 x    512 int16 samples =  2,048 bytes (Rotary Speaker Doppler)
  *   - Pitch Buffer:   1 x  4,096 int16 samples =  8,192 bytes (Polyphonic Dual-Tap Pitch/Octave!)
@@ -46,15 +59,15 @@ extern void *memset(void *dst, int c, size_t n);
  * two reverbs (v1.3.3): tank A in DTCM (rev_dtcm_t), tank B in OCRAM (fx_ocram_t). */
 typedef struct {
     int16_t shim_buf[SHIM_BUF_LEN];
-    int16_t rc_l0[RC0_L], rc_l1[RC1_L], rc_l2[RC2_L], rc_l3[RC3_L];
-    int16_t rc_r0[RC0_R], rc_r1[RC1_R], rc_r2[RC2_R], rc_r3[RC3_R];
-    int16_t ra_l0[RA0_L], ra_l1[RA1_L];
-    int16_t ra_r0[RA0_R], ra_r1[RA1_R];
+    fxs_t   rc_l0[RC0_L], rc_l1[RC1_L], rc_l2[RC2_L], rc_l3[RC3_L];
+    fxs_t   rc_r0[RC0_R], rc_r1[RC1_R], rc_r2[RC2_R], rc_r3[RC3_R];
+    fxs_t   ra_l0[RA0_L], ra_l1[RA1_L];
+    fxs_t   ra_r0[RA0_R], ra_r1[RA1_R];
 } rev_tank_t;
 
 typedef struct {
-    int16_t dly_l[DELAY_MAX_SAMPLES];  /* shared by up to two delays (see fx_set_delay_count) */
-    int16_t dly_r[DELAY_MAX_SAMPLES];
+    fxs_t   dly_l[DELAY_MAX_SAMPLES];  /* shared by up to two delays (see fx_set_delay_count) */
+    fxs_t   dly_r[DELAY_MAX_SAMPLES];
     int16_t mod_l[MOD_BUF_LEN];
     int16_t mod_r[MOD_BUF_LEN];
     int16_t mod2_l[MOD2_BUF_LEN];
@@ -96,6 +109,7 @@ typedef struct {
     float    flt_ic1_l, flt_ic2_l, flt_ic1_r, flt_ic2_r;
     /* Drive */
     float    drv_hp_x1, drv_hp_y1, drv_lp, drv_lp2;
+    float    drv_env; /* Drive 2: Fuzz Face bias shift / DC (RC Booster: unused) */
     /* EQ (classic 3-band + 10-band stereo TDF-II biquad state) */
     float    eq_lp_lo_l, eq_lp_hi_l, eq_pres_l;
     float    eq_lp_lo_r, eq_lp_hi_r, eq_pres_r;
@@ -141,12 +155,12 @@ static pitch_inst_t g_pitch[FX_TIME_INSTANCES];
  * stereo ring (zero shared-memory collisions!). Without SDRAM, both fall back to sharing OCRAM2's
  * 21,000-sample (437.5 ms) line from opposite ends. */
 #define DELAY_SDRAM_SAMPLES 96128u /* 2000 ms @ 48 kHz + 128-sample modulation margin */
-static int16_t *g_dly_sdram_l[FX_TIME_INSTANCES];
-static int16_t *g_dly_sdram_r[FX_TIME_INSTANCES];
+static fxs_t *g_dly_sdram_l[FX_TIME_INSTANCES];
+static fxs_t *g_dly_sdram_r[FX_TIME_INSTANCES];
 static uint8_t  g_dly_sdram_ok = 0u;
 
 typedef struct {
-    int16_t *buf_l, *buf_r;
+    fxs_t *buf_l, *buf_r;
     int32_t  anchor, dir;    /* SDRAM: 0, +1 per inst; OCRAM fallback: A 0/+1, B MAX-1/-1 */
     uint32_t max_len;
     uint32_t len;            /* ring length in samples (0 = not playing) */
@@ -154,6 +168,7 @@ typedef struct {
     float    lp_l, lp_r;
     float    hp_l, hp_r;     /* Wet Low Cut 1-pole HPF state */
     float    hc_l, hc_r;     /* Wet High Cut 1-pole LPF state */
+    float    flp_l, flp_r, fhp_l, fhp_r, fhc_l, fhc_r; /* 4-Tap: feedback path when taps send different shares */
     float    mix_slew, fb_slew;
     uint32_t drain_blocks;
     uint32_t trails_age;
@@ -277,6 +292,7 @@ void fx_reset_slot_state(int slot_idx) {
     g_slot_fx[slot_idx].gate_gain = 1.0f;
     comp_reset(&g_slot_fx[slot_idx].comp);
     acoustic_reset_slot(slot_idx);
+    feedback_reset_slot(slot_idx);
 }
 
 /* Once per preset switch: SDRAM code, OCRAM stays for the audio path */
@@ -311,6 +327,18 @@ static inline int16_t f_to_q15(float x) {
 
 static inline float q15_to_f(int16_t s) {
     return (float)s * (1.0f / 32760.0f);
+}
+
+/* Half-float delay / reverb storage; the same +/-0.999 ceiling as f_to_q15, so loud signals
+ * saturate exactly as before and only the resolution changed. */
+static inline float fxs_ld(fxs_t s) {
+    return (float)s;
+}
+
+static inline fxs_t fxs_st(float x) {
+    if (x > 0.999f)  x = 0.999f;
+    if (x < -0.999f) x = -0.999f;
+    return (fxs_t)x;
 }
 
 /* Smooth parabolic sine approximation in [-1, +1] from 32-bit phase (0 trig calls!) */
@@ -493,7 +521,111 @@ static float dly_time_ms(const fx_block_t *b) {
     return 40.0f + ((float)b->p[0] * (395.0f / 127.0f)); /* OCRAM fallback: 40..435 ms */
 }
 
-uint32_t fx_delay_need(const fx_block_t *b) {
+/* ---- 4-Tap Modulated per-tap settings (v1.3.46) ------------------------------------------ */
+/* The original fixed taps: shares of Time and per-side gains (also the defaults of a new unit). */
+static const float MTAP_LEGACY_RAT[MTAP_TAPS] = { 0.25f, 0.50f, 0.75f, 1.00f };
+static const float MTAP_LEGACY_L[MTAP_TAPS]   = { 0.42f, 0.16f, 0.46f, 0.14f };
+static const float MTAP_LEGACY_R[MTAP_TAPS]   = { 0.16f, 0.42f, 0.14f, 0.46f };
+
+typedef struct {
+    uint8_t custom;              /* 0: the original fixed taps */
+    uint8_t free;                /* times in samples (Free), else shares of Time (Sync) */
+    uint8_t uniform_fb;          /* every tap sends the same share back: one filter path */
+    float   t[MTAP_TAPS];        /* Sync: share of Time; Free: samples */
+    float   gl[MTAP_TAPS], gr[MTAP_TAPS];
+    float   fl[MTAP_TAPS];       /* share of the Feedback each tap sends back */
+    float   fb_max;              /* Feedback ceiling that keeps the loop gain at or under 0.97 */
+    mtap_unit_t src;             /* the settings the fields above were worked out from */
+} mtap_rt_t;
+static mtap_rt_t g_mtap[FX_TIME_INSTANCES]; /* kept across dly_layout_reset: set by dsp.c per preset */
+
+COLD_TEXT void mtap_unit_default(mtap_unit_t *u, uint8_t block) {
+    u->block = block;
+    u->flags = 0u;
+    for (uint32_t t = 0; t < MTAP_TAPS; t++) {
+        uint32_t v = (uint32_t)(MTAP_LEGACY_RAT[t] * (float)MTAP_SYNC_ONE);
+        float g = MTAP_LEGACY_L[t] + MTAP_LEGACY_R[t];
+        float pan = MTAP_LEGACY_R[t] / g;
+        u->tap[t].time_hi = (uint8_t)((v >> 7) & 0x7Fu);
+        u->tap[t].time_lo = (uint8_t)(v & 0x7Fu);
+        u->tap[t].fb_cc   = 127u;
+        u->tap[t].pan_cc  = (uint8_t)(pan * 127.0f + 0.5f);
+        u->tap[t].lvl_cc  = (uint8_t)(g / MTAP_LEVEL_MAX * 127.0f + 0.5f);
+    }
+}
+
+void mtap_cfg_default(mtap_cfg_t *c) { /* not cold: dsp_init runs it at every boot, SDRAM or not */
+    memset(c, 0, sizeof(*c));
+    c->magic = MTAP_MAGIC;
+    for (uint32_t k = 0; k < FX_TIME_INSTANCES; k++) c->u[k].block = MTAP_BLOCK_NONE;
+}
+
+int mtap_unit_valid(const mtap_unit_t *u) {
+    return u && u->block < FX_NUM_BLOCKS;
+}
+
+const mtap_unit_t *mtap_find(const mtap_cfg_t *c, uint8_t block) {
+    if (!c || c->magic != MTAP_MAGIC) return NULL;
+    for (uint32_t k = 0; k < FX_TIME_INSTANCES; k++) {
+        if (c->u[k].block == block && mtap_unit_valid(&c->u[k])) return &c->u[k];
+    }
+    return NULL;
+}
+
+/* Works out the per-tap gains, times and feedback ceiling. Runs only when the settings change. */
+COLD_TEXT static void mtap_compute(mtap_rt_t *M, const mtap_unit_t *u) {
+    M->src = *u;
+    M->free = (u->flags & MTAP_FLAG_FREE) ? 1u : 0u;
+    float sl = 0.0f, sr = 0.0f;
+    M->uniform_fb = 1u;
+    for (uint32_t t = 0; t < MTAP_TAPS; t++) {
+        const mtap_tap_t *tp = &u->tap[t];
+        float v = (float)((((uint32_t)tp->time_hi & 0x7Fu) << 7) | ((uint32_t)tp->time_lo & 0x7Fu));
+        M->t[t] = M->free ? v * (MTAP_FREE_MS_MAX * 48.0f / 16383.0f) : v * (1.0f / (float)MTAP_SYNC_ONE);
+        float g = (float)(tp->lvl_cc & 0x7Fu) * (MTAP_LEVEL_MAX / 127.0f);
+        float pan = (float)(tp->pan_cc & 0x7Fu) * (1.0f / 127.0f);
+        M->gl[t] = g * (1.0f - pan);
+        M->gr[t] = g * pan;
+        M->fl[t] = (float)(tp->fb_cc & 0x7Fu) * (1.0f / 127.0f);
+        if ((tp->fb_cc & 0x7Fu) != (u->tap[0].fb_cc & 0x7Fu)) M->uniform_fb = 0u;
+        sl += M->gl[t] * M->fl[t];
+        sr += M->gr[t] * M->fl[t];
+    }
+    float smax = (sl > sr) ? sl : sr;
+    M->fb_max = (smax > 1e-6f) ? (0.97f / smax) : 1.0f;
+    M->custom = 1u;
+}
+
+/* Called every audio block by dsp.c: cheap unless the settings changed. */
+void fx_set_mtap(int inst, const mtap_unit_t *u) {
+    mtap_rt_t *M = &g_mtap[inst & (FX_TIME_INSTANCES - 1)];
+    if (!mtap_unit_valid(u)) {
+        M->custom = 0u;
+        return;
+    }
+    if (M->custom) {
+        const uint8_t *a = (const uint8_t *)&M->src, *b = (const uint8_t *)u;
+        uint32_t i = 0;
+        while (i < sizeof(mtap_unit_t) && a[i] == b[i]) i++;
+        if (i == sizeof(mtap_unit_t)) return;
+    }
+    if (!cold_code_ready()) { M->custom = 0u; return; } /* no SDRAM: the original taps */
+    mtap_compute(M, u);
+}
+
+/* The longest tap of instance `inst` playing block `b`, in samples (without modulation). */
+static float mtap_longest(const mtap_rt_t *M, const fx_block_t *b) {
+    float longest = 0.0f;
+    for (uint32_t t = 0; t < MTAP_TAPS; t++) {
+        float d = M->free ? M->t[t] : M->t[t] * dly_time_ms(b) * 48.0f;
+        if (d > longest) longest = d;
+    }
+    return longest;
+}
+
+uint32_t fx_delay_need(const fx_block_t *b, int inst) {
+    const mtap_rt_t *M = &g_mtap[inst & (FX_TIME_INSTANCES - 1)];
+    if (fx_sub_model(b->model) == 6u && M->custom) return (uint32_t)mtap_longest(M, b) + DLY_MARGIN;
     return (uint32_t)(dly_time_ms(b) * 48.0f) + DLY_MARGIN;
 }
 
@@ -502,8 +634,8 @@ static void dly_clear(const dly_inst_t *D, uint32_t from, uint32_t to) {
     if (to <= from || !D->buf_l || !D->buf_r) return;
     int32_t p0 = D->anchor + D->dir * (int32_t)from, p1 = D->anchor + D->dir * (int32_t)(to - 1u);
     int32_t lo = (p0 < p1) ? p0 : p1;
-    memset(&D->buf_l[lo], 0, (to - from) * sizeof(int16_t));
-    memset(&D->buf_r[lo], 0, (to - from) * sizeof(int16_t));
+    memset(&D->buf_l[lo], 0, (to - from) * sizeof(fxs_t));
+    memset(&D->buf_r[lo], 0, (to - from) * sizeof(fxs_t));
 }
 
 /* Sets instance k's ring length. Growing clears the added samples that may hold old echoes (its
@@ -580,8 +712,8 @@ int fx_background_step(uint32_t max_samples) {
         dly_inst_t *D = &g_dly[k];
         if (D->dirty <= D->len || !D->buf_l || !D->buf_r) continue;
         uint32_t lo = (D->dirty - D->len > max_samples) ? D->dirty - max_samples : D->len;
-        memset(&D->buf_l[lo], 0, (D->dirty - lo) * sizeof(int16_t));
-        memset(&D->buf_r[lo], 0, (D->dirty - lo) * sizeof(int16_t));
+        memset(&D->buf_l[lo], 0, (D->dirty - lo) * sizeof(fxs_t));
+        memset(&D->buf_r[lo], 0, (D->dirty - lo) * sizeof(fxs_t));
         D->dirty = lo;
         return 1;
     }
@@ -598,7 +730,7 @@ static int fx_reset_region(uint32_t r, uint8_t **p, uint32_t *n) {
     r -= 3u;
     if (!g_dly_sdram_ok || r >= 2u * FX_TIME_INSTANCES) return 0;
     *p = (uint8_t *)((r & 1u) ? g_dly_sdram_r[r >> 1] : g_dly_sdram_l[r >> 1]);
-    *n = g_dly[r >> 1].dirty * sizeof(int16_t);
+    *n = g_dly[r >> 1].dirty * sizeof(fxs_t);
     return 1;
 }
 
@@ -630,16 +762,28 @@ void fx_reset_state(void) {
     while (!fx_reset_state_step(&job, 0xFFFFFFFFu)) {}
 }
 
-void fx_init(void) {
-    if (!g_dly_sdram_ok && sdram_ok()) {
-        int all_ok = 1;
-        for (int k = 0; k < FX_TIME_INSTANCES; k++) {
-            if (!g_dly_sdram_l[k]) g_dly_sdram_l[k] = (int16_t *)sdram_alloc(DELAY_SDRAM_SAMPLES * sizeof(int16_t));
-            if (!g_dly_sdram_r[k]) g_dly_sdram_r[k] = (int16_t *)sdram_alloc(DELAY_SDRAM_SAMPLES * sizeof(int16_t));
-            if (!g_dly_sdram_l[k] || !g_dly_sdram_r[k]) all_ok = 0;
-        }
-        g_dly_sdram_ok = all_ok ? 1u : 0u;
+/* Claims the SDRAM delay lines and clears them once. SDRAM holds random data after power-up
+ * (or whatever ran before a reset), while the delay bookkeeping treats a line as silent until it
+ * is used (dirty 0 after dly_layout_reset). Without this clear, a preset that starts with a delay
+ * on played that data at full scale until the feedback let it die away (v1.3.46). 2 x 2 x 192 KB,
+ * about 4 ms, once, before any audio. Returns 1 when every line is ready. */
+static int dly_sdram_claim(void) {
+    int all_ok = 1;
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        if (!g_dly_sdram_l[k]) g_dly_sdram_l[k] = (fxs_t *)sdram_alloc(DELAY_SDRAM_SAMPLES * sizeof(fxs_t));
+        if (!g_dly_sdram_r[k]) g_dly_sdram_r[k] = (fxs_t *)sdram_alloc(DELAY_SDRAM_SAMPLES * sizeof(fxs_t));
+        if (!g_dly_sdram_l[k] || !g_dly_sdram_r[k]) all_ok = 0;
     }
+    if (!all_ok) return 0;
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        memset(g_dly_sdram_l[k], 0, DELAY_SDRAM_SAMPLES * sizeof(fxs_t));
+        memset(g_dly_sdram_r[k], 0, DELAY_SDRAM_SAMPLES * sizeof(fxs_t));
+    }
+    return 1;
+}
+
+void fx_init(void) {
+    if (!g_dly_sdram_ok && sdram_ok()) g_dly_sdram_ok = dly_sdram_claim() ? 1u : 0u;
     fx_set_eq_ext(NULL);
     fx_set_tone_cfg(NULL);
     fx_reset_state();
@@ -1242,6 +1386,85 @@ void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *
         r[i] = out;
     }
     st->drv_hp_x1 = x1; st->drv_hp_y1 = y1; st->drv_lp = lp; st->drv_lp2 = lp2;
+}
+
+/* ----------------------------------------------------------------------------
+ * 2b. DRIVE 2: BOOST / FUZZ (FXCAT_DRIVE2, v1.3.46)
+ *    model 0 = RC Booster: clean boost with active Baxandall-style tone
+ *       p0=Gain (0..+20 dB), p1=Treble (+/-15 dB, 64 flat), p2=Volume, p3=Bass (+/-15 dB, 64 flat)
+ *    model 1 = Fuzz Face (germanium), model 2 = Fuzz Face (silicon)
+ *       p0=Fuzz, p1=Bias (64 = sweet spot; lower starves it into a gated sputter), p2=Volume,
+ *       p3=Input (the guitar's volume knob: rolling it back cleans the fuzz up and brightens it)
+ * ---------------------------------------------------------------------------- */
+void fx_process_drive2(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+    fx_slot_state_t *st = slot_st(slot_idx);
+    float p0  = (float)b->p[0] * (1.0f / 127.0f);
+    float p1  = (float)b->p[1] * (1.0f / 127.0f);
+    float lvl = (float)b->p[2] * (2.2f / 127.0f);
+    float p3  = (float)b->p[3] * (1.0f / 127.0f);
+    uint8_t mode = fx_sub_model(b->model);
+
+    if (mode == 0u) {
+        /* RC Booster. Bass: low shelf around 120 Hz, Treble: high shelf from 2.5 kHz, both one-pole
+         * splits so each knob at 64 leaves the signal untouched. The gain stage only rounds off the
+         * loudest peaks (at full Gain a touch of grit, like the pedal's 18 V headroom running out). */
+        const float a_bass = 0.0154650f; /* one_pole_alpha(120) */
+        const float a_treb = 0.2465620f; /* one_pole_alpha(2500) */
+        float gb   = db_to_lin_approx(((float)b->p[3] - 64.0f) * (15.0f / 63.0f)) - 1.0f;
+        float gt   = db_to_lin_approx(((float)b->p[1] - 64.0f) * (15.0f / 63.0f)) - 1.0f;
+        float gain = 1.0f + 9.0f * p0 * p0;
+        const float head = 1.6f, inv_head = 1.0f / 1.6f;
+        float lb = st->drv_lp, lt = st->drv_lp2;
+        for (int i = 0; i < 48; i++) {
+            float x = 0.5f * (l[i] + r[i]);
+            lb += a_bass * (x - lb);
+            lt += a_treb * (x - lt);
+            float y = (x + gb * lb + gt * (x - lt)) * gain;
+            float out = head * fast_tanh(y * inv_head) * lvl;
+            l[i] = out;
+            r[i] = out;
+        }
+        st->drv_lp = lb; st->drv_lp2 = lt;
+        return;
+    }
+
+    /* Fuzz Face: one high-gain stage clipping asymmetrically. The positive side saturates slowly
+     * and stays rounded (v / (1 + v)); the negative side runs into cut-off earlier and squares off,
+     * so even harmonics stay strong even at full Fuzz. Bias moves the resting point: low
+     * Bias parks small signals in the flat cut-off region (gated, sputtering decay), high Bias
+     * rounds it off. The coupling caps shift the bias with the signal's own DC (`env`, measured from
+     * the resting point), so a note
+     * blooms and, starved, decays into sputter; `env` is also the output's DC blocker (~16 Hz). */
+    int si = (mode == 2u);
+    float in_gain = p3 * p3 * p3;                               /* audio-taper guitar volume */
+    float gain    = si ? (12.0f + 260.0f * p0 * p0) : (6.0f + 120.0f * p0 * p0);
+    float off     = (p1 - 0.5f) * (si ? 1.8f : 1.6f);           /* resting point */
+    float neg_c   = si ? 0.45f : 0.42f;                         /* cut-off side clips here */
+    float inv_neg = 1.0f / neg_c;
+    float shift   = 0.35f + 0.5f * p0;                          /* bias shift with the signal */
+    /* Low input impedance loads the pickup (darker with more Fuzz); a lower guitar volume loads it
+     * less, so the fuzz brightens as it cleans up. */
+    float a_in  = one_pole_alpha((si ? 6500.0f : 4800.0f) - 2200.0f * p0 + 4000.0f * (1.0f - p3));
+    float a_out = si ? 0.4953949f : 0.4229787f;                 /* one_pole_alpha(7.5k / 5.6k) */
+    const float a_dc = 0.0020901f;                              /* one_pole_alpha(16) */
+    float out_g = lvl * 0.8f;
+    /* The DC the stage sits at with no signal: only the signal's own DC shifts the bias. */
+    float y_rest = (off >= 0.0f) ? off / (1.0f + off) : -neg_c * fast_tanh(-off * inv_neg);
+
+    float lin = st->drv_lp, lout = st->drv_lp2, env = st->drv_env;
+    for (int i = 0; i < 48; i++) {
+        float x = 0.5f * (l[i] + r[i]) * in_gain;
+        lin += a_in * (x - lin);
+        float v = lin * gain + off - shift * env;
+        float y = (v >= 0.0f) ? v / (1.0f + v) : -neg_c * fast_tanh(-v * inv_neg);
+        float d = y - y_rest;          /* 0 at rest, so a fresh block starts without a thump */
+        env += a_dc * (d - env);
+        float ac = d - env;
+        lout += a_out * (ac - lout);
+        l[i] = lout * out_g;
+        r[i] = lout * out_g;
+    }
+    st->drv_lp = lin; st->drv_lp2 = lout; st->drv_env = env;
 }
 
 /* ----------------------------------------------------------------------------
@@ -1866,14 +2089,18 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
     if (D->clear_req) dly_clear_inst(D);
     if (D->len < DLY_MARGIN || !D->buf_l || !D->buf_r) return; /* owns no part of the delay line right now */
     if (!input_en && D->drain_blocks == 0u) return;
-    int16_t *dl = D->buf_l + D->anchor, *dr = D->buf_r + D->anchor;
+    fxs_t *dl = D->buf_l + D->anchor, *dr = D->buf_r + D->anchor;
     const int32_t s = D->dir;
     const uint32_t len = D->len;
 
     uint8_t mode = fx_sub_model(b->model);
-    uint32_t dly  = (uint32_t)(dly_time_ms(b) * 48.0f);
+    const mtap_rt_t *M = &g_mtap[inst & (FX_TIME_INSTANCES - 1)];
+    const int mt_custom = (mode == 6u) && M->custom;
+    const float time_smp = dly_time_ms(b) * 48.0f;
+    uint32_t dly  = (uint32_t)time_smp;
     if (dly >= len - 64u) dly = len - 64u;
-    uint32_t dly_blocks = (dly / 48u) + 32u;
+    /* how long the line may sound silent between echoes: the longest tap for a 4-Tap with its own */
+    uint32_t dly_blocks = ((mt_custom ? (uint32_t)mtap_longest(M, b) : dly) / 48u) + 32u;
 
     float fb_tgt  = (float)b->p[1] * ((mode == 5u ? 0.35f : 0.85f) / 127.0f);
     float mix_tgt = (float)b->p[2] * (0.85f / 127.0f);
@@ -1897,6 +2124,14 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
     float mix = D->mix_slew;
     float fb  = D->fb_slew;
     float in_pk = 0.0f, wet_pk = 0.0f;
+    /* 4-Tap with its own taps: the taps' feedback shares, and a second filter path when they differ */
+    const int split_fb  = mt_custom && !M->uniform_fb;
+    const float fb_share = mt_custom ? M->fl[0] : 1.0f;
+    if (mt_custom && fb_tgt > M->fb_max) fb_tgt = M->fb_max;
+    float fsum_l = 0.0f, fsum_r = 0.0f;
+    float flp_l = D->flp_l, flp_r = D->flp_r;
+    float fhp_l = D->fhp_l, fhp_r = D->fhp_r;
+    float fhc_l = D->fhc_l, fhc_r = D->fhc_r;
 
     for (int i = 0; i < 48; i++) {
         mix += 0.008f * (mix_tgt - mix);
@@ -1904,27 +2139,35 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
 
         float tap_l, tap_r;
         if (mode == 6u) {
-            /* 4-Tap Modulated Stereo Delay (Yamaha UD-Stomp / Holdsworth style):
-             * 4 staggered stereo taps (25% / 50% / 75% / 100% of Time) with quadrature LFO modulation. */
-            static const float tap_rat[4] = { 0.25f, 0.50f, 0.75f, 1.00f };
-            static const float pan_l[4]   = { 0.42f, 0.16f, 0.46f, 0.14f };
-            static const float pan_r[4]   = { 0.16f, 0.42f, 0.14f, 0.46f };
-            float d_base = (float)dly;
+            /* 4-Tap Modulated Stereo Delay (Yamaha UD-Stomp / Holdsworth style): 4 stereo taps with
+             * quadrature LFO modulation. Original fixed taps (25 / 50 / 75 / 100 % of Time, fixed
+             * pans) unless the preset gives this delay its own (v1.3.46: time, feedback share, pan,
+             * level per tap; times as shares of Time or in ms). */
+            /* own taps: the line is sized for the longest tap, so shares count from the full Time */
+            float d_base = mt_custom ? (float)(uint32_t)time_smp : (float)dly;
             float span   = p3 * 44.0f;
             float sum_l = 0.0f, sum_r = 0.0f;
+            fsum_l = fsum_r = 0.0f;
             for (int t = 0; t < 4; t++) {
                 uint32_t tph = mph + ((uint32_t)t << 30);
-                float dm = d_base * tap_rat[t] + lfo_sin_approx(tph) * span;
+                float base = !M->custom ? d_base * MTAP_LEGACY_RAT[t] : (M->free ? M->t[t] : d_base * M->t[t]);
+                float dm = base + lfo_sin_approx(tph) * span;
                 if (dm < 4.0f) dm = 4.0f;
                 if (dm >= (float)(len - 2u)) dm = (float)(len - 2u);
                 uint32_t id = (uint32_t)dm;
                 float fr = dm - (float)id;
                 uint32_t r0 = (wr >= id) ? (wr - id) : (wr + len - id);
                 uint32_t r1 = (r0 == 0u) ? (len - 1u) : (r0 - 1u);
-                float sl = q15_to_f(dl[s * (int32_t)r0]) * (1.0f - fr) + q15_to_f(dl[s * (int32_t)r1]) * fr;
-                float sr = q15_to_f(dr[s * (int32_t)r0]) * (1.0f - fr) + q15_to_f(dr[s * (int32_t)r1]) * fr;
-                sum_l += sl * pan_l[t];
-                sum_r += sr * pan_r[t];
+                float sl = fxs_ld(dl[s * (int32_t)r0]) * (1.0f - fr) + fxs_ld(dl[s * (int32_t)r1]) * fr;
+                float sr = fxs_ld(dr[s * (int32_t)r0]) * (1.0f - fr) + fxs_ld(dr[s * (int32_t)r1]) * fr;
+                float gl = M->custom ? M->gl[t] : MTAP_LEGACY_L[t];
+                float gr = M->custom ? M->gr[t] : MTAP_LEGACY_R[t];
+                sum_l += sl * gl;
+                sum_r += sr * gr;
+                if (split_fb) {
+                    fsum_l += sl * gl * M->fl[t];
+                    fsum_r += sr * gr * M->fl[t];
+                }
             }
             tap_l = sum_l;
             tap_r = sum_r;
@@ -1936,13 +2179,13 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
             float fr = dm - (float)id;
             uint32_t r0 = (wr >= id) ? (wr - id) : (wr + len - id);
             uint32_t r1 = (r0 == 0u) ? (len - 1u) : (r0 - 1u);
-            tap_l = q15_to_f(dl[s * (int32_t)r0]) * (1.0f - fr) + q15_to_f(dl[s * (int32_t)r1]) * fr;
-            tap_r = q15_to_f(dr[s * (int32_t)r0]) * (1.0f - fr) + q15_to_f(dr[s * (int32_t)r1]) * fr;
+            tap_l = fxs_ld(dl[s * (int32_t)r0]) * (1.0f - fr) + fxs_ld(dl[s * (int32_t)r1]) * fr;
+            tap_r = fxs_ld(dr[s * (int32_t)r0]) * (1.0f - fr) + fxs_ld(dr[s * (int32_t)r1]) * fr;
             mph += 65000u; /* ~0.72 Hz lush tape/mod wow */
         } else {
             uint32_t rd = (wr >= dly) ? (wr - dly) : (wr + len - dly);
-            tap_l = q15_to_f(dl[s * (int32_t)rd]);
-            tap_r = q15_to_f(dr[s * (int32_t)rd]);
+            tap_l = fxs_ld(dl[s * (int32_t)rd]);
+            tap_r = fxs_ld(dr[s * (int32_t)rd]);
         }
 
         lp_l += lp_c * (tap_l - lp_l);
@@ -1977,12 +2220,28 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
             if (air > in_pk) in_pk = air;
         }
 
+        /* What goes back into the line: the wet repeats, or for a 4-Tap whose taps send different
+         * shares, their own filtered sum (same filters as the wet path) */
+        float bl = wl * fb_share, br = wrs * fb_share;
+        if (split_fb) {
+            flp_l += lp_c * (fsum_l - flp_l);
+            flp_r += lp_c * (fsum_r - flp_r);
+            bl = flp_l; br = flp_r;
+            if (lo_c > 0.0f) {
+                fhp_l += lo_c * (bl - fhp_l); bl -= fhp_l;
+                fhp_r += lo_c * (br - fhp_r); br -= fhp_r;
+            }
+            if (hi_c < 0.999f) {
+                fhc_l += hi_c * (bl - fhc_l); bl = fhc_l;
+                fhc_r += hi_c * (br - fhc_r); br = fhc_r;
+            }
+        }
         if (pingpong) {
-            dl[s * (int32_t)wr] = f_to_q15(0.5f * (feed_l + feed_r) + wrs * fb);
-            dr[s * (int32_t)wr] = f_to_q15(wl * fb);
+            dl[s * (int32_t)wr] = fxs_st(0.5f * (feed_l + feed_r) + br * fb);
+            dr[s * (int32_t)wr] = fxs_st(bl * fb);
         } else {
-            dl[s * (int32_t)wr] = f_to_q15(feed_l + wl * fb);
-            dr[s * (int32_t)wr] = f_to_q15(feed_r + wrs * fb);
+            dl[s * (int32_t)wr] = fxs_st(feed_l + bl * fb);
+            dr[s * (int32_t)wr] = fxs_st(feed_r + br * fb);
         }
 
         if (kill_dry) {
@@ -2004,6 +2263,9 @@ void fx_process_delay_trails(int inst, float l[48], float r[48], const fx_block_
     D->hp_r = hp_r;
     D->hc_l = hc_l;
     D->hc_r = hc_r;
+    D->flp_l = flp_l; D->flp_r = flp_r;
+    D->fhp_l = fhp_l; D->fhp_r = fhp_r;
+    D->fhc_l = fhc_l; D->fhc_r = fhc_r;
     D->mix_slew = mix;
     D->fb_slew  = fb;
 
@@ -2028,26 +2290,26 @@ void fx_process_delay(int inst, float l[48], float r[48], const fx_block_t *b) {
  *    model: 0=Hall, 1=Plate, 2=Spring, 3=Studio Room, 4=Ambient Shimmer (+1 Oct!)
  *    p0=Decay, p1=Damping, p2=Mix, p3=Stereo Width / Shimmer Amount
  * ---------------------------------------------------------------------------- */
-static inline float rev_comb(int16_t *buf, uint16_t len, uint16_t *idx, float *filt,
+static inline float rev_comb(fxs_t *buf, uint16_t len, uint16_t *idx, float *filt,
                              float in, float fb, float damp1, float damp2) {
     uint16_t k = *idx;
     if (k >= len) k = 0;
-    float out = q15_to_f(buf[k]);
+    float out = fxs_ld(buf[k]);
     float f = out * damp2 + (*filt) * damp1;
     *filt = f;
-    buf[k] = f_to_q15(in + f * fb);
+    buf[k] = fxs_st(in + f * fb);
     k++;
     if (k >= len) k = 0;
     *idx = k;
     return out;
 }
 
-static inline float rev_allpass(int16_t *buf, uint16_t len, uint16_t *idx, float in, float coef) {
+static inline float rev_allpass(fxs_t *buf, uint16_t len, uint16_t *idx, float in, float coef) {
     uint16_t k = *idx;
     if (k >= len) k = 0;
-    float bufout = q15_to_f(buf[k]);
+    float bufout = fxs_ld(buf[k]);
     float out = -in + bufout;
-    buf[k] = f_to_q15(in + bufout * coef);
+    buf[k] = fxs_st(in + bufout * coef);
     k++;
     if (k >= len) k = 0;
     *idx = k;

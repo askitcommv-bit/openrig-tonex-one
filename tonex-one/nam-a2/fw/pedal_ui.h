@@ -14,7 +14,7 @@
 #include "dsp.h"
 
 typedef struct {
-    void (*send_midi_cc)(uint8_t cc, uint8_t val);
+    void (*send_param_report)(uint8_t param, uint8_t val); /* param_sysex.h: a change made on the pedal, for OpenRig */
     void (*send_tuner_sysex)(void);
     void (*send_fx_state_reply)(void);
     void (*select_slot_and_notify)(int slot);
@@ -25,6 +25,7 @@ typedef struct {
     int  (*controller_ready)(void);
     void (*autosave_toggle_on_pedal)(void);
     void (*autosave_chase_draw)(void);
+    void (*send_looper_state)(void); /* 0x5C while in Looper mode, 5 per second: main.c sends it to the editor only */
 } pedal_ui_host_t;
 
 void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_ctrl);

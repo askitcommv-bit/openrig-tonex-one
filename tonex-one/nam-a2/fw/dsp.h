@@ -118,7 +118,7 @@ typedef struct {
     uint8_t    ab_slot_b;       /* 0..15 Slot B for A/B Dual mode */
     uint8_t    ext_count;       /* 2..16 number of steps in Extended Cycle mode */
     uint8_t    ext_slots[16];   /* Ordered hardware slot (0..15) for each step 0..ext_count-1 */
-    uint8_t    ext_led_mode;    /* 0=Off (level meter), 1=1-of-4 + Bank Color (4/bank), 2=1-of-4 + All-4 (5/bank), 3=Binary */
+    uint8_t    ext_led_mode;    /* 0=Off (level meter), 1=1-of-4 + Bank Color (4/bank), 2=1-of-4 + All-4 (5/bank), 3=Binary, 4=3-light + preset colour on ALT (4/bank, v1.3.46) */
     uint8_t    ext_bank_colors[4]; /* Palette index 0..6 for Banks 1..4 */
     uint8_t    ext_step;        /* Active step index (0..ext_count-1) in Extended Cycle mode */
     uint8_t    alt_layer;       /* 0 = Main knobs (Vol/B/M/T), 1 = ALT knobs (Gain/Gate/Comp/Rev) */
@@ -141,6 +141,7 @@ typedef struct {
     knob_map_t    knobs;            /* active preset's knob assignments */
     eq_cut_cfg_t  eq_cut;           /* active preset's EQ Low Cut / High Cut */
     fx_tone_cfg_t fx_tone;          /* active preset's Delay/Reverb cuts + Kill Dry + Gate Sidechain */
+    mtap_cfg_t    mtap;             /* active preset's 4-Tap per-tap settings (v1.3.46) */
     fx_block_t    fx[FX_NUM_BLOCKS];
     uint32_t   last_block_cycles;
     uint32_t   cpu_pct_x10;     /* e.g. 310 = 31.0% */
@@ -187,6 +188,18 @@ COLD_TEXT void dsp_save_edits_to_slot(int slot);
  * FX chain, split, mics, EQ, knob map; engine readiness stays the live one). 0 = no such preset. */
 COLD_TEXT int  dsp_slot_view(int slot, dsp_state_t *out);
 
+/* A preset's display name (preset_slot_t.name: up to 19 characters, NUL-terminated), as the
+ * controller protocol's PRESETS reports it. It starts as the name the NAM 1 capture was uploaded
+ * with; the OpenRig app sets it with PRESET_SET_NAME (controller_proto.h). Saving and cloning keep
+ * it, and a flash save stores it even for a slot whose other edits stay unsaved (draft).
+ * dsp_slot_name: NULL for an empty slot. dsp_set_slot_name: 0 = empty slot (nothing set). */
+COLD_TEXT const char *dsp_slot_name(int slot);
+COLD_TEXT int  dsp_set_slot_name(int slot, const char *name);
+
+/* 1 when the live preset differs from what slot `slot` holds (sound, chain, split, mics, EQ, knob
+ * assignments; bypass and, with "volume follows the knob", volume don't count): unsaved edits. */
+COLD_TEXT int  dsp_live_differs_from_slot(int slot);
+
 /* Output hold: 1 fades everything the pedal plays to silence in 8 ms, 0 fades it back in. */
 void dsp_set_output_hold(int hold);
 /* 1 once the output is held and has reached silence. */
@@ -194,6 +207,12 @@ int  dsp_output_silent(void);
 
 /* Clone a full slot (NAM1/2 + CAB1/2 IRs + FX chain + split) on-device in <1 ms */
 COLD_TEXT int  dsp_clone_slot(int src_slot, int dst_slot);
+
+/* Empties a preset slot (v1.3.49, GitHub #26): not valid any more, so the footswitch, Cycle and
+ * next / previous skip it like a slot that was never filled; its NAM / IR pool entries are free and
+ * its side records (EQ, knobs, cuts, tone, 4-tap) back to defaults, so a refill starts clean.
+ * 0 (nothing changed) for slot 0, which the app clones into new slots, and for the active slot. */
+COLD_TEXT int  dsp_clear_slot(int slot);
 
 /* Silently write a slot's full metadata + FX chain + order + optional split/lanes/mics without interrupting live audio.
  * If defer_live != 0, only updates SLOTS[slot] so caller can perform a single clickless dsp_select_slot(slot). */
@@ -210,13 +229,16 @@ void dsp_set_split_cfg(const split_cfg_t *cfg, const uint8_t lanes[FX_NUM_BLOCKS
 void dsp_set_cab_mic(int unit, const cab_mic_cfg_t *cfg);
 
 /* Overwrites slot `slot`'s records (preset, EQ cuts, knobs, EQ) in `sector0`, a copy of the 4 KB
- * pool sector at 0x20248000, with the copies saved in flash (pool image at QSPI `flash_pool_off`). */
+ * pool sector at 0x20248000, with the copies saved in flash (pool image at QSPI `flash_pool_off`).
+ * The display name stays the one in RAM: a name is stored when it is set, it is not an edit. */
 COLD_TEXT int dsp_restore_saved_slot_records(uint8_t *sector0, uint32_t flash_pool_off, int slot);
 
 /* Set a slot's (0..15) or the live preset's (0x7F; also stored in the active slot, like EQ) EQ cuts. */
 void dsp_set_eq_cut(int slot_or_live, uint8_t lo_cc, uint8_t hi_cc);
 /* Set a slot's (0..15) or the live preset's (-1) Delay/Reverb cuts + Kill Dry + Gate Sidechain. */
 void dsp_set_fx_tone(int slot_or_live, const fx_tone_cfg_t *cfg);
+COLD_TEXT void dsp_set_mtap(int slot_or_live, uint8_t unit, const mtap_unit_t *u);
+COLD_TEXT void dsp_get_mtap(int slot_or_live, mtap_cfg_t *out);
 
 /* Knob assignments: all built-in; validate (bad entries -> built-in); wire format (12 + 4 bytes, 7-bit). */
 void knob_map_default(knob_map_t *m);

@@ -1,4 +1,5 @@
 #include "pedal_ui.h"
+#include "param_sysex.h"
 #include "looper.h"
 #include "tuner.h"
 #include "usb_host.h"
@@ -102,16 +103,6 @@ void pedal_ui_mark_alt_learned(void) {
     g_alt_learned = 1u;
 }
 
-static inline uint8_t stomp_mode_to_cc(uint8_t mode) {
-    switch (mode) {
-    case 0u: return 0u;
-    case 1u: return 45u;
-    case 2u: return 75u;
-    case 3u: return 100u;
-    default: return 127u; /* Mode 4: Pedalboard */
-    }
-}
-
 static uint8_t pb_block_color(const dsp_state_t *st, uint8_t blk) {
     if (blk == FX_NAM1 || blk == FX_NAM2) return 3u; /* Yellow = Amp */
     if (blk == FX_CAB1 || blk == FX_CAB2) return 1u; /* Blue = Cab */
@@ -119,7 +110,8 @@ static uint8_t pb_block_color(const dsp_state_t *st, uint8_t blk) {
     switch (cat) {
     case FXCAT_GATE:     return 2u; /* Red */
     case FXCAT_COMP:     return 0u; /* Green */
-    case FXCAT_DRIVE:    return 3u; /* Yellow/Amber */
+    case FXCAT_DRIVE:
+    case FXCAT_DRIVE2:   return 3u; /* Yellow/Amber */
     case FXCAT_EQ:       return 6u; /* White */
     case FXCAT_FILTER:   return 0u; /* Green */
     case FXCAT_MOD:
@@ -129,6 +121,7 @@ static uint8_t pb_block_color(const dsp_state_t *st, uint8_t blk) {
     case FXCAT_REVERB:   return 5u; /* Purple */
     case FXCAT_ACOUSTIC: return 3u; /* Yellow */
     case FXCAT_FREEZE:   return 1u; /* Blue */
+    case FXCAT_FEEDBACK: return 2u; /* Red: it howls */
     default:             return 6u;
     }
 }
@@ -155,12 +148,12 @@ static void run_3s_hold_action(dsp_state_t *st, int from_looper) {
     if (st->stomp_hold_action == 1u) {
         /* 3s Hold -> Bypass (#4) */
         st->bypass ^= 1u;
-        g_host.send_midi_cc(19u, st->bypass ? 127u : 0u);
+        g_host.send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
     } else {
         /* 3s Hold -> Tuner (default) */
         if (from_looper) looper_stomp_to_tuner();
         tuner_set_active(1);
-        g_host.send_midi_cc(30u, 127u);
+        g_host.send_param_report(PARAM_TUNER, 127u);
         g_host.send_tuner_sysex();
     }
 }
@@ -259,6 +252,13 @@ static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
             uint8_t pos  = (uint8_t)(step % 5u);
             col  = st->ext_bank_colors[bank];
             mask = (pos < 4u) ? (uint8_t)(1u << pos) : 0x0Fu;
+        } else if (st->ext_led_mode == 4u) {
+            /* v1.3.46: 3-light + preset colour on ALT (4/bank). Bass / Mid / Treble = A / B / C, all
+             * three = D, in the bank colour; ALT keeps the preset's own colour (below). */
+            uint8_t bank = (uint8_t)((step >> 2) & 3u);
+            uint8_t pos  = (uint8_t)(step & 3u);
+            col  = st->ext_bank_colors[bank];
+            mask = (uint8_t)(((pos < 3u) ? (1u << pos) : 0x07u) | (1u << LED_ALT));
         } else {
             uint8_t n = (uint8_t)(step + 1u);
             if (n <= 15u) {
@@ -271,16 +271,17 @@ static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
         }
 
         for (int l = 0; l < 4; l++) {
+            uint8_t lcol = (st->ext_led_mode == 4u && l == LED_ALT) ? st->color_idx : col;
             if (g_flash_ticks[l]) {
                 board_led_set(l, (l == LED_ALT) ? 1 : 0, 1, 1);
             } else if (st->bypass) {
                 board_led_set(l, 0, 0, 0);
             } else if (st->alt_layer && l == LED_ALT) {
                 if ((tick_count / 20u) & 1u) board_led_set(l, 0, 0, 0);
-                else if (mask & (1u << l)) board_led_color_idx(l, col);
+                else if (mask & (1u << l)) board_led_color_idx(l, lcol);
                 else board_led_set(l, 1, 1, 1);
             } else if (mask & (1u << l)) {
-                board_led_color_idx(l, col);
+                board_led_color_idx(l, lcol);
             } else {
                 board_led_set(l, 0, 0, 0);
             }
@@ -289,7 +290,7 @@ static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
         looper_draw_leds(tick_count);
         if (st->bypass) board_led_set(LED_ALT, 0, 0, 0);
         else board_led_color_idx(LED_ALT, st->color_idx);
-        if ((tick_count % 20u) == 0u) looper_send_state();
+        if ((tick_count % 20u) == 0u) g_host.send_looper_state(); /* main.c: to the editor; controllers subscribe */
     } else if (st->stomp_mode == 4u) {
         /* Mode 4 Pedalboard Mode:
          *   ALT LED: focused block's category color (solid when ON, blinking when bypassed)
@@ -354,6 +355,7 @@ void pedal_ui_tick(const board_controls_t *cur, uint32_t tick_count, int skip_le
             g_alt_long_fired = 0;
             g_alt_learned = 0u;
             g_alt_mode_changed = 0u;
+            if (st->stomp_mode == 3u) looper_alt_begin(cur->bass, cur->mid);
         } else {
             if (g_alt_learned || g_alt_mode_changed || g_alt_show_mode || g_alt_learn_mode) {
                 g_alt_long_fired = 1;
@@ -395,13 +397,20 @@ void pedal_ui_tick(const board_controls_t *cur, uint32_t tick_count, int skip_le
         int held = cur->alt_pressed && g_alt_hold_ticks >= 25u;
         int ready = g_host.controller_ready();
         g_alt_learn_mode = (uint8_t)(held && ready && !g_alt_learned && !g_alt_mode_changed);
-        g_alt_show_mode  = (uint8_t)(cur->alt_pressed && (g_alt_mode_changed || (held && !ready)));
+        g_alt_show_mode  = (uint8_t)(cur->alt_pressed && (g_alt_mode_changed || (held && !ready && !g_alt_learned)));
         if (g_alt_show_mode || g_alt_learn_mode) g_alt_long_fired = 1;
     }
     g_prev_alt = cur->alt_pressed;
 
     /* 4 Physical Knobs. Looper mode: Bass/Mid/Treble set the selected loop's tone and Volume
      * its level (all loops selected: every loop together). The lights still show loops 1/2/3. */
+    /* Looper mode, ALT held: Bass = the selected loop's direction, Mid = its speed (turn back:
+     * reverse / half speed). The press then isn't an ALT tap, and the loop lights show the mode. */
+    if (st->stomp_mode == 3u && cur->alt_pressed) {
+        if (looper_alt_turn(0, cur->bass) | looper_alt_turn(1, cur->mid)) g_alt_learned = 1u;
+        g_prev_ctrl.bass = cur->bass;
+        g_prev_ctrl.mid = cur->mid;
+    }
     int fresh0 = (g_knob_active[0] == 0u);
     if (knob_moved(cur->bass, &g_prev_ctrl.bass, &g_knob_active[0])) {
         if (st->stomp_mode == 3u) looper_tone_knob(0, cur->bass);
@@ -438,7 +447,7 @@ void pedal_ui_tick(const board_controls_t *cur, uint32_t tick_count, int skip_le
             if (cur->alt_pressed) {
                 g_stomp_mode_press = 1;
                 st->stomp_mode = (uint8_t)((st->stomp_mode + 1u) % 5u);
-                g_host.send_midi_cc(26u, stomp_mode_to_cc(st->stomp_mode));
+                g_host.send_param_report(PARAM_STOMP_MODE, param_stomp_mode_value(st->stomp_mode));
                 g_alt_mode_changed = 1u;
             }
         } else if (!g_stomp_mode_press && g_stomp_hold_ticks < 0xFFFFu) {
@@ -461,7 +470,7 @@ void pedal_ui_tick(const board_controls_t *cur, uint32_t tick_count, int skip_le
             /* mode switched during ALT+stomp */
         } else if (tuner_state()->active) {
             tuner_set_active(0);
-            g_host.send_midi_cc(30u, 0u);
+            g_host.send_param_report(PARAM_TUNER, 0u);
             g_host.send_tuner_sysex();
         } else if (st->stomp_mode == 3u) {
             if (st->tuner_hold_en && g_stomp_hold_ticks >= 300u) {
@@ -483,30 +492,30 @@ void pedal_ui_tick(const board_controls_t *cur, uint32_t tick_count, int skip_le
                 g_flash_ticks[LED_MID] = 12u;
             } else {
                 st->bypass ^= 1u;
-                g_host.send_midi_cc(19u, st->bypass ? 127u : 0u);
+                g_host.send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
             }
         } else {
             if (st->stomp_mode == 1u) {
                 st->bypass ^= 1u;
-                g_host.send_midi_cc(19u, st->bypass ? 127u : 0u);
+                g_host.send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
             } else if (st->stomp_mode == 4u) {
                 /* Mode 4 Pedalboard: tap cycles focused slot along chain_order (reverse if ALT layer) */
                 if (st->bypass) {
                     st->bypass = 0u;
-                    g_host.send_midi_cc(19u, 0u);
+                    g_host.send_param_report(PARAM_BYPASS, 0u);
                 } else {
                     uint8_t pos = pb_chain_pos(st, st->pb_focus);
                     uint8_t next_pos = st->alt_layer
                         ? (uint8_t)((pos + FX_NUM_BLOCKS - 1u) % FX_NUM_BLOCKS)
                         : (uint8_t)((pos + 1u) % FX_NUM_BLOCKS);
                     st->pb_focus = st->chain_order[next_pos] % FX_NUM_BLOCKS;
-                    g_host.send_midi_cc(35u, st->pb_focus);
+                    g_host.send_param_report(PARAM_PB_FOCUS, st->pb_focus);
                     g_flash_ticks[LED_ALT] = 8u;
                 }
             } else if (st->stomp_mode == 2u) {
                 if (st->bypass) {
                     st->bypass = 0u;
-                    g_host.send_midi_cc(19u, 0u);
+                    g_host.send_param_report(PARAM_BYPASS, 0u);
                 } else {
                     uint16_t mask = dsp_valid_slot_mask();
                     uint8_t cnt = (st->ext_count >= 2u && st->ext_count <= 16u) ? st->ext_count : 4u;
@@ -526,7 +535,7 @@ void pedal_ui_tick(const board_controls_t *cur, uint32_t tick_count, int skip_le
             } else {
                 if (st->bypass) {
                     st->bypass = 0u;
-                    g_host.send_midi_cc(19u, 0u);
+                    g_host.send_param_report(PARAM_BYPASS, 0u);
                 } else {
                     uint16_t mask = dsp_valid_slot_mask();
                     uint8_t target = (st->active_slot == st->ab_slot_a) ? st->ab_slot_b : st->ab_slot_a;

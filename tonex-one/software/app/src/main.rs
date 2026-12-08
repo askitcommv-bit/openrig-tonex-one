@@ -2,6 +2,7 @@
 
 mod app;
 mod auto_backup;
+mod controller_displays;
 mod demo_scenes;
 mod di_looper;
 mod flash_backup;
@@ -10,6 +11,7 @@ mod fx_favorites;
 mod intent;
 mod key_map;
 mod midi_surface;
+mod pedal_session;
 mod sdp;
 mod tone3000;
 mod tonex;

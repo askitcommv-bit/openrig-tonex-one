@@ -60,7 +60,7 @@ pub fn show_inspector_stack(ui: &mut egui::Ui, view: &FlowView, filter: Inspecto
                 InspectorFilter::All => true,
                 InspectorFilter::SelectedOnly => selected,
                 InspectorFilter::ActiveOnly => match node {
-                    NodeId::Block(id) => selected || view.block(id).is_some_and(|b| b.enabled),
+                    NodeId::Block(id) => view.block(id).is_some_and(|b| view.is_active(b)),
                     _ => true,
                 },
             };
@@ -413,9 +413,26 @@ pub fn typable_u8(
     fmt: impl Fn(u8) -> String,
     style: impl Fn(String) -> RichText,
 ) -> bool {
+    let r = range.clone();
+    typable_u8_parse(ui, id_salt, width, value, range, &fmt, |t| value_for_typed(t, r.clone(), &fmt), style)
+}
+
+/// [`typable_u8`] with its own parser for the typed text (e.g. a catalogue knob's
+/// `ParamSpec::parse`, which knows its units and words); the result is clamped to `range`.
+#[allow(clippy::too_many_arguments)]
+pub fn typable_u8_parse(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+    fmt: impl Fn(u8) -> String,
+    parse: impl Fn(&str) -> Option<u8>,
+    style: impl Fn(String) -> RichText,
+) -> bool {
     let id = ui.id().with(id_salt).with("typable");
     let Some(typed) = typable_readout(ui, id, width, fmt(*value), &style) else { return false };
-    match value_for_typed(&typed, range, &fmt) {
+    match parse(typed.trim()).map(|v| v.clamp(*range.start(), *range.end())) {
         Some(v) if v != *value => {
             *value = v;
             true

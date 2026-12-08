@@ -97,6 +97,9 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
             if c.eq_ext && fx_effective_block(b, tonex.fx[b].model) == FX_EQ {
                 out.push("EQ bands".to_string());
             }
+            if c.mtap[b] {
+                out.push("Taps".to_string());
+            }
         }
         NodeId::Output => {
             if c.volume.is_some() {

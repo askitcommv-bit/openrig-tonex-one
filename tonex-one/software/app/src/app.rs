@@ -22,6 +22,8 @@ pub struct TonexOneRig {
     midi: Option<MidiSurface>,
     last_synced_midi_map: Option<pod_midi::map::MidiMap>,
     key_map: crate::key_map::KeyMap,
+    /// "Send to controller displays": preset names, numbers and lights to MIDI outputs.
+    displays: crate::controller_displays::Displays,
     tone3000: Tone3000,
     tonex: crate::tonex::TonexManager,
     fw_boot: crate::sdp::FirmwareBootState,
@@ -117,11 +119,18 @@ impl RigModule for TonexOneRig {
             midi: None,
             last_synced_midi_map: None,
             key_map: crate::key_map::KeyMap::load(),
+            displays: {
+                let ctx = cc.egui_ctx.clone();
+                crate::controller_displays::Displays::load(Arc::new(move || ctx.request_repaint()))
+            },
             tone3000: Tone3000::new(cc.egui_ctx.clone()),
             tonex: crate::tonex::TonexManager::new(cc.egui_ctx.clone()),
             fw_boot: crate::sdp::FirmwareBootState::new(),
             ui: UiState::default(),
         };
+        if crate::demo_scenes::active_scene().as_deref() == Some("controller-displays") {
+            rig.displays.show_demo();
+        }
         if let Some(scene) = crate::demo_scenes::active_scene() {
             shell.demo_mode = true;
             crate::demo_scenes::apply(
@@ -158,10 +167,17 @@ impl RigModule for TonexOneRig {
 
         if let Some(m) = self.midi.as_mut() {
             let led_state = self.tonex.is_connected().then(|| self.tonex.led_state());
-            for act in m.pump(led_state.as_ref()) {
+            let (actions, hold_due) = m.pump(led_state.as_ref());
+            for act in actions {
                 self.tonex.apply_midi_action(act);
             }
-            if self.tonex.is_connected() {
+            if let Some(due) = hold_due {
+                ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
+            }
+            if let Some(note) = m.take_notice() {
+                shell.notice = Some(note);
+            }
+            if self.tonex.is_connected() && m.syncs_to_pedal() {
                 let ready = if self.tonex.midi_map_synced {
                     true
                 } else {
@@ -200,6 +216,16 @@ impl RigModule for TonexOneRig {
             }
         }
 
+        {
+            let vars = self.display_vars();
+            let lights = match (self.displays.wants_lights(), self.midi.as_ref()) {
+                (true, Some(m)) if self.tonex.is_connected() => m.light_messages(&self.tonex.led_state()),
+                _ => Vec::new(),
+            };
+            let displays = &mut self.displays;
+            crate::controller_displays::with_controller(&mut self.midi, |c| displays.update(&vars, &lights, c));
+        }
+
         for (kind, path) in self.tone3000.poll() {
             let slot = self
                 .ui
@@ -223,7 +249,12 @@ impl RigModule for TonexOneRig {
         let mut out = Vec::new();
         self.key_map.publish(ctx);
 
-        let router = self.midi.as_ref().map(MidiSurface::router).or(self.ui.demo_midi.as_ref());
+        let router = self.ui.demo_midi.as_ref().or(self.midi.as_ref().map(MidiSurface::router));
+        views::midi_menu::set_controller_connected(
+            ctx,
+            self.ui.demo_midi.is_some() || self.midi.as_ref().is_some_and(MidiSurface::is_connected),
+        );
+        views::midi_menu::set_pedal_fw(ctx, self.tonex.pedal_fw());
         let learning = router.and_then(|r| r.learning());
         if learning.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             out.push(Intent::MidiCancelLearn);
@@ -245,10 +276,11 @@ impl RigModule for TonexOneRig {
         }
 
         let midi_for_bar = self
-            .midi
+            .ui
+            .demo_midi
             .as_ref()
-            .map(|m| (m.name(), Some(m.router()), m.just_pressed()))
-            .or(self.ui.demo_midi.as_ref().map(|r| (crate::demo_scenes::DEMO_MIDI_NAME, Some(r), None)));
+            .map(|r| (crate::demo_scenes::DEMO_MIDI_NAME, Some(r), None))
+            .or(self.midi.as_ref().map(|m| (m.name(), Some(m.router()), m.just_pressed())));
         views::top_bar::show(
             ctx,
             shell,
@@ -261,6 +293,14 @@ impl RigModule for TonexOneRig {
 
         // A preset-bank note stays until dismissed (`error` is cleared by any success), and while
         // presets aren't being saved a short reminder stays for good, so no work is lost unawares.
+        // Settings files that couldn't be read were set aside at load (key map, favourites, MIDI
+        // maps, controller displays): say so once, with where the old files are.
+        if let Some(note) = openrig_core::store::set_aside_note(&openrig_core::store::take_set_aside()) {
+            self.tonex.bank_note = Some(match self.tonex.bank_note.take() {
+                Some(bank) => format!("{bank} {note}"),
+                None => note,
+            });
+        }
         let shell_error = shell.error.is_some();
         let not_saving = self
             .tonex
@@ -284,11 +324,19 @@ impl RigModule for TonexOneRig {
                 views::tonex::show_workspace(ui, ctx, &mut self.tonex, router, &mut out);
             });
         views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
+        views::tonex::show_clear_slot_popup(ctx, &self.tonex, &mut out);
         views::tonex::show_cpu_warn_popup(ctx, &mut self.tonex);
         views::tonex::show_limit_popup(ctx, &mut self.tonex);
         views::tonex::show_delay_cap_popup(ctx, &self.tonex, &mut out);
         views::tonex::show_ir_prompt(ctx, &self.tonex, &mut out);
         views::midi_menu::memory_full_prompt(ctx, &mut self.ui.midi_full_prompt, router, &mut out);
+        views::midi_menu::shared_prompt(ctx, router, &mut out);
+        views::midi_menu::manual_dialog(ctx, &mut self.ui.manual_midi, router, &mut out);
+        if self.ui.displays_open {
+            let vars = self.display_vars();
+            let (displays, open) = (&mut self.displays, &mut self.ui.displays_open);
+            crate::controller_displays::with_controller(&mut self.midi, |c| displays.window(ctx, open, &vars, c));
+        }
         views::firmware::show(ctx, &self.tonex, &mut self.fw_boot, &mut out);
 
         if self.ui.tone3000.open {
@@ -309,7 +357,7 @@ impl TonexOneRig {
     fn connect_midi(&mut self) {
         self.midi = None;
         let ctx = self.ctx.clone();
-        self.midi = MidiSurface::connect(Arc::new(move || ctx.request_repaint()));
+        self.midi = Some(MidiSurface::open(Arc::new(move || ctx.request_repaint())));
     }
 
     fn export_midi(&mut self, shell: &mut CoreShell) {
@@ -341,7 +389,7 @@ impl TonexOneRig {
                     let app_only = map
                         .mappings
                         .iter()
-                        .zip(pod_midi::tonex::pedal_stored(map))
+                        .zip(pod_midi::tonex::pedal_stored(map, self.tonex.pedal_fw()))
                         .filter(|(mp, stored)| !stored && pod_midi::tonex::pedal_map_entry(&mp.target).is_some())
                         .count();
                     shell.notice = Some(if app_only == 0 {
@@ -358,8 +406,21 @@ impl TonexOneRig {
         }
     }
 
+    /// What the controller displays show: the playing preset and its setlist.
+    fn display_vars(&self) -> openrig_core::controller_display::DisplayVars {
+        let t = &self.tonex;
+        let setlist = t.setlists.get(t.active_setlist);
+        openrig_core::controller_display::DisplayVars {
+            preset_name: setlist.and_then(|s| s.slots.get(t.active_slot as usize)).map(|p| p.name.clone()).unwrap_or_default(),
+            preset_number: t.active_slot,
+            setlist_name: setlist.map(|s| s.name.clone()).unwrap_or_default(),
+        }
+    }
+
     fn edit_midi(&mut self, f: impl FnOnce(&mut pod_midi::router::Router)) {
-        if let Some(m) = self.midi.as_mut() {
+        if let Some(r) = self.ui.demo_midi.as_mut() {
+            f(r); // screenshot scenes: the stand-in controller's map
+        } else if let Some(m) = self.midi.as_mut() {
             m.edit(f);
         }
     }
@@ -367,20 +428,58 @@ impl TonexOneRig {
     fn apply(&mut self, intent: Intent, shell: &mut CoreShell) {
         match intent {
             Intent::Tone3000(r) => self.tone3000.request(r),
-            Intent::MidiReconnect => self.connect_midi(),
+            Intent::MidiReconnect => match self.midi.as_mut() {
+                Some(m) => m.rescan(),
+                None => self.connect_midi(),
+            },
             Intent::MidiLearn(t) => {
                 let router = self.midi.as_ref().map(MidiSurface::router);
-                if self.tonex.is_connected() && views::midi_menu::pedal_full_for(router, &t) {
+                if self.tonex.is_connected() && views::midi_menu::pedal_full_for(router, &t, self.tonex.pedal_fw()) {
                     self.ui.midi_full_prompt = Some(t);
                 } else {
                     self.edit_midi(|r| r.learn(t));
                 }
             }
+            Intent::MidiLearnHold(t) => {
+                let router = self.midi.as_ref().map(MidiSurface::router);
+                if self.tonex.is_connected() && views::midi_menu::pedal_full_for(router, &t, self.tonex.pedal_fw()) {
+                    self.ui.midi_full_prompt = Some(t);
+                } else {
+                    self.edit_midi(|r| r.learn_hold(t));
+                }
+            }
             Intent::MidiLearnAnyway(t) => self.edit_midi(|r| r.learn(t)),
             Intent::MidiCancelLearn => self.edit_midi(|r| r.cancel_learn()),
+            Intent::MidiResolveLearn(c) => {
+                self.edit_midi(|r| r.resolve_learn(c));
+                if let Some(note) = self.midi.as_mut().and_then(MidiSurface::take_learn_notice) {
+                    shell.notice = Some(note);
+                }
+            }
             Intent::MidiForget(t) => self.edit_midi(|r| r.forget(&t)),
+            Intent::MidiAssignOpen(t) => {
+                let router = self.ui.demo_midi.as_ref().or(self.midi.as_ref().map(MidiSurface::router));
+                let fw = self.tonex.pedal_fw();
+                self.ui.manual_midi = router.map(|r| views::midi_menu::manual_dialog_for(t, r.map(), fw));
+            }
+            Intent::MidiAssign { target, control, by_value, press, replace: false } => {
+                self.edit_midi(|r| r.assign(control, target, by_value, press))
+            }
+            Intent::MidiAssign { target, control, by_value, press, replace: true } => {
+                self.edit_midi(|r| r.assign_replacing(control, target, by_value, press))
+            }
+            Intent::MidiSetPress(t, p) => self.edit_midi(|r| r.set_press(&t, p)),
+            Intent::ControllerDisplays => self.ui.displays_open = true,
+            Intent::MidiQuickSetup { setup, channel } => {
+                let mut said = None;
+                self.edit_midi(|r| {
+                    said = Some(pod_midi::quick_setup::apply(r, setup, channel, views::midi_menu::describe).message);
+                });
+                shell.notice = said;
+            }
             Intent::MidiClear => self.edit_midi(|r| r.clear()),
-            Intent::MidiSetLight(c, l) => self.edit_midi(|r| r.set_light(c, l)),
+            Intent::MidiSetLight(t, l) => self.edit_midi(|r| r.set_light(&t, l)),
+            Intent::MidiSetByValue(t, on) => self.edit_midi(|r| r.set_by_value(&t, on)),
             Intent::MidiSetDefaultLight(l) => self.edit_midi(|r| r.set_default_light(l)),
             Intent::MidiResetLights => self.edit_midi(|r| r.reset_lights()),
             Intent::MidiExport => self.export_midi(shell),
@@ -388,6 +487,10 @@ impl TonexOneRig {
             Intent::KeyLearn(t) => {
                 shell.notice = None;
                 self.key_map.start_learn(t);
+            }
+            Intent::KeyLearnHold(t) => {
+                shell.notice = None;
+                self.key_map.start_learn_hold(t);
             }
             Intent::KeyCancelLearn => self.key_map.cancel_learn(),
             Intent::KeyForget(t) => {

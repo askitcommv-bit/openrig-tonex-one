@@ -560,15 +560,31 @@ pub fn show_multiband_eq_panel(
     cfg: &mut MultiBandEqCfg,
     accent: Color32,
 ) -> bool {
+    show_multiband_eq_panel_saved(ui, id_salt, mode, cfg, accent, None)
+}
+
+/// [`show_multiband_eq_panel`] with unsaved markers against `saved` (the EQ as saved; `None` =
+/// nothing to compare): the saved response as a faint red curve under the live one, a red tick
+/// on each graphic fader where its saved gain sits, and red labels with saved ticks on the cuts
+/// and the output level (see `rig::unsaved`).
+pub fn show_multiband_eq_panel_saved(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    mode: EqPanelMode,
+    cfg: &mut MultiBandEqCfg,
+    accent: Color32,
+    saved: Option<&MultiBandEqCfg>,
+) -> bool {
     let prev = *cfg;
     let base_id = ui.make_persistent_id(id_salt);
+    let saved = saved.filter(|s| **s != *cfg);
 
     match mode {
         EqPanelMode::Graphic10 | EqPanelMode::Graphic5Mesa => {
-            show_graphic_ui(ui, base_id, mode, cfg, accent);
+            show_graphic_ui(ui, base_id, mode, cfg, accent, saved);
         }
         EqPanelMode::Parametric3 | EqPanelMode::Parametric5 | EqPanelMode::Parametric10 => {
-            show_parametric_ui(ui, base_id, mode, cfg, accent);
+            show_parametric_ui(ui, base_id, mode, cfg, accent, saved);
         }
     }
 
@@ -600,6 +616,7 @@ fn y_to_db(rect: Rect, y: f32) -> f32 {
     (15.0 - norm * 30.0).clamp(-12.0, 12.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_response_canvas(
     ui: &egui::Ui,
     rect: Rect,
@@ -608,6 +625,7 @@ fn paint_response_canvas(
     selected_band: Option<usize>,
     accent: Color32,
     show_labels: bool,
+    saved: Option<&MultiBandEqCfg>,
 ) {
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(16, 18, 24));
@@ -660,6 +678,56 @@ fn paint_response_canvas(
         }
     }
 
+    // One point per 2 px: the response is exact at every point, and narrow (high-Q) bands need
+    // this density to draw as curves rather than corners.
+    let steps = ((rect.width() / 2.0) as usize).clamp(96, 1024);
+    if let Some(s) = saved {
+        let ghost = response_curve(s, mode, rect, steps).1;
+        p.add(egui::Shape::line(ghost, Stroke::new(1.5_f32, crate::rig::unsaved::UNSAVED.gamma_multiply(0.55))));
+    }
+    let (biquads, curve, active_mask) = response_curve(cfg, mode, rect, steps);
+    let n_bands = mode.active_bands();
+    let zero_y = db_to_y(rect, 0.0);
+
+    // Optional selected-band highlight curve
+    if let Some(sel) = selected_band {
+        if sel < n_bands && active_mask[sel] {
+            let bcol = BAND_COLORS[sel % BAND_COLORS.len()];
+            let mut pts = Vec::with_capacity(steps + 1);
+            for s in 0..=steps {
+                let frac = s as f32 / steps as f32;
+                let hz = 20.0 * 1000.0_f32.powf(frac);
+                let db = biquads[sel].mag_db(hz, 48_000.0);
+                pts.push(pos2(rect.left() + frac * rect.width(), db_to_y(rect, db)));
+            }
+            p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, bcol.gamma_multiply(0.7))));
+        }
+    }
+
+    let fill_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
+    for seg in curve.windows(2) {
+        let poly = vec![
+            seg[0],
+            seg[1],
+            pos2(seg[1].x, zero_y),
+            pos2(seg[0].x, zero_y),
+        ];
+        p.add(egui::Shape::convex_polygon(poly, fill_col, Stroke::NONE));
+    }
+    p.add(egui::Shape::line(curve, Stroke::new(2.0_f32, accent)));
+
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, Color32::from_rgb(48, 52, 64)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// The band filters of `cfg`, its combined response as screen points across `rect`, and which
+/// bands are active.
+#[allow(clippy::type_complexity)]
+fn response_curve(cfg: &MultiBandEqCfg, mode: EqPanelMode, rect: Rect, steps: usize) -> ([BiquadCoeffs; EQ_MAX_BANDS], Vec<Pos2>, [bool; EQ_MAX_BANDS]) {
     // Precompute active biquads once per frame
     let n_bands = mode.active_bands();
     let mut biquads = [BiquadCoeffs::IDENTITY; EQ_MAX_BANDS];
@@ -688,27 +756,7 @@ fn paint_response_canvas(
         }
     }
 
-    // One point per 2 px: the response is exact at every point, and narrow (high-Q) bands need
-    // this density to draw as curves rather than corners.
-    let steps = ((rect.width() / 2.0) as usize).clamp(96, 1024);
-    let zero_y = db_to_y(rect, 0.0);
-
-    // Optional selected-band highlight curve
-    if let Some(sel) = selected_band {
-        if sel < n_bands && active_mask[sel] {
-            let bcol = BAND_COLORS[sel % BAND_COLORS.len()];
-            let mut pts = Vec::with_capacity(steps + 1);
-            for s in 0..=steps {
-                let frac = s as f32 / steps as f32;
-                let hz = 20.0 * 1000.0_f32.powf(frac);
-                let db = biquads[sel].mag_db(hz, 48_000.0);
-                pts.push(pos2(rect.left() + frac * rect.width(), db_to_y(rect, db)));
-            }
-            p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, bcol.gamma_multiply(0.7))));
-        }
-    }
-
-    // Combined magnitude response curve + translucent area fill toward 0 dB
+    // Combined magnitude response curve
     let mut curve = Vec::with_capacity(steps + 1);
     for s in 0..=steps {
         let frac = s as f32 / steps as f32;
@@ -724,24 +772,7 @@ fn paint_response_canvas(
         }
         curve.push(pos2(rect.left() + frac * rect.width(), db_to_y(rect, db)));
     }
-    let fill_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
-    for seg in curve.windows(2) {
-        let poly = vec![
-            seg[0],
-            seg[1],
-            pos2(seg[1].x, zero_y),
-            pos2(seg[0].x, zero_y),
-        ];
-        p.add(egui::Shape::convex_polygon(poly, fill_col, Stroke::NONE));
-    }
-    p.add(egui::Shape::line(curve, Stroke::new(2.0_f32, accent)));
-
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0_f32, Color32::from_rgb(48, 52, 64)),
-        egui::StrokeKind::Inside,
-    );
+    (biquads, curve, active_mask)
 }
 
 fn show_graphic_ui(
@@ -750,6 +781,7 @@ fn show_graphic_ui(
     mode: EqPanelMode,
     cfg: &mut MultiBandEqCfg,
     accent: Color32,
+    saved: Option<&MultiBandEqCfg>,
 ) {
     let n_bands = mode.active_bands();
     let is_mesa = mode == EqPanelMode::Graphic5Mesa;
@@ -758,7 +790,7 @@ fn show_graphic_ui(
     // 1. Live frequency-response preview strip
     let graph_w = ui.available_width().max(320.0);
     let (graph_rect, _) = ui.allocate_exact_size(vec2(graph_w, 66.0), Sense::hover());
-    paint_response_canvas(ui, graph_rect, cfg, mode, None, accent, true);
+    paint_response_canvas(ui, graph_rect, cfg, mode, None, accent, true, saved);
 
     if is_mesa {
         ui.add_space(4.0);
@@ -840,14 +872,25 @@ fn show_graphic_ui(
             let thumb_y = track_rect.bottom() - norm * track_rect.height();
 
             let p = ui.painter();
+            let saved_gain = saved.map(|s| s.bands[i].gain_cc).filter(|g| *g != cfg.bands[i].gain_cc);
             // Frequency header label
             p.text(
                 pos2(cx, col_rect.top() + 7.0),
                 egui::Align2::CENTER_CENTER,
                 labels[i],
                 FontId::proportional(11.0),
-                if active_band == Some(i) || db.abs() >= 0.1 { theme::TEXT } else { theme::MUTED },
+                if saved_gain.is_some() {
+                    crate::rig::unsaved::UNSAVED
+                } else if active_band == Some(i) || db.abs() >= 0.1 {
+                    theme::TEXT
+                } else {
+                    theme::MUTED
+                },
             );
+            if let Some(g) = saved_gain {
+                let sy = track_rect.bottom() - ((gain_cc_to_db(g) + 12.0) / 24.0).clamp(0.0, 1.0) * track_rect.height();
+                p.line_segment([pos2(cx - 11.0, sy), pos2(cx + 11.0, sy)], Stroke::new(2.0_f32, crate::rig::unsaved::UNSAVED.gamma_multiply(0.8)));
+            }
 
             // Track groove + center tick
             let groove = Rect::from_center_size(pos2(cx, mid_y), vec2(6.0, track_rect.height()));
@@ -904,8 +947,9 @@ fn show_graphic_ui(
                 if db.abs() >= 0.1 { accent } else { theme::MUTED },
             );
 
+            let saved_line = saved_gain.map(|g| format!("\n\nSaved: {}", fmt_db(gain_cc_to_db(g)))).unwrap_or_default();
             resp.on_hover_text(format!(
-                "{} Hz: {} · Drag to adjust · Click then scroll/arrows to fine-tune · Double-click to reset to 0.0 dB",
+                "{} Hz: {} · Drag to adjust · Click then scroll/arrows to fine-tune · Double-click to reset to 0.0 dB{saved_line}",
                 labels[i],
                 fmt_db(db)
             ));
@@ -920,7 +964,7 @@ fn show_graphic_ui(
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
-    show_eq_footer_controls(ui, cfg, accent);
+    show_eq_footer_controls(ui, cfg, accent, saved);
 }
 
 fn show_parametric_ui(
@@ -929,6 +973,7 @@ fn show_parametric_ui(
     mode: EqPanelMode,
     cfg: &mut MultiBandEqCfg,
     accent: Color32,
+    saved: Option<&MultiBandEqCfg>,
 ) {
     let n_bands = mode.active_bands();
     let sel_id = base_id.with("sel_band");
@@ -940,7 +985,7 @@ fn show_parametric_ui(
     // 1. Large interactive 20 Hz .. 20 kHz curve canvas with draggable band nodes
     let graph_w = ui.available_width().max(340.0);
     let (graph_rect, _) = ui.allocate_exact_size(vec2(graph_w, 168.0), Sense::hover());
-    paint_response_canvas(ui, graph_rect, cfg, mode, Some(sel), accent, true);
+    paint_response_canvas(ui, graph_rect, cfg, mode, Some(sel), accent, true, saved);
 
     // Draggable numbered band nodes
     let p = ui.painter().with_clip_rect(graph_rect);
@@ -1113,7 +1158,7 @@ fn show_parametric_ui(
     });
 
     ui.add_space(4.0);
-    show_eq_footer_controls(ui, cfg, accent);
+    show_eq_footer_controls(ui, cfg, accent, saved);
 }
 
 fn cut_label(hz: Option<f32>) -> String {
@@ -1127,19 +1172,32 @@ fn cut_label(hz: Option<f32>) -> String {
 /// Low Cut and High Cut sliders with 6 / 12 / 18 / 24 dB/oct slope selectors (double-click: off).
 /// Returns true when either cutoff or slope changed.
 pub fn cut_sliders(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg) -> bool {
+    cut_sliders_saved(ui, cfg, None)
+}
+
+/// [`cut_sliders`] with unsaved markers against `saved`: a cut (or its slope) that differs gets a
+/// red label with "Saved: …" on hover and a red tick where the saved cut-off sits.
+pub fn cut_sliders_saved(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, saved: Option<&MultiBandEqCfg>) -> bool {
     let prev = (cfg.low_cut_cc, cfg.high_cut_cc, cfg.low_cut_slope, cfg.high_cut_slope);
-    for (label, hint, value, slope_bits, off, fmt) in [
-        ("Low Cut", "Removes lows below this · double-click: Off", &mut cfg.low_cut_cc, &mut cfg.low_cut_slope, LOW_CUT_OFF, low_cut_hz as fn(u8) -> Option<f32>),
-        ("High Cut", "Removes highs above this · double-click: Off", &mut cfg.high_cut_cc, &mut cfg.high_cut_slope, HIGH_CUT_OFF, high_cut_hz as fn(u8) -> Option<f32>),
+    let saved_lo = saved.map(|s| (s.low_cut_cc, s.low_cut_slope));
+    let saved_hi = saved.map(|s| (s.high_cut_cc, s.high_cut_slope));
+    for (label, hint, value, slope_bits, off, fmt, saved) in [
+        ("Low Cut", "Removes lows below this · double-click: Off", &mut cfg.low_cut_cc, &mut cfg.low_cut_slope, LOW_CUT_OFF, low_cut_hz as fn(u8) -> Option<f32>, saved_lo),
+        ("High Cut", "Removes highs above this · double-click: Off", &mut cfg.high_cut_cc, &mut cfg.high_cut_slope, HIGH_CUT_OFF, high_cut_hz as fn(u8) -> Option<f32>, saved_hi),
     ] {
         ui.horizontal(|ui| {
-            eq_left_label(ui, 128.0, RichText::new(label).size(12.0));
+            let saved = saved.filter(|s| *s != (*value, *slope_bits));
+            let saved_text = saved.map(|(v, sl)| format!("{} · {}", cut_label(fmt(v)), CutSlope::from_bits(sl).label()));
+            crate::rig::unsaved::setting_label(ui, 128.0, label, 12.0, saved_text.as_deref());
             let mut r = ui.add(crate::rig::primary_slider(ui, value, 0..=127).show_value(false)).on_hover_text(hint);
+            if let Some((v, _)) = saved.filter(|(v, _)| *v != *value) {
+                crate::rig::unsaved::saved_tick(ui, &r, v as f32 / 127.0);
+            }
             crate::rig::reset_on_double_click(ui, &mut r, value, off);
             apply_wheel_u8_distinct(ui, &mut r, value, 0..=127, |v| cut_label(fmt(v)));
             crate::rig::typable_u8(ui, ("eq_cut", label), 64.0, value, 0..=127, |v| cut_label(fmt(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
             let cur_slope = CutSlope::from_bits(*slope_bits);
-            egui::ComboBox::from_id_salt(("eq_cut_slope", label))
+            egui::ComboBox::from_id_salt(ui.id().with(("eq_cut_slope", label)))
                 .selected_text(cur_slope.short_label())
                 .width(64.0)
                 .show_ui(ui, |ui| {
@@ -1154,11 +1212,16 @@ pub fn cut_sliders(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg) -> bool {
     prev != (cfg.low_cut_cc, cfg.high_cut_cc, cfg.low_cut_slope, cfg.high_cut_slope)
 }
 
-fn show_eq_footer_controls(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, _accent: Color32) {
-    cut_sliders(ui, cfg);
+fn show_eq_footer_controls(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, _accent: Color32, saved: Option<&MultiBandEqCfg>) {
+    cut_sliders_saved(ui, cfg, saved);
     ui.horizontal(|ui| {
-        eq_left_label(ui, 128.0, RichText::new("Output Level").size(12.0));
+        let saved_lvl = saved.map(|s| s.level_cc).filter(|l| *l != cfg.level_cc);
+        let saved_text = saved_lvl.map(|l| fmt_db(gain_cc_to_db(l)));
+        crate::rig::unsaved::setting_label(ui, 128.0, "Output Level", 12.0, saved_text.as_deref());
         let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.level_cc, 0..=127).show_value(false));
+        if let Some(l) = saved_lvl {
+            crate::rig::unsaved::saved_tick(ui, &r, l as f32 / 127.0);
+        }
         crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.level_cc, 64);
         apply_wheel_u8_distinct(ui, &mut r, &mut cfg.level_cc, 0..=127, |v| {
             fmt_db(gain_cc_to_db(v))

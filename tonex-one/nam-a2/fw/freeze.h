@@ -25,6 +25,9 @@ void freeze_set_trigger(int pressed);
 /* 1 while currently sustaining/holding a frozen chord (for MIDI controller LED feedback). */
 int  freeze_is_active(void);
 
+/* 1 while the trigger is held (the Feedbacker's Hold uses the same trigger). */
+int  freeze_trigger_held(void);
+
 void freeze_process(float l[48], float r[48], const fx_block_t *b);
 
 #endif /* TONEX_FREEZE_H */

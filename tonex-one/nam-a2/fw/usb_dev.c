@@ -411,6 +411,10 @@ void usb_dev_poll(void) {
     if (sts & (1u << 2)) { /* PCI: Port Change */
         USB1_USBSTS = (1u << 2);
     }
+    if (sts & (1u << 8)) { /* SLI: the bus went idle (host asleep or gone) */
+        USB1_USBSTS = (1u << 8);
+        g_stats.suspends++;
+    }
     if (sts & 1u) { /* UI: USB Interrupt (transfer complete / setup) */
         USB1_USBSTS = 1u;
     }

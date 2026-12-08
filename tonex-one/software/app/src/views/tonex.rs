@@ -13,10 +13,11 @@ use crate::tonex::{
     block_category_title, TempoSubdiv, TonexIntent, TonexManager, TonexSelection,
 };
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
+use pod_midi::tonex_models as tm;
 use openrig_core::views::audio_panel::{show_dual_rig_panel, AudioPanelLabels};
 use openrig_core::views::eq_panel::{cut_sliders, show_multiband_eq_panel, CutSlope, EqPanelMode};
 use openrig_core::views::looper_panel::{
-    show_looper_card_with, LoopTone, LooperCommand, LooperHelp, LooperLoop, LooperSnapshot, LooperWidget,
+    show_looper_card_with, LoopModes, LoopTone, LooperCommand, LooperHelp, LooperLoop, LooperSnapshot, LooperWidget,
 };
 use openrig_core::widgets::{apply_wheel_f32, apply_wheel_u8, apply_wheel_u8_distinct};
 use openrig_core::mapping::{MappingAction, MappingInfo};
@@ -26,10 +27,10 @@ use pod_midi::map::Target;
 use pod_midi::tonex::{
     LOOPER_IN_LEVEL, LOOPER_LEVEL, LOOPER_SELECT,
     fx_effective_block, fx_encode_model, fx_is_assignable, fx_sub_model, TonexCabMicCfg,
-    ASSIGNABLE_FX_CATEGORIES, CC_AB_SLOT_A, CC_AB_SLOT_B, CC_BASS, CC_COLOR, CC_GAIN, CC_HP_BOOST,
+    CC_AB_SLOT_A, CC_AB_SLOT_B, CC_BASS, CC_COLOR, CC_GAIN, CC_HP_BOOST,
     CC_INPUT_TRIM, CC_MID, CC_PB_FOCUS, CC_ROUTE, CC_STOMP_HOLD_ACT, CC_STOMP_MODE, CC_TRAILS, CC_TREBLE,
     CC_TUNER, CC_TUNER_HOLD, CC_TUNER_MUTE, CC_VOLUME, CC_VOL_FOLLOW, FX_ACOUSTIC, FX_CAB1,
-    FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_EQ, FX_FILTER, FX_FREEZE, FX_GATE, FX_MOD, FX_MOD2,
+    FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_DRIVE2, FEEDBACK_HOLD, FX_FEEDBACK, FX_EQ, FX_FILTER, FX_FREEZE, FX_GATE, FX_MOD, FX_MOD2,
     FX_NAM1, FX_NAM2, FX_PITCH, FX_REVERB, KNOB_BLK_EXT, KNOB_EXT_CAB1_MIC1_DIST,
     KNOB_EXT_CAB1_MIC1_POS, KNOB_EXT_CAB1_MIC2_DIST, KNOB_EXT_CAB1_MIC2_POS,
     KNOB_EXT_CAB1_MIC_BLEND, KNOB_EXT_CAB1_ROOM, KNOB_EXT_CAB2_MIC1_DIST, KNOB_EXT_CAB2_MIC1_POS,
@@ -71,61 +72,11 @@ pub(super) fn block_meta(blk: usize) -> (&'static str, &'static str, Color32) {
         FX_REVERB => ("REVERB",   "Stereo Reverb",  Color32::from_rgb(175, 125, 245)),
         FX_ACOUSTIC => ("ACOUSTIC", "Acoustic Sim", Color32::from_rgb(196, 164, 108)),
         FX_FREEZE   => ("FREEZE",   "Audio Freeze", Color32::from_rgb(100, 210, 255)),
+        FX_DRIVE2   => ("BOOST",    "Boost / Fuzz", Color32::from_rgb(240, 150, 60)),
+        FX_FEEDBACK => ("FEEDBACK", "Feedbacker",   Color32::from_rgb(240, 90, 90)),
         _         => ("FX",       "Block",          theme::MUTED),
     }
 }
-
-/// Effect types the Type menu offers. Acoustic Sim (v1.3.19+) and Audio Freeze (v1.3.26+) appear offline and on compatible firmware.
-fn effect_categories(tonex: &TonexManager) -> Vec<usize> {
-    let mut cats = ASSIGNABLE_FX_CATEGORIES.to_vec();
-    if tonex.fw_ver.is_none_or(|v| v >= (1, 3, 19)) {
-        cats.push(FX_ACOUSTIC);
-    }
-    if tonex.fw_ver.is_none_or(|v| v >= (1, 3, 26)) {
-        cats.push(FX_FREEZE);
-    }
-    cats
-}
-
-const AMP_MODEL_CATALOG: [(u8, &str, &str, &str); 17] = [
-    (0,  "NAM Capture",       "NAM A2-Lite Capture (.nam / .namb)",                  "Neural Capture"),
-    (1,  "Twin Reverb '65",   "Fender '65 Twin Reverb (Blackface Clean)",            "Guitar · Clean & Blues"),
-    (2,  "Bassman '59",       "Fender '59 Bassman Tweed (Warm Blues Breakup)",       "Guitar · Clean & Blues"),
-    (3,  "Roland JC-120",     "Roland JC-120 Jazz Chorus (Pristine Solid-State)",    "Guitar · Clean & Blues"),
-    (4,  "Dumble ODS",        "Dumble Overdrive Special (Smooth Fusion Lead)",       "Guitar · Clean & Blues"),
-    (5,  "Vox AC30",          "Vox AC30 Top Boost (British Class-A EL84 Chime)",     "Guitar · British Crunch"),
-    (6,  "Marshall Plexi",    "Marshall 1959 Super Lead Plexi (Classic Rock)",       "Guitar · British Crunch"),
-    (7,  "Marshall JCM800",   "Marshall JCM800 2203 (80s Hard Rock Crunch)",         "Guitar · British Crunch"),
-    (8,  "Orange Rockerverb", "Orange Rockerverb 100 (Thick British Crunch)",        "Guitar · British Crunch"),
-    (9,  "Dual Rectifier",    "Mesa Boogie Dual Rectifier (Modern High-Gain)",       "Guitar · High-Gain & Metal"),
-    (10, "Mesa Mark V",       "Mesa Boogie Mark IIC+ / Mark V (Tight Liquid Lead)",  "Guitar · High-Gain & Metal"),
-    (11, "Peavey 5150",       "Peavey 5150 / EVH 5150 III (Blistering Metal)",       "Guitar · High-Gain & Metal"),
-    (12, "Soldano SLO-100",   "Soldano SLO-100 (Singing High-Gain Harmonics)",       "Guitar · High-Gain & Metal"),
-    (13, "Friedman BE-100",   "Friedman BE-100 (Hot-Rodded British Plexi)",          "Guitar · High-Gain & Metal"),
-    (14, "Diezel VH4",        "Diezel VH4 Ch 3 (Percussive Prog Metal)",             "Guitar · High-Gain & Metal"),
-    (15, "Ampeg SVT Bass",    "Ampeg SVT Classic (300W Tube Bass Amp)",              "BASS AMPS · All FX & Crossover Split Shared"),
-    (16, "Darkglass B7K",     "Darkglass B7K Ultra (Modern Metal Bass Drive)",       "BASS AMPS · All FX & Crossover Split Shared"),
-];
-
-const CAB_MODEL_CATALOG: [(u8, &str, &str, &str); 17] = [
-    (0,  "Custom .wav IR",    "Custom Uploaded .wav Impulse Response",               "Custom IR"),
-    (1,  "Mesa 4x12 V30",     "Mesa Boogie Rectifier 4x12 (Celestion Vintage 30)",   "Guitar · 4x12 Cabinets"),
-    (2,  "Marshall 4x12 GB",  "Marshall 1960A 4x12 (Celestion Greenback G12M-25)",   "Guitar · 4x12 Cabinets"),
-    (3,  "Marshall 4x12 T75", "Marshall 1960B 4x12 (Celestion G12T-75)",             "Guitar · 4x12 Cabinets"),
-    (4,  "EVH 5150 4x12",     "EVH 5150 III 4x12 (Celestion G12EVH)",                "Guitar · 4x12 Cabinets"),
-    (5,  "Orange PPC412",     "Orange PPC412 4x12 (Celestion Vintage 30 Dark)",      "Guitar · 4x12 Cabinets"),
-    (6,  "Bogner Uberkab",    "Bogner Uberkab 4x12 (Celestion V30 + G12T-75 Mix)",   "Guitar · 4x12 Cabinets"),
-    (7,  "Friedman 4x12",     "Friedman 4x12 (Celestion Greenback + V30 Mix)",       "Guitar · 4x12 Cabinets"),
-    (8,  "Fender Twin 2x12",  "Fender '65 Twin 2x12 Open-Back (Jensen C12K)",         "Guitar · 2x12 & 1x12 Cabinets"),
-    (9,  "Vox AC30 2x12",     "Vox AC30 2x12 Open-Back (Celestion Alnico Blue)",     "Guitar · 2x12 & 1x12 Cabinets"),
-    (10, "Mesa 2x12 V30",     "Mesa Boogie 2x12 Horizontal (Celestion Vintage 30)",  "Guitar · 2x12 & 1x12 Cabinets"),
-    (11, "Roland JC 2x12",    "Roland JC-120 2x12 Open-Back (Clean Hi-Fi)",          "Guitar · 2x12 & 1x12 Cabinets"),
-    (12, "Bassman 4x10",      "Fender '59 Bassman 4x10 Open-Back (Jensen P10R)",     "Guitar · 2x12 & 1x12 Cabinets"),
-    (13, "Tweed 1x12",        "Fender Tweed Deluxe 1x12 Open-Back (Jensen P12Q)",    "Guitar · 2x12 & 1x12 Cabinets"),
-    (14, "Creamback 1x12",    "Boutique 1x12 (Celestion Creamback G12M-65)",         "Guitar · 2x12 & 1x12 Cabinets"),
-    (15, "Ampeg 8x10 Bass",   "Ampeg SVT-810E 8x10 Fridge (Classic Rock Bass)",      "BASS CABINETS"),
-    (16, "4x10+Horn Bass",    "Aguilar / Ampeg 4x10 + Tweeter (Modern Bass)",        "BASS CABINETS"),
-];
 
 const MIC_NAMES: [&str; 8] = [
     "Shure SM57 (Dynamic)",
@@ -138,22 +89,29 @@ const MIC_NAMES: [&str; 8] = [
     "Beyerdynamic M160 (Ribbon)",
 ];
 
+/// Mic type ids in the order the mic menus list them: names A to Z.
+fn mic_menu_order() -> Vec<usize> {
+    let mut order: Vec<usize> = (0..MIC_NAMES.len()).collect();
+    order.sort_by_cached_key(|&i| MIC_NAMES[i].to_lowercase());
+    order
+}
+
 const MIC_SHORT: [&str; 8] = ["SM57", "R-121", "MD421", "U87", "e906", "C414", "SM7B", "M160"];
 
 fn amp_short_name(model: u8) -> &'static str {
-    AMP_MODEL_CATALOG.iter().find(|(id, _, _, _)| *id == model).map(|(_, s, _, _)| *s).unwrap_or("Amp Model")
+    tm::amp_model(model).map_or("Amp Model", |m| m.short)
 }
 
 fn amp_full_name(model: u8) -> &'static str {
-    AMP_MODEL_CATALOG.iter().find(|(id, _, _, _)| *id == model).map(|(_, _, f, _)| *f).unwrap_or("NAM A2-Lite Capture")
+    tm::amp_model(model).map_or("NAM A2-Lite Capture", |m| m.name)
 }
 
 fn cab_short_name(model: u8) -> &'static str {
-    CAB_MODEL_CATALOG.iter().find(|(id, _, _, _)| *id == model).map(|(_, s, _, _)| *s).unwrap_or("Cab IR")
+    tm::cab_model(model).map_or("Cab IR", |m| m.short)
 }
 
 fn cab_full_name(model: u8) -> &'static str {
-    CAB_MODEL_CATALOG.iter().find(|(id, _, _, _)| *id == model).map(|(_, _, f, _)| *f).unwrap_or("Custom .wav IR")
+    tm::cab_model(model).map_or("Custom .wav IR", |m| m.name)
 }
 
 pub(super) fn model_picker(
@@ -207,16 +165,6 @@ fn model_picker_grouped(
         });
     }
 }
-
-/// The EQ block's voicings, grouped as laxu asked (Gear Forum #43): an amp-style tone stack, or a
-/// multi-band EQ with its own band panel. The numbers are the firmware's sub-models.
-const EQ_VOICING_GROUPS: [(&str, &[(u8, &str)]); 2] = [
-    ("Tone stacks", &[(0, "3-Band Amp Stack"), (1, "Modern Mid-Scoop"), (2, "Warm British"), (3, "Studio Tilt")]),
-    (
-        "Multi-band",
-        &[(4, "3-Band Parametric"), (5, "10-Band Graphic"), (6, "5 / 10-Band Parametric"), (7, "5-Band Mesa Mark GEQ")],
-    ),
-];
 
 /// Modal popup shown the moment ToneX One DSP CPU crosses 90%.
 /// The long-IR question (see `IrPrompt`): before a long IR loads while Cab 2 is on, or before Cab 2
@@ -889,6 +837,7 @@ pub fn show_library(
                                 out.push(Intent::Tonex(TonexIntent::SelectSlot(s_u8)));
                             }
                         }
+                        let can_clear = tonex.can_clear_slot(s_u8);
                         midi_menu::attach_with(&resp, Target::TonexPreset { slot: s_u8 }, midi, out, |ui, out| {
                             if ui.button("Rename").clicked() {
                                 start_rename = Some((s_u8, raw_name.clone()));
@@ -900,6 +849,18 @@ pub fn show_library(
                             }
                             if ui.button("Save Current Rig Here").clicked() {
                                 out.push(Intent::Tonex(TonexIntent::SaveSlot(s_u8)));
+                                ui.close_menu();
+                            }
+                            let clear = ui.add_enabled(can_clear, egui::Button::new("Clear Preset…"));
+                            let clear = if s_u8 == 0 {
+                                clear.on_disabled_hover_text("Slot 1 stays: OpenRig copies it into the slots it fills")
+                            } else if !can_clear {
+                                clear.on_disabled_hover_text("This slot is already empty")
+                            } else {
+                                clear.on_hover_text("Empty this slot in OpenRig and on the pedal: the footswitch skips it")
+                            };
+                            if clear.clicked() {
+                                out.push(Intent::Tonex(TonexIntent::AskClearSlot(s_u8)));
                                 ui.close_menu();
                             }
                             ui.separator();
@@ -930,6 +891,54 @@ pub fn show_library(
                 render_slots(ui, tonex, out, None);
             }
         });
+}
+
+/// "Clear Preset…" asks first: Clear empties the slot (in OpenRig and on the pedal), Cancel or
+/// Escape changes nothing.
+pub fn show_clear_slot_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    let Some(slot) = tonex.clear_prompt else { return };
+    let idx = (slot as usize).min(NUM_SLOTS - 1);
+    let p = &tonex.presets()[idx];
+    let title = if p.name.trim().is_empty() { format!("slot {}", idx + 1) } else { format!("\"{}\"", p.name.trim()) };
+    let on_pedal = tonex.is_active_setlist_on_pedal();
+    let old_fw = on_pedal && !tonex.pedal_fw().clears_slots();
+    let mut answer: Option<bool> = None;
+    let modal = egui::Modal::new(egui::Id::new("tonex-clear-slot-popup")).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.heading(RichText::new(format!("Clear {title}?")).color(theme::WARN));
+        ui.add_space(6.0);
+        let mut gone = vec!["its name, captures and IRs", "its effect settings"];
+        if on_pedal && !old_fw {
+            gone.push("the preset on the pedal: the footswitch skips the slot");
+        }
+        for g in gone {
+            ui.label(format!("  •  {g}"));
+        }
+        ui.add_space(6.0);
+        let note = if old_fw {
+            "The pedal's firmware is older than v1.3.49: the preset stays on the pedal until another one goes in this slot."
+        } else {
+            "Your capture and IR files stay on your computer. Export the preset first to keep it."
+        };
+        ui.label(RichText::new(note).size(11.5).color(theme::MUTED));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button(RichText::new("Clear").strong().color(theme::ERR)).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    match answer {
+        Some(true) => out.push(Intent::Tonex(TonexIntent::ClearSlot(slot))),
+        Some(false) => out.push(Intent::Tonex(TonexIntent::CancelClearSlot)),
+        None => {}
+    }
 }
 
 /// Modal dialog asking which Setlist & Slot to duplicate a ToneX One preset into.
@@ -1179,25 +1188,28 @@ pub fn show_workspace(
             ui.horizontal_wrapped(|ui| {
                 if tonex.stomp_mode == 2 && tonex.ext_led_mode != 0 {
                     // Extended Cycle: pedal LEDs show the step's bank color & 4-LED pattern.
-                    let (led_col, step_info) = slot_pedal_led_color(tonex, tonex.selected_slot);
+                    let (_, step_info) = slot_pedal_led_color(tonex, tonex.selected_slot);
                     if let Some((step, mask)) = step_info {
+                        let led_col_alt = ext_alt_color(
+                            tonex,
+                            step,
+                            tonex.ext_led_mode,
+                            tonex.selected_slot,
+                            ext_step_leds(step, tonex.ext_led_mode, &tonex.ext_bank_colors).1,
+                        );
                         let letter = (b'A' + step as u8) as char;
+                        // The pedal's four lights, drawn like the colour swatches (same dot, same gap).
+                        let mut group = openrig_core::widgets::choice_label(ui, &format!("Cycle {letter}:")).rect;
+                        let bank_col = ext_step_leds(step, tonex.ext_led_mode, &tonex.ext_bank_colors).1;
+                        for bit in 0..4u8 {
+                            let lit = (mask & (1u8 << bit)) != 0;
+                            let c = if bit == 3 { led_col_alt } else { bank_col };
+                            let (r, _) = led_dot(ui, if lit { c } else { LED_DOT_OFF }, Sense::hover());
+                            group = group.union(r.rect);
+                        }
                         let resp = ui
-                            .horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(RichText::new(format!("Cycle {letter}:")).size(11.5).color(theme::MUTED));
-                                for bit in 0..4u8 {
-                                    let lit = (mask & (1u8 << bit)) != 0;
-                                    let (r, _) = ui.allocate_exact_size(vec2(9.0, 12.0), Sense::click());
-                                    ui.painter().circle_filled(
-                                        r.center(),
-                                        3.8,
-                                        if lit { led_col } else { Color32::from_rgb(52, 56, 66) },
-                                    );
-                                }
-                            })
-                            .response
-                            .interact(Sense::click())
+                            .interact(group, ui.id().with("cycle_step_leds"), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("Pedal LEDs follow the Extended Cycle bank color — click to configure Cycle Steps");
                         if resp.clicked() {
                             tonex.show_hardware_drawer = true;
@@ -1216,19 +1228,18 @@ pub fn show_workspace(
                         tonex.show_knob_drawer = false;
                         tonex.show_looper_drawer = false;
                     }
-                } else {
-                    ui.label(RichText::new("LED:").size(11.5).color(theme::MUTED));
-                    for (ci, &col) in PALETTE_COLORS.iter().enumerate() {
-                        let sel = tonex.color_idx as usize == ci;
-                        let (rect, resp) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::click());
-                        ui.painter().circle_filled(rect.center(), 5.5, col);
-                        if sel {
-                            ui.painter().circle_stroke(rect.center(), 7.0, Stroke::new(1.5_f32, Color32::WHITE));
-                        }
-                        if resp.on_hover_text(format!("Preset LED Color: {}", PALETTE_NAMES[ci])).clicked() {
-                            out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_COLOR, value: ci as u8 }));
-                        }
+                    // 3-light mode: ALT shows the preset's own colour, so it's set right here, after a
+                    // separator so the swatches don't read as the step lights. The other modes have
+                    // no colour control: there the lights show the step and nothing shows the preset.
+                    if tonex.ext_led_mode == 4 {
+                        ui.separator();
+                        openrig_core::widgets::choice_label(ui, "ALT:")
+                            .on_hover_text("In 3-light mode ALT shows this preset's own colour");
+                        preset_color_swatches(ui, tonex, out);
                     }
+                } else {
+                    openrig_core::widgets::choice_label(ui, "LED:");
+                    preset_color_swatches(ui, tonex, out);
                 }
 
                 ui.separator();
@@ -1446,11 +1457,7 @@ pub fn show_workspace(
         return;
     }
 
-    if show_toolbar || tonex.tuner_active || tonex.cpu_pct >= 90 {
-        ui.add_space(8.0);
-    }
-
-    // 2. Signal flow and 3. inspector stack: the shared OpenRig rig screen (openrig_core::rig).
+    // 2. Signal flow (its "Blocks:" line sits right under the toolbar, in what was an 8 px gap) and 3. inspector stack: the shared OpenRig rig screen (openrig_core::rig).
     let flow_title = if tonex.split.enabled {
         "Signal Flow · 2-Path Parallel Split (Drag Blocks Across PRE / Path A / Path B / POST)"
     } else {
@@ -1463,7 +1470,7 @@ pub fn show_workspace(
     let split_cfg = tonex.split;
 
     let draw_flow_header = |ui: &mut egui::Ui, out: &mut Vec<Intent>| {
-        rig::flow_title_row(ui, flow_title, |ui| {
+        rig::flow_title_bar(ui, flow_title, &view, |ui| {
             let sp_on = split_cfg.enabled;
             let sp_btn = ui
                 .add(egui::Button::new(
@@ -1676,7 +1683,7 @@ impl FlowHost for TonexFlow<'_, '_> {
             copy_name: Some(name.to_string()),
             paste: t.copied_fx.as_ref().filter(|c| c.can_paste_onto(blk)).map(|c| c.label.clone()),
             types: if fx_is_assignable(blk) {
-                effect_categories(t)
+                t.offered_effect_types()
                     .into_iter()
                     .map(|c| BlockType { id: c as u32, label: block_category_title(c).to_string(), current: c == eff_blk })
                     .collect()
@@ -1788,41 +1795,68 @@ fn slot_pedal_led_color(tonex: &TonexManager, slot: u8) -> (Color32, Option<(usi
         let count = (tonex.ext_count as usize).clamp(2, NUM_SLOTS);
         if let Some(step) = (0..count).find(|&i| tonex.ext_slots[i] == slot) {
             let (mask, col) = ext_step_leds(step, tonex.ext_led_mode, &tonex.ext_bank_colors);
-            return (col, Some((step, mask)));
+            // Mode 4: ALT keeps the preset's own colour, so that's the colour that names the preset.
+            let shown = if pod_midi::tonex::ext_step_lights(step, tonex.ext_led_mode).alt_preset { slot_preset_color(tonex, slot) } else { col };
+            return (shown, Some((step, mask)));
         }
         return (Color32::from_rgb(72, 76, 86), None);
     }
-    // The active slot shows the colour the pedal is lighting now (the live preset, edits included);
-    // the others show the setlist's copy, which is what Push -> Pedal / Save put there.
+    (slot_preset_color(tonex, slot), None)
+}
+
+/// `slot`'s own LED colour. The active slot shows the colour the pedal is lighting now (the live
+/// preset, edits included); the others show the setlist's copy, which is what Push -> Pedal / Save put there.
+fn slot_preset_color(tonex: &TonexManager, slot: u8) -> Color32 {
     let ci = if slot == tonex.active_slot {
         (tonex.color_idx as usize) & 7
     } else {
         tonex.presets().get(slot as usize).map(|p| (p.color_idx as usize) & 7).unwrap_or(0)
     };
-    (PALETTE_COLORS[ci], None)
+    PALETTE_COLORS[ci]
 }
 
+/// Extended Cycle step `step`'s lit lights (bit 0 Bass .. 3 ALT) and their bank colour, as the
+/// pedal draws them (`pod_midi::tonex::ext_step_lights`). In mode 4 ALT shows the preset's own
+/// colour instead: see [`ext_alt_color`].
 fn ext_step_leds(step: usize, led_mode: u8, bank_colors: &[u8; 4]) -> (u8, Color32) {
-    match led_mode {
-        1 => {
-            let bank = (step / 4).min(3);
-            (1u8 << (step % 4), PALETTE_COLORS[(bank_colors[bank] as usize) & 7])
+    let l = pod_midi::tonex::ext_step_lights(step, led_mode);
+    if l.mask == 0 {
+        return (0, theme::MUTED);
+    }
+    (l.mask, PALETTE_COLORS[(bank_colors[l.bank] as usize) & 7])
+}
+
+/// The colour of ALT for Extended Cycle step `step` holding `slot`: the bank colour `col`, or in
+/// mode 4 the preset's own colour.
+fn ext_alt_color(tonex: &TonexManager, step: usize, led_mode: u8, slot: u8, col: Color32) -> Color32 {
+    if pod_midi::tonex::ext_step_lights(step, led_mode).alt_preset { slot_preset_color(tonex, slot) } else { col }
+}
+
+/// Radius of every coloured dot in the toolbar: the pedal's lights and the colour swatches.
+const LED_DOT_R: f32 = 5.5;
+/// A pedal light that's off.
+const LED_DOT_OFF: Color32 = Color32::from_rgb(52, 56, 66);
+
+/// One toolbar dot in `col`: 15 px wide, the row's control height tall (so it centres on the
+/// buttons beside it), radius [`LED_DOT_R`]. Lights and swatches both use it, so they match.
+fn led_dot(ui: &mut egui::Ui, col: Color32, sense: Sense) -> (egui::Response, egui::Pos2) {
+    let h = openrig_core::widgets::choice_row_height(ui).max(15.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(15.0, h), sense);
+    ui.painter().circle_filled(rect.center(), LED_DOT_R, col);
+    (resp, rect.center())
+}
+
+/// The preset's own LED colour: a row of swatches, the current one ringed.
+fn preset_color_swatches(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    for (ci, &col) in PALETTE_COLORS.iter().enumerate() {
+        let sel = tonex.color_idx as usize == ci;
+        let (resp, center) = led_dot(ui, col, Sense::click());
+        if sel {
+            ui.painter().circle_stroke(center, LED_DOT_R + 1.5, Stroke::new(1.5_f32, Color32::WHITE));
         }
-        2 => {
-            let bank = (step / 5).min(3);
-            let pos = step % 5;
-            let mask = if pos < 4 { 1u8 << pos } else { 0x0F };
-            (mask, PALETTE_COLORS[(bank_colors[bank] as usize) & 7])
+        if resp.on_hover_text(format!("Preset LED Color: {}", PALETTE_NAMES[ci])).clicked() {
+            out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_COLOR, value: ci as u8 }));
         }
-        3 => {
-            let n = step + 1;
-            if n <= 15 {
-                ((n as u8) & 0x0F, PALETTE_COLORS[(bank_colors[0] as usize) & 7])
-            } else {
-                (0x0F, PALETTE_COLORS[(bank_colors[1] as usize) & 7])
-            }
-        }
-        _ => (0, theme::MUTED),
     }
 }
 
@@ -1875,6 +1909,13 @@ fn show_looper_drawer(ui: &mut egui::Ui, tonex: &mut TonexManager, midi: Midi, o
                 "Bass / Mid / Treble for each loop need OpenRig firmware v1.3.41 or newer on the pedal (Firmware window: Step 1 tries it, Step 3 installs it).",
             )
         },
+        modes: if tonex.looper_has_modes() {
+            LoopModes::Available
+        } else {
+            LoopModes::Unavailable(
+                "Reverse and Half speed need OpenRig firmware v1.3.46 or newer on the pedal (Firmware window: Step 1 tries it, Step 3 installs it).",
+            )
+        },
     };
     let help = LooperHelp {
         tap: "Like a stomp on this loop: an empty loop records, a recording loop closes and plays, a playing loop mutes, a muted one plays. On the pedal, tap ALT until this loop is selected, then stomp.",
@@ -1888,6 +1929,8 @@ fn show_looper_drawer(ui: &mut egui::Ui, tonex: &mut TonexManager, midi: Midi, o
             "This loop's mids, -12 to +12 dB around 800 Hz. Changes its playback only, never the recording. On the pedal in Looper mode, the Mid knob sets the selected loop's.",
             "This loop's treble, -12 to +12 dB above 3.5 kHz. Changes its playback only, never the recording. On the pedal in Looper mode, the Treble knob sets the selected loop's.",
         ],
+        reverse: "Plays this loop backwards, from where it is (switch it any time; the recording stays as it was). On the pedal in Looper mode, hold ALT and turn Bass down for reverse, up for forward (the selected loop, or all of them with All).",
+        half_speed: "Plays this loop at half speed: an octave down and twice as long. On the pedal in Looper mode, hold ALT and turn Mid down for half speed, up for normal speed.",
         mapping: Some("Right-click: Map Key / MIDI"),
     };
     let decorate = &mut |w: LooperWidget, resp: &egui::Response| {
@@ -1897,6 +1940,8 @@ fn show_looper_drawer(ui: &mut egui::Ui, tonex: &mut TonexManager, midi: Midi, o
             LooperWidget::Clear(i) => Target::TonexLoopClear { index: i },
             LooperWidget::Level(i) => Target::TonexLoopLevel { index: i },
             LooperWidget::Tone(i, band) => Target::TonexLoopTone { index: i, band },
+            LooperWidget::Reverse(i) => Target::TonexLoopReverse { index: i },
+            LooperWidget::HalfSpeed(i) => Target::TonexLoopHalf { index: i },
         };
         midi_menu::attach(resp, target, midi, out);
     };
@@ -1912,6 +1957,8 @@ fn show_looper_drawer(ui: &mut egui::Ui, tonex: &mut TonexManager, midi: Midi, o
             LooperCommand::Level(i, v) => tonex.looper_cmd(LOOPER_LEVEL, i, v),
             LooperCommand::InputLevel(i, v) => tonex.looper_cmd(LOOPER_IN_LEVEL, i, v),
             LooperCommand::Tone(i, band, v) => tonex.looper_set_tone(i, band, v),
+            LooperCommand::Reverse(i, on) => tonex.looper_set_mode(i, false, Some(on)),
+            LooperCommand::HalfSpeed(i, on) => tonex.looper_set_mode(i, true, Some(on)),
         },
         decorate,
     );
@@ -1919,7 +1966,17 @@ fn show_looper_drawer(ui: &mut egui::Ui, tonex: &mut TonexManager, midi: Midi, o
 
 fn looper_loop(tonex: &TonexManager, i: usize) -> LooperLoop {
     let (state, level, in_level, tenths) = tonex.looper_loops[i];
-    LooperLoop { state, level, in_level, tenths, peak: tonex.looper_peaks[i], tone: tonex.looper_tone[i] }
+    let m = tonex.looper_modes.unwrap_or_default()[i];
+    LooperLoop {
+        state,
+        level,
+        in_level,
+        tenths,
+        peak: tonex.looper_peaks[i],
+        tone: tonex.looper_tone[i],
+        reverse: m & pod_midi::tonex::LOOP_MODE_REVERSE != 0,
+        half_speed: m & pod_midi::tonex::LOOP_MODE_HALF != 0,
+    }
 }
 
 /// The pedal's Bass · Mid · Treble lights with the one for footswitch mode `mode` lit white: what the
@@ -2061,7 +2118,7 @@ fn show_pb_focus_picker(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<I
 
 fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
     let mut count = tonex.ext_count.clamp(2, NUM_SLOTS as u8);
-    let mut led_mode = tonex.ext_led_mode.min(3);
+    let mut led_mode = tonex.ext_led_mode.min(pod_midi::tonex::EXT_LED_MODE_MAX);
     let mut bank_colors = tonex.ext_bank_colors;
     let mut slots = tonex.ext_slots;
     let mut changed = false;
@@ -2089,14 +2146,28 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                     0 => "Off (Level Meter)",
                     1 => "1-of-4 + Bank Color (4/bank)",
                     2 => "1-of-4 + All-4 (5/bank: E=All4)",
+                    4 => "3-light + Preset Color on ALT (4/bank)",
                     _ => "4-Bit Binary (1–16)",
                 };
                 egui::ComboBox::from_id_salt("tonex_ext_led_mode")
                     .selected_text(led_mode_name(led_mode))
                     .width(210.0)
                     .show_ui(ui, |ui| {
-                        for m in [1u8, 2, 3, 0] {
-                            if ui.selectable_label(led_mode == m, led_mode_name(m)).clicked() {
+                        for m in [1u8, 4, 2, 3, 0] {
+                            let ok = m != 4 || tonex.ext_preset_alt_supported();
+                            let r = ui.add_enabled(ok, egui::SelectableLabel::new(led_mode == m, led_mode_name(m)));
+                            let r = if m == 4 {
+                                let tip = "Bass / Mid / Treble count the bank's steps (A, B, C, then all three for D) in the bank colour; \
+                                           ALT keeps each preset's own colour.";
+                                if ok {
+                                    r.on_hover_text(tip)
+                                } else {
+                                    r.on_disabled_hover_text(format!("{tip}\nNeeds pedal firmware v1.3.46 or newer (Firmware window)."))
+                                }
+                            } else {
+                                r
+                            };
+                            if r.clicked() {
                                 led_mode = m;
                                 changed = true;
                             }
@@ -2105,7 +2176,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
 
                 if led_mode != 0 {
                     let banks_needed = match led_mode {
-                        1 => ((count as usize) + 3) / 4,
+                        1 | 4 => ((count as usize) + 3) / 4,
                         2 => ((count as usize) + 4) / 5,
                         _ => if count >= 16 { 2 } else { 1 },
                     }
@@ -2113,7 +2184,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                     ui.separator();
                     for b in 0..banks_needed {
                         let range_lbl = match led_mode {
-                            1 => format!("B{} ({}–{}):", b + 1, (b'A' + (b * 4) as u8) as char, (b'A' + ((b * 4 + 3).min(count as usize - 1)) as u8) as char),
+                            1 | 4 => format!("B{} ({}–{}):", b + 1, (b'A' + (b * 4) as u8) as char, (b'A' + ((b * 4 + 3).min(count as usize - 1)) as u8) as char),
                             2 => format!("B{} ({}–{}):", b + 1, (b'A' + (b * 5) as u8) as char, (b'A' + ((b * 5 + 4).min(count as usize - 1)) as u8) as char),
                             _ => if b == 0 { "1–15:".into() } else { "16:".into() },
                         };
@@ -2144,7 +2215,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                 let n = &presets[idx].name;
                 if n.is_empty() { format!("{:02}", idx + 1) } else { format!("{:02}: {}", idx + 1, n) }
             };
-            let per_row = if led_mode == 1 { 4usize } else { 5usize };
+            let per_row = if matches!(led_mode, 1 | 4) { 4usize } else { 5usize };
             let total = count as usize;
             let num_rows = (total + per_row - 1) / per_row;
             // Every step card gets the same width (the row split evenly), so rows line up whatever
@@ -2203,7 +2274,8 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                                             let cy = rect.center().y;
                                             let on = (mask & (1u8 << l)) != 0;
                                             let r = if l == 3 { 4.2 } else { 3.1 };
-                                            p.circle_filled(pos2(cx, cy), r, if on { col } else { Color32::from_rgb(66, 70, 82) });
+                                            let lc = if l == 3 { ext_alt_color(tonex, step, led_mode, target_slot, col) } else { col };
+                                            p.circle_filled(pos2(cx, cy), r, if on { lc } else { Color32::from_rgb(66, 70, 82) });
                                         }
                                     }
                                     let combo = egui::ComboBox::from_id_salt(("tonex_ext_step", step))
@@ -2942,8 +3014,18 @@ fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             3 => "Big Muff Fuzz".into(),
             4 => "Bluesbreaker".into(),
             5 => "Treble Boost".into(),
+            6 => "Boss SD-1".into(),
             _ => "TS808 Drive".into(),
         },
+        FX_DRIVE2 => match sub_m {
+            1 => "Fuzz Face Ge".into(),
+            2 => "Fuzz Face Si".into(),
+            _ => "RC Booster".into(),
+        },
+        FX_FEEDBACK => {
+            let h = ["Fundamental", "Octave", "Oct + 5th", "2 Octaves"][(sub_m & 3) as usize];
+            if sub_m & FEEDBACK_HOLD != 0 { format!("{h} · Hold") } else { h.into() }
+        }
         FX_NAM1 => {
             if fb.model >= 1 {
                 amp_short_name(fb.model).to_string()
@@ -3117,7 +3199,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         .width(175.0)
                         .height(260.0)
                         .show_ui(ui, |ui| {
-                            for cat_blk in effect_categories(tonex) {
+                            for cat_blk in tonex.offered_effect_types() {
                                 ui.selectable_value(
                                     &mut cur_cat,
                                     cat_blk,
@@ -3267,7 +3349,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         eff_blk,
                         "Mode:",
                         sub_m,
-                        &["Classic Gate", "Hard Metal Gate", "Downward Expander (Sentry/Zuul)"],
+                        &tm::GATE_MODELS,
                         out,
                     );
                     ui.horizontal(|ui| {
@@ -3316,15 +3398,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         eff_blk,
                         "Type:",
                         sub_m,
-                        &[
-                            "Octave Down (-1)",
-                            "Octave Up (+1)",
-                            "Organ (-1 & +1)",
-                            "Detune Doubler",
-                            "Whammy Pitch",
-                            "Drop Tune (0..-12 st)",
-                            "Intelligent Harmonizer",
-                        ],
+                        &tm::PITCH_MODELS,
                         out,
                     );
                     match sub_m {
@@ -3421,7 +3495,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         eff_blk,
                         "Type:",
                         sub_m,
-                        &["Auto-Wah (Env Up)", "Funk Wah (Env Down)", "CryBaby Manual Wah", "Q-Tron Bandpass", "LFO Auto-Filter"],
+                        &tm::FILTER_MODELS,
                         out,
                     );
                     let p0_lbl = match sub_m {
@@ -3445,7 +3519,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         eff_blk,
                         "Body:",
                         sub_m,
-                        &["Dreadnought", "Jumbo", "Parlor", "Nylon", "12-String Dread", "12-String Jumbo"],
+                        &tm::ACOUSTIC_MODELS,
                         out,
                     );
                     let sparkle_lbl = if sub_m >= 4 { "12-String" } else { "Piezo" };
@@ -3462,7 +3536,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                             eff_blk,
                             "Mode:",
                             sub_m & 1,
-                            &["Latch (Tap to Hold)", "Momentary (Hold to Sustain)"],
+                            &tm::FREEZE_MODELS,
                             out,
                         );
                         ui.add_space(6.0);
@@ -3510,13 +3584,91 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         eff_blk,
                         "Circuit:",
                         sub_m,
-                        &["TS808 Overdrive", "Klon Centaur", "ProCo RAT", "Big Muff Fuzz", "Bluesbreaker", "Treble Booster", "Boss SD-1 Super OD"],
+                        &tm::DRIVE_MODELS,
                         out,
                     );
                     fx_slider(ui, blk, 0, "Drive",       fb.p[0], pct_fmt, out);
                     fx_slider(ui, blk, 1, "Tone",        fb.p[1], pct_fmt, out);
                     fx_slider(ui, blk, 2, "Level",       fb.p[2], pct_fmt, out);
                     fx_slider(ui, blk, 3, "Clean Blend", fb.p[3], pct_fmt, out);
+                }
+                FX_DRIVE2 => {
+                    model_picker(
+                        ui,
+                        blk,
+                        eff_blk,
+                        "Circuit:",
+                        sub_m.min(2),
+                        &tm::DRIVE2_MODELS,
+                        out,
+                    );
+                    if sub_m == 0 {
+                        fx_slider(ui, blk, 0, "Gain", fb.p[0], rc_gain_fmt, out);
+                        fx_slider(ui, blk, 3, "Bass", fb.p[3], centered_15db_fmt, out);
+                        fx_slider(ui, blk, 1, "Treble", fb.p[1], centered_15db_fmt, out);
+                        fx_slider(ui, blk, 2, "Volume", fb.p[2], pct_fmt, out);
+                    } else {
+                        fx_slider(ui, blk, 0, "Fuzz", fb.p[0], pct_fmt, out);
+                        fx_slider(ui, blk, 1, "Bias", fb.p[1], fuzz_bias_fmt, out);
+                        fx_slider(ui, blk, 2, "Volume", fb.p[2], pct_fmt, out);
+                        fx_slider(ui, blk, 3, "Input (Guitar Vol)", fb.p[3], pct_fmt, out);
+                    }
+                }
+                FX_FEEDBACK => {
+                    let hold = sub_m & FEEDBACK_HOLD;
+                    ui.horizontal_wrapped(|ui| {
+                        inline_label(ui, RichText::new("Harmonic:").size(12.0).color(theme::MUTED));
+                        model_chips(
+                            ui,
+                            blk,
+                            eff_blk,
+                            sub_m,
+                            tm::FEEDBACK_HARMONICS.iter().enumerate().map(|(h, &n)| (h as u8 | hold, n)),
+                            out,
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        inline_label(ui, RichText::new("Mode:").size(12.0).color(theme::MUTED));
+                        model_chips(
+                            ui,
+                            blk,
+                            eff_blk,
+                            sub_m,
+                            [(sub_m & 3, "Auto (blooms on held notes)"), ((sub_m & 3) | FEEDBACK_HOLD, "Hold (only while held)")]
+                                .into_iter(),
+                            out,
+                        );
+                        ui.add_space(6.0);
+                        // Held like a footswitch: the pedal sings while the button (or CC 33) is down.
+                        let id = egui::Id::new(("feedback-hold", blk));
+                        let was = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                        let lbl = if was { "FEEDING BACK…" } else { "Hold for Feedback (CC 33)" };
+                        let col = if was { Color32::from_rgb(240, 90, 90) } else { theme::TEXT };
+                        let btn = ui
+                            .add(egui::Button::new(RichText::new(lbl).strong().color(col)).sense(Sense::click_and_drag()))
+                            .on_hover_text(
+                                "Forces the feedback in while held, on the note you play; the Freeze trigger \
+                                 (CC 33, a MIDI pedal, the MIDI Map) does the same · right-click: Map Key or MIDI pedal",
+                            );
+                        let held = btn.is_pointer_button_down_on();
+                        if held != was {
+                            ui.data_mut(|d| d.insert_temp(id, held));
+                            out.push(Intent::Tonex(TonexIntent::SetFreezeTrigger(held)));
+                        }
+                        midi_menu::attach(&btn, Target::TonexFreezeTrigger, midi, out);
+                    });
+                    fx_slider(ui, blk, 0, "Level", fb.p[0], feedback_level_fmt, out);
+                    fx_slider(ui, blk, 1, "Onset", fb.p[1], feedback_onset_fmt, out);
+                    fx_slider(ui, blk, 2, "Sensitivity", fb.p[2], feedback_sens_fmt, out);
+                    fx_slider(ui, blk, 3, "Drift", fb.p[3], pct_fmt, out);
+                    ui.label(
+                        RichText::new(
+                            "Pick a note and let it ring: after Onset it swells into amp-style feedback and keeps \
+                             singing until you mute the string. Put it before the amp for the real thing.",
+                        )
+                        .size(11.0)
+                        .color(theme::MUTED),
+                    );
                 }
                 FX_NAM1 | FX_NAM2 => {
                     let is_n1 = blk == FX_NAM1;
@@ -3530,7 +3682,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                             .width(340.0)
                             .show_ui(ui, |ui| {
                                 let mut last_cat = "";
-                                for &(id, _, full, cat) in &AMP_MODEL_CATALOG {
+                                for &&tm::ListedModel { model: id, name: full, group: cat, .. } in &tm::menu_order(&tm::AMP_MODELS) {
                                     if cat != last_cat {
                                         if !last_cat.is_empty() {
                                             ui.separator();
@@ -3656,7 +3808,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                             .width(360.0)
                             .show_ui(ui, |ui| {
                                 let mut last_cat = "";
-                                for &(id, _, full, cat) in &CAB_MODEL_CATALOG {
+                                for &&tm::ListedModel { model: id, name: full, group: cat, .. } in &tm::menu_order(&tm::CAB_MODELS) {
                                     if cat != last_cat {
                                         if !last_cat.is_empty() {
                                             ui.separator();
@@ -3830,7 +3982,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                     }, out);
                 }
                 FX_EQ => {
-                    model_picker_grouped(ui, blk, eff_blk, "Voicing:", sub_m, &EQ_VOICING_GROUPS, out);
+                    model_picker_grouped(ui, blk, eff_blk, "Voicing:", sub_m, &tm::EQ_VOICING_GROUPS, out);
                     match sub_m {
                         4..=7 => {
                             const EQ_FLAG_PARAM5: u8 = 0x04;
@@ -3921,7 +4073,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         eff_blk,
                         "Type:",
                         sub_m,
-                        &["Stereo Chorus", "Tri-Chorus", "Classic Flanger", "Jet Thru-Zero Flanger", "Pitch Vibrato"],
+                        &tm::MOD_MODELS,
                         out,
                     );
                     tempo_sync_row(ui, blk, mod1_sync, bpm, None, out);
@@ -3937,7 +4089,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         eff_blk,
                         "Type:",
                         sub_m,
-                        &["4-Stage Phaser", "8-Stage Phaser", "Uni-Vibe", "Optical Tremolo", "Harmonic Tremolo", "Rotary Speaker"],
+                        &tm::MOD2_MODELS,
                         out,
                     );
                     tempo_sync_row(ui, blk, mod2_sync, bpm, None, out);
@@ -3955,7 +4107,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         eff_blk,
                         "Mode:",
                         sub_m,
-                        &["Tape Stereo", "Ping-Pong", "Crisp Digital", "Analog BBD", "Modulated Delay", "Slapback", "4-Tap Modulated"],
+                        &tm::DELAY_MODELS,
                         out,
                     );
                     let max_sync_ms = (sub_m == 5).then_some(150.0);
@@ -3996,6 +4148,9 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                     fx_slider(ui, blk, 1, "Feedback", fb.p[1], |v| format!("{:.0}%", v as f32 * (85.0 / 127.0)), out);
                     fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
                     fx_slider(ui, blk, 3, if sub_m == 4 || sub_m == 6 { "Mod Depth" } else { "Tone" }, fb.p[3], pct_fmt, out);
+                    if sub_m == 6 {
+                        super::mtap_editor::show(ui, tonex, blk, ms(fb.p[0]), out);
+                    }
                     let mut tone = tonex.fx_tone;
                     let prev_tone = tone;
                     ui.horizontal(|ui| {
@@ -4021,7 +4176,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         eff_blk,
                         "Type:",
                         sub_m,
-                        &["Hall", "Plate", "Spring", "Studio Room", "Ambient Shimmer (+1 Oct)"],
+                        &tm::REVERB_MODELS,
                         out,
                     );
                     fx_slider(ui, blk, 0, "Decay",   fb.p[0], pct_fmt, out);
@@ -4206,8 +4361,8 @@ fn show_cab_dual_mic_studio(
                             .selected_text(MIC_NAMES[(cfg.mic1_type as usize) & 7])
                             .width(185.0)
                             .show_ui(ui, |ui| {
-                                for (i, &nm) in MIC_NAMES.iter().enumerate() {
-                                    ui.selectable_value(&mut cfg.mic1_type, i as u8, nm);
+                                for i in mic_menu_order() {
+                                    ui.selectable_value(&mut cfg.mic1_type, i as u8, MIC_NAMES[i]);
                                 }
                             });
                         inline_label(ui, RichText::new("Angle:").size(11.0).color(theme::MUTED));
@@ -4253,8 +4408,8 @@ fn show_cab_dual_mic_studio(
                             .width(185.0)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut cfg.mic2_type, 0, "Off (Single Mic)");
-                                for (i, &nm) in MIC_NAMES.iter().enumerate() {
-                                    ui.selectable_value(&mut cfg.mic2_type, (i + 1) as u8, nm);
+                                for i in mic_menu_order() {
+                                    ui.selectable_value(&mut cfg.mic2_type, (i + 1) as u8, MIC_NAMES[i]);
                                 }
                             });
                         if cfg.mic2_type >= 1 {
@@ -4557,6 +4712,49 @@ fn nam_output_db_fmt(cc: u8) -> String {
     if db.abs() < 0.05 { "0.0 dB".into() } else { format!("{db:+.1} dB") }
 }
 
+/// RC Booster tone knobs: ±15 dB, flat at CC 64 (the firmware's `(cc - 64) * 15 / 63`).
+fn centered_15db_fmt(cc: u8) -> String {
+    let db = (cc as f32 - 64.0) * (15.0 / 63.0);
+    if db.abs() < 0.05 { "0.0 dB".into() } else { format!("{db:+.1} dB") }
+}
+
+/// RC Booster Gain: 1 + 9 * g^2 (0 .. +20 dB), as the firmware sets it.
+fn rc_gain_fmt(cc: u8) -> String {
+    let g = cc as f32 / 127.0;
+    format!("+{:.1} dB", 20.0 * (1.0 + 9.0 * g * g).log10())
+}
+
+/// Fuzz Face Bias: starved (gated, sputtery) below the middle, rounder above it.
+fn fuzz_bias_fmt(cc: u8) -> String {
+    match cc {
+        0..=24 => format!("{}% Starved", pct(cc)),
+        25..=52 => format!("{}% Gated", pct(cc)),
+        53..=76 => format!("{}% Sweet spot", pct(cc)),
+        _ => format!("{}% Round", pct(cc)),
+    }
+}
+
+/// Feedbacker Level: 1.6 x (cc / 127)^2 of the note's level, as the firmware sets it.
+fn feedback_level_fmt(cc: u8) -> String {
+    let g = cc as f32 / 127.0;
+    format!("{:.0}% of the note", 160.0 * g * g)
+}
+
+/// Feedbacker Onset: 100 ms * 2^(cc * 5 / 127), 0.1 .. 3.2 s.
+fn feedback_onset_fmt(cc: u8) -> String {
+    let ms = 100.0 * 2.0_f32.powf(cc as f32 * (5.0 / 127.0));
+    if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
+}
+
+/// Feedbacker Sensitivity: the string may fade -12 .. -60 dB below its pick before it lets go.
+fn feedback_sens_fmt(cc: u8) -> String {
+    format!("until {:.0} dB", -12.0 - 48.0 * cc as f32 / 127.0)
+}
+
+fn pct(cc: u8) -> u32 {
+    (cc as u32 * 100 + 63) / 127
+}
+
 /// Symmetric ±12 dB readout with exact `0.0 dB` at CC 64 (fixes `+0.1 dB` rounding at midpoint).
 fn centered_12db_fmt(cc: u8) -> String {
     if cc == 64 {
@@ -4700,12 +4898,34 @@ fn cab_mic_drag_step(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boost_fuzz_readouts_follow_the_firmware() {
+        use super::{centered_15db_fmt, fuzz_bias_fmt, rc_gain_fmt};
+        assert_eq!(centered_15db_fmt(64), "0.0 dB");
+        assert_eq!(centered_15db_fmt(127), "+15.0 dB");
+        assert_eq!(centered_15db_fmt(1), "-15.0 dB");
+        assert_eq!(rc_gain_fmt(0), "+0.0 dB");
+        assert_eq!(rc_gain_fmt(127), "+20.0 dB");
+        assert!(fuzz_bias_fmt(0).ends_with("Starved") && fuzz_bias_fmt(64).ends_with("Sweet spot"));
+    }
+
+    #[test]
+    fn feedbacker_readouts_follow_the_firmware() {
+        use super::{feedback_level_fmt, feedback_onset_fmt, feedback_sens_fmt};
+        assert_eq!(feedback_level_fmt(127), "160% of the note");
+        assert_eq!(feedback_level_fmt(0), "0% of the note");
+        assert_eq!(feedback_onset_fmt(0), "100 ms");
+        assert_eq!(feedback_onset_fmt(127), "3.20 s");
+        assert_eq!(feedback_sens_fmt(0), "until -12 dB");
+        assert_eq!(feedback_sens_fmt(127), "until -60 dB");
+    }
+
     use super::*;
 
     /// laxu (Gear Forum #43): EQ voicings grouped. Every firmware sub-model 0..7 appears exactly once.
     #[test]
     fn eq_voicing_groups_cover_every_sub_model_once() {
-        let mut subs: Vec<u8> = EQ_VOICING_GROUPS.iter().flat_map(|(_, m)| m.iter().map(|(s, _)| *s)).collect();
+        let mut subs: Vec<u8> = tm::EQ_VOICING_GROUPS.iter().flat_map(|(_, m)| m.iter().map(|(s, _)| *s)).collect();
         subs.sort();
         assert_eq!(subs, (0u8..8).collect::<Vec<_>>());
     }
@@ -4719,7 +4939,7 @@ mod tests {
         let shapes = ctx
             .run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    model_picker_grouped(ui, FX_EQ, FX_EQ, "Voicing:", 5, &EQ_VOICING_GROUPS, &mut out);
+                    model_picker_grouped(ui, FX_EQ, FX_EQ, "Voicing:", 5, &tm::EQ_VOICING_GROUPS, &mut out);
                 });
             })
             .shapes;

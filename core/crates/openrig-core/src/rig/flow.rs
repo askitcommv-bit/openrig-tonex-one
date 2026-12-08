@@ -2,7 +2,7 @@
 //! PATH B / POST lanes of a parallel layout. Drawn from a [`FlowView`]; clicks, power dots and
 //! drag-and-drop come back through a [`FlowHost`] as [`RigEvent`]s.
 
-use super::model::{BlockActions, BlockId, BlockTile, FlowLayout, FlowView, InspectorFilter, IoTile, LaneRole, LaneSpec, NodeId, NodeTile, RigEvent};
+use super::model::{BlockActions, BlockId, BlockTile, ChainActions, ChainEvent, FlowLayout, FlowView, InspectorFilter, IoTile, LaneRole, LaneSpec, NodeId, NodeTile, RigEvent};
 use crate::mapping::{mapping_menu_items, MappingAction, MappingInfo};
 use crate::theme;
 use crate::widgets::section;
@@ -106,6 +106,11 @@ pub trait FlowHost {
     fn block_actions(&self, _block: BlockId) -> BlockActions {
         BlockActions::default()
     }
+    /// Insert / Duplicate / Remove for a block (free-form chains only).
+    fn chain_actions(&self, _block: BlockId) -> ChainActions {
+        ChainActions::default()
+    }
+    fn chain_event(&mut self, _ev: ChainEvent) {}
     /// How a node's on/off is mapped to keys / MIDI (menu section and badges); `None` = not mappable.
     fn mapping(&self, _ctx: &egui::Context, _node: NodeId) -> Option<MappingInfo> {
         None
@@ -137,7 +142,17 @@ fn paint_title(ui: &egui::Ui, painter: &egui::Painter, pos: egui::Pos2, text: &s
 }
 
 /// The shared block menu; picks are collected and handed to the host afterwards.
-fn block_menu(ui: &mut egui::Ui, actions: &BlockActions, info: Option<&MappingInfo>, block: BlockId, events: &mut Vec<RigEvent>, mapping: &mut Option<MappingAction>) {
+#[allow(clippy::too_many_arguments)]
+fn block_menu(
+    ui: &mut egui::Ui,
+    actions: &BlockActions,
+    chain: &ChainActions,
+    info: Option<&MappingInfo>,
+    block: BlockId,
+    events: &mut Vec<RigEvent>,
+    chain_events: &mut Vec<ChainEvent>,
+    mapping: &mut Option<MappingAction>,
+) {
     if let Some(name) = &actions.copy_name {
         if ui.button(format!("Copy {name} Settings")).clicked() {
             events.push(RigEvent::Copy(block));
@@ -161,7 +176,26 @@ fn block_menu(ui: &mut egui::Ui, actions: &BlockActions, info: Option<&MappingIn
             }
         });
     }
-    if actions.copy_name.is_some() || actions.paste.is_some() || !actions.types.is_empty() {
+    if !chain.insert.is_empty() {
+        ui.menu_button("Insert After ▸", |ui| {
+            ui.set_min_width(190.0);
+            for t in &chain.insert {
+                if ui.button(&t.label).clicked() {
+                    chain_events.push(ChainEvent::InsertAfter { block, type_id: t.id });
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+    if chain.duplicate && ui.button("Duplicate").clicked() {
+        chain_events.push(ChainEvent::Duplicate(block));
+        ui.close_menu();
+    }
+    if chain.remove && ui.button("Remove").on_hover_text("Take this block out of the chain (Delete)").clicked() {
+        chain_events.push(ChainEvent::Remove(block));
+        ui.close_menu();
+    }
+    if actions.copy_name.is_some() || actions.paste.is_some() || !actions.types.is_empty() || chain != &ChainActions::default() {
         ui.separator();
     }
     if let Some(info) = info {
@@ -176,6 +210,33 @@ pub fn flow_title_row(ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut eg
         extra(ui);
         section(ui, title);
     });
+}
+
+/// "Blocks: Active Only · All" on its own line, left, then [`flow_title_row`]: which blocks the
+/// signal flow of `view` shows. Remembered per screen; [`show_signal_flow_with`] follows it.
+pub fn flow_title_bar(ui: &mut egui::Ui, title: &str, view: &FlowView, extra: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0; // the two lines read as one header
+        ui.horizontal(|ui| flow_blocks_choice(ui, view));
+        flow_title_row(ui, title, extra);
+    });
+}
+
+/// "Blocks: Active Only · All" for the signal flow of `view` (and, with Active Only, how many
+/// blocks that are off it hides).
+pub fn flow_blocks_choice(ui: &mut egui::Ui, view: &FlowView) {
+    let ctx = ui.ctx().clone();
+    let mut active = crate::ui_prefs::flow_active_only(&ctx, view.id_salt);
+    let was = active;
+    let hidden = view.blocks.iter().filter(|b| !view.is_active(b)).count();
+    let all = if active && hidden > 0 { format!("All ({hidden} off)") } else { "All".to_string() };
+    crate::widgets::choice_label(ui, "Blocks:");
+    crate::widgets::choice(ui, &mut active, true, "Active Only")
+        .on_hover_text("Show only the blocks that are on (and the one selected)");
+    crate::widgets::choice(ui, &mut active, false, &all).on_hover_text("Show every block in the signal flow, on or off");
+    if active != was {
+        crate::ui_prefs::set_flow_active_only(&ctx, view.id_salt, active);
+    }
 }
 
 /// Older layout (still used by OpenRig for POD HD Pro): title on the left; on the right the
@@ -203,7 +264,18 @@ pub fn show_signal_flow(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowH
 }
 
 /// Draws the whole signal flow in `density` (see [`super::FlowSplit`]) and says how it came out.
+/// With "Active Only" ([`flow_blocks_choice`]) the blocks that are off are left out.
 pub fn show_signal_flow_with(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, density: FlowDensity) -> FlowMetrics {
+    if crate::ui_prefs::flow_active_only(ui.ctx(), view.id_salt) {
+        let (active, hidden) = view.active_only();
+        if hidden > 0 {
+            return draw_flow(ui, &active, host, density);
+        }
+    }
+    draw_flow(ui, view, host, density)
+}
+
+fn draw_flow(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, density: FlowDensity) -> FlowMetrics {
     match &view.layout {
         FlowLayout::Serial => serial(ui, view, host, density),
         FlowLayout::Parallel { lanes, split, merge } => parallel(ui, view, lanes, split, merge, host, density),
@@ -487,9 +559,11 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
     // The shared right-click menu, on the tile and on its power dot.
     let actions = host.block_actions(b.id);
     let info = host.mapping(ui.ctx(), node);
+    let chain_actions = host.chain_actions(b.id);
     let mut menu_events = Vec::new();
+    let mut chain_events = Vec::new();
     let mut mapping_pick = None;
-    resp.context_menu(|ui| block_menu(ui, &actions, info.as_ref(), b.id, &mut menu_events, &mut mapping_pick));
+    resp.context_menu(|ui| block_menu(ui, &actions, &chain_actions, info.as_ref(), b.id, &mut menu_events, &mut chain_events, &mut mapping_pick));
 
     let power_rect = egui::Rect::from_center_size(pos2(rect.right() - 14.0, rect.top() + power_y), vec2(18.0, 18.0));
     if b.toggleable {
@@ -497,10 +571,13 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
         if power_resp.clicked() {
             host.event(RigEvent::Toggle(b.id));
         }
-        power_resp.context_menu(|ui| block_menu(ui, &actions, info.as_ref(), b.id, &mut menu_events, &mut mapping_pick));
+        power_resp.context_menu(|ui| block_menu(ui, &actions, &chain_actions, info.as_ref(), b.id, &mut menu_events, &mut chain_events, &mut mapping_pick));
     }
     for ev in menu_events {
         host.event(ev);
+    }
+    for ev in chain_events {
+        host.chain_event(ev);
     }
     if let Some(a) = mapping_pick {
         host.mapping_action(node, a);
@@ -586,6 +663,16 @@ fn arrow(ui: &mut egui::Ui, height: f32) {
     let st = Stroke::new(1.4_f32, ARROW_COL);
     p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], st);
     arrow_head(p, pos2(r.right(), y), st);
+}
+
+/// A labelled live level bar for a card header ("Guitar In", "Rig Out"), as the INPUT and OUTPUT
+/// cards show it.
+pub fn level_meter(ui: &mut egui::Ui, label: &str, peak: f32, active: bool) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(11.0).color(theme::MUTED));
+        let (rect, _) = ui.allocate_exact_size(vec2(104.0, 11.0), egui::Sense::hover());
+        paint_inline_vu(ui.painter(), rect, peak, active);
+    });
 }
 
 /// Compact live level bar, as in the IN / OUT tiles.

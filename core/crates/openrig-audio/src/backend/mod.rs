@@ -3,13 +3,18 @@
 //! `render_block`, real-time thread boost), so everything above it is platform-neutral:
 //! - Windows: WASAPI (`IAudioClient3` low-latency shared, event-driven exclusive, MMCSS).
 //! - macOS: Core Audio HAL IOProcs with per-process buffer sizes and Mach real-time threads.
-//! - Elsewhere: a stub that lists nothing and explains why streams can't open.
+//! - Linux (`alsa` feature, on by default): direct ALSA `hw:` devices with small periods, the
+//!   PipeWire / PulseAudio servers through ALSA's plugins, `SCHED_FIFO` threads (direct or rtkit).
+//! - Elsewhere, or Linux built without `alsa`: a stub that lists nothing and explains why
+//!   streams can't open.
 
 #[cfg(windows)]
 pub mod wasapi;
 #[cfg(target_os = "macos")]
 pub mod coreaudio;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(all(target_os = "linux", feature = "alsa"))]
+pub mod alsa;
+#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", feature = "alsa"))))]
 mod stub;
 
 use crate::convert::StreamFormat;
@@ -26,8 +31,23 @@ pub struct StreamInfo {
     pub actual_mode: LatencyMode,
     pub buffer_frames: u32,
     pub period_frames: u32,
-    /// Optional diagnostic note when a fallback occurred (e.g. Exclusive -> LL-Shared and why).
+    /// Render side: frames the stream keeps queued ahead of the device, which is what a listener
+    /// waits through (latency estimates use it). Capture streams report their period here.
+    pub queue_frames: u32,
+    /// Optional diagnostic note: why a fallback occurred (e.g. Exclusive -> LL-Shared), or how
+    /// the stream differs from what was asked (e.g. converted by ALSA, no real-time priority).
     pub fallback_reason: Option<String>,
+}
+
+impl StreamInfo {
+    /// Queue depth of a shared-mode render stream: two periods (never more than the buffer, never
+    /// less than one period), the double buffering every shared backend keeps.
+    pub fn shared_queue_frames(period_frames: u32, buffer_frames: u32) -> u32 {
+        period_frames
+            .saturating_mul(2)
+            .min(buffer_frames)
+            .max(period_frames.min(buffer_frames))
+    }
 }
 
 /// Result of waiting for a hardware DMA event.
@@ -45,14 +65,21 @@ pub use wasapi::{
 };
 
 /// The real-time scheduling guard a stream's worker thread holds (MMCSS on Windows; Mach
-/// time-constraint policy + IO workgroup on macOS). Get it from `stream.realtime_guard()`.
+/// time-constraint policy + IO workgroup on macOS; `SCHED_FIFO` on Linux). Get it from
+/// `stream.realtime_guard()`.
 #[cfg(target_os = "macos")]
 pub use coreaudio::{
     boost_audio_thread, device_volume, ensure_com, list_endpoints, resolve_endpoint,
     set_device_volume, CaptureStream, DeviceVolume, RealtimeGuard as MmcssGuard, RenderStream,
 };
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(all(target_os = "linux", feature = "alsa"))]
+pub use self::alsa::{
+    boost_audio_thread, ensure_com, list_endpoints, realtime_status, resolve_endpoint,
+    CaptureStream, RealtimeGuard as MmcssGuard, RealtimeStatus, RenderStream,
+};
+
+#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", feature = "alsa"))))]
 pub use stub::{
     boost_audio_thread, ensure_com, list_endpoints, resolve_endpoint, CaptureStream, MmcssGuard,
     RenderStream,

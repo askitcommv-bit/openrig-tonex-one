@@ -174,6 +174,21 @@ impl FlowView {
         self.blocks.iter().find(|b| b.id == id)
     }
 
+    /// True when `b` is shown with "Active Only": it's on, or it's the selected one (so the block
+    /// being edited never vanishes from under the user).
+    pub fn is_active(&self, b: &BlockTile) -> bool {
+        b.enabled || self.selected == Some(NodeId::Block(b.id))
+    }
+
+    /// The same chain with only its active blocks ([`FlowView::is_active`]), and how many it hid.
+    /// IN, OUT, SPLIT, MERGE and the lanes always stay.
+    pub fn active_only(&self) -> (FlowView, usize) {
+        let mut v = self.clone();
+        v.blocks.retain(|b| self.is_active(b));
+        let hidden = self.blocks.len() - v.blocks.len();
+        (v, hidden)
+    }
+
     pub fn lane_blocks(&self, lane: LaneId) -> impl Iterator<Item = &BlockTile> {
         self.blocks.iter().filter(move |b| b.lane == lane)
     }
@@ -229,6 +244,24 @@ pub struct BlockActions {
     pub paste: Option<String>,
     /// Types this block can switch to; empty hides "Change Effect Type".
     pub types: Vec<BlockType>,
+}
+
+/// Adding and removing blocks, for apps whose chain is free-form (a PC rig) rather than a fixed
+/// set of slots. Asked separately from [`BlockActions`] so the pedal apps need no change.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChainActions {
+    /// Types that can be inserted after this block; empty hides "Insert After".
+    pub insert: Vec<BlockType>,
+    pub duplicate: bool,
+    pub remove: bool,
+}
+
+/// What the user picked from [`ChainActions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainEvent {
+    InsertAfter { block: BlockId, type_id: u32 },
+    Duplicate(BlockId),
+    Remove(BlockId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -341,5 +374,46 @@ mod tests {
             }
             assert!(!scroll, "selected card scrolled into view");
         }
+    }
+
+    #[test]
+    fn active_only_draws_the_blocks_that_are_on_and_the_selected_one() {
+        use crate::rig::{show_signal_flow, FlowHost};
+        use eframe::egui;
+        struct Host(std::cell::RefCell<Vec<BlockId>>);
+        impl FlowHost for Host {
+            fn event(&mut self, _ev: RigEvent) {}
+            fn mapping(&self, _ctx: &egui::Context, node: NodeId) -> Option<crate::mapping::MappingInfo> {
+                if let NodeId::Block(id) = node {
+                    if !self.0.borrow().contains(&id) {
+                        self.0.borrow_mut().push(id);
+                    }
+                }
+                None
+            }
+        }
+        let off = |id| BlockTile { enabled: false, lit: false, ..blk(id, 0) };
+        let view = FlowView {
+            id_salt: "flow-filter",
+            input: io(),
+            output: io(),
+            blocks: vec![blk(1, 0), off(2), off(3), blk(4, 0)],
+            layout: FlowLayout::Serial,
+            selected: Some(NodeId::Block(3)),
+        };
+        let (active, hidden) = view.active_only();
+        assert_eq!((active.blocks.iter().map(|b| b.id).collect::<Vec<_>>(), hidden), (vec![1, 3, 4], 1), "the selected block stays");
+
+        let drawn = |active_only: bool| {
+            let ctx = egui::Context::default();
+            crate::ui_prefs::set_flow_active_only(&ctx, view.id_salt, active_only);
+            let mut host = Host(Default::default());
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show_signal_flow(ui, &view, &mut host));
+            });
+            host.0.into_inner()
+        };
+        assert_eq!(drawn(false), vec![1, 2, 3, 4]);
+        assert_eq!(drawn(true), vec![1, 3, 4]);
     }
 }

@@ -215,9 +215,12 @@ impl CoreShell {
             }
             ui.separator();
             self.show_zoom_control(ui, ctx);
-            if !shortcuts_hint.is_empty() {
+            // The hint takes only the room the status on the left leaves (elided with "…", or
+            // gone when there is almost none), so a long status message never runs under it.
+            if !shortcuts_hint.is_empty() && ui.available_width() > 80.0 {
                 ui.separator();
-                ui.label(RichText::new(shortcuts_hint).size(12.0).color(theme::MUTED));
+                ui.add(egui::Label::new(RichText::new(shortcuts_hint).size(12.0).color(theme::MUTED)).truncate())
+                    .on_hover_text(shortcuts_hint);
             }
         });
     }
@@ -344,7 +347,7 @@ impl CoreShell {
     /// Writes the UI preferences, only when they changed since the last write.
     fn save_ui_prefs(&mut self, ctx: &egui::Context) {
         let now = ui_prefs::get(ctx);
-        if now != self.ui_prefs_saved {
+        if now != self.ui_prefs_saved && !self.demo_mode {
             now.save(&self.meta.ui_prefs_path());
             self.ui_prefs_saved = now;
             self.last_prefs_save = Instant::now();
@@ -437,8 +440,9 @@ impl<R: RigModule> OpenRigHost<R> {
         shell.license_notices = R::license_notices();
         shell.updater.set_source_build(R::source_build());
         let rig = R::init(cc, &mut shell);
-        // Screenshot (demo) runs always use the defaults and never write the file.
-        let prefs = if shell.demo_mode { UiPrefs::default() } else { UiPrefs::load(&shell.meta.ui_prefs_path()) };
+        // Screenshot (demo) runs use the defaults, plus whatever the scene set (a view switch, say),
+        // and never write the file.
+        let prefs = if shell.demo_mode { ui_prefs::get(&cc.egui_ctx) } else { UiPrefs::load(&shell.meta.ui_prefs_path()) };
         shell.ui_prefs_saved = prefs.clone();
         ui_prefs::install(&cc.egui_ctx, prefs);
         if !shell.demo_mode {

@@ -1,25 +1,43 @@
 //! UI intents & transient window state for OpenRig for ToneX One.
 
-use pod_midi::map::{Control, Light, Target};
+use pod_midi::map::{Control, Light, Press, Target};
 
 pub enum Intent {
     Tone3000(crate::tone3000::Request),
     MidiReconnect,
     MidiLearn(Target),
+    /// "Learn MIDI for Hold…": the button learned runs this when held 0.6 s.
+    MidiLearnHold(Target),
     /// Learn even though the pedal's MIDI memory is full (the mapping then works only with the app).
     MidiLearnAnyway(Target),
     MidiCancelLearn,
+    /// The answer to "already assigned: replace, add or tap / hold?" after a learn.
+    MidiResolveLearn(pod_midi::router::SharedChoice),
     MidiForget(Target),
+    /// Open "Assign MIDI manually" for this function.
+    MidiAssignOpen(Target),
+    /// Map `control` to `target` by hand; `replace`: `control` then runs nothing else.
+    MidiAssign { target: Target, control: Control, by_value: bool, press: Press, replace: bool },
+    /// When this function's mapping runs (press, tap or hold).
+    MidiSetPress(Target, Press),
+    /// Open the "Send to controller displays" window.
+    ControllerDisplays,
+    /// One of the MIDI pill's quick setups, on `channel` (0..=15, or `ANY_CHANNEL`).
+    MidiQuickSetup { setup: pod_midi::quick_setup::QuickSetup, channel: u8 },
     MidiClear,
     MidiExport,
     MidiImport,
-    /// The light values of the mapping on this control (`None` = automatic).
-    MidiSetLight(Control, Option<Light>),
+    /// The light values of this function's mapping (`None` = automatic).
+    MidiSetLight(Target, Option<Light>),
+    /// "On/Off by value" for this function's mapping (latching switches).
+    MidiSetByValue(Target, bool),
     /// The default light of the controller's mappings.
     MidiSetDefaultLight(Option<Light>),
     /// Every mapping back to the default light.
     MidiResetLights,
     KeyLearn(Target),
+    /// "Map Key for Hold…": the key learned runs this when held 0.6 s.
+    KeyLearnHold(Target),
     KeyCancelLearn,
     KeyForget(Target),
     KeyClear,
@@ -42,6 +60,10 @@ pub struct UiState {
     pub tone3000: crate::views::tone3000::Draft,
     /// A MIDI learn waiting on "the pedal's MIDI memory is full".
     pub midi_full_prompt: Option<Target>,
+    /// The "Assign MIDI manually" dialog, while open.
+    pub manual_midi: Option<crate::views::midi_menu::ManualAssign>,
+    /// The "Send to controller displays" window is open.
+    pub displays_open: bool,
     /// Screenshot scenes: a stand-in MIDI controller and its mappings (`OPENRIG_SHOT` only).
     pub demo_midi: Option<pod_midi::router::Router>,
 }

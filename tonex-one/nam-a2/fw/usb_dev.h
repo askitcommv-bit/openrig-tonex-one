@@ -19,6 +19,7 @@ typedef struct {
     uint32_t last_aud_out_tok;
     uint32_t aud_out_reheals;
     uint32_t bus_resets;     /* since boot: a PC is (or was) driving the bus */
+    uint32_t suspends;       /* bus suspends (SLI) since the device started: a host session ended */
 } usb_stats_t;
 
 void usb_dev_init(usb_audio_rx_cb_t on_audio_rx,

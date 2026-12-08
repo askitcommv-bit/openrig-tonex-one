@@ -507,6 +507,7 @@ unsafe fn try_open_exclusive(
             actual_mode: LatencyMode::Exclusive,
             buffer_frames,
             period_frames: buffer_frames,
+            queue_frames: buffer_frames,
             fallback_reason: None,
         },
     })
@@ -580,6 +581,7 @@ unsafe fn try_open_shared_low_latency(
             actual_mode: LatencyMode::SharedLowLatency,
             buffer_frames,
             period_frames: chosen_period.max(16),
+            queue_frames: StreamInfo::shared_queue_frames(chosen_period.max(16), buffer_frames),
             fallback_reason: None,
         },
     })
@@ -649,6 +651,7 @@ unsafe fn try_open_shared_standard(device: &IMMDevice, extra_flags: u32) -> anyh
             actual_mode: LatencyMode::SharedStandard,
             buffer_frames,
             period_frames: period_frames.max(16),
+            queue_frames: StreamInfo::shared_queue_frames(period_frames.max(16), buffer_frames),
             fallback_reason: None,
         },
     })

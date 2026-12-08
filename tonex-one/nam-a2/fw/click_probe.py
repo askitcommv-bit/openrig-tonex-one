@@ -32,6 +32,7 @@ import numpy as np
 import rtmidi
 import sounddevice as sd
 from scipy.signal import butter, sosfiltfilt
+from pedal_midi import select_slot, set_param
 
 RATE = 48_000
 NEEDLE = "ToneX One"
@@ -66,7 +67,7 @@ def ping(out, inp):
         m = inp.get_message()
         if m and len(m[0]) >= 23 and m[0][:5] == [0xF0, 0x7D, 0x4E, 0x32, 0x41]:
             b = m[0]
-            return {"fw": f"{b[5]}.{b[6]}.{b[21]}", "slot": b[8], "route_mode": b[19]}
+            return {"fw": f"{b[5]}.{b[6]}.{b[21]}", "slot": b[8], "route_mode": b[19], "cpu": b[9]}
         time.sleep(0.005)
     sys.exit("ToneX One did not answer the ping")
 
@@ -178,7 +179,7 @@ def main():
     print(f"start state {orig}", flush=True)
 
     if args.stand_in:
-        mout.send_message([0xB0, 23, 0])  # each preset's own volume
+        set_param(mout, 23, 0)  # each preset's own volume
         for k, sl in enumerate(args.slots):
             write_stand_in(mout, sl, 100, amp=(k % 2 == 1))
         print(f"stand-in presets (RAM only) in slots {[x + 1 for x in args.slots]}", flush=True)
@@ -201,10 +202,10 @@ def main():
     try:
         for cv in args.cc:
             c, v = (int(t) for t in cv.split(":"))
-            mout.send_message([0xB0, c & 0x7F, v & 0x7F])
-        mout.send_message([0xB0, CC_ROUTE, 0])
-        mout.send_message([0xB0, CC_USB_REAMP, 127])
-        mout.send_message([0xC0, pairs[0][0] & 0x0F])
+            set_param(mout, c & 0x7F, v & 0x7F)
+        set_param(mout, CC_ROUTE, 0)
+        set_param(mout, CC_USB_REAMP, 127)
+        select_slot(mout, pairs[0][0] & 0x0F)
         time.sleep(0.6)
         ost = sd.OutputStream(device=spk, samplerate=RATE, channels=2, dtype="float32", callback=out_cb,
                               extra_settings=sd.WasapiSettings(exclusive=True))
@@ -215,7 +216,7 @@ def main():
             for _ in range(args.cycles):
                 for src, dst in pairs:
                     if cur != src:  # get onto src first, unmeasured
-                        mout.send_message([0xC0, src & 0x0F])
+                        select_slot(mout, src & 0x0F)
                         time.sleep(args.hold)
                     if args.tail:
                         on[0] = True
@@ -226,19 +227,19 @@ def main():
                         t_s = sum(len(r) for r in rec) + int(ist.latency * RATE)
                     if args.burst:
                         for mid in [x for x in args.slots if x not in (src, dst)]:
-                            mout.send_message([0xC0, mid & 0x0F])
+                            select_slot(mout, mid & 0x0F)
                             time.sleep(args.burst / 1000.0)
-                    mout.send_message([0xC0, dst & 0x0F])
+                    select_slot(mout, dst & 0x0F)
                     events.append({"t": t_s / RATE, "label": f"{src + 1:02d}->{dst + 1:02d}"})
                     cur = dst
                     time.sleep(args.hold)
     finally:
         for cv in args.restore_cc:
             c, v = (int(t) for t in cv.split(":"))
-            mout.send_message([0xB0, c & 0x7F, v & 0x7F])
-        mout.send_message([0xC0, orig["slot"] & 0x0F])
-        mout.send_message([0xB0, CC_USB_REAMP, 0])
-        mout.send_message([0xB0, CC_ROUTE, ROUTE_TO_CC.get(orig["route_mode"], 0)])
+            set_param(mout, c & 0x7F, v & 0x7F)
+        select_slot(mout, orig["slot"] & 0x0F)
+        set_param(mout, CC_USB_REAMP, 0)
+        set_param(mout, CC_ROUTE, ROUTE_TO_CC.get(orig["route_mode"], 0))
         time.sleep(0.2)
         print(f"restored {ping(mout, minp)}", flush=True)
 

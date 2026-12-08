@@ -1,4 +1,5 @@
 #include "codec.h"
+#include "cold.h"
 #include "board.h"
 #include "../deps/imxrt.h"
 #include <stddef.h>
@@ -546,7 +547,7 @@ int codec_i2c_write(uint8_t reg, uint8_t val) {
     return i2c_write_reg(0x10u, reg, val);
 }
 
-int codec_i2c_read(uint8_t reg, uint8_t *val_out) {
+COLD_TEXT int codec_i2c_read(uint8_t reg, uint8_t *val_out) {
     return i2c_read_reg(0x10u, reg, val_out);
 }
 

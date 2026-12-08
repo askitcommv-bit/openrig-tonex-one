@@ -24,12 +24,17 @@ uint32_t usb_host_midi_generation(void) { return 0u; }
 
 /* The looper's selection: loop 1, 2, 3, all (0..3), as in looper.c */
 static uint8_t g_sel;
+static int g_alt_begins, g_alt_tone_calls;
 static int g_sel_reads;
 void looper_select_next(void) { g_sel = (uint8_t)((g_sel + 1u) % 4u); }
 uint8_t looper_selected(void) { g_sel_reads++; return g_sel; }
 void looper_select(uint8_t i) { g_sel = i; }
-void looper_tone_knob(int band, float pos) { (void)band; (void)pos; }
+void looper_tone_knob(int band, float pos) { (void)band; (void)pos; g_alt_tone_calls++; }
 void looper_sel_knob(float pos) { (void)pos; }
+/* ALT-held knob gesture (v1.3.46): counts calls; a Bass turn of 0.1 or more "changes a mode" */
+static float g_alt_bass0 = -1.0f;
+void looper_alt_begin(float bass, float mid) { (void)mid; g_alt_begins++; g_alt_bass0 = bass; }
+int looper_alt_turn(int knob, float pos) { return knob == 0 && g_alt_bass0 >= 0.0f && (pos - g_alt_bass0 > 0.1f || g_alt_bass0 - pos > 0.1f); }
 void looper_stomp_press(uint32_t tick) { (void)tick; }
 void looper_stomp_hold(uint32_t ticks) { (void)ticks; }
 void looper_stomp_release(uint32_t ticks) { (void)ticks; }
@@ -66,7 +71,7 @@ static void reset(uint8_t mode, uint8_t layer, uint8_t sel) {
     g_sel_reads = 0;
     g_autosave_toggles = 0;
     g_tick = 1000u;
-    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_autosave, h_none };
+    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_autosave, h_none, h_none };
     pedal_ui_init(&h, &g_ctrl);
     run(100); /* past the first tick and any stale tap window */
 }
@@ -128,6 +133,22 @@ static void slow_taps_are_not_a_run(void) {
     CHECK(g_st.alt_layer == 1u); /* five plain taps */
 }
 
+static void alt_held_knob_turn_in_looper_mode_is_not_a_tap(void) {
+    printf("alt_held_knob_turn_in_looper_mode_is_not_a_tap\n");
+    reset(3u, 0u, 0u);
+    g_alt_begins = g_alt_tone_calls = 0;
+    g_ctrl.alt_pressed = 1; run(3);
+    CHECK(g_alt_begins == 1);
+    g_ctrl.bass = 0.3f; run(3);                 /* Bass turned back while ALT is held */
+    g_ctrl.alt_pressed = 0; run(20);
+    CHECK(g_sel == 0u);                         /* the release didn't select the next loop */
+    CHECK(g_alt_tone_calls == 0);               /* and the knob didn't set the tone */
+    run(10);
+    CHECK(g_alt_tone_calls == 0);               /* nor right after ALT */
+    tap_alt();
+    CHECK(g_sel == 1u);                         /* a plain tap still selects */
+}
+
 static void a_hold_is_not_a_tap(void) {
     printf("a_hold_is_not_a_tap\n");
     reset(0u, 0u, 0u);
@@ -137,6 +158,7 @@ static void a_hold_is_not_a_tap(void) {
 
 int main(void) {
     one_tap_switches_the_layer();
+    alt_held_knob_turn_in_looper_mode_is_not_a_tap();
     five_taps_switch_auto_save_and_keep_the_layer();
     five_taps_in_looper_mode_keep_the_layer_and_the_loop();
     a_tap_in_looper_mode_selects_the_next_loop();

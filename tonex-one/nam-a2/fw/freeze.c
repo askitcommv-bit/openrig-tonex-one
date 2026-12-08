@@ -104,6 +104,10 @@ void freeze_set_trigger(int pressed) {
     g_trig_pressed = p;
 }
 
+int freeze_trigger_held(void) {
+    return g_trig_pressed ? 1 : 0;
+}
+
 int freeze_is_active(void) {
     return g_frozen ? 1 : 0;
 }

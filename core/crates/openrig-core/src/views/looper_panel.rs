@@ -1,7 +1,8 @@
 //! Three-loop transport card. The app sends commands and paints the hardware's latest state.
 //!
 //! Each loop has its own tap (record / play / mute), Stop and Clear buttons, its record and
-//! playback levels and, when the hardware has it, its own Bass / Mid / Treble; "All loops" is a fourth selection that stops / starts and clears every loop at once.
+//! playback levels and, when the hardware has it, its own Bass / Mid / Treble and Reverse / Half
+//! speed; "All loops" is a fourth selection that stops / starts and clears every loop at once.
 //! [`show_looper_card_with`] hands those widgets to the app, which can attach its own context
 //! menus (key / MIDI mapping) without this card knowing about them.
 
@@ -24,6 +25,10 @@ pub struct LooperLoop {
     pub peak: f32,
     /// Bass / Mid / Treble, 0..127, [`TONE_FLAT`] = flat.
     pub tone: [u8; 3],
+    /// Plays backwards.
+    pub reverse: bool,
+    /// Plays at half speed (an octave down, a lap twice as long).
+    pub half_speed: bool,
 }
 
 /// A tone band value that leaves the loop as recorded.
@@ -39,6 +44,16 @@ pub struct LooperSnapshot {
     pub restart: bool,
     pub loops: [LooperLoop; 3],
     pub tone: LoopTone,
+    /// Each loop's Reverse / Half speed buttons.
+    pub modes: LoopModes,
+}
+
+/// Each loop's Reverse / Half speed buttons.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LoopModes {
+    Available,
+    /// Like [`LoopTone::Unavailable`]: the note stands in for the buttons (empty: hidden).
+    Unavailable(&'static str),
 }
 
 /// Each loop's Bass / Mid / Treble rows.
@@ -65,6 +80,9 @@ pub struct LooperHelp {
     pub level: &'static str,
     /// A loop's Bass / Mid / Treble sliders.
     pub tone: [&'static str; 3],
+    /// A loop's Reverse and Half speed buttons.
+    pub reverse: &'static str,
+    pub half_speed: &'static str,
     /// Added to the hover of every control handed to the app's decorator, e.g.
     /// "Right-click: Map Key / MIDI".
     pub mapping: Option<&'static str>,
@@ -83,6 +101,10 @@ pub enum LooperCommand {
     InputLevel(u8, u8),
     /// Loop 0..2's tone band 0..2 (Bass / Mid / Treble) to 0..127.
     Tone(u8, u8, u8),
+    /// Loop 0..2 (or [`ALL_LOOPS`]) plays backwards, or forwards again.
+    Reverse(u8, bool),
+    /// Loop 0..2 (or [`ALL_LOOPS`]) plays at half speed, or normal speed again.
+    HalfSpeed(u8, bool),
 }
 
 /// The controls the app may decorate (context menus, badges). The number is a loop 0..2 or
@@ -95,6 +117,8 @@ pub enum LooperWidget {
     Level(u8),
     /// Loop, band.
     Tone(u8, u8),
+    Reverse(u8),
+    HalfSpeed(u8),
 }
 
 fn state_label(state: u8) -> &'static str {
@@ -323,6 +347,32 @@ fn loop_card(
                 decorate(LooperWidget::Clear(i), &clear);
             });
 
+            // Reverse / Half speed: toggles, filled while on (never greyed out: they can be mapped).
+            match snap.modes {
+                LoopModes::Available => {
+                    let mw = ((iw - 6.0) / 2.0).floor();
+                    ui.horizontal(|ui| {
+                        for (on, text, tip, widget) in [
+                            (l.reverse, "Reverse", help.reverse, LooperWidget::Reverse(i)),
+                            (l.half_speed, "Half speed", help.half_speed, LooperWidget::HalfSpeed(i)),
+                        ] {
+                            let r = ui.add_sized([mw, ROW_H], egui::Button::new(text).selected(on)).on_hover_text(hover(tip, help));
+                            if r.clicked() {
+                                cmd(match widget {
+                                    LooperWidget::Reverse(_) => LooperCommand::Reverse(i, !on),
+                                    _ => LooperCommand::HalfSpeed(i, !on),
+                                });
+                            }
+                            decorate(widget, &r);
+                        }
+                    });
+                }
+                LoopModes::Unavailable("") => {}
+                LoopModes::Unavailable(note) => {
+                    ui.add(egui::Label::new(RichText::new(note).small().color(theme::MUTED)).wrap());
+                }
+            }
+
             // Record and playback levels: label, slider, value, aligned in every card.
             let slider_w = (iw - LABEL_W - VALUE_W - 2.0 * 6.0).max(40.0);
             let mut inn = l.in_level;
@@ -383,8 +433,15 @@ mod tests {
     use eframe::egui;
 
     fn snap(selected: u8, states: [u8; 3], restart: bool) -> LooperSnapshot {
-        let l = |state| LooperLoop { state, level: 110, in_level: 127, tenths: 51, peak: 0.5, tone: [TONE_FLAT; 3] };
-        LooperSnapshot { selected, mem_pct: 18, restart, loops: [l(states[0]), l(states[1]), l(states[2])], tone: LoopTone::Db(12.0) }
+        let l = |state| LooperLoop { state, level: 110, in_level: 127, tenths: 51, peak: 0.5, tone: [TONE_FLAT; 3], reverse: false, half_speed: false };
+        LooperSnapshot {
+            selected,
+            mem_pct: 18,
+            restart,
+            loops: [l(states[0]), l(states[1]), l(states[2])],
+            tone: LoopTone::Db(12.0),
+            modes: LoopModes::Available,
+        }
     }
 
     const HELP: LooperHelp = LooperHelp {
@@ -395,6 +452,8 @@ mod tests {
         all_clear: "allclr",
         level: "lvl",
         tone: ["b", "m", "t"],
+        reverse: "rev",
+        half_speed: "half",
         mapping: Some("map"),
     };
 
@@ -414,6 +473,7 @@ mod tests {
             for b in 0..3 {
                 assert!(seen.contains(&LooperWidget::Tone(i, b)), "tone {i} {b}");
             }
+            assert!(seen.contains(&LooperWidget::Reverse(i)) && seen.contains(&LooperWidget::HalfSpeed(i)), "modes {i}");
         }
         assert!(seen.contains(&LooperWidget::Tap(ALL_LOOPS)));
         assert!(seen.contains(&LooperWidget::Clear(ALL_LOOPS)));
@@ -441,6 +501,51 @@ mod tests {
         assert!(seen.contains(&LooperWidget::Level(0)));
         let shown = format!("{:?}", out.shapes);
         assert!(shown.contains("need newer firmware"), "the note is drawn");
+    }
+
+    #[test]
+    fn mode_buttons_flip_the_mode_or_say_why_they_are_missing() {
+        let ctx = egui::Context::default();
+        let mut s = snap(0, [2, 2, 0], false);
+        s.loops[1].reverse = true;
+        // Click Loop 2's Reverse button (on: turns it off) by finding it among the decorated widgets.
+        let mut rects = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_looper_card_with(ui, &s, &HELP, &mut |_| {}, &mut |w, r| rects.push((w, r.rect)));
+            });
+        });
+        let rev1 = rects.iter().find(|(w, _)| *w == LooperWidget::Reverse(1)).unwrap().1;
+        let half0 = rects.iter().find(|(w, _)| *w == LooperWidget::HalfSpeed(0)).unwrap().1;
+        let mut sent = Vec::new();
+        for at in [rev1.center(), half0.center()] {
+            for pressed in [true, false] {
+                let input = egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                    ],
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show_looper_card_with(ui, &s, &HELP, &mut |c| sent.push(c), &mut |_, _| {});
+                    });
+                });
+            }
+        }
+        assert_eq!(sent, vec![LooperCommand::Reverse(1, false), LooperCommand::HalfSpeed(0, true)]);
+
+        const NOTE: &str = "Reverse / Half speed need newer firmware.";
+        s.modes = LoopModes::Unavailable(NOTE);
+        let mut seen = Vec::new();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_looper_card_with(ui, &s, &HELP, &mut |_| {}, &mut |w, _| seen.push(w));
+            });
+        });
+        assert!(!seen.iter().any(|w| matches!(w, LooperWidget::Reverse(_) | LooperWidget::HalfSpeed(_))));
+        assert!(format!("{:?}", out.shapes).contains("Reverse / Half speed need newer firmware"));
     }
 
     #[test]

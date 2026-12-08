@@ -35,6 +35,7 @@ static uint16_t g_yin_best_tau     __attribute__((section(".dtcm")));
 static float    g_yin_best_cmnd    __attribute__((section(".dtcm")));
 static uint16_t g_hold_blocks      __attribute__((section(".dtcm")));
 static float    g_cents_smooth     __attribute__((section(".dtcm")));
+static uint8_t  g_track            __attribute__((section(".dtcm"))); /* blocks of tracking left */
 
 static inline float fast_log2f(float x) {
     union { float f; uint32_t u; } v = { x };
@@ -130,20 +131,31 @@ static void finish_yin_result(void) {
             g_ts.midi_note = (uint8_t)note;
             g_ts.cents     = (int8_t)(g_cents_smooth + (g_cents_smooth >= 0.0f ? 0.5f : -0.5f));
             g_ts.freq_hz   = freq;
+            g_ts.seq++;
             g_hold_blocks  = 350u; /* hold visual reading 350 ms as note decays */
             return;
         }
     }
 }
 
+void tuner_track(void) {
+    g_track = 3u;
+}
+
 void tuner_process_48(const float in_di[48]) {
-    if (!g_ts.active) return;
+    if (!g_ts.active) {
+        if (!g_track) { g_ts.level = 0.0f; return; }
+        g_track--;
+    }
 
     /* 1. Low-pass (~1.1 kHz @ 48 kHz) and decimate 4x -> 12 samples @ 12 kHz */
     float lp1 = g_lp1, lp2 = g_lp2;
     uint32_t wr = g_wr;
     uint32_t dc = g_decim_cnt;
+    float pk = 0.0f;
     for (int i = 0; i < 48; i++) {
+        float a = in_di[i] < 0.0f ? -in_di[i] : in_di[i];
+        if (a > pk) pk = a;
         lp1 += 0.14f * (in_di[i] - lp1);
         lp2 += 0.14f * (lp1 - lp2);
         if (++dc >= 4u) {
@@ -153,6 +165,7 @@ void tuner_process_48(const float in_di[48]) {
         }
     }
     g_lp1 = lp1; g_lp2 = lp2;
+    g_ts.level = pk;
     g_wr = wr; g_decim_cnt = dc;
 
     if (g_hold_blocks > 0u) {

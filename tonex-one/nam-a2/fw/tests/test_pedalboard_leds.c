@@ -31,6 +31,8 @@ uint8_t looper_selected(void) { return 0u; }
 void looper_select(uint8_t i) { (void)i; }
 void looper_tone_knob(int band, float pos) { (void)band; (void)pos; }
 void looper_sel_knob(float pos) { (void)pos; }
+void looper_alt_begin(float bass, float mid) { (void)bass; (void)mid; }
+int looper_alt_turn(int knob, float pos) { (void)knob; (void)pos; return 0; }
 void looper_stomp_press(uint32_t tick) { (void)tick; }
 void looper_stomp_hold(uint32_t ticks) { (void)ticks; }
 void looper_stomp_release(uint32_t ticks) { (void)ticks; }
@@ -67,7 +69,7 @@ static void reset(void) {
         g_st.fx[i].enabled = 1u;
     }
     g_tick = 1000u;
-    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_none, h_none };
+    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_none, h_none, h_none };
     pedal_ui_init(&h, &g_ctrl);
     run(100);
 }

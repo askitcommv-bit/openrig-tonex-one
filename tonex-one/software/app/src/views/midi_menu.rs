@@ -5,16 +5,214 @@ use crate::intent::Intent;
 use crate::theme;
 use eframe::egui::{self, RichText};
 use openrig_core::mapping::{
-    attach_mapping_menu, device_memory_full_prompt, mapping_pills_with_lights, DeviceMidiMemory, MappingAction, MappingInfo, MappingRow, MappingSummary,
-    MidiLight, MidiRows, PillAction,
+    attach_mapping_menu, device_memory_full_prompt, shared_control_prompt, SharedControlChoice, SharedControlPrompt, manual_midi_dialog, mapping_pills_full, DeviceMidiMemory, ManualMidi, ManualMidiDialog,
+    ManualMidiNotes, ManualMidiOutcome, MappingAction, MappingInfo, MappingRow, MappingSummary, MidiKind, MidiLight, MidiRole, MidiRows, PillAction,
+    QuickMap, QuickMaps,
 };
-use pod_midi::map::{Control, Light, MidiMap, Target};
-use pod_midi::tonex::{pedal_map_full_for, pedal_stored, target_has_state, PEDAL_MIDI_MAP_MAX};
+use pod_midi::map::{press_for, Control, Light, MidiMap, Press, Target, ANY_CHANNEL};
+use pod_midi::quick_setup::QuickSetup;
+use pod_midi::tonex::{pedal_map_entry, PedalFw, pedal_map_full_for, pedal_reserved, pedal_stored, target_has_state, PEDAL_MIDI_MAP_MAX};
 use pod_midi::router::Router;
 use std::sync::Arc;
 
-/// What the views need to know about MIDI: the router, if a controller is connected.
+/// The shared crate's tap / hold as core's (the pills and the dialog use core's).
+pub fn core_press(p: Press) -> openrig_core::Press {
+    match p {
+        Press::Any => openrig_core::Press::Any,
+        Press::Tap => openrig_core::Press::Tap,
+        Press::Hold => openrig_core::Press::Hold,
+    }
+}
+
+/// Core's tap / hold as the shared crate's.
+pub fn map_press(p: openrig_core::Press) -> Press {
+    match p {
+        openrig_core::Press::Any => Press::Any,
+        openrig_core::Press::Tap => Press::Tap,
+        openrig_core::Press::Hold => Press::Hold,
+    }
+}
+
+/// What the views need to know about MIDI: the router holding the mappings (also with no
+/// controller connected: see [`controller_connected`]).
 pub type Midi<'a> = Option<&'a Router>;
+
+fn connected_id() -> egui::Id {
+    egui::Id::new("tonex_midi_controller_connected")
+}
+
+/// Says for this frame whether a MIDI controller is connected to the computer (MIDI Learn needs one).
+pub fn set_controller_connected(ctx: &egui::Context, connected: bool) {
+    ctx.data_mut(|d| d.insert_temp(connected_id(), connected));
+}
+
+/// A MIDI controller is connected to the computer this frame.
+pub fn controller_connected(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(connected_id())).unwrap_or(false)
+}
+
+fn pedal_fw_id() -> egui::Id {
+    egui::Id::new("tonex_pedal_fw")
+}
+
+/// Says for this frame which firmware the pedal runs, for what its MIDI map can hold: before
+/// v1.3.46 it keeps channel 1's CC 14–36 and Program Change 0–15 for OpenRig
+/// (`pod_midi::tonex::pedal_reserved`), before v1.3.47 it can't run MMC commands.
+pub fn set_pedal_fw(ctx: &egui::Context, fw: PedalFw) {
+    ctx.data_mut(|d| d.insert_temp(pedal_fw_id(), fw));
+}
+
+/// The pedal's firmware this frame ([`PedalFw::CURRENT`] when unknown).
+pub fn pedal_fw(ctx: &egui::Context) -> PedalFw {
+    ctx.data(|d| d.get_temp::<PedalFw>(pedal_fw_id())).unwrap_or_default()
+}
+
+/// What a MIDI message does to `target`.
+pub fn role_of(target: &Target) -> MidiRole {
+    if target.is_switch() {
+        MidiRole::Switch
+    } else if matches!(
+        target,
+        Target::TonexParam { .. }
+            | Target::TonexFxParam { .. }
+            | Target::TonexSplitBlend
+            | Target::TonexLoopLevel { .. }
+            | Target::TonexLoopTone { .. }
+    ) {
+        MidiRole::Knob
+    } else {
+        MidiRole::Button
+    }
+}
+
+/// The messages `target` can be assigned to by hand: knobs follow a CC's value; Audio Freeze can
+/// be held, so it needs a release (no program change or MMC); other buttons take any of the four.
+pub fn manual_kinds(target: &Target) -> Vec<MidiKind> {
+    if !target.is_tonex() {
+        return Vec::new();
+    }
+    match (role_of(target), target) {
+        (MidiRole::Knob, _) => vec![MidiKind::Cc],
+        (_, Target::TonexFreezeTrigger) => vec![MidiKind::Cc, MidiKind::Note],
+        _ => vec![MidiKind::Cc, MidiKind::Note, MidiKind::Program, MidiKind::Mmc],
+    }
+}
+
+/// `control` as the dialog shows it.
+pub fn manual_of(control: Control, by_value: bool, press: Press) -> ManualMidi {
+    let (kind, number) = match control {
+        Control::Note { note, .. } => (MidiKind::Note, note),
+        Control::Cc { cc, .. } => (MidiKind::Cc, cc),
+        Control::Pc { program, .. } => (MidiKind::Program, program),
+        Control::Mmc { cmd } => (MidiKind::Mmc, cmd),
+    };
+    let ch = control.channel();
+    ManualMidi { kind, channel: (ch != ANY_CHANNEL).then_some(ch & 0x0f), number: number & 0x7f, by_value, press: core_press(press) }
+}
+
+/// The control a dialog value stands for.
+pub fn control_of_manual(v: &ManualMidi) -> Control {
+    let channel = v.channel.map(|c| c & 0x0f).unwrap_or(ANY_CHANNEL);
+    let n = v.number & 0x7f;
+    match v.kind {
+        MidiKind::Cc => Control::Cc { channel, cc: n },
+        MidiKind::Note => Control::Note { channel, note: n },
+        MidiKind::Program => Control::Pc { channel, program: n },
+        MidiKind::Mmc => Control::Mmc { cmd: n },
+    }
+}
+
+/// The "Assign MIDI manually" dialog for one function.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManualAssign {
+    pub target: Target,
+    pub dialog: ManualMidiDialog,
+}
+
+/// Opens the dialog on `target`'s mapping, or on a suggestion: a CC on channel 1 that nothing
+/// uses yet (channel 2 with firmware before v1.3.46, where channel 1's CC 14–36 belong to OpenRig).
+pub fn manual_dialog_for(target: Target, map: &MidiMap, fw: PedalFw) -> ManualAssign {
+    let kinds = manual_kinds(&target);
+    let value = match map.mappings.iter().find(|m| m.target == target) {
+        Some(m) if kinds.contains(&manual_of(m.control, m.by_value, m.press).kind) => manual_of(m.control, m.by_value, m.press),
+        _ => {
+            let channel = if fw.legacy_cc() { 1 } else { 0 };
+            let used = |cc: u8| map.mappings.iter().any(|m| matches!(m.control, Control::Cc { cc: c, .. } if c == cc) && m.control.overlaps(Control::Cc { channel, cc }));
+            let number = (20..=119).chain(0..20).find(|&cc| !used(cc)).unwrap_or(20);
+            ManualMidi { kind: MidiKind::Cc, channel: Some(channel), number, by_value: false, press: openrig_core::Press::Any }
+        }
+    };
+    let dialog = ManualMidiDialog { function: target.label(), role: role_of(&target), kinds, value };
+    ManualAssign { target, dialog }
+}
+
+/// What to tell the user about assigning `control` to `target` in `map`: what else that message
+/// runs (on its exact channel or any channel, both ways), and whether the pedal can hold it.
+/// `fw`: the pedal's firmware. `press`: when the new mapping runs; the other half of a tap / hold
+/// pair never runs with it, so it isn't named.
+pub fn manual_notes(map: &MidiMap, target: &Target, control: Control, press: Press, fw: PedalFw) -> ManualMidiNotes {
+    let press = press_for(control, target, false, press);
+    let also_runs = map
+        .others_on(control, target)
+        .into_iter()
+        .filter(|m| press.is_any() || m.press != press.partner())
+        .map(|m| format!("{}{}", m.target.label(), m.press.suffix()))
+        .collect();
+    let warning = if pedal_map_entry(target).is_none() {
+        Some("The pedal can't run this function by itself: it works while OpenRig runs, with the controller on the computer.".to_string())
+    } else if matches!(control, Control::Mmc { .. }) && !fw.runs_mmc() {
+        Some("The pedal's firmware is older than v1.3.47, which can't run MMC commands by itself: this one works only while \
+             OpenRig runs. Update the firmware to have the pedal run it on its own."
+            .to_string())
+    } else if pedal_reserved(control, fw) {
+        Some(match control {
+            Control::Pc { .. } => "The pedal's firmware is older than v1.3.46, which picks presets with program changes 0–15 on channel 1 \
+                 itself, so this one isn't stored on the pedal (it works only while OpenRig runs). Update the firmware, or use channel 2–16."
+                .to_string(),
+            _ => "The pedal's firmware is older than v1.3.46, which OpenRig sets with CC 14–36 on channel 1, so this one isn't stored on \
+                 the pedal (it works only while OpenRig runs). Update the firmware, or use another number or channel 2–16."
+                .to_string(),
+        })
+    } else if pedal_map_full_for(map, target, fw) {
+        Some(format!("The pedal's MIDI memory is full ({PEDAL_MIDI_MAP_MAX} mappings): this one works only while OpenRig runs."))
+    } else {
+        None
+    };
+    ManualMidiNotes { also_runs, warning }
+}
+
+/// Draws the "Assign MIDI manually" dialog while `state` holds one.
+pub fn manual_dialog(ctx: &egui::Context, state: &mut Option<ManualAssign>, midi: Midi, out: &mut Vec<Intent>) {
+    let (Some(a), Some(r)) = (state.as_mut(), midi) else {
+        *state = None;
+        return;
+    };
+    let notes = manual_notes(r.map(), &a.target, control_of_manual(&a.dialog.value), map_press(a.dialog.value.press), pedal_fw(ctx));
+    match manual_midi_dialog(ctx, &mut a.dialog, &notes) {
+        Some(ManualMidiOutcome::Assign(v)) => {
+            out.push(Intent::MidiAssign {
+                target: a.target.clone(),
+                control: control_of_manual(&v),
+                by_value: v.by_value,
+                press: map_press(v.press),
+                replace: false,
+            });
+            *state = None;
+        }
+        Some(ManualMidiOutcome::Replace(v)) => {
+            out.push(Intent::MidiAssign {
+                target: a.target.clone(),
+                control: control_of_manual(&v),
+                by_value: v.by_value,
+                press: map_press(v.press),
+                replace: true,
+            });
+            *state = None;
+        }
+        Some(ManualMidiOutcome::Cancel) => *state = None,
+        None => {}
+    }
+}
 
 #[derive(Clone)]
 struct PublishedMidi {
@@ -42,13 +240,15 @@ fn published(ctx: &egui::Context) -> Option<Arc<PublishedMidi>> {
 pub fn info_published(ctx: &egui::Context, target: &Target) -> MappingInfo {
     let p = published(ctx);
     let map = p.as_ref().and_then(|pm| pm.map.as_ref());
-    let control = map.and_then(|m| m.control_of(target));
+    let mapping = map.and_then(|m| m.mapping_for_target(target));
     MappingInfo {
         key_mappable: target.is_key_mappable(),
         key: crate::key_map::label_for(ctx, target),
-        midi_connected: map.is_some(),
-        midi: control.map(short),
-        midi_long: control.map(describe),
+        midi_connected: map.is_some() && controller_connected(ctx),
+        midi: mapping.map(|m| format!("{}{}", short(m.control), m.press.suffix())),
+        midi_long: mapping.map(|m| format!("{}{}", describe(m.control), m.press.suffix())),
+        midi_manual: if map.is_some() { manual_kinds(target) } else { Vec::new() },
+        press_modes: target.takes_press(),
     }
 }
 
@@ -93,13 +293,15 @@ pub fn badge_published(ui: &mut egui::Ui, target: &Target) {
 
 /// How `target` is mapped right now (menu section and badges).
 pub fn info(ctx: &egui::Context, target: &Target, midi: Midi) -> MappingInfo {
-    let control = midi.and_then(|r| r.map().control_of(target));
+    let mapping = midi.and_then(|r| r.map().mapping_for_target(target));
     MappingInfo {
         key_mappable: target.is_key_mappable(),
         key: crate::key_map::label_for(ctx, target),
-        midi_connected: midi.is_some(),
-        midi: control.map(short),
-        midi_long: control.map(describe),
+        midi_connected: midi.is_some() && controller_connected(ctx),
+        midi: mapping.map(|m| format!("{}{}", short(m.control), m.press.suffix())),
+        midi_long: mapping.map(|m| format!("{}{}", describe(m.control), m.press.suffix())),
+        midi_manual: if midi.is_some() { manual_kinds(target) } else { Vec::new() },
+        press_modes: target.takes_press(),
     }
 }
 
@@ -107,9 +309,12 @@ pub fn info(ctx: &egui::Context, target: &Target, midi: Midi) -> MappingInfo {
 pub fn intent(target: Target, action: MappingAction) -> Intent {
     match action {
         MappingAction::LearnKey => Intent::KeyLearn(target),
+        MappingAction::LearnKeyHold => Intent::KeyLearnHold(target),
         MappingAction::ForgetKey => Intent::KeyForget(target),
         MappingAction::LearnMidi => Intent::MidiLearn(target),
+        MappingAction::LearnMidiHold => Intent::MidiLearnHold(target),
         MappingAction::ForgetMidi => Intent::MidiForget(target),
+        MappingAction::AssignMidi => Intent::MidiAssignOpen(target),
     }
 }
 
@@ -129,18 +334,27 @@ pub fn attach_with(resp: &egui::Response, target: Target, midi: Midi, out: &mut 
 
 /// Spelled out, for menus and lists.
 pub fn describe(control: Control) -> String {
+    let ch = |c: u8| if c == ANY_CHANNEL { "any ch".to_string() } else { format!("ch {}", c + 1) };
     match control {
-        Control::Note { channel, note } => format!("pad {note} (ch {})", channel + 1),
-        Control::Cc { channel, cc } => format!("control {cc} (ch {})", channel + 1),
+        Control::Note { channel, note } => format!("note {note} ({})", ch(channel)),
+        Control::Cc { channel, cc } => format!("CC {cc} ({})", ch(channel)),
+        Control::Pc { channel, program } => format!("program change {program} ({})", ch(channel)),
+        Control::Mmc { cmd } => openrig_midi::mmc::label(cmd),
     }
 }
 
-/// Short, for badges: "N 36", "CC 20" (channel added when it isn't 1).
+/// Short, for badges: "N 36", "CC 20", "PC 5" (channel added when it isn't 1, "·*" for any).
 pub fn short(control: Control) -> String {
-    let ch = |c: u8| if c == 0 { String::new() } else { format!("·{}", c + 1) };
+    let ch = |c: u8| match c {
+        0 => String::new(),
+        ANY_CHANNEL => "·*".to_string(),
+        c => format!("·{}", c + 1),
+    };
     match control {
         Control::Note { channel, note } => format!("N {note}{}", ch(channel)),
         Control::Cc { channel, cc } => format!("CC {cc}{}", ch(channel)),
+        Control::Pc { channel, program } => format!("PC {program}{}", ch(channel)),
+        Control::Mmc { cmd } => openrig_midi::mmc::label(cmd),
     }
 }
 
@@ -157,13 +371,13 @@ fn light_hint(device: &str) -> String {
 }
 
 /// The pedal's own MIDI mapping table: which of `map`'s mappings it holds and runs by itself.
-pub fn pedal_memory(map: &MidiMap) -> DeviceMidiMemory {
-    DeviceMidiMemory { device: "pedal".into(), capacity: PEDAL_MIDI_MAP_MAX, stored: pedal_stored(map) }
+pub fn pedal_memory(map: &MidiMap, fw: PedalFw) -> DeviceMidiMemory {
+    DeviceMidiMemory { device: "pedal".into(), capacity: PEDAL_MIDI_MAP_MAX, stored: pedal_stored(map, fw) }
 }
 
 /// Would learning `target` now find the pedal's MIDI memory full?
-pub fn pedal_full_for(midi: Midi, target: &Target) -> bool {
-    midi.is_some_and(|r| pedal_map_full_for(r.map(), target))
+pub fn pedal_full_for(midi: Midi, target: &Target, fw: PedalFw) -> bool {
+    midi.is_some_and(|r| pedal_map_full_for(r.map(), target, fw))
 }
 
 /// "The pedal's MIDI memory is full" for a learn waiting in `pending`.
@@ -172,13 +386,34 @@ pub fn memory_full_prompt(ctx: &egui::Context, pending: &mut Option<Target>, mid
         *pending = None;
         return;
     };
-    match device_memory_full_prompt(ctx, &pedal_memory(r.map())) {
+    match device_memory_full_prompt(ctx, &pedal_memory(r.map(), pedal_fw(ctx))) {
         Some(true) => {
             out.push(Intent::MidiLearnAnyway(target.clone()));
             *pending = None;
         }
         Some(false) => *pending = None,
         None => {}
+    }
+}
+
+/// "CC 64 (ch 1) is already assigned: replace, add or tap / hold?" while a learn waits for it
+/// ([`Router::pending_learn`]).
+pub fn shared_prompt(ctx: &egui::Context, midi: Midi, out: &mut Vec<Intent>) {
+    let Some((control, target, others)) = midi.and_then(Router::pending_learn) else { return };
+    let prompt = SharedControlPrompt {
+        control: describe(control),
+        function: target.label(),
+        others,
+        tap_hold: midi.and_then(Router::tap_hold_partner).map(Target::label),
+    };
+    use pod_midi::router::SharedChoice;
+    if let Some(c) = shared_control_prompt(ctx, &prompt) {
+        out.push(Intent::MidiResolveLearn(match c {
+            SharedControlChoice::Replace => SharedChoice::Replace,
+            SharedControlChoice::Add => SharedChoice::Add,
+            SharedControlChoice::TapHold => SharedChoice::TapHold,
+            SharedControlChoice::Cancel => SharedChoice::Cancel,
+        }));
     }
 }
 
@@ -190,7 +425,12 @@ pub fn pills(ui: &mut egui::Ui, device: Option<&str>, midi: Midi, pressed: Optio
     let km = crate::key_map::current(ui.ctx());
     let keys: Vec<(MappingRow, Target)> = km
         .as_ref()
-        .map(|d| d.mappings.iter().map(|m| (MappingRow { trigger: m.binding.label(), action: m.target.label() }, m.target.clone())).collect())
+        .map(|d| {
+            d.mappings
+                .iter()
+                .map(|m| (MappingRow { trigger: format!("{}{}", m.binding.label(), m.press.suffix()), action: m.target.label() }, m.target.clone()))
+                .collect()
+        })
         .unwrap_or_default();
     let lit = pod_midi::device::lit_velocity(device.unwrap_or(""));
     let mine: Vec<&pod_midi::map::Mapping> = midi.map(|r| r.map().mappings.iter().filter(|m| m.target.is_tonex()).collect()).unwrap_or_default();
@@ -212,14 +452,16 @@ pub fn pills(ui: &mut egui::Ui, device: Option<&str>, midi: Midi, pressed: Optio
             (MappingRow { trigger: short(m.control), action }, m.target.clone())
         })
         .collect();
+    let connected = controller_connected(ui.ctx());
     let summary = MappingSummary {
         keys: keys.iter().map(|(r, _)| r.clone()).collect(),
-        midi_device: device.map(str::to_string),
+        midi_device: device.map(|d| if connected { d.to_string() } else { format!("{d} (not connected)") }),
         midi: midi_rows.iter().map(|(r, _)| r.clone()).collect(),
         midi_files: midi.is_some(),
+        midi_displays: midi.is_some(),
     };
     let memory = midi.filter(|_| pedal).map(|r| {
-        let all = pedal_memory(r.map());
+        let all = pedal_memory(r.map(), pedal_fw(ui.ctx()));
         let stored = r.map().mappings.iter().zip(all.stored).filter(|(m, _)| m.target.is_tonex()).map(|(_, s)| s).collect();
         DeviceMidiMemory { stored, ..all }
     });
@@ -238,6 +480,11 @@ pub fn pills(ui: &mut egui::Ui, device: Option<&str>, midi: Midi, pressed: Optio
         MidiLight { on: l.on, off: l.off }
     });
     let pressed_row = pressed.and_then(|c| mine.iter().position(|m| m.control == c));
+    // Tap / hold per row, where it means something (a button, not a knob, program change or by-value).
+    let presses: Vec<Option<openrig_core::Press>> = mine
+        .iter()
+        .map(|m| (press_for(m.control, &m.target, m.by_value, Press::Hold) == Press::Hold).then(|| core_press(m.press)))
+        .collect();
     let mut extra = MidiRows {
         lights: shown.clone(),
         hint: light_hint(device.unwrap_or("")),
@@ -245,11 +492,45 @@ pub fn pills(ui: &mut egui::Ui, device: Option<&str>, midi: Midi, pressed: Optio
         pressed_unmapped: pressed.filter(|_| pressed_row.is_none()).map(describe),
         default_light: default_shown,
         apply_default_to_all: false,
+        presses: presses.clone(),
     };
-    let picked = mapping_pills_with_lights(ui, &summary, memory.as_ref(), Some(&mut extra));
+    let by_value: Vec<Option<bool>> = mine.iter().map(|m| m.target.is_switch().then_some(m.by_value)).collect();
+    let mut by_value_edit = by_value.clone();
+    let mut quick = QuickMaps {
+        items: QuickSetup::ALL
+            .iter()
+            .map(|s| QuickMap { label: s.label().into(), detail: s.detail(), note: s.note().into() })
+            .collect(),
+        picked: None,
+    };
+    let picked = mapping_pills_full(
+        ui,
+        &summary,
+        memory.as_ref(),
+        Some(&mut extra),
+        Some(&mut by_value_edit),
+        midi.is_some().then_some(&mut quick),
+    );
+    if let Some((i, channel)) = quick.picked {
+        out.push(Intent::MidiQuickSetup { setup: QuickSetup::ALL[i], channel: channel.unwrap_or(ANY_CHANNEL) });
+    }
+    for ((m, before), after) in mine.iter().zip(&by_value).zip(&by_value_edit) {
+        if let (Some(b), Some(a)) = (before, after) {
+            if b != a {
+                out.push(Intent::MidiSetByValue(m.target.clone(), *a));
+            }
+        }
+    }
     if extra.default_light != default_shown {
         if let Some(d) = extra.default_light {
             out.push(Intent::MidiSetDefaultLight(Some(Light { on: d.on, off: d.off })));
+        }
+    }
+    for ((m, before), after) in mine.iter().zip(&presses).zip(&extra.presses) {
+        if let (Some(b), Some(a)) = (before, after) {
+            if b != a {
+                out.push(Intent::MidiSetPress(m.target.clone(), map_press(*a)));
+            }
         }
     }
     if extra.apply_default_to_all {
@@ -258,7 +539,7 @@ pub fn pills(ui: &mut egui::Ui, device: Option<&str>, midi: Midi, pressed: Optio
     for ((m, before), after) in mine.iter().zip(&shown).zip(&extra.lights) {
         if let (Some(_), Some(a)) = (before, after) {
             if before != after {
-                out.push(Intent::MidiSetLight(m.control, Some(Light { on: a.on, off: a.off })));
+                out.push(Intent::MidiSetLight(m.target.clone(), Some(Light { on: a.on, off: a.off })));
             }
         }
     }
@@ -270,7 +551,74 @@ pub fn pills(ui: &mut egui::Ui, device: Option<&str>, midi: Midi, pressed: Optio
         Some(PillAction::ExportMidi) => Intent::MidiExport,
         Some(PillAction::ImportMidi) => Intent::MidiImport,
         Some(PillAction::ReconnectMidi) => Intent::MidiReconnect,
+        Some(PillAction::ControllerDisplays) => Intent::ControllerDisplays,
         None => return,
     };
     out.push(intent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dialog_warns_about_shared_messages_both_ways_and_keeps_channel_1_free_from_v1_3_46() {
+        let mut map = MidiMap::default();
+        let cc20 = Control::Cc { channel: 0, cc: 20 };
+        map.assign(cc20, Target::TonexTuner);
+        // Any channel over an exact-channel mapping, and the other way round: both warn.
+        let n = manual_notes(&map, &Target::TonexBypass, cc20.with_channel(ANY_CHANNEL), Press::Any, PedalFw::CURRENT);
+        assert_eq!(n.also_runs, vec![Target::TonexTuner.label()]);
+        map.assign(Control::Note { channel: ANY_CHANNEL, note: 60 }, Target::TonexTrails);
+        let n = manual_notes(&map, &Target::TonexBypass, Control::Note { channel: 4, note: 60 }, Press::Any, PedalFw::CURRENT);
+        assert_eq!(n.also_runs, vec![Target::TonexTrails.label()]);
+        assert!(manual_notes(&map, &Target::TonexTuner, cc20, Press::Any, PedalFw::CURRENT).also_runs.is_empty(), "its own mapping isn't 'also'");
+        // From v1.3.46, channel 1's CC 14–36 and PC 0–15 are the user's: no warning, stored on the pedal.
+        assert_eq!(manual_notes(&map, &Target::TonexBypass, Control::Pc { channel: 0, program: 0 }, Press::Any, PedalFw::CURRENT).warning, None);
+        let old = manual_notes(&map, &Target::TonexBypass, Control::Pc { channel: 0, program: 0 }, Press::Any, PedalFw(Some((1, 3, 40))));
+        assert!(old.warning.is_some_and(|w| w.contains("older than v1.3.46")));
+        // The suggestion starts on channel 1 now (channel 2 for older firmware) and skips a CC in use.
+        let d = manual_dialog_for(Target::TonexSave, &map, PedalFw::CURRENT).dialog.value;
+        assert_eq!((d.channel, d.number), (Some(0), 21));
+        assert_eq!(manual_dialog_for(Target::TonexSave, &map, PedalFw(Some((1, 3, 40)))).dialog.value.channel, Some(1));
+    }
+
+    #[test]
+    fn an_mmc_button_is_named_offered_by_hand_and_app_only_on_older_firmware() {
+        let play = Control::Mmc { cmd: 0x02 };
+        assert_eq!(describe(play), "MMC Play");
+        assert_eq!(short(Control::Mmc { cmd: 0x04 }), "MMC Fast Forward");
+        // Buttons can be assigned to an MMC command by hand; a knob or Audio Freeze (held) can't.
+        assert!(manual_kinds(&Target::TonexPreset { slot: 0 }).contains(&MidiKind::Mmc));
+        assert!(!manual_kinds(&Target::TonexParam { cc: 18 }).contains(&MidiKind::Mmc));
+        assert!(!manual_kinds(&Target::TonexFreezeTrigger).contains(&MidiKind::Mmc));
+        let v = manual_of(play, false, Press::Any);
+        assert_eq!((v.kind, v.number, v.channel), (MidiKind::Mmc, 0x02, None));
+        assert_eq!(control_of_manual(&v), play, "the dialog round-trips it");
+        // The pedal runs it by itself from v1.3.47; before, it says so.
+        let map = MidiMap::default();
+        assert_eq!(manual_notes(&map, &Target::TonexBypass, play, Press::Any, PedalFw::CURRENT).warning, None);
+        let old = manual_notes(&map, &Target::TonexBypass, play, Press::Any, PedalFw(Some((1, 3, 46))));
+        assert!(old.warning.is_some_and(|w| w.contains("older than v1.3.47") && w.contains("only while")));
+    }
+
+    #[test]
+    fn tap_and_hold_show_in_the_dialog_and_badges() {
+        let stomp = Control::Cc { channel: 0, cc: 80 };
+        let mut r = Router::new(MidiMap::default());
+        r.assign(stomp, Target::TonexTapTempo, false, Press::Tap);
+        r.assign(stomp, Target::TonexTuner, false, Press::Hold);
+        let a = manual_dialog_for(Target::TonexTuner, r.map(), PedalFw::CURRENT);
+        assert_eq!(a.dialog.value.press, openrig_core::Press::Hold, "the dialog opens on the mapping's hold");
+        assert_eq!(map_press(core_press(Press::Tap)), Press::Tap);
+        let ctx = egui::Context::default();
+        let info = info(&ctx, &Target::TonexTuner, Some(&r));
+        assert_eq!(info.midi.as_deref(), Some("CC 80 hold"));
+        assert!(info.press_modes, "a button offers Learn MIDI for Hold");
+        assert!(!super::info(&ctx, &Target::TonexParam { cc: 18 }, Some(&r)).press_modes, "a knob doesn't");
+        let notes = manual_notes(r.map(), &Target::TonexSave, stomp, Press::Any, PedalFw::CURRENT);
+        assert_eq!(notes.also_runs, vec!["ToneX tap tempo tap".to_string(), "ToneX tuner on/off hold".to_string()], "an on-press mapping runs with both halves");
+        let notes = manual_notes(r.map(), &Target::TonexTuner, stomp, Press::Hold, PedalFw::CURRENT);
+        assert!(notes.also_runs.is_empty(), "the tap half never runs with the hold: {:?}", notes.also_runs);
+    }
 }

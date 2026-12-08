@@ -13,7 +13,12 @@
 
 /* ---- stubs (only reached through functions the linker drops) --------------------------- */
 int sdram_ok(void) { return 1; }
-void *sdram_alloc(size_t n) { return calloc(1, n); }
+/* Real SDRAM is not zero after power-up: hand out memory full of noise, like the chip does. */
+void *sdram_alloc(size_t n) {
+    uint8_t *p = malloc(n);
+    for (size_t i = 0; p && i < n; i++) p[i] = (uint8_t)(rand() & 0xFF);
+    return p;
+}
 
 /* ---- helpers -------------------------------------------------------------------------- */
 static int g_failed;
@@ -23,8 +28,8 @@ static void setup(void) {
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
         free(g_dly_sdram_l[k]);
         free(g_dly_sdram_r[k]);
-        g_dly_sdram_l[k] = calloc(DELAY_SDRAM_SAMPLES, sizeof(int16_t));
-        g_dly_sdram_r[k] = calloc(DELAY_SDRAM_SAMPLES, sizeof(int16_t));
+        g_dly_sdram_l[k] = calloc(DELAY_SDRAM_SAMPLES, sizeof(fxs_t));
+        g_dly_sdram_r[k] = calloc(DELAY_SDRAM_SAMPLES, sizeof(fxs_t));
     }
     g_dly_sdram_ok = 1u;
     dly_layout_reset(); /* what the end of a full reset does: every line silent */
@@ -122,7 +127,22 @@ static void test_reset_job_clears_only_what_was_used(void) {
     CHECK(steps < 10u); /* full lines would take 32 steps */
 }
 
+static void test_power_up_noise_is_cleared(void) {
+    printf("at power-up SDRAM holds noise: claiming the lines clears it, so a delay that starts on is silent\n");
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        free(g_dly_sdram_l[k]); free(g_dly_sdram_r[k]);
+        g_dly_sdram_l[k] = g_dly_sdram_r[k] = NULL;
+    }
+    CHECK(dly_sdram_claim() == 1);
+    g_dly_sdram_ok = 1u;
+    dly_layout_reset();
+    fx_set_delay_needs(DELAY_SDRAM_SAMPLES, DELAY_SDRAM_SAMPLES); /* both delays on, longest time */
+    CHECK(loud(0, 0u, DELAY_SDRAM_SAMPLES) == 0u);
+    CHECK(loud(1, 0u, DELAY_SDRAM_SAMPLES) == 0u);
+}
+
 int main(void) {
+    test_power_up_noise_is_cleared();
     test_after_reset_clears_nothing();
     test_off_then_on_finds_silence();
     test_grow_before_tidy_clears_old_echoes();

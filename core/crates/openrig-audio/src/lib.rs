@@ -10,6 +10,11 @@
 //!   - **Windows 10/11 `IAudioClient3` Low-Latency Shared** at the driver's minimum hardware period
 //!     so users can play along with YouTube/Spotify/DAWs with minimal lag.
 //!   - **MMCSS `"Pro Audio"`** thread scheduling on dedicated event-driven capture & render threads.
+//! - **macOS:** Core Audio HAL IOProcs with per-process buffer sizes and Mach real-time threads.
+//! - **Linux (`alsa` feature, default):** direct ALSA `hw:` devices at 64-frame periods with mmap
+//!   access and in-place xrun recovery, PipeWire / PulseAudio through ALSA's plugins for desktop
+//!   use (and as the fallback when the server holds a card), `SCHED_FIFO` worker threads (directly
+//!   or via rtkit, `rtkit` feature). Built without `alsa`, Linux gets a stub that lists nothing.
 //! - **Adaptive Sample-Rate & Clock-Drift Compensation:** Lock-free SPSC ring buffer + 4-point
 //!   Catmull-Rom cubic fractional resampler steered by a PI loop keeps two independent quartz
 //!   hardware clocks locked cleanly with zero clicks, supporting arbitrary rate mismatches (e.g.
@@ -31,6 +36,9 @@ pub use backend::{list_endpoints, resolve_endpoint};
 /// A device's own output volume control (macOS); the DI looper shows it when the device has one.
 #[cfg(target_os = "macos")]
 pub use backend::{device_volume, set_device_volume, DeviceVolume};
+/// How the audio threads' real-time request went (Linux: direct `SCHED_FIFO`, rtkit, or neither).
+#[cfg(all(target_os = "linux", feature = "alsa"))]
+pub use backend::{realtime_status, RealtimeStatus};
 pub use bridge::{DualRigBridge, DualRigConfig, DualRigTelemetry};
 pub use pull::{CaptureSource, PullCapture, PullCaptureConfig};
 pub use push::{PushRender, PushRenderConfig};

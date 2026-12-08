@@ -16,12 +16,21 @@ pub fn section(ui: &mut egui::Ui, title: &str) {
 /// Text size of choice rows ([`choice_label`] + [`choice`]), the same in every app and panel.
 const CHOICE_TEXT: f32 = 12.0;
 
+/// Height of the controls in a choice or toolbar row. Small items in such a row (lights, colour
+/// swatches, [`choice_label`]) take this height and draw centred in it, so they line up with the
+/// buttons' middle instead of the top of the row.
+pub fn choice_row_height(ui: &egui::Ui) -> f32 {
+    let text_h = ui.fonts(|f| f.row_height(&egui::FontId::proportional(CHOICE_TEXT)));
+    (text_h + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y)
+}
+
 /// Label in front of a row of exclusive choices, e.g. "View:" or "Footswitch:".
 pub fn choice_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
     // Centred on the height of the controls next to it, so its text lines up with theirs.
-    let text_h = ui.fonts(|f| f.row_height(&egui::FontId::proportional(CHOICE_TEXT)));
-    let h = (text_h + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y);
-    ui.allocate_ui_with_layout(vec2(0.0, h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+    let h = choice_row_height(ui);
+    // In the parent's direction, so it also sits right in a right-to-left row.
+    let layout = if ui.layout().prefer_right_to_left() { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+    ui.allocate_ui_with_layout(vec2(0.0, h), layout, |ui| {
         ui.label(RichText::new(text).size(CHOICE_TEXT).color(theme::MUTED))
     })
     .inner

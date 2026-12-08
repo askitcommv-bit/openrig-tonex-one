@@ -2,6 +2,7 @@ pub mod comp_card;
 pub mod firmware;
 pub mod knob_menu;
 pub mod midi_menu;
+pub mod mtap_editor;
 pub mod status_bar;
 pub mod tone3000;
 pub mod tonex;

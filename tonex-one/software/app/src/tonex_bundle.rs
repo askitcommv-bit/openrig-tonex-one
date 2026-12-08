@@ -4,8 +4,9 @@
 //!   - Complete Backup (`.txbackup` — all Setlists + FX Favorites + Hardware Settings)
 //!
 //! Every referenced `.nam` / `.namb` capture and `.wav` Cab IR is embedded (base64, deduplicated)
-//! inside the bundle and unpacked cleanly into `pod_store::data_dir()/imported/` on import so any
-//! shared preset, setlist, or backup works out-of-the-box on another PC!
+//! inside the bundle and unpacked into `pod_store::data_dir()/imported/<hash>/<original name>` on
+//! import, so any shared preset, setlist, or backup works on another PC and every capture keeps its
+//! own name (the Amp / NAM card shows the capture's file name).
 
 use crate::fx_favorites::FxPresetEntry;
 use crate::tonex::{TonexPreset, TonexSetlist};
@@ -85,6 +86,32 @@ const BUNDLE_FORMAT: &str = "tonex-one-open-bundle";
 const BUNDLE_VERSION: u32 = 1;
 const EMBED_PREFIX: &str = "embedded://";
 
+/// Where imported bundles unpack their NAM / IR files.
+fn imported_dir() -> PathBuf {
+    pod_store::data_dir().join("imported")
+}
+
+/// `name` without the prefix a pre-v1.4.75 import gave it. That import wrote each file as
+/// `<first 8 hex digits of its content hash>_<name>`, so a prefix equal to the file's own hash
+/// (`hash`, [`fnv1a_64`] of its bytes) is always ours: dropping it on export and on import gives
+/// the capture its name back and never stacks prefixes. Any other name is kept as it is.
+fn without_import_prefix(name: &str, hash: u64) -> &str {
+    name.strip_prefix(&format!("{:08x}_", hash >> 32)).filter(|n| !n.is_empty()).unwrap_or(name)
+}
+
+/// `name` as a file on any OS: only what Windows, macOS or Linux can't store is replaced
+/// (`\ / : * ? " < > |` and control characters; no trailing dot or space), at most 120 characters.
+/// Accents and other letters stay, so the capture's name reads as its maker wrote it.
+fn disk_file_name(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .take(120)
+        .map(|c| if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect();
+    let s = s.trim_end_matches(['.', ' ']).trim_start();
+    if s.is_empty() { "file.bin".into() } else { s.to_string() }
+}
+
 fn embed_path(opt: &mut Option<String>, files: &mut BTreeMap<String, EmbeddedFile>) {
     let Some(raw_path) = opt.clone() else { return };
     if raw_path.starts_with(EMBED_PREFIX) {
@@ -92,12 +119,9 @@ fn embed_path(opt: &mut Option<String>, files: &mut BTreeMap<String, EmbeddedFil
     }
     let p = Path::new(&raw_path);
     let Ok(bytes) = std::fs::read(p) else { return };
-    let fname = p
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asset.bin")
-        .to_string();
-    let key = format!("{:016x}_{}", fnv1a_64(&bytes), sanitize_filename(&fname));
+    let hash = fnv1a_64(&bytes);
+    let fname = without_import_prefix(p.file_name().and_then(|s| s.to_str()).unwrap_or("asset.bin"), hash).to_string();
+    let key = format!("{hash:016x}_{}", sanitize_filename(&fname));
     files.entry(key.clone()).or_insert_with(|| EmbeddedFile {
         filename: fname,
         data_b64: b64_encode(&bytes),
@@ -123,12 +147,15 @@ fn unpack_path(opt: &mut Option<String>, files: &BTreeMap<String, EmbeddedFile>,
         *opt = None;
         return;
     };
-    let safe_name = sanitize_filename(&ef.filename);
+    // One folder per file content, the file under its own name: no clashes, and the name the
+    // app shows (the file name) is the capture's, not a hash.
     let short_hash = key.split('_').next().unwrap_or("asset");
-    let dst_name = format!("{}_{}", &short_hash[..short_hash.len().min(8)], safe_name);
-    let dst: PathBuf = out_dir.join(dst_name);
+    let dir = out_dir.join(&short_hash[..short_hash.len().min(16)]);
+    // A bundle exported from files an older import unpacked still carries their prefix.
+    let name = u64::from_str_radix(short_hash, 16).map_or(ef.filename.as_str(), |h| without_import_prefix(&ef.filename, h));
+    let dst: PathBuf = dir.join(disk_file_name(name));
     if !dst.exists() {
-        let _ = std::fs::create_dir_all(out_dir);
+        let _ = std::fs::create_dir_all(&dir);
         let _ = pod_store::write_atomic(&dst, &bytes);
     }
     *opt = Some(dst.to_string_lossy().into_owned());
@@ -195,27 +222,31 @@ pub fn export_full_backup(path: &Path, mut payload: BundlePayload) -> Result<usi
 }
 
 pub fn import_bundle(path: &Path) -> Result<(BundlePayload, usize)> {
+    import_bundle_into(path, &imported_dir())
+}
+
+/// [`import_bundle`], unpacking the embedded files into `out_dir`.
+fn import_bundle_into(path: &Path, out_dir: &Path) -> Result<(BundlePayload, usize)> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut bundle: TonexBundle =
         serde_json::from_str(&text).with_context(|| format!("parsing {} as ToneX bundle", path.display()))?;
     if bundle.format != BUNDLE_FORMAT {
         bail!("Unrecognized bundle format \"{}\"", bundle.format);
     }
-    let out_dir = pod_store::data_dir().join("imported");
     let n_files = bundle.files.len();
     match &mut bundle.payload {
         BundlePayload::Preset { preset } => {
-            unpack_preset_assets(preset, &bundle.files, &out_dir);
+            unpack_preset_assets(preset, &bundle.files, out_dir);
         }
         BundlePayload::Setlist { setlist } => {
             for p in &mut setlist.slots {
-                unpack_preset_assets(p, &bundle.files, &out_dir);
+                unpack_preset_assets(p, &bundle.files, out_dir);
             }
         }
         BundlePayload::FullBackup { setlists, .. } => {
             for sl in setlists {
                 for p in &mut sl.slots {
-                    unpack_preset_assets(p, &bundle.files, &out_dir);
+                    unpack_preset_assets(p, &bundle.files, out_dir);
                 }
             }
         }
@@ -308,4 +339,88 @@ fn b64_decode(input: &str) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("openrig-bundle-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn stem(p: &Option<String>) -> String {
+        Path::new(p.as_deref().unwrap()).file_stem().unwrap().to_string_lossy().into_owned()
+    }
+
+    /// A full restore lost the NAM's name: files came back as `<hash>_<name>` and the Amp / NAM
+    /// card shows the file name. Export, import, and the capture is called what it was.
+    #[test]
+    fn a_restored_backup_keeps_every_capture_and_ir_name() {
+        let src = scratch("src");
+        let (nam, ir) = (src.join("3_Plexi Crunch \u{e9}t\u{e9}.nam"), src.join("V30 SM57.wav"));
+        std::fs::write(&nam, b"nam bytes").unwrap();
+        std::fs::write(&ir, b"ir bytes").unwrap();
+        let preset = TonexPreset {
+            capture_path: Some(nam.to_string_lossy().into_owned()),
+            cab1_ir_path: Some(ir.to_string_lossy().into_owned()),
+            ..TonexPreset::default()
+        };
+        let file = src.join("one.txpreset");
+        export_preset(&file, preset).unwrap();
+
+        let out = scratch("out");
+        let (payload, n) = import_bundle_into(&file, &out).unwrap();
+        assert_eq!(n, 2);
+        let BundlePayload::Preset { preset } = payload else { panic!("not a preset bundle") };
+        assert_eq!(stem(&preset.capture_path), "3_Plexi Crunch \u{e9}t\u{e9}");
+        assert_eq!(stem(&preset.cab1_ir_path), "V30 SM57");
+        assert_eq!(std::fs::read(preset.capture_path.as_deref().unwrap()).unwrap(), b"nam bytes");
+
+        // Importing it again reuses the same files.
+        let (again, _) = import_bundle_into(&file, &out).unwrap();
+        let BundlePayload::Preset { preset: p2 } = again else { panic!("not a preset bundle") };
+        assert_eq!(p2.capture_path, preset.capture_path);
+    }
+
+    /// Files a pre-v1.4.75 import left as `<8 hex of their hash>_<name>` lose that prefix: on
+    /// export, and on import of a backup that was made from them. Restoring fixes the name instead
+    /// of stacking another prefix.
+    #[test]
+    fn an_old_import_prefix_is_dropped_on_export_and_import() {
+        let bytes = b"capture bytes";
+        let h = fnv1a_64(bytes);
+        let old_name = format!("{:08x}_3_Plexi Crunch.nam", h >> 32);
+        assert_eq!(without_import_prefix(&old_name, h), "3_Plexi Crunch.nam");
+        // A name that only looks like it (another hash) is the user's: it stays.
+        assert_eq!(without_import_prefix("deadbeef_3_Plexi Crunch.nam", h), "deadbeef_3_Plexi Crunch.nam");
+
+        // Export from an old-style file: the bundle stores the capture's own name.
+        let dir = scratch("old");
+        let old = dir.join(&old_name);
+        std::fs::write(&old, bytes).unwrap();
+        let mut files = BTreeMap::new();
+        let mut path = Some(old.to_string_lossy().into_owned());
+        embed_path(&mut path, &mut files);
+        assert_eq!(files.values().next().unwrap().filename, "3_Plexi Crunch.nam");
+
+        // Import a bundle an older version made from that file (prefix inside): own name again.
+        let key = format!("{h:016x}_{}", sanitize_filename(&old_name));
+        let mut legacy = BTreeMap::new();
+        legacy.insert(key.clone(), EmbeddedFile { filename: old_name.clone(), data_b64: b64_encode(bytes) });
+        let mut p = Some(format!("{EMBED_PREFIX}{key}"));
+        unpack_path(&mut p, &legacy, &scratch("old-out"));
+        assert_eq!(stem(&p), "3_Plexi Crunch");
+    }
+
+    #[test]
+    fn disk_names_keep_letters_and_drop_only_what_no_os_stores() {
+        assert_eq!(disk_file_name("Fender Twin \u{e9}t\u{e9}.nam"), "Fender Twin \u{e9}t\u{e9}.nam");
+        assert_eq!(disk_file_name("a/b:c*d?.nam"), "a_b_c_d_.nam");
+        assert_eq!(disk_file_name("name. "), "name");
+        assert_eq!(disk_file_name(""), "file.bin");
+    }
 }

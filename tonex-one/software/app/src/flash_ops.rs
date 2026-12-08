@@ -8,6 +8,7 @@
 use crate::sdp::{
     BUNDLED_BOOT_STUB, BUNDLED_COLD_BIN, BUNDLED_FW_BIN, BUNDLED_FW_VERSION, BUNDLED_NAMB_BIN,
 };
+use crate::pedal_session::poll_flash;
 use pod_midi::tonex::{crc32_ieee, sha256_bytes, sha256_hex, TonexEvent, TonexMidi};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -248,7 +249,7 @@ fn fetch_fcb_512(dev: &mut TonexMidi, cancel: &AtomicBool) -> Result<[u8; 512], 
                 return Err("Install cancelled before writing flash.".into());
             }
             if let Some(TonexEvent::FlashFcbPart { part, data }) =
-                dev.poll_timeout(Duration::from_millis(80))
+                poll_flash(dev, Duration::from_millis(80))?
             {
                 if part == 0x7F {
                     return Err("Pedal could not initialize QSPI flash to read FCB.".into());
@@ -391,7 +392,7 @@ fn begin_flash_write(
             return Err("Operation cancelled before writing flash.".into());
         }
         if let Some(TonexEvent::FlashWriteBeginAck { ok }) =
-            dev.poll_timeout(Duration::from_millis(80))
+            poll_flash(dev, Duration::from_millis(80))?
         {
             if ok {
                 *unlocked = true;
@@ -460,7 +461,7 @@ fn stream_sectors(
             let mut ack_status: Option<u8> = None;
             while Instant::now() < deadline {
                 if let Some(TonexEvent::FlashSectorAck { status }) =
-                    dev.poll_timeout(Duration::from_millis(50))
+                    poll_flash(dev, Duration::from_millis(50))?
                 {
                     ack_status = Some(status);
                     break;
@@ -555,7 +556,7 @@ fn wait_write_end(
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Some(TonexEvent::FlashWriteEndAck { ok, sha256 }) =
-            dev.poll_timeout(Duration::from_millis(100))
+            poll_flash(dev, Duration::from_millis(100))?
         {
             if !ok {
                 return Err("Pedal hardware SHA-256 verification failed.".into());

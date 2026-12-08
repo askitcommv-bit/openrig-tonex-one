@@ -6,6 +6,8 @@ Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite
 
 **📖 [User guide and manual](https://askit.fun/openrig/tonex-one/#pedal-guide)**: footswitch modes, ALT functions, what the lights mean, the looper, Pedalboard mode, MIDI and the app, with a page for each ([Footswitch](https://askit.fun/openrig/tonex-one/#pg-footswitch) · [Lights](https://askit.fun/openrig/tonex-one/#pg-lights) · [Looper](https://askit.fun/openrig/tonex-one/#pg-looper) · [Pedalboard](https://askit.fun/openrig/tonex-one/#pg-pedalboard) · [MIDI](https://askit.fun/openrig/tonex-one/#pg-midi) · [The app](https://askit.fun/openrig/tonex-one/#pg-app)).
 
+**🎛️ [SysEx controller protocol](tonex-one/nam-a2/docs/sysex-protocol.md)**: for building controllers that plug into the pedal's USB port (footswitch boards, touchscreens, scripts): presets with names, parameters, effect blocks, tuner, meters and looper, stable across firmware updates. Every effect and its settings are in [`sysex-catalog.json`](tonex-one/nam-a2/docs/sysex-catalog.json).
+
 > [!CAUTION]
 > **USE ENTIRELY AT YOUR OWN RISK — NO WARRANTY, NO LIABILITY**
 >
@@ -21,11 +23,11 @@ Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite
 Get the latest version from **[Releases](https://github.com/askitcommv-bit/openrig-tonex-one/releases/latest)**.
 
 **Windows**
-- `OpenRig-for-ToneX-One-v1.4.20.exe`
-- `OpenRig-for-ToneX-One-v1.4.20.exe.sha256`
+- `OpenRig-for-ToneX-One-v1.4.76.exe`
+- `OpenRig-for-ToneX-One-v1.4.76.exe.sha256`
 
 **macOS 11 or later (experimental)**: one universal app for Apple Silicon and Intel, built on GitHub's Mac runners. It is attached to the release a few minutes after it's published.
-- `OpenRig-for-ToneX-One-v1.4.20-macOS.dmg` (or `.zip`), each with a `.sha256`
+- `OpenRig-for-ToneX-One-v1.4.76-macOS.dmg` (or `.zip`), each with a `.sha256`
 - The app isn't notarized yet, so macOS refuses it the first time: open **System Settings → Privacy & Security** and click **Open Anyway** once. The `.dmg` has a "Read Me First" with the steps.
 
 You might also need to run this command after you have allowed it in security settings;
@@ -56,8 +58,8 @@ The app has a built-in updater: it checks this repository's releases and verifie
 ## Repository Layout
 
 - [`tonex-one/software/`](tonex-one/software/) — Rust / `egui` desktop editor (`OpenRig for ToneX One`)
-- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) — Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.3.8`)
-- [`core/`](core/) — Shared hardware-agnostic Rust crates (`openrig-core` and `openrig-audio`)
+- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) — Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.3.49`)
+- [`core/`](core/) — Shared hardware-agnostic Rust crates (`openrig-core`, `openrig-audio`, `openrig-midi`, `openrig-fx`, `openrig-nam`)
 
 ## Build from Source
 
@@ -128,7 +130,7 @@ Because Linux distributions vary widely, prebuilt Linux binaries are not provide
 ### Core Unit Tests
 
 ```bash
-cargo test --manifest-path core/Cargo.toml -p openrig-audio -p openrig-core
+cargo test --manifest-path core/Cargo.toml -p openrig-audio -p openrig-core -p openrig-midi -p openrig-fx -p openrig-nam
 ```
 
 ## Credits & License

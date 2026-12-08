@@ -225,6 +225,8 @@ fn negotiate(dev: AudioObjectID, flow: Flow, mode: LatencyMode, buffer: BufferPr
         // What sits between us and the device: our render queue's ceiling (see `queue_capacity`).
         buffer_frames: period_frames * 4,
         period_frames,
+        // The render side keeps two IO cycles queued (see `RenderStream::target_queue_frames`).
+        queue_frames: period_frames * 2,
         fallback_reason,
     })
 }

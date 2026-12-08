@@ -48,6 +48,27 @@ pub fn show(
                                     .color(cpu_col),
                             );
                         } else {
+                            // No pedal to measure it: the same number worked out from the chain (r/tonex #114)
+                            let est = tonex.cpu_estimate();
+                            let pct = est.percent();
+                            let col = if pct >= 88 { theme::ERR } else if pct >= 72 { theme::WARN } else { theme::MUTED };
+                            let mut tip = format!(
+                                "Estimated: the pedal isn't connected, so this adds up what each block costs on it                                  (measured on firmware v1.3.46). Bypassed blocks cost nothing.
+
+Base  {:.0}%",
+                                pod_midi::tonex_cpu::BASE
+                            );
+                            for &(blk, eff, cost) in &est.parts {
+                                tip.push_str(&format!("
+{}  {:.0}%", cpu_part_name(blk, eff), cost));
+                            }
+                            if pct >= 95 {
+                                tip.push_str("
+
+Over ~95% the pedal can crackle: bypass a block or use one amp.");
+                            }
+                            ui.label(RichText::new(format!("≈{pct}% CPU")).monospace().size(12.0).strong().color(col))
+                                .on_hover_text(tip);
                             ui.label(RichText::new("(Offline)").size(12.0).color(theme::MUTED));
                         }
                     });
@@ -174,4 +195,10 @@ pub fn show(
                 },
             );
         });
+}
+
+/// A line of the offline CPU estimate's breakdown: the block's type (its slot when that differs).
+fn cpu_part_name(blk: usize, eff: usize) -> String {
+    let kind = crate::tonex::block_category_title(eff);
+    if blk == eff { kind.to_string() } else { format!("{kind} (in {}'s slot)", crate::tonex::block_category_title(blk)) }
 }

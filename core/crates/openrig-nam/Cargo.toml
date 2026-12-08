@@ -1,0 +1,17 @@
+[package]
+name = "openrig-nam"
+description = "Real-time pure-Rust NAM A1/A2 inference, drift-free polyphase resampler, FFT WAV IR cabinet convolution, studio guitar FX, and chromatic tuner for OpenRig"
+edition.workspace = true
+version = "1.1.0"
+license.workspace = true
+
+[features]
+default = ["rig-engine"]
+# The deprecated `RigEngine` / `RigHandle` (Standalone v1.0.x). It is the only part that needs the
+# audio backend and serde; turn it off (`default-features = false`) for a dependency-light build.
+rig-engine = ["dep:openrig-audio", "dep:serde"]
+
+[dependencies]
+openrig-audio = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json.workspace = true

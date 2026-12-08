@@ -7,6 +7,101 @@ use serde::{Deserialize, Serialize};
 pub enum Control {
     Note { channel: u8, note: u8 },
     Cc { channel: u8, cc: u8 },
+    /// Program Change: no release, every one acts like a press.
+    Pc { channel: u8, program: u8 },
+    /// A MIDI Machine Control transport command (`openrig_midi::mmc`: 0x02 Play, 0x01 Stop…). No
+    /// channel: every device id is the same control (its channel reads as [`ANY_CHANNEL`]). Like a
+    /// program change: no release, no light.
+    Mmc { cmd: u8 },
+}
+
+/// A control's channel meaning "any channel" (omni), for mappings set up by hand. Real messages
+/// carry 0..=15.
+pub const ANY_CHANNEL: u8 = 16;
+
+impl Control {
+    pub fn channel(self) -> u8 {
+        match self {
+            Control::Note { channel, .. } | Control::Cc { channel, .. } | Control::Pc { channel, .. } => channel,
+            Control::Mmc { .. } => ANY_CHANNEL,
+        }
+    }
+
+    /// False for program changes and MMC commands: each one is a press, with no release, so they
+    /// have no tap / hold and can't follow a value.
+    pub fn has_release(self) -> bool {
+        matches!(self, Control::Note { .. } | Control::Cc { .. })
+    }
+
+    /// The same control on `channel` (e.g. [`ANY_CHANNEL`]); an MMC command has none.
+    pub fn with_channel(self, channel: u8) -> Control {
+        match self {
+            Control::Note { note, .. } => Control::Note { channel, note },
+            Control::Cc { cc, .. } => Control::Cc { channel, cc },
+            Control::Pc { program, .. } => Control::Pc { channel, program },
+            Control::Mmc { cmd } => Control::Mmc { cmd },
+        }
+    }
+
+    /// True when a message that runs one also runs the other: the same kind and number, on the same
+    /// channel or with either set to [`ANY_CHANNEL`].
+    pub fn overlaps(self, other: Control) -> bool {
+        self.with_channel(0) == other.with_channel(0)
+            && (self.channel() == other.channel() || self.channel() == ANY_CHANNEL || other.channel() == ANY_CHANNEL)
+    }
+
+    /// The message that lights this control with `value` (its note or CC); a program change or an
+    /// MMC command has no light.
+    pub fn light_message(self, value: u8) -> Option<[u8; 3]> {
+        let ch = self.send_channel();
+        match self {
+            Control::Note { note, .. } => Some([0x90 | ch, note & 0x7f, value & 0x7f]),
+            Control::Cc { cc, .. } => Some([0xB0 | ch, cc & 0x7f, value & 0x7f]),
+            Control::Pc { .. } | Control::Mmc { .. } => None,
+        }
+    }
+
+    /// The channel to send on (0..=15): "any channel" sends on channel 1, like the pedal does.
+    pub fn send_channel(self) -> u8 {
+        let c = self.channel();
+        if c == ANY_CHANNEL { 0 } else { c & 0x0f }
+    }
+}
+
+/// When a button mapping runs: on the press (default, and every older mapping), on a tap (let go
+/// within 0.6 s, runs on the release) or on a hold (once held 0.6 s). One button can then do two
+/// things, e.g. tap = tap tempo, hold = tuner. Same meaning as `openrig_core::Press` (the app
+/// converts); the pedal keeps it in the entry's arg1 ([`crate::tonex::PEDAL_MAP_PRESS_SHIFT`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Press {
+    #[default]
+    Any,
+    Tap,
+    Hold,
+}
+
+impl Press {
+    pub fn is_any(&self) -> bool {
+        *self == Press::Any
+    }
+
+    /// The other half of a tap / hold pair.
+    pub fn partner(self) -> Press {
+        match self {
+            Press::Tap => Press::Hold,
+            Press::Hold => Press::Tap,
+            Press::Any => Press::Any,
+        }
+    }
+
+    /// Added to a control's name in badges and lists: "" / " tap" / " hold".
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Press::Any => "",
+            Press::Tap => " tap",
+            Press::Hold => " hold",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,11 +149,32 @@ pub enum Target {
     TonexLoopLevel { index: u8 },
     /// Looper loop `index`'s Bass / Mid / Treble (`band` 0 / 1 / 2, continuous, firmware v1.3.41+).
     TonexLoopTone { index: u8, band: u8 },
+    /// Looper loop `index` plays backwards, on/off (firmware v1.3.46+).
+    TonexLoopReverse { index: u8 },
+    /// Looper loop `index` plays at half speed, on/off (firmware v1.3.46+).
+    TonexLoopHalf { index: u8 },
     /// The pedal's auto-save of edits made on it, on/off.
     TonexAutosave,
 }
 
 impl Target {
+    /// Something that is on or off (bypass, tuner, an effect...): a mapping to it can follow the
+    /// controller's value instead of flipping it on every press ([`Mapping::by_value`]).
+    pub fn is_switch(&self) -> bool {
+        matches!(
+            self,
+            Target::TonexBypass
+                | Target::TonexTuner
+                | Target::TonexTrails
+                | Target::TonexToggleBlock { .. }
+                | Target::TonexSplitToggle
+                | Target::TonexDelayKillDry
+                | Target::TonexAutosave
+                | Target::TonexLoopReverse { .. }
+                | Target::TonexLoopHalf { .. }
+        )
+    }
+
     /// A ToneX One function. The other variants belong to OpenRig for POD HD Pro, which shares the
     /// controller mapping files: this app keeps them in the file but doesn't show or run them.
     pub fn is_tonex(&self) -> bool {
@@ -87,8 +203,16 @@ impl Target {
                 | Target::TonexLoopClear { .. }
                 | Target::TonexLoopLevel { .. }
                 | Target::TonexLoopTone { .. }
+                | Target::TonexLoopReverse { .. }
+                | Target::TonexLoopHalf { .. }
                 | Target::TonexAutosave
         )
+    }
+
+    /// A button function that can run on a tap or a hold ([`Press`]): not a knob, and not the
+    /// Freeze trigger (it follows the press and the release itself).
+    pub fn takes_press(&self) -> bool {
+        self.is_tonex() && self.is_key_mappable() && !matches!(self, Target::TonexFreezeTrigger)
     }
 
     pub fn is_key_mappable(&self) -> bool {
@@ -164,6 +288,10 @@ impl Target {
                     format!("ToneX looper: loop {} {}", index + 1, b.to_lowercase())
                 }
             }
+            Target::TonexLoopReverse { index: 3.. } => "ToneX looper: all loops reverse on/off".into(),
+            Target::TonexLoopHalf { index: 3.. } => "ToneX looper: all loops half speed on/off".into(),
+            Target::TonexLoopReverse { index } => format!("ToneX looper: loop {} reverse on/off", index + 1),
+            Target::TonexLoopHalf { index } => format!("ToneX looper: loop {} half speed on/off", index + 1),
             Target::TonexAutosave => "ToneX auto-save on/off".into(),
             Target::TonexTogglePanel { panel } => {
                 let nm = match panel.as_str() {
@@ -175,19 +303,10 @@ impl Target {
                 };
                 format!("Panel: {nm} show/hide")
             }
-            Target::TonexParam { cc } => {
-                let nm = match *cc {
-                    crate::tonex::CC_GAIN => "Gain",
-                    crate::tonex::CC_BASS => "Bass",
-                    crate::tonex::CC_MID => "Mid",
-                    crate::tonex::CC_TREBLE => "Treble",
-                    crate::tonex::CC_VOLUME => "Volume",
-                    crate::tonex::CC_INPUT_TRIM => "Input Trim",
-                    crate::tonex::CC_HP_BOOST => "Headphone Boost",
-                    _ => "Param",
-                };
-                format!("ToneX {nm}")
-            }
+            Target::TonexParam { cc } => match crate::tonex::param_name(*cc) {
+                Some((nm, _)) => format!("ToneX {nm}"),
+                None => format!("ToneX param {cc}"),
+            },
             Target::TonexFxParam { block, pidx } => {
                 let nm = match *block {
                     crate::tonex::FX_GATE => "Noise Gate",
@@ -228,6 +347,30 @@ pub struct Mapping {
     pub target: Target,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light: Option<Light>,
+    /// On/off targets ([`Target::is_switch`]): the value says on or off (127 / Note On = on,
+    /// 0 / Note Off = off), for latching switches. Off: every press flips it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_value: bool,
+    /// When it runs ([`Press`]). Only for button functions on a control that has a release (not a
+    /// program change), and not with `by_value`.
+    #[serde(default, skip_serializing_if = "Press::is_any")]
+    pub press: Press,
+}
+
+impl Mapping {
+    pub fn new(control: Control, target: Target) -> Mapping {
+        Mapping { control, target, light: None, by_value: false, press: Press::Any }
+    }
+}
+
+/// What `press` can be for `target` on `control` with `by_value`: [`Press::Any`] where a tap or a
+/// hold means nothing.
+pub fn press_for(control: Control, target: &Target, by_value: bool, press: Press) -> Press {
+    if !control.has_release() || by_value || !target.takes_press() {
+        Press::Any
+    } else {
+        press
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -240,8 +383,60 @@ pub struct MidiMap {
 
 impl MidiMap {
     pub fn assign(&mut self, control: Control, target: Target) {
-        self.mappings.retain(|m| m.control != control && m.target != target);
-        self.mappings.push(Mapping { control, target, light: None });
+        self.assign_with(control, target, false, Press::Any);
+    }
+
+    /// Maps `control` to `target`, with "On/Off by value" (kept only for on/off targets and controls
+    /// that have a release: not program changes or MMC commands). A function lives on one control, so `target`
+    /// moves here from any other; a control may run several functions, so whatever else `control`
+    /// does stays and runs too ([`MidiMap::others_on`] names them, for the warning). The mapping
+    /// keeps its light values when it already was on `control` for `target`. `press`: when it runs
+    /// ([`press_for`] drops it where it means nothing).
+    pub fn assign_with(&mut self, control: Control, target: Target, by_value: bool, press: Press) {
+        let light = self.mappings.iter().find(|m| m.control == control && m.target == target).and_then(|m| m.light);
+        let by_value = by_value && target.is_switch() && control.has_release();
+        let press = press_for(control, &target, by_value, press);
+        self.mappings.retain(|m| m.target != target);
+        self.mappings.push(Mapping { control, target, light, by_value, press });
+    }
+
+    /// "Learn MIDI for Hold": `target` runs when `control` is held 0.6 s, and the button functions
+    /// `control` ran on the press now run on a tap, so a hold never also runs them (the user's
+    /// "tap = tap tempo, hold = tuner"). A program change has no hold: it maps as a press.
+    pub fn assign_hold(&mut self, control: Control, target: Target) {
+        self.assign_with(control, target.clone(), false, Press::Hold);
+        if self.mapping_for_target(&target).is_some_and(|m| m.press == Press::Hold) {
+            for m in self.mappings.iter_mut() {
+                if m.target != target && m.control.overlaps(control) && m.press.is_any() && press_for(m.control, &m.target, m.by_value, Press::Tap) == Press::Tap {
+                    m.press = Press::Tap;
+                }
+            }
+        }
+    }
+
+    /// Sets when the mapping for `target` runs (dropped to [`Press::Any`] where it means nothing).
+    pub fn set_press(&mut self, target: &Target, press: Press) -> bool {
+        match self.mappings.iter_mut().find(|m| &m.target == target) {
+            Some(m) => {
+                let p = press_for(m.control, &m.target, m.by_value, press);
+                let changed = m.press != p;
+                m.press = p;
+                changed
+            }
+            None => false,
+        }
+    }
+
+    /// True when a press of `control` has tap or hold mappings to time.
+    pub fn is_timed(&self, control: Control) -> bool {
+        self.mappings_for(control).any(|m| !m.press.is_any())
+    }
+
+    /// [`MidiMap::assign_with`], and `control` stops doing anything else: every mapping that would
+    /// run along with it (the same control, or the same one on its exact channel / any channel) goes.
+    pub fn replace_with(&mut self, control: Control, target: Target, by_value: bool, press: Press) {
+        self.mappings.retain(|m| m.target == target || !m.control.overlaps(control));
+        self.assign_with(control, target, by_value, press);
     }
 
     /// The light values `m` uses: its own, else the map's default, else `lit` (the controller's
@@ -250,9 +445,9 @@ impl MidiMap {
         m.light.or(self.default_light).unwrap_or(Light { on: lit, off: 0 })
     }
 
-    /// Sets the light values of the mapping on `control` (`None` = follows the default).
-    pub fn set_light(&mut self, control: Control, light: Option<Light>) -> bool {
-        match self.mappings.iter_mut().find(|m| m.control == control) {
+    /// Sets the light values of the mapping for `target` (`None` = follows the default).
+    pub fn set_light(&mut self, target: &Target, light: Option<Light>) -> bool {
+        match self.mappings.iter_mut().find(|m| &m.target == target) {
             Some(m) if m.light != light => {
                 m.light = light;
                 true
@@ -261,16 +456,44 @@ impl MidiMap {
         }
     }
 
+    /// Sets "On/Off by value" on the mapping for `target` (only on/off targets take it).
+    pub fn set_by_value(&mut self, target: &Target, on: bool) -> bool {
+        match self.mappings.iter_mut().find(|m| &m.target == target) {
+            Some(m) if m.target.is_switch() && m.by_value != on && m.control.has_release() => {
+                m.by_value = on;
+                if on {
+                    m.press = Press::Any; // following the value runs on the press and the release
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Every mapping a message from `control` runs, in map order: those on its exact channel and
+    /// those set to [`ANY_CHANNEL`] (the pedal runs the same ones).
+    pub fn mappings_for(&self, control: Control) -> impl Iterator<Item = &Mapping> {
+        let any = control.with_channel(ANY_CHANNEL);
+        self.mappings.iter().filter(move |m| m.control == control || m.control == any)
+    }
+
+    /// The mappings other than `target`'s that would run along with `control`: what a new mapping
+    /// on `control` for `target` shares its control with.
+    pub fn others_on(&self, control: Control, target: &Target) -> Vec<&Mapping> {
+        self.mappings.iter().filter(|m| &m.target != target && m.control.overlaps(control)).collect()
+    }
+
+    /// The mapping for `target`, if it has one.
+    pub fn mapping_for_target(&self, target: &Target) -> Option<&Mapping> {
+        self.mappings.iter().find(|m| &m.target == target)
+    }
+
     pub fn forget_target(&mut self, target: &Target) {
         self.mappings.retain(|m| &m.target != target);
     }
 
     pub fn clear(&mut self) {
         self.mappings.clear();
-    }
-
-    pub fn target_of(&self, control: Control) -> Option<&Target> {
-        self.mappings.iter().find(|m| m.control == control).map(|m| &m.target)
     }
 
     pub fn control_of(&self, target: &Target) -> Option<Control> {

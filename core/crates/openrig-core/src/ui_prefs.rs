@@ -25,11 +25,13 @@ pub struct UiPrefs {
     pub flow_split: BTreeMap<String, f32>,
     /// Side panels the user folded away, by panel id.
     pub folded_panels: BTreeMap<String, bool>,
+    /// Signal flows that show only the blocks that are on ("Active Only"), by screen id.
+    pub flow_active_only: BTreeMap<String, bool>,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        Self { zoom: 1.0, flow_split: BTreeMap::new(), folded_panels: BTreeMap::new() }
+        Self { zoom: 1.0, flow_split: BTreeMap::new(), folded_panels: BTreeMap::new(), flow_active_only: BTreeMap::new() }
     }
 }
 
@@ -96,6 +98,21 @@ pub fn set_panel_folded(ctx: &egui::Context, panel: &str, folded: bool) {
     });
 }
 
+/// True when the signal flow of screen `flow` shows only the blocks that are on.
+pub fn flow_active_only(ctx: &egui::Context, flow: &str) -> bool {
+    get(ctx).flow_active_only.get(flow).copied().unwrap_or(false)
+}
+
+pub fn set_flow_active_only(ctx: &egui::Context, flow: &str, on: bool) {
+    update(ctx, |p| {
+        if on {
+            p.flow_active_only.insert(flow.to_string(), true);
+        } else {
+            p.flow_active_only.remove(flow);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +125,7 @@ mod tests {
         let mut p = UiPrefs { zoom: 0.9, ..UiPrefs::default() };
         p.flow_split.insert("tonex".into(), 0.4);
         p.folded_panels.insert("tonex_library".into(), true);
+        p.flow_active_only.insert("tonex".into(), true);
         p.save(&path);
         assert_eq!(UiPrefs::load(&path), p);
 

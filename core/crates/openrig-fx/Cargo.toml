@@ -1,0 +1,22 @@
+[package]
+name = "openrig-fx"
+description = "Hardware-agnostic OpenRig effect catalogue, chain format and 48 kHz effect engine (amp sims, cabs, drives, modulation, delay, reverb, pitch, looper)"
+edition.workspace = true
+version = "0.2.0"
+license.workspace = true
+
+[features]
+default = ["audio"]
+# `ChainEngine` as an openrig-audio processor (pulls in the audio backends).
+audio = ["dep:openrig-audio"]
+
+[dependencies]
+base64 = "0.22"
+half = "2.4"
+openrig-audio = { workspace = true, optional = true }
+openrig-nam = { path = "../openrig-nam", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]

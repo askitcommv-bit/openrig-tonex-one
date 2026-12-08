@@ -28,6 +28,8 @@ def midi():
     if po is None or pi is None:
         sys.exit("ToneX One MIDI port not found (PC cable not plugged in, pedal in host mode, or OpenRig open).")
     out.open_port(po); inp.open_port(pi)
+    out.send_message([0xF0, 0x7D, 0x4E, 0x32, 0x01, 0xF7])  # PING: editor session, else 0x36/0x3A.. answer ERROR 2
+    time.sleep(0.1)
     while inp.get_message():
         pass
     return out, inp

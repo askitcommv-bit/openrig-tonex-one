@@ -1,10 +1,15 @@
-//! Placeholder backend for targets without a native implementation yet (Linux, BSD): lists no
-//! devices and refuses to open streams with a clear message, so the app still builds and runs.
+//! Placeholder backend for targets without a native implementation (BSD, ...), and for Linux
+//! builds made without the `alsa` feature (e.g. CI without libasound2-dev): lists no devices and
+//! refuses to open streams with a clear message, so the app still builds and runs.
 
 use super::{StreamInfo, StreamLost, WaitOutcome};
 use crate::types::{AudioEndpoint, BufferPreference, ChannelMix, EndpointSelector, Flow, LatencyMode};
 
-const UNSUPPORTED: &str = "Low-latency audio isn't built for this operating system yet (Windows and macOS only)";
+#[cfg(target_os = "linux")]
+const UNSUPPORTED: &str =
+    "This build has no Linux audio: it was made without the `alsa` feature (rebuild with libasound2-dev installed)";
+#[cfg(not(target_os = "linux"))]
+const UNSUPPORTED: &str = "Low-latency audio isn't built for this operating system yet (Windows, macOS and Linux only)";
 
 pub struct MmcssGuard;
 

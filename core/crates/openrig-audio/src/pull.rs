@@ -236,7 +236,7 @@ impl Drop for PullCapture {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, all(target_os = "linux", feature = "alsa"))))]
 mod tests {
     use super::*;
 
@@ -244,7 +244,6 @@ mod tests {
     /// pulls it back through a loopback of that output in 1 ms blocks (like the POD hub's USB
     /// stream) for 3 s: sound must flow without a single xrun once settled.
     /// `cargo test -p openrig-audio pull -- --ignored --nocapture`
-    #[cfg(windows)]
     #[test]
     #[ignore]
     fn pulls_a_loopback_of_the_default_output_without_xruns() {

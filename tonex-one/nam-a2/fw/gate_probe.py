@@ -30,6 +30,7 @@ from scipy.signal import butter, sosfiltfilt
 
 from click_probe import (CC_ROUTE, CC_USB_REAMP, DEF_ORDER, RATE, ROUTE_TO_CC, find_device,
                          find_port, ping)
+from pedal_midi import select_slot, set_param
 
 HISS_DBFS = -50.0
 WIN_MS = 10
@@ -84,7 +85,7 @@ def main():
     spk, line = find_device("output"), find_device("input")
     orig = ping(mout, minp)
     print(f"start state {orig}", flush=True)
-    mout.send_message([0xB0, 23, 0])  # each preset's own volume
+    set_param(mout, 23, 0)  # each preset's own volume
     for sl in args.slots:
         write_gated_preset(mout, sl, args.model)
 
@@ -103,9 +104,9 @@ def main():
 
     events = []
     try:
-        mout.send_message([0xB0, CC_ROUTE, 0])
-        mout.send_message([0xB0, CC_USB_REAMP, 127])
-        mout.send_message([0xC0, args.slots[0] & 0x0F])
+        set_param(mout, CC_ROUTE, 0)
+        set_param(mout, CC_USB_REAMP, 127)
+        select_slot(mout, args.slots[0] & 0x0F)
         time.sleep(0.6)
         ost = sd.OutputStream(device=spk, samplerate=RATE, channels=2, dtype="float32", callback=out_cb,
                               extra_settings=sd.WasapiSettings(exclusive=True))
@@ -117,13 +118,13 @@ def main():
                 cur ^= 1
                 with lock:
                     t_s = sum(len(r) for r in rec) + int(ist.latency * RATE)
-                mout.send_message([0xC0, args.slots[cur] & 0x0F])
+                select_slot(mout, args.slots[cur] & 0x0F)
                 events.append(t_s / RATE)
                 time.sleep(args.hold)
     finally:
-        mout.send_message([0xC0, orig["slot"] & 0x0F])
-        mout.send_message([0xB0, CC_USB_REAMP, 0])
-        mout.send_message([0xB0, CC_ROUTE, ROUTE_TO_CC.get(orig["route_mode"], 0)])
+        select_slot(mout, orig["slot"] & 0x0F)
+        set_param(mout, CC_USB_REAMP, 0)
+        set_param(mout, CC_ROUTE, ROUTE_TO_CC.get(orig["route_mode"], 0))
         time.sleep(0.2)
         print(f"restored {ping(mout, minp)} (stand-in presets stay in RAM until a power cycle)", flush=True)
 

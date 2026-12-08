@@ -432,12 +432,123 @@ static void state_report_carries_each_loops_tone(void) {
     looper_cmd(12u, 1u, 20u, g_tick);
     looper_cmd(13u, 2u, 127u, g_tick);
     looper_cmd(6u, 0u, 0u, g_tick);
-    CHECK(g_last_syx_n == 33);
-    CHECK(g_last_syx[4] == 0x5Cu && g_last_syx[32] == 0xF7u);
+    CHECK(g_last_syx_n == 36);
+    CHECK(g_last_syx[4] == 0x5Cu && g_last_syx[35] == 0xF7u);
     const uint8_t *t = g_last_syx + 23;                 /* after sel, mem, restart, 3x4, 3 in levels */
     CHECK(t[0] == 10u && t[1] == 64u && t[2] == 64u);
     CHECK(t[3] == 64u && t[4] == 20u && t[5] == 64u);
     CHECK(t[6] == 64u && t[7] == 64u && t[8] == 127u);
+}
+
+/* ---- reverse / half speed (v1.3.46) ------------------------------------------------------ */
+
+/* Loop 1 holds one second of silence with +0.5 at frame 1000 and -0.5 at frame 2000, and has
+ * played once (its seam is baked). */
+static void marked_loop(void) {
+    reset();
+    tap_stomp();
+    for (uint32_t k = 0; k < 48000u; k++) {
+        float v = (k == 1000u) ? 0.5f : (k == 2000u ? -0.5f : 0.0f);
+        float l = v, r = v;
+        looper_sample(&l, &r);
+    }
+    tap_stomp();
+    run_frames(48000u);
+}
+
+/* Runs n frames with no input and returns the frames (from now) of the first +peak and -peak. */
+static void find_marks(uint32_t n, long *pos_at, long *neg_at) {
+    *pos_at = *neg_at = -1;
+    for (uint32_t k = 0; k < n; k++) {
+        float l = 0.0f, r = 0.0f;
+        looper_sample(&l, &r);
+        if (l > 0.4f && *pos_at < 0) *pos_at = (long)k;
+        if (l < -0.4f && *neg_at < 0) *neg_at = (long)k;
+    }
+}
+
+static void reverse_plays_the_loop_backwards(void) {
+    marked_loop();
+    long p, q;
+    find_marks(48000u, &p, &q);
+    CHECK(p >= 0 && q - p == 1000);                     /* forward: + then - 1000 frames later */
+    looper_cmd(14u, 0u, 1u, g_tick);
+    CHECK(g_loop[0].rev == 1u && looper_mode_on(0, 0) == 1);
+    find_marks(48000u, &p, &q);
+    CHECK(p >= 0 && q >= 0 && p - q == 1000);           /* reversed: - first, + 1000 frames later */
+    long p2, q2;
+    find_marks(48000u, &p2, &q2);
+    CHECK(p2 == p && q2 == q);                          /* still one second around */
+    looper_cmd(14u, 0u, 2u, g_tick);                    /* flip back */
+    CHECK(g_loop[0].rev == 0u);
+}
+
+static void half_speed_takes_twice_as_long_an_octave_down(void) {
+    marked_loop();
+    looper_cmd(15u, 0u, 1u, g_tick);
+    long p, q;
+    find_marks(96000u, &p, &q);
+    CHECK(p >= 0 && q - p == 2000);                     /* the marks twice as far apart */
+    long p2, q2;
+    find_marks(96000u, &p2, &q2);
+    CHECK(p2 == p && q2 == q);                          /* a lap takes two seconds */
+    looper_cmd(14u, 0u, 1u, g_tick);                    /* reverse and half together */
+    find_marks(96000u, &p, &q);
+    CHECK(p >= 0 && q >= 0 && p - q == 2000);
+}
+
+static void reverse_waits_for_the_seam_and_restarts_from_the_end(void) {
+    reset();
+    looper_cmd(14u, 0u, 1u, g_tick);                    /* set on an empty loop: kept */
+    tap_stomp(); run_frames(48000u); tap_stomp();
+    CHECK(g_loop[0].tail_xfd_len > 0u);
+    uint32_t before = g_loop[0].pos;
+    run_frames(10u);
+    CHECK(g_loop[0].pos == before + 10u);               /* forward while the seam is baked */
+    run_frames(1000u);
+    uint32_t a = g_loop[0].pos;
+    run_frames(10u);
+    CHECK(g_loop[0].pos == a - 10u);                    /* then backwards */
+    looper_cmd(4u, 0u, 0u, g_tick);                     /* stop all */
+    tap_stomp();                                        /* starts them again */
+    CHECK(g_loop[0].pos == g_loop[0].length - 1u);      /* from the top as heard: the end */
+}
+
+static void all_loops_flip_together(void) {
+    reset();
+    two_loops();
+    looper_cmd(14u, 1u, 1u, g_tick);                    /* loop 2 reversed */
+    CHECK(looper_mode_on(SEL_ALL, 0) == 1);
+    looper_cmd(14u, SEL_ALL, 2u, g_tick);               /* some have it: flip = all on */
+    CHECK(g_loop[0].rev && g_loop[1].rev && looper_mode_on(SEL_ALL, 0) == 2);
+    looper_cmd(14u, SEL_ALL, 2u, g_tick);               /* all have it: flip = all off */
+    CHECK(!g_loop[0].rev && !g_loop[1].rev && looper_mode_on(SEL_ALL, 0) == 0);
+}
+
+static void alt_held_knobs_set_direction_and_speed(void) {
+    marked_loop();
+    float tone0 = g_loop[0].tone[0];
+    looper_alt_begin(0.5f, 0.5f);
+    CHECK(looper_alt_turn(0, 0.45f) == 0 && !g_loop[0].rev);  /* a nudge does nothing */
+    CHECK(looper_alt_turn(0, 0.40f) == 1 && g_loop[0].rev);   /* Bass turned back: reverse */
+    CHECK(looper_alt_turn(0, 0.47f) == 0 && g_loop[0].rev);
+    CHECK(looper_alt_turn(0, 0.49f) == 1 && !g_loop[0].rev);  /* turned up again: forward */
+    CHECK(looper_alt_turn(1, 0.30f) == 1 && g_loop[0].half);  /* Mid turned back: half speed */
+    CHECK(g_loop[0].tone[0] == tone0);                        /* the tone stayed */
+    CHECK(g_pick[0].last == 0.49f && g_pick[0].caught == 0u);  /* and only learned the knob */
+    looper_tone_knob(0, 0.50f);                               /* a turn after ALT: no jump */
+    CHECK(fabsf(g_loop[0].tone[0] - tone0) < 0.02f);
+}
+
+static void state_report_carries_each_loops_modes(void) {
+    reset();
+    looper_cmd(14u, 0u, 1u, g_tick);
+    looper_cmd(15u, 1u, 1u, g_tick);
+    looper_cmd(14u, 2u, 1u, g_tick);
+    looper_cmd(15u, 2u, 1u, g_tick);
+    looper_cmd(6u, 0u, 0u, g_tick);
+    CHECK(g_last_syx_n == 36);
+    CHECK(g_last_syx[32] == 1u && g_last_syx[33] == 2u && g_last_syx[34] == 3u);
 }
 
 int main(void) {
@@ -462,6 +573,12 @@ int main(void) {
         { "loop_eq_bands_shape_the_right_frequencies", loop_eq_bands_shape_the_right_frequencies },
         { "loop_tone_changes_playback_not_the_recording", loop_tone_changes_playback_not_the_recording },
         { "state_report_carries_each_loops_tone", state_report_carries_each_loops_tone },
+        { "reverse_plays_the_loop_backwards", reverse_plays_the_loop_backwards },
+        { "half_speed_takes_twice_as_long_an_octave_down", half_speed_takes_twice_as_long_an_octave_down },
+        { "reverse_waits_for_the_seam_and_restarts_from_the_end", reverse_waits_for_the_seam_and_restarts_from_the_end },
+        { "all_loops_flip_together", all_loops_flip_together },
+        { "alt_held_knobs_set_direction_and_speed", alt_held_knobs_set_direction_and_speed },
+        { "state_report_carries_each_loops_modes", state_report_carries_each_loops_modes },
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

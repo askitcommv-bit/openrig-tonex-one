@@ -4,6 +4,7 @@
 //! Apps keep their own target and MIDI types; they describe a target as [`MappingInfo`] and map
 //! the returned [`MappingAction`] / [`PillAction`] onto their own intents.
 
+use crate::press::Press;
 use crate::theme;
 use eframe::egui::{self, Color32, RichText};
 
@@ -20,15 +21,80 @@ pub struct MappingInfo {
     pub midi: Option<String>,
     /// The same, spelled out for the menu, e.g. "control 20 (ch 1)".
     pub midi_long: Option<String>,
+    /// The MIDI messages that can be assigned by hand ("Assign MIDI manually…", see
+    /// [`ManualMidiDialog`]); empty = not offered. It works with no controller connected.
+    pub midi_manual: Vec<MidiKind>,
+    /// A button (not a knob): it can run on a tap or a 0.6 s hold ([`Press`]), so the menu also
+    /// offers "Map Key for Hold…" / "Learn MIDI for Hold…".
+    pub press_modes: bool,
+}
+
+/// A kind of MIDI message a control can be assigned to by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiKind {
+    Cc,
+    Note,
+    Program,
+    /// A MIDI Machine Control transport command (Play, Stop…; `openrig_midi::mmc`), as some foot
+    /// controllers send. [`ManualMidi::number`] is the command; it has no channel.
+    Mmc,
+}
+
+impl MidiKind {
+    fn name(self) -> &'static str {
+        match self {
+            MidiKind::Cc => "CC",
+            MidiKind::Note => "Note",
+            MidiKind::Program => "Program Change",
+            MidiKind::Mmc => "MMC",
+        }
+    }
+
+    fn number_name(self) -> &'static str {
+        match self {
+            MidiKind::Cc => "CC number",
+            MidiKind::Note => "Note number",
+            MidiKind::Program => "Program number",
+            MidiKind::Mmc => "Command",
+        }
+    }
+
+    /// Program changes and MMC commands have no release: each one is a press (no tap / hold, no
+    /// following the value).
+    pub fn has_release(self) -> bool {
+        matches!(self, MidiKind::Cc | MidiKind::Note)
+    }
+}
+
+/// A MIDI assignment typed in by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManualMidi {
+    pub kind: MidiKind,
+    /// 0..=15 (shown 1..16); `None` = any channel (omni).
+    pub channel: Option<u8>,
+    /// CC, note or program number, 0..=127, or an MMC command (`openrig_midi::mmc::COMMANDS`).
+    pub number: u8,
+    /// On/off functions: follow the value (64..127 / Note On = on, 0..63 / Note Off = off)
+    /// instead of flipping on every press.
+    pub by_value: bool,
+    /// Buttons: on the press, on a tap or on a 0.6 s hold. A program change has no release, so it
+    /// always runs on the press; "follow the value" does too.
+    pub press: Press,
 }
 
 /// What the user picked in the mapping section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MappingAction {
     LearnKey,
+    /// Learn a key that runs this when held 0.6 s (a tap on it runs what it did before).
+    LearnKeyHold,
     ForgetKey,
     LearnMidi,
+    /// Learn a MIDI button that runs this when held 0.6 s.
+    LearnMidiHold,
     ForgetMidi,
+    /// Open the "Assign MIDI manually" dialog.
+    AssignMidi,
 }
 
 /// The Keyboard / MIDI section of a context menu (call inside `context_menu`).
@@ -45,23 +111,55 @@ pub fn mapping_menu_items(ui: &mut egui::Ui, info: &MappingInfo) -> Option<Mappi
         {
             picked = Some(MappingAction::LearnKey);
         }
+        if info.press_modes
+            && ui
+                .button("Map Key for Hold…")
+                .on_hover_text("Then press a key. Holding it 0.6 s runs this; a tap still runs what the key did before (e.g. tap = tap tempo, hold = tuner).")
+                .clicked()
+        {
+            picked = Some(MappingAction::LearnKeyHold);
+        }
         if info.key.is_some() && ui.button("Clear Keyboard Key").clicked() {
             picked = Some(MappingAction::ForgetKey);
         }
         ui.separator();
     }
-    if !info.midi_connected {
-        ui.label(RichText::new("No MIDI controller connected").color(theme::MUTED));
-    } else {
+    let manual = !info.midi_manual.is_empty();
+    if info.midi_connected || manual {
         if let Some(m) = info.midi_long.as_ref().or(info.midi.as_ref()) {
             ui.label(RichText::new(format!("MIDI: {m}")).color(theme::CYAN));
         }
+    }
+    if info.midi_connected {
         if ui.button("Learn MIDI…").on_hover_text("Then touch a pad, knob or fader on the controller").clicked() {
             picked = Some(MappingAction::LearnMidi);
         }
-        if info.midi.is_some() && ui.button("Forget MIDI").clicked() {
-            picked = Some(MappingAction::ForgetMidi);
+        if info.press_modes
+            && ui
+                .button("Learn MIDI for Hold…")
+                .on_hover_text(
+                    "Then press a button on the controller. Holding it 0.6 s runs this; a tap still runs what the button did before. \
+                     Needs a momentary button (it sends a release).",
+                )
+                .clicked()
+        {
+            picked = Some(MappingAction::LearnMidiHold);
         }
+    } else {
+        ui.label(RichText::new("No MIDI controller connected").color(theme::MUTED));
+    }
+    if manual
+        && ui
+            .button("Assign MIDI manually…")
+            .on_hover_text(
+                "Type in the message yourself: CC, note or program change, its channel and number.                  No controller needed: set it up here, then program any controller to send it.",
+            )
+            .clicked()
+    {
+        picked = Some(MappingAction::AssignMidi);
+    }
+    if info.midi.is_some() && (info.midi_connected || manual) && ui.button("Forget MIDI").clicked() {
+        picked = Some(MappingAction::ForgetMidi);
     }
     if picked.is_some() {
         ui.close_menu();
@@ -115,6 +213,8 @@ pub struct MappingSummary {
     pub midi: Vec<MappingRow>,
     /// Offer export / import of the MIDI mappings.
     pub midi_files: bool,
+    /// Offer "Send to controller displays…" ([`PillAction::ControllerDisplays`]).
+    pub midi_displays: bool,
 }
 
 /// MIDI mappings the hardware keeps in its own memory and runs without the app (when it can).
@@ -163,6 +263,29 @@ pub struct MidiRows {
     pub default_light: Option<MidiLight>,
     /// Set when the user asks every mapping to go back to the default light.
     pub apply_default_to_all: bool,
+    /// For each row: when it runs ([`Press`]: on press, tap or 0.6 s hold), or `None` for rows
+    /// where that means nothing (knobs, program changes, follow-the-value). Edited in place.
+    pub presses: Vec<Option<Press>>,
+}
+
+/// A one-click set of MIDI mappings the MIDI pill offers (e.g. "Map presets to Program Change
+/// 0–15"), on a channel the user picks. `detail` lists exactly what it maps, so the user can check
+/// it or make the same mappings by hand.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuickMap {
+    pub label: String,
+    /// One line per mapping it makes, e.g. "PC 0 → preset 1".
+    pub detail: Vec<String>,
+    /// Said under the list, e.g. what happens to mappings already on those messages.
+    pub note: String,
+}
+
+/// The quick maps for [`mapping_pills_full`], and the one picked this frame.
+#[derive(Debug, Clone, Default)]
+pub struct QuickMaps {
+    pub items: Vec<QuickMap>,
+    /// Set when the user applies one: its index, and the channel (`None` = any channel).
+    pub picked: Option<(usize, Option<u8>)>,
 }
 
 /// What the user picked in a pill. Indices refer to [`MappingSummary`]'s lists.
@@ -175,10 +298,15 @@ pub enum PillAction {
     ExportMidi,
     ImportMidi,
     ReconnectMidi,
+    /// Open the controller displays window (preset names and states sent to controllers).
+    ControllerDisplays,
 }
 
 /// `app_only(i)`: a note shown after row `i` when it doesn't run on the hardware by itself.
 /// `extra`: per-row light values (edited in place) and the pressed control (see [`MidiRows`]).
+/// `switches`: per row, "On/Off by value" for mappings to something that is on or off (`None` for
+/// the others), edited in place (see [`mapping_pills_with_switches`]).
+#[allow(clippy::too_many_arguments)]
 fn rows(
     ui: &mut egui::Ui,
     list: &[MappingRow],
@@ -186,6 +314,7 @@ fn rows(
     forget: impl Fn(usize) -> PillAction,
     app_only: impl Fn(usize) -> Option<String>,
     mut extra: Option<&mut MidiRows>,
+    mut switches: Option<&mut [Option<bool>]>,
     picked: &mut Option<PillAction>,
 ) {
     for (i, m) in list.iter().enumerate() {
@@ -212,10 +341,72 @@ fn rows(
 {hint}"));
                 }
             }
+            if let Some(Some(p)) = extra.as_deref_mut().and_then(|x| x.presses.get_mut(i)) {
+                let short = |p: Press| match p {
+                    Press::Any => "press",
+                    Press::Tap => "tap",
+                    Press::Hold => "hold",
+                };
+                egui::ComboBox::from_id_salt(("openrig-pill-press", i))
+                    .selected_text(RichText::new(short(*p)).size(10.5))
+                    .width(54.0)
+                    .show_ui(ui, |ui| {
+                        for q in Press::ALL {
+                            ui.selectable_value(p, q, q.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "When it runs: on the press, on a tap (let go within 0.6 s) or on a 0.6 s hold.                          One button can tap one function and hold another (e.g. tap tempo / tuner).                          Tap and hold need a momentary button (it sends a release).",
+                    );
+            }
+            if let Some(Some(by_value)) = switches.as_deref_mut().and_then(|sw| sw.get_mut(i)) {
+                let r = ui.selectable_label(*by_value, RichText::new("by value").size(10.5)).on_hover_text(
+                    "On/Off by value: 127 (or a held note) turns it on, 0 turns it off. For latching switches, which send 127 on one press and 0 on the next.
+Off: every press flips it.",
+                );
+                if r.clicked() {
+                    *by_value = !*by_value;
+                }
+            }
             if ui.small_button("×").on_hover_text("Remove this mapping").clicked() {
                 *picked = Some(forget(i));
             }
         }));
+    }
+}
+
+/// The "Quick setup" rows of the MIDI pill: each set with its channel and an Apply button, and a
+/// fold-out listing exactly what it maps.
+fn quick_maps(ui: &mut egui::Ui, q: &mut QuickMaps) {
+    ui.label(RichText::new("Quick setup").size(11.5).strong());
+    for (i, item) in q.items.iter().enumerate() {
+        let ch_id = ui.id().with(("openrig-quick-map-ch", i));
+        let mut ch: Option<u8> = ui.data(|d| d.get_temp(ch_id)).unwrap_or(Some(0));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&item.label).size(11.5));
+            let ch_text = |c: Option<u8>| c.map(|c| format!("ch {}", c + 1)).unwrap_or_else(|| "any channel".into());
+            egui::ComboBox::from_id_salt(ch_id).selected_text(ch_text(ch)).width(96.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut ch, None, ch_text(None));
+                for c in 0..16u8 {
+                    ui.selectable_value(&mut ch, Some(c), ch_text(Some(c)));
+                }
+            });
+            if ui.small_button("Apply").clicked() {
+                q.picked = Some((i, ch));
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(ch_id, ch));
+        egui::CollapsingHeader::new(RichText::new("What it maps").size(10.5).color(theme::MUTED))
+            .id_salt(("openrig-quick-map-detail", i))
+            .show(ui, |ui| {
+                for line in &item.detail {
+                    ui.label(RichText::new(line).monospace().size(10.5));
+                }
+                if !item.note.is_empty() {
+                    ui.label(RichText::new(&item.note).size(10.5).color(theme::MUTED));
+                }
+            });
     }
 }
 
@@ -239,7 +430,33 @@ pub fn mapping_pills_with_lights(
     ui: &mut egui::Ui,
     s: &MappingSummary,
     mem: Option<&DeviceMidiMemory>,
+    extra: Option<&mut MidiRows>,
+) -> Option<PillAction> {
+    mapping_pills_with_switches(ui, s, mem, extra, None)
+}
+
+/// [`mapping_pills_with_lights`] where each MIDI row to something that is on or off (bypass, an
+/// effect...) can follow the controller's value instead of flipping on every press, for latching
+/// switches: `switches[i]` is row `i`'s setting (`None` for rows without on/off), edited in place.
+pub fn mapping_pills_with_switches(
+    ui: &mut egui::Ui,
+    s: &MappingSummary,
+    mem: Option<&DeviceMidiMemory>,
+    extra: Option<&mut MidiRows>,
+    switches: Option<&mut [Option<bool>]>,
+) -> Option<PillAction> {
+    mapping_pills_full(ui, s, mem, extra, switches, None)
+}
+
+/// [`mapping_pills_with_switches`] with one-click sets of mappings in the MIDI pill (see
+/// [`QuickMap`]): `quick.picked` is set when the user applies one.
+pub fn mapping_pills_full(
+    ui: &mut egui::Ui,
+    s: &MappingSummary,
+    mem: Option<&DeviceMidiMemory>,
     mut extra: Option<&mut MidiRows>,
+    mut switches: Option<&mut [Option<bool>]>,
+    mut quick: Option<&mut QuickMaps>,
 ) -> Option<PillAction> {
     let mut picked = None;
 
@@ -256,7 +473,7 @@ pub fn mapping_pills_with_lights(
     };
     ui.menu_button(RichText::new(midi_text).size(12.0).color(midi_color), |ui| {
         if s.midi_device.is_some() {
-            ui.label(RichText::new("Right-click any preset, block, knob or button → Learn MIDI…").size(11.5).color(theme::MUTED));
+            ui.label(RichText::new("Right-click any preset, block, knob or button → Learn MIDI… or Assign MIDI manually…").size(11.5).color(theme::MUTED));
             if let Some(m) = mem {
                 let text = format!(
                     "{} of {} mappings stored on the {}: these work without the computer.",
@@ -301,8 +518,20 @@ pub fn mapping_pills_with_lights(
                         )
                     })
                 };
-                rows(ui, &s.midi, theme::CYAN, PillAction::ForgetMidi, app_only, extra.as_deref_mut(), &mut picked);
+                rows(ui, &s.midi, theme::CYAN, PillAction::ForgetMidi, app_only, extra.as_deref_mut(), switches.as_deref_mut(), &mut picked);
                 ui.separator();
+            }
+            if let Some(q) = quick.as_deref_mut().filter(|q| !q.items.is_empty()) {
+                quick_maps(ui, q);
+                ui.separator();
+            }
+            if s.midi_displays
+                && ui
+                    .button("Send to controller displays…")
+                    .on_hover_text("Send the preset name, its number and on/off states to controllers with a display or lights, on any MIDI output.")
+                    .clicked()
+            {
+                picked = Some(PillAction::ControllerDisplays);
             }
             if s.midi_files {
                 if ui.button("Export mappings…").clicked() {
@@ -319,7 +548,7 @@ pub fn mapping_pills_with_lights(
         if ui.button("Look for a controller again").clicked() {
             picked = Some(PillAction::ReconnectMidi);
         }
-        if picked.is_some() {
+        if picked.is_some() || quick.as_ref().is_some_and(|q| q.picked.is_some()) {
             ui.close_menu();
         }
     })
@@ -333,7 +562,7 @@ pub fn mapping_pills_with_lights(
         ui.label(RichText::new("Right-click any preset, block or button → Map Keyboard Key…").size(11.5).color(theme::MUTED));
         if n > 0 {
             ui.separator();
-            rows(ui, &s.keys, theme::OK, PillAction::ForgetKey, |_| None, None, &mut picked);
+            rows(ui, &s.keys, theme::OK, PillAction::ForgetKey, |_| None, None, None, &mut picked);
             ui.separator();
             if ui.button("Clear all key mappings").clicked() {
                 picked = Some(PillAction::ClearKeys);
@@ -381,9 +610,364 @@ pub fn device_memory_full_prompt(ctx: &egui::Context, mem: &DeviceMidiMemory) ->
     answer
 }
 
+/// A learned control that already runs other functions: asked before the learn changes anything.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SharedControlPrompt {
+    /// The control, e.g. "CC 64 (ch 1)".
+    pub control: String,
+    /// What is being learned, e.g. "ToneX slot 2".
+    pub function: String,
+    /// What the control already runs (at least one).
+    pub others: Vec<String>,
+    /// The one function the control runs, when "tap = the new one, hold = that one" is offered.
+    pub tap_hold: Option<String>,
+}
+
+/// The answer to [`shared_control_prompt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedControlChoice {
+    /// The control runs only the new function.
+    Replace,
+    /// The control runs the new function along with the others.
+    Add,
+    /// A tap runs the new function, a hold the one it already ran ([`SharedControlPrompt::tap_hold`]).
+    TapHold,
+    Cancel,
+}
+
+/// "A", "A and B", "A, B and C".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// "Already runs X." for a control or message that runs other functions (`None` when it runs nothing).
+pub fn already_runs_text(others: &[String]) -> Option<String> {
+    (!others.is_empty()).then(|| format!("Already runs {}.", and_list(others)))
+}
+
+/// Asked when a learn lands on a control that already runs something: replace it (the default, and
+/// Enter), add to it, split tap / hold, or cancel (Esc). `None` while it's open.
+pub fn shared_control_prompt(ctx: &egui::Context, p: &SharedControlPrompt) -> Option<SharedControlChoice> {
+    let mut answer = None;
+    let others = and_list(&p.others);
+    let modal = egui::Modal::new(egui::Id::new("openrig-midi-shared-control")).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.heading(format!("{} is already assigned", p.control));
+        ui.add_space(6.0);
+        ui.label(format!("It runs {others}. What should it run now?"));
+        ui.add_space(10.0);
+        let wide = |ui: &mut egui::Ui, text: RichText| ui.add_sized([ui.available_width(), 28.0], egui::Button::new(text));
+        if wide(ui, RichText::new(format!("Replace: run only {}", p.function)).strong())
+            .on_hover_text(format!("{others} stops running on {}.", p.control))
+            .clicked()
+            || ui.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            answer = Some(SharedControlChoice::Replace);
+        }
+        let both = if p.others.len() == 1 { "both" } else { "all of them" };
+        if wide(ui, RichText::new(format!("Add: run {both}"))).on_hover_text(format!("{} runs {others} and {} together.", p.control, p.function)).clicked() {
+            answer = Some(SharedControlChoice::Add);
+        }
+        if let Some(hold) = &p.tap_hold {
+            if wide(ui, RichText::new(format!("Tap: {}  ·  Hold: {hold}", p.function)))
+                .on_hover_text("A quick press runs the first, holding it 0.6 s runs the second.")
+                .clicked()
+            {
+                answer = Some(SharedControlChoice::TapHold);
+            }
+        }
+        ui.add_space(4.0);
+        if ui.button("Cancel").clicked() {
+            answer = Some(SharedControlChoice::Cancel);
+        }
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(SharedControlChoice::Cancel);
+    }
+    answer
+}
+
+/// What a control does with its MIDI message, for the "Assign MIDI manually" dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiRole {
+    /// Acts on a press (select a preset, tap tempo…).
+    Button,
+    /// Something that is on or off: can follow the value instead of flipping on every press.
+    Switch,
+    /// A knob or fader: the value 0..127 sets it.
+    Knob,
+}
+
+/// The "Assign MIDI manually" dialog, kept by the app while it is open.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManualMidiDialog {
+    /// What is being mapped, e.g. "ToneX bypass on/off".
+    pub function: String,
+    pub role: MidiRole,
+    /// The messages it can take ([`MappingInfo::midi_manual`]).
+    pub kinds: Vec<MidiKind>,
+    /// What is typed in so far: the current mapping, or a suggestion.
+    pub value: ManualMidi,
+}
+
+/// What the app says about the assignment typed in so far (recomputed every frame).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ManualMidiNotes {
+    /// The other functions this message already runs, e.g. "ToneX tuner on/off" (counting a
+    /// mapping on any channel and one on this exact channel as the same message). A control may run
+    /// several: the dialog then asks to replace them (the default) or add this one so they all run.
+    pub also_runs: Vec<String>,
+    /// Anything else worth knowing about this message on the hardware.
+    pub warning: Option<String>,
+}
+
+/// How the "Assign MIDI manually" dialog was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualMidiOutcome {
+    /// Map it; whatever else the message runs keeps running too.
+    Assign(ManualMidi),
+    /// Map it, and the message stops running anything else ([`ManualMidiNotes::also_runs`]).
+    Replace(ManualMidi),
+    Cancel,
+}
+
+/// "Also runs X: both will run." for [`ManualMidiNotes::also_runs`] (`None` when it runs nothing else).
+pub fn also_runs_text(also_runs: &[String]) -> Option<String> {
+    match also_runs {
+        [] => None,
+        [_] => Some(format!("Also runs {}: both will run.", and_list(also_runs))),
+        _ => Some(format!("Also runs {}: all of them will run.", and_list(also_runs))),
+    }
+}
+
+/// Note name with middle C (60) = C4.
+fn note_name(n: u8) -> String {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    format!("{}{}", NAMES[(n % 12) as usize], n as i32 / 12 - 1)
+}
+
+/// What the controller has to send for `v`, in words, and the message bytes.
+pub fn manual_midi_recipe(v: &ManualMidi, role: MidiRole) -> (String, String) {
+    let ch = match v.channel {
+        Some(c) => format!("on channel {}", c + 1),
+        None => "on any channel".to_string(),
+    };
+    let nib = v.channel.map(|c| format!("{c:X}")).unwrap_or_else(|| "n".into());
+    let n = v.number & 0x7f;
+    let follow = role == MidiRole::Switch && v.by_value;
+    let timed = match v.press {
+        _ if follow || role == MidiRole::Knob || !v.kind.has_release() => None,
+        Press::Any => None,
+        Press::Tap => Some("a tap (let go within 0.6 s) runs it, on the release"),
+        Press::Hold => Some("holding it 0.6 s runs it"),
+    };
+    match v.kind {
+        MidiKind::Cc => {
+            let what = match (role, follow, timed) {
+                (MidiRole::Knob, _, _) => "its value 0–127 sets it".to_string(),
+                (_, true, _) => "value 127 = on, 0 = off (latching), or 127 while held and 0 on release (momentary)".into(),
+                (_, _, Some(t)) => format!("127 while held, 0 on release (a momentary button): {t}"),
+                _ => "value 127 for each press (anything from 64 counts; the release is ignored)".into(),
+            };
+            let val = if role == MidiRole::Knob { "vv" } else { "7F" };
+            (format!("CC {n} {ch} · {what}"), format!("B{nib} {n:02X} {val}"))
+        }
+        MidiKind::Note => {
+            let what = match (follow, timed) {
+                (true, _) => "on while held (Note On), off on release (Note Off)".to_string(),
+                (_, Some(t)) => format!("Note On while held, Note Off on release: {t}"),
+                _ => "each Note On is a press (the Note Off is ignored)".to_string(),
+            };
+            (format!("Note {n} ({}) {ch} · {what}", note_name(n)), format!("9{nib} {n:02X} 7F"))
+        }
+        MidiKind::Program => (
+            format!("Program Change {n} {ch} · each one is a press (on controllers that count from 1: program {})", n as u16 + 1),
+            format!("C{nib} {n:02X}"),
+        ),
+        MidiKind::Mmc => (
+            format!("{} (MIDI Machine Control, any device id) · each one is a press", openrig_midi::mmc::label(n)),
+            format!("F0 7F 7F 06 {n:02X} F7"),
+        ),
+    }
+}
+
+/// Draws the "Assign MIDI manually" dialog. `notes` describe `d.value` (the app recomputes them each
+/// frame). `None` while it stays open.
+pub fn manual_midi_dialog(ctx: &egui::Context, d: &mut ManualMidiDialog, notes: &ManualMidiNotes) -> Option<ManualMidiOutcome> {
+    let mut outcome = None;
+    let modal = egui::Modal::new(egui::Id::new("openrig-manual-midi")).show(ctx, |ui| {
+        ui.set_width(480.0);
+        ui.heading("Assign MIDI");
+        ui.label(RichText::new(&d.function).strong().color(theme::CYAN));
+        ui.add_space(8.0);
+        if !d.kinds.contains(&d.value.kind) {
+            d.value.kind = d.kinds.first().copied().unwrap_or(MidiKind::Cc);
+        }
+        if d.value.kind == MidiKind::Mmc && !openrig_midi::mmc::COMMANDS.contains(&d.value.number) {
+            d.value.number = openrig_midi::mmc::COMMANDS[0];
+        }
+        egui::Grid::new("openrig-manual-midi-grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+            ui.label("Message");
+            ui.horizontal(|ui| {
+                for &k in &d.kinds {
+                    ui.selectable_value(&mut d.value.kind, k, k.name());
+                }
+            });
+            ui.end_row();
+
+            if d.value.kind == MidiKind::Mmc {
+                ui.label("Device");
+                ui.label(RichText::new("Any").color(theme::MUTED))
+                    .on_hover_text("An MMC command names the device that should obey (7F = all). OpenRig answers every one.");
+                ui.end_row();
+
+                ui.label(d.value.kind.number_name());
+                egui::ComboBox::from_id_salt("openrig-manual-midi-mmc")
+                    .selected_text(openrig_midi::mmc::name(d.value.number))
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for cmd in openrig_midi::mmc::COMMANDS {
+                            ui.selectable_value(&mut d.value.number, cmd, openrig_midi::mmc::name(cmd));
+                        }
+                    });
+                ui.end_row();
+            } else {
+            ui.label("Channel");
+            let ch_text = |c: Option<u8>| c.map(|c| (c + 1).to_string()).unwrap_or_else(|| "Any (omni)".into());
+            egui::ComboBox::from_id_salt("openrig-manual-midi-ch")
+                .selected_text(ch_text(d.value.channel))
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut d.value.channel, None, ch_text(None))
+                        .on_hover_text("Answers this message on every channel");
+                    for c in 0..16u8 {
+                        ui.selectable_value(&mut d.value.channel, Some(c), ch_text(Some(c)));
+                    }
+                });
+            ui.end_row();
+
+            ui.label(d.value.kind.number_name());
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut d.value.number).range(0..=127).speed(0.25));
+                let n = d.value.number;
+                match d.value.kind {
+                    MidiKind::Note => {
+                        ui.label(RichText::new(note_name(n)).color(theme::MUTED))
+                            .on_hover_text("With middle C (60) = C4. Some brands call 60 C3.");
+                    }
+                    MidiKind::Program => {
+                        ui.label(RichText::new(format!("= {} on controllers that count from 1", n as u16 + 1)).color(theme::MUTED));
+                    }
+                    MidiKind::Cc | MidiKind::Mmc => {}
+                }
+            });
+            ui.end_row();
+            }
+
+            if !d.value.kind.has_release() {
+                d.value.by_value = false;
+            }
+            if !d.value.kind.has_release() || d.role == MidiRole::Knob || (d.role == MidiRole::Switch && d.value.by_value) {
+                d.value.press = Press::Any;
+            }
+            if d.role == MidiRole::Switch && d.value.kind.has_release() {
+                ui.label("Behaviour");
+                ui.vertical(|ui| {
+                    ui.radio_value(&mut d.value.by_value, false, "Toggle: each press flips it on or off");
+                    ui.radio_value(&mut d.value.by_value, true, "Follow the value: 64–127 on, 0–63 off")
+                        .on_hover_text(
+                            "For latching switches (127 on one press, 0 on the next) and for momentary \
+                             hold-to-engage buttons (127 while held, 0 on release).",
+                        );
+                });
+                ui.end_row();
+            }
+            if d.role != MidiRole::Knob && d.value.kind.has_release() && !(d.role == MidiRole::Switch && d.value.by_value) {
+                ui.label("Runs on");
+                ui.horizontal(|ui| {
+                    for p in Press::ALL {
+                        let hint = match p {
+                            Press::Any => "At once, on every press.",
+                            Press::Tap => "When the button is let go within 0.6 s. Give the same button a Hold to do two things with it.",
+                            Press::Hold => "Once the button has been held 0.6 s. A tap on it can run something else.",
+                        };
+                        ui.selectable_value(&mut d.value.press, p, p.label()).on_hover_text(hint);
+                    }
+                });
+                ui.end_row();
+            }
+        });
+
+        ui.add_space(8.0);
+        let (words, bytes) = manual_midi_recipe(&d.value, d.role);
+        egui::Frame::new().fill(theme::CARD).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Set your controller to send").size(11.5).color(theme::MUTED));
+            ui.label(RichText::new(words).size(12.5));
+            ui.label(RichText::new(bytes).monospace().size(11.5).color(theme::MUTED))
+                .on_hover_text("The MIDI bytes, in hexadecimal (n = any channel, vv = the value)");
+        });
+        if !d.value.kind.has_release() && d.role == MidiRole::Switch {
+            let what = if d.value.kind == MidiKind::Mmc { "An MMC command" } else { "A program change" };
+            ui.label(RichText::new(format!("{what} has no release: each one flips it.")).size(11.5).color(theme::MUTED));
+        }
+        if let Some(t) = already_runs_text(&notes.also_runs) {
+            ui.label(RichText::new(format!("{t} Replace it, or add this one so they run together?")).size(11.5).color(theme::WARN));
+        }
+        if let Some(w) = &notes.warning {
+            ui.label(RichText::new(w).size(11.5).color(theme::WARN));
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if notes.also_runs.is_empty() {
+                if ui.button(RichText::new("Assign").strong()).clicked() || enter {
+                    outcome = Some(ManualMidiOutcome::Assign(d.value));
+                }
+            } else {
+                if ui
+                    .button(RichText::new("Replace").strong())
+                    .on_hover_text("This message then runs only this function: the others lose this mapping.")
+                    .clicked()
+                    || enter
+                {
+                    outcome = Some(ManualMidiOutcome::Replace(d.value));
+                }
+                let both = if notes.also_runs.len() == 1 { "both" } else { "all" };
+                if ui.button(format!("Add: {both} run")).on_hover_text("This message runs this function too, along with the others.").clicked() {
+                    outcome = Some(ManualMidiOutcome::Assign(d.value));
+                }
+            }
+            if ui.button("Cancel").clicked() {
+                outcome = Some(ManualMidiOutcome::Cancel);
+            }
+        });
+    });
+    if modal.should_close() && outcome.is_none() {
+        outcome = Some(ManualMidiOutcome::Cancel);
+    }
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dialog_says_every_function_a_message_also_runs() {
+        assert_eq!(also_runs_text(&[]), None);
+        assert_eq!(also_runs_text(&["Tuner".into()]).as_deref(), Some("Also runs Tuner: both will run."));
+        assert_eq!(
+            also_runs_text(&["Tuner".into(), "Bypass".into(), "Trails".into()]).as_deref(),
+            Some("Also runs Tuner, Bypass and Trails: all of them will run.")
+        );
+        assert_eq!(already_runs_text(&[]), None);
+        assert_eq!(already_runs_text(&["Tuner".into(), "Bypass".into()]).as_deref(), Some("Already runs Tuner and Bypass."));
+    }
 
     /// Draws buttons A and B (B `offset` lower) with mapping menus, B's shown open; returns the
     /// "Learn MIDI…" item's rect, if drawn, and B's rect.
@@ -430,5 +1014,62 @@ mod tests {
         let (item2, _) = frame(&ctx, 0.2, 120.0);
         let item = item2.or(item).expect("still open");
         assert!(item.top() >= b.center().y - 1.0, "moved with B: {item:?} vs {b:?}");
+    }
+
+    #[test]
+    fn the_recipe_says_what_to_send() {
+        let v = ManualMidi { kind: MidiKind::Cc, channel: Some(0), number: 20, by_value: false, press: Press::Any };
+        let (w, b) = manual_midi_recipe(&v, MidiRole::Button);
+        assert!(w.starts_with("CC 20 on channel 1"), "{w}");
+        assert_eq!(b, "B0 14 7F");
+        let v = ManualMidi { kind: MidiKind::Note, channel: None, number: 60, by_value: true, press: Press::Hold };
+        let (w, b) = manual_midi_recipe(&v, MidiRole::Switch);
+        assert!(w.contains("C4") && w.contains("any channel") && w.contains("held"), "{w}");
+        assert_eq!(b, "9n 3C 7F");
+        let v = ManualMidi { kind: MidiKind::Program, channel: Some(15), number: 4, by_value: false, press: Press::Tap };
+        let (w, b) = manual_midi_recipe(&v, MidiRole::Button);
+        assert!(w.contains("program 5"), "{w}");
+        assert_eq!(b, "CF 04");
+        let v = ManualMidi { kind: MidiKind::Cc, channel: Some(0), number: 80, by_value: false, press: Press::Hold };
+        let (w, _) = manual_midi_recipe(&v, MidiRole::Button);
+        assert!(w.contains("momentary") && w.contains("0.6 s"), "a hold needs a release: {w}");
+        let v = ManualMidi { press: Press::Tap, kind: MidiKind::Note, ..v };
+        assert!(manual_midi_recipe(&v, MidiRole::Switch).0.contains("let go within 0.6 s"));
+        assert_eq!(note_name(0), "C-1");
+        assert_eq!(note_name(127), "G9");
+        // An MMC transport command: no channel, no release, the universal real-time bytes.
+        let v = ManualMidi { kind: MidiKind::Mmc, channel: None, number: 0x02, by_value: false, press: Press::Hold };
+        let (words, bytes) = manual_midi_recipe(&v, MidiRole::Button);
+        assert_eq!(bytes, "F0 7F 7F 06 02 F7");
+        assert!(words.starts_with("MMC Play") && words.contains("each one is a press") && !words.contains("0.6 s"), "{words}");
+        assert!(!MidiKind::Mmc.has_release() && !MidiKind::Program.has_release() && MidiKind::Cc.has_release());
+    }
+
+    #[test]
+    fn manual_assignment_works_with_no_controller() {
+        let ctx = egui::Context::default();
+        let info = MappingInfo { midi_manual: vec![MidiKind::Cc], midi: Some("CC 20".into()), ..Default::default() };
+        let mut labels = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let b = ui.button("B");
+                show_context_menu_open(&b);
+                attach_mapping_menu(&b, &info, |_| {});
+            });
+        });
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let b = ui.button("B");
+                attach_mapping_menu(&b, &info, |_| {});
+            });
+        });
+        for shape in out.shapes {
+            if let egui::epaint::Shape::Text(t) = shape.shape {
+                labels.push(t.galley.text().to_string());
+            }
+        }
+        assert!(labels.iter().any(|l| l == "Assign MIDI manually…"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Forget MIDI"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l == "Learn MIDI…"), "{labels:?}");
     }
 }

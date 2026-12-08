@@ -1,6 +1,8 @@
 #include "dsp.h"
+#include "ext_cfg.h"
 #include "acoustic.h"
 #include "freeze.h"
+#include "feedback.h"
 #include "looper.h"
 #include "sdram.h"
 #include "qspi_ro.h"
@@ -47,7 +49,10 @@ static void apply_output_hold(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK
  *   0x20248D00: 16 per-slot knob assignments (16 x 16 B = 256 B -> 0x20248DFF)
  *   0x20248E00: 16 per-slot 10-band Graphic/Parametric EQ configs (16 x 32 B = 512 B -> 0x20248FFF)
  *   0x20249000: 22 shared NAM captures (22 x 7516 B = 165,352 B -> 0x202715E8)
- *   0x20271600: 20 shared 1024-sample Cab IRs (20 x 2080 B = 41,600 B -> 0x2027B880 < 0x2027D000!) */
+ *   0x20271600: 20 shared 1024-sample Cab IRs (20 x 2080 B = 41,600 B -> 0x2027B880 < 0x2027D000!)
+ *   0x2027B880: 16 per-slot 4-Tap per-tap settings (16 x 46 B = 736 B -> 0x2027BB60; v1.3.46). Flash
+ *               saved by older firmware holds 0xFF / 0 here: no MTAP_MAGIC, so every delay plays the
+ *               original taps. The persisted pool ends at 0x2027BFFF (QSPI_PERSIST_POOL_LEN). */
 static preset_slot_t       * const SLOTS         = (preset_slot_t *)0x20248000u;
 static fx_tone_cfg_t       * const FX_TONE_SLOTS = (fx_tone_cfg_t *)0x20248C40u;
 static eq_cut_cfg_t        * const EQ_CUT_SLOTS  = (eq_cut_cfg_t *)0x20248CC0u;
@@ -55,6 +60,7 @@ static knob_map_t          * const KNOB_SLOTS    = (knob_map_t *)0x20248D00u;
 static eq_ext_cfg_t        * const EQ_SLOTS      = (eq_ext_cfg_t *)0x20248E00u;
 static capture_pool_slot_t * const CAP_POOL      = (capture_pool_slot_t *)0x20249000u;
 static cab_ir_pool_slot_t  * const IR_POOL       = (cab_ir_pool_slot_t *)0x20271600u;
+static mtap_cfg_t          * const MTAP_SLOTS    = (mtap_cfg_t *)0x2027B880u;
 
 typedef char slots_fx_tone_overlap_check[(DSP_NUM_SLOTS * sizeof(preset_slot_t) <= 0x0C40u) ? 1 : -1];
 typedef char fx_tone_size_check[(sizeof(fx_tone_cfg_t) == 8u) ? 1 : -1];
@@ -63,6 +69,8 @@ typedef char eq_cut_size_check[(sizeof(eq_cut_cfg_t) == 4u) ? 1 : -1];
 static void eq_cut_default(eq_cut_cfg_t *c);
 typedef char knob_map_size_check[(sizeof(knob_map_t) == 16u) ? 1 : -1];
 typedef char eq_ext_size_check[(sizeof(eq_ext_cfg_t) == 32u) ? 1 : -1];
+typedef char mtap_size_check[(sizeof(mtap_cfg_t) == 46u) ? 1 : -1];
+typedef char mtap_fits_check[(0x2027B880u + DSP_NUM_SLOTS * sizeof(mtap_cfg_t) <= 0x2027C000u) ? 1 : -1];
 
 /* TWO hot zero-wait DTCM NAM A2-Lite engines (e.g. NAM 2 = Pedal Capture -> NAM 1 = Amp Capture,
  * or in single-NAM rigs the spare engine runs zero-gap background prewarm for instant switching!) */
@@ -168,7 +176,7 @@ static const uint8_t SLOT_BLOCKS[FX_ASSIGNABLE_SLOTS] = {
     FX_GATE, FX_COMP, FX_DRIVE, FX_EQ, FX_MOD, FX_DELAY, FX_REVERB, FX_PITCH, FX_FILTER, FX_MOD2
 };
 
-static void assign_time_fx_instances(const fx_block_t *fx) {
+static void assign_time_fx_instances(const fx_block_t *fx, const mtap_cfg_t *mt) {
     uint8_t n_dly = 0u, n_rev = 0u, n_pitch = 0u;
     uint32_t dly_need[FX_TIME_INSTANCES] = { 0u, 0u };
     for (int b = 0; b < FX_NUM_BLOCKS; b++) g_time_inst[b] = TIME_INST_NONE;
@@ -180,8 +188,9 @@ static void assign_time_fx_instances(const fx_block_t *fx) {
         if (*n < FX_TIME_INSTANCES) {
             g_time_inst[blk] = *n;
             if (cat == FXCAT_DELAY) {
-                if (fx[blk].enabled)              dly_need[*n] = fx_delay_need(&fx[blk]);
-                else if (fx_delay_has_tail(*n))   dly_need[*n] = fx_delay_need(&g_last_dly_cfg[*n]); /* ringing out */
+                fx_set_mtap(*n, mtap_find(mt, blk));
+                if (fx[blk].enabled)              dly_need[*n] = fx_delay_need(&fx[blk], *n);
+                else if (fx_delay_has_tail(*n))   dly_need[*n] = fx_delay_need(&g_last_dly_cfg[*n], *n); /* ringing out */
             }
         }
         (*n)++;
@@ -688,7 +697,7 @@ static void load_ir_entry(int unit, uint8_t idx) {
 }
 
 /* Frees the second half of the slot's long IR, if it has one (the slot's CAB 2 entry). */
-static void release_long_tail(preset_slot_t *s) {
+COLD_TEXT static void release_long_tail(preset_slot_t *s) {
     uint8_t h = s->cab1_ir_idx;
     if (h < CAB_IR_POOL_SIZE && IR_POOL[h].valid == IR_LONG_MAGIC) {
         uint8_t t = (uint8_t)IR_POOL[h].name[23];
@@ -985,7 +994,7 @@ static inline float master_vol_curve(float v) {
     return 1.0f + (v - 0.5f) * 2.0f;
 }
 
-static void snapshot_old_audio_chain(void) {
+COLD_TEXT static void snapshot_old_audio_chain(void) {
     /* Only snapshot if not already holding an active fade-out/prewarm snapshot! */
     if (g_sw_state == SW_PREWARM || g_sw_state == SW_FADEOUT) return;
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
@@ -1162,7 +1171,7 @@ int dsp_background_step(void) {
     return (g_sw_state == SW_COMMIT || g_sw_state == SW_PREWARM);
 }
 
-static int load_nam_unit_sync(uint8_t eng, uint8_t cap_idx, uint32_t h, int full_prewarm) {
+COLD_TEXT static int load_nam_unit_sync(uint8_t eng, uint8_t cap_idx, uint32_t h, int full_prewarm) {
     if (eng > 1u || cap_idx >= DSP_CAP_POOL_SIZE) return 0;
     capture_pool_slot_t *cap = &CAP_POOL[cap_idx];
     if (cap->valid != CAP_VALID_MAGIC) return 0;
@@ -1329,6 +1338,12 @@ int dsp_select_slot(int slot) {
         fx_tone_default(&g_dsp.fx_tone);
         FX_TONE_SLOTS[slot] = g_dsp.fx_tone;
     }
+    if (MTAP_SLOTS[slot].magic == MTAP_MAGIC) {
+        g_dsp.mtap = MTAP_SLOTS[slot];
+    } else {
+        mtap_cfg_default(&g_dsp.mtap); /* flash saved by older firmware: original taps */
+        MTAP_SLOTS[slot] = g_dsp.mtap;
+    }
     if (KNOB_SLOTS[slot].magic == KNOB_MAP_MAGIC) {
         knob_map_validate(&g_dsp.knobs, &KNOB_SLOTS[slot]); /* re-validates all 4 knobs x 2 layers */
     } else {
@@ -1385,6 +1400,7 @@ void dsp_save_params_to_slot(int slot) {
     KNOB_SLOTS[slot] = g_dsp.knobs;
     EQ_CUT_SLOTS[slot] = g_dsp.eq_cut;
     FX_TONE_SLOTS[slot] = g_dsp.fx_tone;
+    MTAP_SLOTS[slot] = g_dsp.mtap;
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
         s->chain_order[i] = g_dsp.chain_order[i];
         s->block_lane[i]  = g_dsp.block_lane[i];
@@ -1422,6 +1438,8 @@ int dsp_slot_view(int slot, dsp_state_t *out) {
     else eq_cut_default(&out->eq_cut);
     if (FX_TONE_SLOTS[slot].magic == FX_TONE_MAGIC)   out->fx_tone = FX_TONE_SLOTS[slot];
     else fx_tone_default(&out->fx_tone);
+    if (MTAP_SLOTS[slot].magic == MTAP_MAGIC)         out->mtap = MTAP_SLOTS[slot];
+    else mtap_cfg_default(&out->mtap);
     if (KNOB_SLOTS[slot].magic == KNOB_MAP_MAGIC)     out->knobs  = KNOB_SLOTS[slot];
     else knob_map_default(&out->knobs);
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
@@ -1429,6 +1447,30 @@ int dsp_slot_view(int slot, dsp_state_t *out) {
         out->block_lane[i]  = s->block_lane[i];
         out->fx[i]          = s->fx[i];
     }
+    return 1;
+}
+
+int dsp_clear_slot(int slot) {
+    if (slot <= 0 || slot >= DSP_NUM_SLOTS || slot == (int)g_dsp.active_slot) return 0;
+    preset_slot_t *s = &SLOTS[slot];
+    release_long_tail(s);
+    /* Pool entries 0..15 belong to their slot's NAM 1 / CAB 1 only; entries 16+ (NAM 2, CAB 2)
+     * count as free once no valid slot points at them. */
+    CAP_POOL[slot].valid = 0u;
+    IR_POOL[slot].valid  = 0u;
+    for (int u = 0; u < 2; u++) {
+        if (g_eng_cap[u] == (uint8_t)slot) g_eng_valid[u] = 0u;
+    }
+    memset(s, 0, sizeof(*s));
+    s->nam1_cap_idx = DSP_CAP_NONE;
+    s->nam2_cap_idx = DSP_CAP_NONE;
+    s->cab1_ir_idx  = CAB_IR_NONE;
+    s->cab2_ir_idx  = CAB_IR_NONE;
+    fx_eq_ext_default(&EQ_SLOTS[slot]);
+    knob_map_default(&KNOB_SLOTS[slot]);
+    eq_cut_default(&EQ_CUT_SLOTS[slot]);
+    fx_tone_default(&FX_TONE_SLOTS[slot]);
+    mtap_cfg_default(&MTAP_SLOTS[slot]);
     return 1;
 }
 
@@ -1457,6 +1499,7 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     KNOB_SLOTS[dst_slot] = KNOB_SLOTS[src_slot];
     EQ_CUT_SLOTS[dst_slot] = EQ_CUT_SLOTS[src_slot];
     FX_TONE_SLOTS[dst_slot] = FX_TONE_SLOTS[src_slot];
+    MTAP_SLOTS[dst_slot] = MTAP_SLOTS[src_slot];
     dst->nam1_cap_idx = DSP_CAP_NONE;
     dst->nam2_cap_idx = prev_nam2_cap;
     dst->cab1_ir_idx  = CAB_IR_NONE;
@@ -1590,7 +1633,7 @@ void dsp_set_cab_mic(int unit, const cab_mic_cfg_t *cfg) {
     }
 }
 
-void dsp_set_split_cfg(const split_cfg_t *cfg, const uint8_t lanes[FX_NUM_BLOCKS]) {
+COLD_TEXT void dsp_set_split_cfg(const split_cfg_t *cfg, const uint8_t lanes[FX_NUM_BLOCKS]) {
     if (cfg) {
         g_dsp.split = *cfg;
         g_dsp.split.enabled    &= 1u;
@@ -1623,7 +1666,57 @@ int dsp_restore_saved_slot_records(uint8_t *sector0, uint32_t flash_pool_off, in
         uint32_t rel = (uint32_t)((uintptr_t)recs[i].addr - 0x20248000u);
         if (!qspi_ro_read(flash_pool_off + rel, sector0 + rel, recs[i].len)) return 0;
     }
+    /* The display name is not an edit: PRESET_SET_NAME stores it at once, draft or not. */
+    uint32_t name_rel = (uint32_t)((uintptr_t)SLOTS[slot].name - 0x20248000u);
+    memcpy(sector0 + name_rel, SLOTS[slot].name, sizeof(SLOTS[slot].name));
     return 1;
+}
+
+const char *dsp_slot_name(int slot) {
+    if (slot < 0 || slot >= DSP_NUM_SLOTS || SLOTS[slot].valid != SLOT_VALID_MAGIC) return NULL;
+    return SLOTS[slot].name;
+}
+
+int dsp_set_slot_name(int slot, const char *name) {
+    if (slot < 0 || slot >= DSP_NUM_SLOTS || SLOTS[slot].valid != SLOT_VALID_MAGIC) return 0;
+    copy_name(SLOTS[slot].name, name);
+    return 1;
+}
+
+COLD_TEXT static int bytes_differ(const void *a, const void *b, uint32_t n) {
+    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+    while (n--) {
+        if (*x++ != *y++) return 1;
+    }
+    return 0;
+}
+
+/* Compares with what dsp_select_slot puts live from the slot (it writes defaults back into the side
+ * tables of slots saved by older firmware, and re-validates the knob map). Floats bit for bit:
+ * both sides are copies of the same values. */
+int dsp_live_differs_from_slot(int slot) {
+    if (slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
+    const preset_slot_t *s = &SLOTS[slot];
+    if (s->valid != SLOT_VALID_MAGIC) return 0;
+    if (bytes_differ(&g_dsp.gain, &s->gain, sizeof(float)) || bytes_differ(&g_dsp.bass, &s->bass, sizeof(float)) ||
+        bytes_differ(&g_dsp.mid, &s->mid, sizeof(float)) || bytes_differ(&g_dsp.treble, &s->treble, sizeof(float)))
+        return 1;
+    if (!g_dsp.vol_follow_knob && bytes_differ(&g_dsp.volume, &s->volume, sizeof(float))) return 1;
+    if (g_dsp.color_idx != s->color_idx || g_dsp.route_mode != s->route_mode) return 1;
+    if (bytes_differ(g_dsp.chain_order, s->chain_order, sizeof(s->chain_order)) ||
+        bytes_differ(g_dsp.block_lane, s->block_lane, sizeof(s->block_lane)) ||
+        bytes_differ(&g_dsp.split, &s->split, sizeof(s->split)) ||
+        bytes_differ(g_dsp.cab_mic, s->cab_mic, sizeof(s->cab_mic)) ||
+        bytes_differ(g_dsp.fx, s->fx, sizeof(s->fx)))
+        return 1;
+    knob_map_t k;
+    if (KNOB_SLOTS[slot].magic == KNOB_MAP_MAGIC) knob_map_validate(&k, &KNOB_SLOTS[slot]);
+    else knob_map_default(&k);
+    return bytes_differ(&g_dsp.knobs, &k, sizeof(k)) ||
+           bytes_differ(&g_dsp.eq_ext, &EQ_SLOTS[slot], sizeof(eq_ext_cfg_t)) ||
+           bytes_differ(&g_dsp.eq_cut, &EQ_CUT_SLOTS[slot], sizeof(eq_cut_cfg_t)) ||
+           bytes_differ(&g_dsp.fx_tone, &FX_TONE_SLOTS[slot], sizeof(fx_tone_cfg_t)) ||
+           bytes_differ(&g_dsp.mtap, &MTAP_SLOTS[slot], sizeof(mtap_cfg_t));
 }
 
 static void eq_cut_default(eq_cut_cfg_t *c) {
@@ -1650,7 +1743,7 @@ void dsp_set_eq_cut(int slot_or_live, uint8_t lo_cc, uint8_t hi_cc) {
     }
 }
 
-void dsp_set_fx_tone(int slot_or_live, const fx_tone_cfg_t *cfg) {
+COLD_TEXT void dsp_set_fx_tone(int slot_or_live, const fx_tone_cfg_t *cfg) {
     fx_tone_cfg_t c;
     fx_tone_default(&c);
     if (cfg) {
@@ -1670,6 +1763,32 @@ void dsp_set_fx_tone(int slot_or_live, const fx_tone_cfg_t *cfg) {
         g_dsp.fx_tone = c;
         fx_set_tone_cfg(&c);
     }
+}
+
+/* 4-Tap per-tap settings of slot 0..15 or the live preset: unit 0 / 1 (one per delay block).
+ * A unit whose block is MTAP_BLOCK_NONE removes it (that delay plays the original taps). */
+COLD_TEXT void dsp_set_mtap(int slot_or_live, uint8_t unit, const mtap_unit_t *u) {
+    if (unit >= FX_TIME_INSTANCES || !u) return;
+    mtap_unit_t c = *u;
+    c.block &= 0x7Fu;
+    c.flags &= MTAP_FLAG_FREE;
+    for (uint32_t t = 0; t < MTAP_TAPS; t++) {
+        c.tap[t].time_hi &= 0x7Fu; c.tap[t].time_lo &= 0x7Fu;
+        c.tap[t].fb_cc &= 0x7Fu; c.tap[t].pan_cc &= 0x7Fu; c.tap[t].lvl_cc &= 0x7Fu;
+    }
+    if (c.block >= FX_NUM_BLOCKS) c.block = MTAP_BLOCK_NONE;
+    mtap_cfg_t *dst = (slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) ? &MTAP_SLOTS[slot_or_live] : &g_dsp.mtap;
+    if (dst->magic != MTAP_MAGIC) mtap_cfg_default(dst);
+    /* one unit per block: a block moving to the other unit leaves its old one */
+    if (c.block != MTAP_BLOCK_NONE && dst->u[unit ^ 1u].block == c.block) dst->u[unit ^ 1u].block = MTAP_BLOCK_NONE;
+    dst->u[unit] = c;
+    if (dst != &g_dsp.mtap && (uint8_t)slot_or_live == g_dsp.active_slot) g_dsp.mtap = *dst;
+}
+
+COLD_TEXT void dsp_get_mtap(int slot_or_live, mtap_cfg_t *out) {
+    const mtap_cfg_t *src = (slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) ? &MTAP_SLOTS[slot_or_live] : &g_dsp.mtap;
+    if (src->magic == MTAP_MAGIC) *out = *src;
+    else mtap_cfg_default(out);
 }
 
 static inline int knob_target_valid(uint8_t blk, uint8_t pid) {
@@ -1731,7 +1850,7 @@ knob_target_t knob_map_get(const knob_map_t *m, uint8_t layer, uint8_t knob) {
     return out;
 }
 
-void knob_map_validate(knob_map_t *dst, const knob_map_t *src) {
+COLD_TEXT void knob_map_validate(knob_map_t *dst, const knob_map_t *src) {
     knob_map_t clean;
     knob_map_default(&clean);
     for (uint32_t l = 0; l < KNOB_LAYERS; l++) {
@@ -1745,7 +1864,7 @@ void knob_map_validate(knob_map_t *dst, const knob_map_t *src) {
     *dst = clean;
 }
 
-void knob_map_from_wire(knob_map_t *m, const uint8_t *wire, int len) {
+COLD_TEXT void knob_map_from_wire(knob_map_t *m, const uint8_t *wire, int len) {
     knob_map_default(m);
     if (len < (int)KNOB_MAP_WIRE) return;
     for (uint32_t i = 0; i < KNOB_LAYERS * KNOB_COUNT; i++) {
@@ -1783,7 +1902,7 @@ void knob_map_main_to_wire(const knob_map_t *m, uint8_t wire[4]) {
     }
 }
 
-void dsp_set_knob_map(int slot_or_live, const knob_map_t *m) {
+COLD_TEXT void dsp_set_knob_map(int slot_or_live, const knob_map_t *m) {
     if (slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
         KNOB_SLOTS[slot_or_live] = *m;
         if ((uint8_t)slot_or_live == g_dsp.active_slot) g_dsp.knobs = *m;
@@ -1795,8 +1914,8 @@ void dsp_set_knob_map(int slot_or_live, const knob_map_t *m) {
 /* Pedal Bass / Mid / Treble on a multi-band EQ (v1.3.7): the 3-band parametric's knob sets its band's
  * gain (fully left -12 dB, noon 0 dB, fully right +12 dB); on the 10-band graphic / parametric each knob
  * moves its group of bands (lowest 3, middle 4, highest 3 by frequency) together from where they were
- * when the turn started, so the curve keeps its shape. */
-int dsp_eq_knob(uint8_t knob, float pos, int fresh) {
+ * when the turn started, so the curve keeps its shape. Only while a knob turns: SDRAM code. */
+COLD_TEXT int dsp_eq_knob(uint8_t knob, float pos, int fresh) {
     uint8_t m = fx_sub_model(g_dsp.fx[FX_EQ].model);
     if (m < 4u || m > 6u || knob > 2u) return 0;
     eq_ext_cfg_t cfg = g_dsp.eq_ext;
@@ -1869,7 +1988,7 @@ void dsp_set_ext_stomp_cfg(uint8_t count, uint8_t led_mode, const uint8_t bank_c
     if (count < 2u) count = 2u;
     if (count > 16u) count = 16u;
     g_dsp.ext_count = count;
-    g_dsp.ext_led_mode = (led_mode <= 3u) ? led_mode : 1u;
+    g_dsp.ext_led_mode = ext_led_mode_valid(led_mode); /* ext_cfg.h */
     for (int i = 0; i < 4; i++) g_dsp.ext_bank_colors[i] = bank_colors[i] & 7u;
     for (int i = 0; i < 16; i++) g_dsp.ext_slots[i] = slots[i] & 0x0Fu;
     if (g_dsp.ext_step >= g_dsp.ext_count) g_dsp.ext_step = 0u;
@@ -1909,7 +2028,7 @@ void dsp_set_fx_enable(uint8_t block, uint8_t en) {
     }
 }
 
-void dsp_set_fx_model(uint8_t block, uint8_t model) {
+COLD_TEXT void dsp_set_fx_model(uint8_t block, uint8_t model) {
     if (block >= FX_NUM_BLOCKS) return;
     uint8_t m = model & 0x7Fu;
     uint8_t prev_cat = fx_effective_cat(block, g_dsp.fx[block].model);
@@ -1935,7 +2054,7 @@ void dsp_set_fx_model(uint8_t block, uint8_t model) {
     }
 }
 
-int dsp_set_chain_order(const uint8_t order[FX_NUM_BLOCKS]) {
+COLD_TEXT int dsp_set_chain_order(const uint8_t order[FX_NUM_BLOCKS]) {
     /* Validate exact permutation of 0..FX_NUM_BLOCKS-1 */
     uint16_t seen = 0u;
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
@@ -1974,11 +2093,13 @@ void dsp_init(void) {
         knob_map_default(&KNOB_SLOTS[i]);
         eq_cut_default(&EQ_CUT_SLOTS[i]);
         fx_tone_default(&FX_TONE_SLOTS[i]);
+        mtap_cfg_default(&MTAP_SLOTS[i]);
     }
     eq_cut_default(&g_dsp.eq_cut);
     fx_set_eq_cut(g_dsp.eq_cut.lo_cc, g_dsp.eq_cut.hi_cc);
     fx_tone_default(&g_dsp.fx_tone);
     fx_set_tone_cfg(&g_dsp.fx_tone);
+    mtap_cfg_default(&g_dsp.mtap);
     fx_eq_ext_default(&g_dsp.eq_ext);
     knob_map_default(&g_dsp.knobs);
     for (int i = 0; i < DSP_CAP_POOL_SIZE; i++) CAP_POOL[i].valid = 0;
@@ -2226,6 +2347,10 @@ static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP
                 fx_process_reverb_trails(inst, bl, br, &g_last_rev_cfg[inst], 0);
             }
         }
+        /* A Feedbacker switched off mid-howl fades out instead of cutting off with a click */
+        if (cat == FXCAT_FEEDBACK && feedback_ringing(fx_slot_index(blk))) {
+            feedback_process(fx_slot_index(blk), bl, br, fb, 0);
+        }
         return;
     }
 
@@ -2255,6 +2380,7 @@ static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP
     case FXCAT_PITCH:  fx_process_pitch(sidx, inst, bl, br, fb); break;
     case FXCAT_FILTER: fx_process_filter(sidx, bl, br, fb); break;
     case FXCAT_DRIVE:  fx_process_drive(sidx, bl, br, fb); break;
+    case FXCAT_DRIVE2: fx_process_drive2(sidx, bl, br, fb); break;
     case FXCAT_EQ:     fx_process_eq(sidx, bl, br, fb); break;
     case FXCAT_MOD:    fx_process_mod(sidx, bl, br, fb); break;
     case FXCAT_MOD2:   fx_process_mod2(sidx, bl, br, fb); break;
@@ -2271,6 +2397,9 @@ static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP
         break;
     case FXCAT_FREEZE:
         freeze_process(bl, br, fb);
+        break;
+    case FXCAT_FEEDBACK:
+        feedback_process(sidx, bl, br, fb, 1);
         break;
     default: break;
     }
@@ -2353,8 +2482,8 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     /* If Chromatic Tuner is active, run lightweight YIN on trimmed guitar DI (~5% CPU),
      * and mute guitar output only when tuner_mute (CC 32) is enabled! */
     const tuner_state_t *ts = tuner_state();
+    tuner_process_48(dry_mono); /* returns at once unless the tuner is on or a Feedbacker tracks */
     if (ts->active) {
-        tuner_process_48(dry_mono);
         if (g_dsp.tuner_mute) {
             for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
                 if (dac_l) dac_l[i] = 0.0f;
@@ -2381,7 +2510,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     int pre_faded = 0;
 
     /* Trails off: the commit is clearing the delay memory, sized from the delays as they stand */
-    if (!committing || g_dsp.trails_en) assign_time_fx_instances(fx_arr);
+    if (!committing || g_dsp.trails_en) assign_time_fx_instances(fx_arr, &g_dsp.mtap);
     fx_set_gate_sidechain(dry_mono);
     if (run_rig && !committing) {
         fx_begin_block();

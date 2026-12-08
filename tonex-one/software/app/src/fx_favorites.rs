@@ -2,7 +2,7 @@
 //! User favorites persist in `pod_store::data_dir()/tonex_fx_favorites.json`.
 
 use pod_midi::tonex::{
-    FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_EQ, FX_FILTER, FX_FREEZE, FX_GATE, FX_MOD,
+    FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_EQ, FX_FILTER, FX_DRIVE2, FX_FEEDBACK, FX_FREEZE, FX_GATE, FX_MOD,
     FX_MOD2, FX_NAM1, FX_NAM2, FX_PITCH, FX_REVERB,
 };
 use serde::{Deserialize, Serialize};
@@ -127,6 +127,22 @@ pub fn factory_presets(block: usize) -> &'static [FactoryFxPreset] {
             FactoryFxPreset { name: "Vox AC30 2x12 (Celestion Alnico Blue)",   model: 9,  p: [32, 100, 64, 0] },
             FactoryFxPreset { name: "Ampeg SVT-810E 8x10 Fridge (Bass)",       model: 15, p: [12, 82, 66, 0] },
         ],
+        FX_DRIVE2 => &[
+            FactoryFxPreset { name: "RC Booster: Clean Lift",            model: 0, p: [40, 64, 64, 64] },
+            FactoryFxPreset { name: "RC Booster: Bright Lead Push",      model: 0, p: [96, 84, 58, 56] },
+            FactoryFxPreset { name: "Fuzz Face Ge: Hendrix Smooth",      model: 1, p: [110, 64, 60, 127] },
+            FactoryFxPreset { name: "Fuzz Face Ge: Cleaned Up (Vol 7)",  model: 1, p: [120, 64, 72, 70] },
+            FactoryFxPreset { name: "Fuzz Face Si: Gilmour Lead",        model: 2, p: [100, 70, 56, 127] },
+            FactoryFxPreset { name: "Fuzz Face Si: Starved Sputter",     model: 2, p: [127, 12, 64, 127] },
+        ],
+        FX_FEEDBACK => &[
+            FactoryFxPreset { name: "Cranked Stack Howl (Auto)",         model: 0, p: [96, 64, 90, 30] },
+            FactoryFxPreset { name: "Octave Scream Lead (Auto)",         model: 1, p: [90, 50, 100, 40] },
+            FactoryFxPreset { name: "Slow Bloom, Ambient Swell",         model: 0, p: [80, 110, 120, 70] },
+            FactoryFxPreset { name: "Fifth Harmonic Sustainer",          model: 2, p: [84, 40, 110, 20] },
+            FactoryFxPreset { name: "On-Demand Feedback (Hold, CC 33)",  model: 4, p: [100, 10, 127, 25] },
+            FactoryFxPreset { name: "Two-Octave Whistle (Hold)",         model: 7, p: [70, 20, 127, 50] },
+        ],
         FX_FREEZE => &[
             FactoryFxPreset { name: "Ambient Organ Pad (Latch)", model: 0, p: [96, 42, 72, 74] },
             FactoryFxPreset { name: "Instant Chord Hold (Latch)", model: 0, p: [92, 14, 48, 96] },
@@ -144,9 +160,8 @@ pub struct FxFavorites {
 impl FxFavorites {
     pub fn load() -> Self {
         let path = pod_store::data_dir().join("tonex_fx_favorites.json");
-        let items = pod_store::read_text(&path)
-            .and_then(|t| serde_json::from_str::<Vec<FxPresetEntry>>(&t).ok())
-            .unwrap_or_default();
+        // An unreadable file is set aside (shown in the banner at start-up), never saved over.
+        let items = openrig_core::store::read_json_or_set_aside::<Vec<FxPresetEntry>>(&path).ok().flatten().unwrap_or_default();
         Self { path, items }
     }
 

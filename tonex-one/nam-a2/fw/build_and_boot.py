@@ -47,12 +47,14 @@ SOURCES = [
     ("qspi_ro.c", os.path.join(SCRIPT_DIR, "qspi_ro.c"), ["-Os", "-mlong-calls"]),
     ("autosave.c", os.path.join(SCRIPT_DIR, "autosave.c"), ["-Os"]),
     ("pedal_ui.c", os.path.join(SCRIPT_DIR, "pedal_ui.c"), ["-Os"]),
-    ("fx.c",      os.path.join(SCRIPT_DIR, "fx.c"),      ["-O3", "-ffast-math"]),
+    ("controller_proto.c", os.path.join(SCRIPT_DIR, "controller_proto.c"), ["-Os", "-fno-tree-switch-conversion"]),  # all SDRAM: no switch tables in OCRAM .rodata
+    ("fx.c",      os.path.join(SCRIPT_DIR, "fx.c"),      ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # half-float delay / reverb storage
     ("comp.c",    os.path.join(SCRIPT_DIR, "comp.c"),    ["-O2", "-ffast-math"]),  # -O3 unrolls it to 4.5 KB for no gain
     ("amp_sim.c", os.path.join(SCRIPT_DIR, "amp_sim.c"), ["-O3", "-ffast-math"]),
     ("acoustic.c", os.path.join(SCRIPT_DIR, "acoustic.c"), ["-O3", "-ffast-math"]),
     ("freeze.c", os.path.join(SCRIPT_DIR, "freeze.c"), ["-O3", "-ffast-math"]),
     ("looper.c", os.path.join(SCRIPT_DIR, "looper.c"), ["-O3", "-ffast-math"]),
+    ("feedback.c", os.path.join(SCRIPT_DIR, "feedback.c"), ["-O2", "-ffast-math"]),
     ("cab_ir.c",  os.path.join(SCRIPT_DIR, "cab_ir.c"),  ["-O3", "-ffast-math"]),
     ("tuner.c",   os.path.join(SCRIPT_DIR, "tuner.c"),   ["-O3", "-ffast-math"]),
     ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-O3", "-ffast-math"]),
@@ -168,6 +170,8 @@ def maybe_reboot_running_fw_to_sdp():
         if mo is not None and mi is not None:
             print("ToneX One NAM A2-Lite is already running -> sending MIDI SysEx REBOOT_TO_SDP...")
             m = t.MidiSession(mo, mi)
+            m.send_sysex(b"\xF0\x7D\x4E\x32\x01\xF7")  # PING first: v1.3.46+ runs REBOOT_TO_SDP for the editor only
+            time.sleep(0.05)
             m.send_sysex(b"\xF0\x7D\x4E\x32\x7F\x53\x44\x50\xF7")
             m.close()
             time.sleep(1.2)

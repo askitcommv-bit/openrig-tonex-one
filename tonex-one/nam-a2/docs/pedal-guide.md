@@ -2,7 +2,7 @@
 
 Reference for the user guide (askit website, `website/includes/openrig_pedal_guide.php`) and support answers. Written from the firmware source (`fw/main.c`, `fw/pedal_ui.c`, `fw/looper.c`, `fw/freeze.c`, `fw/dsp.c`, `fw/fx.c`, `fw/usb_role.c`, `fw/usb_host.c`), so it describes what the pedal really does. Keep it in step with the firmware: when a behaviour changes, change this file in the same commit, and the website guide with it.
 
-Versions: this describes firmware **v1.3.45**, which OpenRig **v1.4.63** installs (branch `feat/sdram-wave`, not yet published; the published v1.4.33 installs v1.3.18, which has none of the v1.3.19+ features below). A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
+Versions: this describes firmware **v1.3.49**, which OpenRig **v1.4.76** installs. A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
 
 ## Footswitch (stomp)
 
@@ -26,6 +26,8 @@ The footswitch has five modes (Looper and Pedalboard added in **v1.3.27**). **To
 
 In the tuner, letting go of the footswitch (after a tap or a hold) closes it.
 
+**Empty slots (v1.3.49).** The footswitch, Extended Cycle and next / previous preset only step through slots that hold a preset. To take a preset out of the way, right-click it in OpenRig and pick **Clear Preset…**: after a confirmation the slot is empty in OpenRig and on the pedal, and the footswitch skips it like a slot that was never filled. Clearing the preset that's playing moves to the next one first. Slot 1 can't be cleared (OpenRig copies it into the slots it fills). The capture and IR files stay on the computer. With older firmware the preset is cleared in OpenRig only and stays on the pedal until another one goes in its slot.
+
 **Stomp Locks (v1.3.27).** In OpenRig, "Lock" on a block's card keeps that block's on/off state when you change presets, instead of taking the new preset's state. Locks apply to every preset (one list for the pedal, kept through power-off), any of the 14 blocks can be locked, and the first preset loaded at power-up is not affected. There is no light and no pedal gesture for locks.
 
 ## Looper (v1.3.27 installed; RAM-only from v1.3.20)
@@ -44,6 +46,7 @@ Three stereo loops, shown on **Bass, Mid and Treble** (loop 1, 2, 3). Each has i
 | **Tap ALT** | selects the next loop (1 → 2 → 3 → 1). **v1.3.40:** 1 → 2 → 3 → **All loops** → 1 (with All, all three lights alternate with white). **v1.3.38:** tapping ALT while the selected loop is recording closes it first (as a stomp tap would), so only one loop ever records |
 | **Tap stomp** with **All loops** selected (**v1.3.40**) | stops every loop if any is playing; the next tap starts them again together from the top (the ones that were playing). With nothing playing, a tap starts every loop that holds audio. Starting waits for you to let go, so a hold to clear never plays them first |
 | **Bass / Mid / Treble knobs** | **v1.3.41:** the selected loop's own bass, mid and treble, -12 to +12 dB (noon = flat). With **All loops** selected, they turn that band on every loop that holds audio by the same amount. **v1.3.42:** a knob always does something and nothing jumps: until it meets the selected loop's stored setting, turning it moves that setting toward the end you turn to, so knob and setting arrive there together; from where they meet, the knob sets it directly. The same happens after selecting another loop (ALT) or changing the setting in OpenRig. (v1.3.41: a knob did nothing until you turned it past the stored setting.) v1.3.38 to v1.3.40: loop 1 / 2 / 3's playback level |
+| **Hold ALT + turn Bass / Mid** (**v1.3.46**) | the selected loop plays **backwards** (Bass turned down) or forwards again (Bass turned up), at **half speed** (Mid turned down) or normal speed (Mid turned up). A small turn is enough, and turning back and forth flips it back and forth. With **All loops** selected it sets every loop. Holding ALT for this isn't an ALT tap (the selected loop stays), and the knobs' tone settings don't jump afterwards. Also in OpenRig's loop cards, or from a key or MIDI button |
 | **Volume knob** | **v1.3.40:** the selected loop's playback level, taken over the same way (v1.3.42: a loop at 100% turns down as soon as you turn Volume down, wherever the knob sits). With **All loops** selected, it turns every loop that holds audio up or down by the same amount, so their balance stays. Before v1.3.40: master volume. In Looper mode the master volume stays where it was; it follows the Volume knob again in the other modes |
 
 - **Loops 2 and 3 follow loop 1.** Loop 1 sets the length; loops 2 and 3 round to a whole number of loop-1 cycles (at least one). Close early and recording carries on to the next cycle (the light stays red); close late and the take is trimmed back. The length is forgotten once all three loops are empty.
@@ -159,7 +162,8 @@ With auto-save on, edits made on the pedal are saved to the preset by themselves
 **Cycle mode position display** (optional, set in OpenRig): instead of the level meter, the four lights show where you are in the cycle list:
 - 4 per bank: one light per position (Bass, Mid, Treble, ALT), next bank in the next colour;
 - 5 per bank: the same, with all four lit for the 5th;
-- binary: positions 1 to 15 as a 4-bit pattern, 16 = all four in the second colour.
+- binary: positions 1 to 15 as a 4-bit pattern, 16 = all four in the second colour;
+- **v1.3.46** three lights + preset colour: Bass, Mid, Treble, then all three for the 4th, next bank in the next colour, while **ALT shows the preset's own colour** (set in OpenRig, in the Cycle row's ALT swatches). With the ALT knob layer on, ALT blinks in that colour.
 
 **Tuner**: Mid green = in tune (within 4 cents). Bass yellow + Mid green = slightly flat (5 to 15 cents), Bass red = flat (tune up). Mid green + Treble yellow = slightly sharp, Treble red = sharp (tune down). Nothing lit = no stable note yet.
 
@@ -186,25 +190,40 @@ Each of the ten effect slots can hold any effect type. Some effects keep their o
 
 OpenRig says so when a preset is at a limit, and changes nothing. A third delay, reverb or pitch reaching the pedal anyway is passed through silently. Before v1.3.3: one Delay, one Reverb and one Pitch per preset.
 
-**Effects added in v1.3.19 to v1.3.28** (what the player controls; the website's Effects tabs carry the full list):
-- **Audio Freeze** (v1.3.26): captures the last 150 ms at its place in the chain and holds it as a pad under the playing (Pad Level 0–150 %, Rise 5–1500 ms, Fall 20–3000 ms, Tone). **Latch:** each press freezes a new chord, the next press fades it. **Momentary:** holds while the trigger is held. Triggered from MIDI only (CC 33, or a mapped button; no footswitch gesture). A preset change clears the pad when Trails is off.
+**Effects added from v1.3.19** (what the player controls; the website's Effects tabs carry the full list):
+- **Audio Freeze** (v1.3.26): captures the last 150 ms at its place in the chain and holds it as a pad under the playing (Pad Level 0–150 %, Rise 5–1500 ms, Fall 20–3000 ms, Tone). **Latch:** each press freezes a new chord, the next press fades it. **Momentary:** holds while the trigger is held. Triggered from MIDI only (a mapped button; before v1.3.46 also CC 33 unmapped; no footswitch gesture). A preset change clears the pad when Trails is off.
 - **Downward Expander** gate (v1.3.25): threshold −80 to −20 dB, ratio 1.5:1 to ∞, soft knee 0–20 dB, release 1–120 ms; it closes smoothly instead of switching. Every gate type can listen to the clean guitar input instead of its own input: **Key Source: Guitar In (Sidechain)** (v1.3.28).
 - **v1.3.43: the gate stays closed through a preset switch.** The new preset's gate (its first one in the chain) carries on from the old preset's, so a gate that was closed on the hiss stays closed instead of reopening at the switch and being heard closing again (GitHub #24; measured: the burst after a switch went from up to -9 dBFS to under -59 dBFS). With no gate on in either preset, nothing changes.
 - **NAM Align Delay** (v1.3.25): 0 to 5 ms in fine steps to line up two amps' phase, then 5.7 to 40 ms for doubling (heard only with the amp's mix below 100 %).
 - **Drop Tune** (v1.3.25, pitch type): 0 to −12 semitones in whole steps, mono out; counts as a pitch effect.
-- **Delay and reverb wet cuts** (v1.3.28): Low Cut off or 20–1000 Hz, High Cut off or 800 Hz–16 kHz, gentle 6 dB/octave; inside the delay they shape every repeat. **Kill Dry (100% Wet)**: each delay outputs only its repeats (for a parallel wet rig). CC 36 or a mapped button switches it.
+- **Delay and reverb wet cuts** (v1.3.28): Low Cut off or 20–1000 Hz, High Cut off or 800 Hz–16 kHz, gentle 6 dB/octave; inside the delay they shape every repeat. **Kill Dry (100% Wet)**: each delay outputs only its repeats (for a parallel wet rig). A mapped button switches it (before v1.3.46 also CC 36 unmapped).
 - **SD-1** overdrive, **5-Band Mesa Mark GEQ** (80, 240, 750, 2200, 6600 Hz) and a 5-band parametric EQ (v1.3.28). **Per-mic mute** on a built-in cab: the other mic stays at full level.
+- **v1.3.46: 4-Tap delay** with its own time, level, pan and feedback on every tap, set in OpenRig (a timeline of the four taps; Sync or Free). Saved with the preset.
+- **v1.3.46: Boost / Fuzz**: an RC Booster style clean boost (gain, bass, treble) and a Fuzz Face style fuzz in germanium and silicon (fuzz, bias, volume, and Input, which cleans up like a guitar's volume knob).
+- **v1.3.46: Feedbacker**: amp-style feedback that blooms out of a held note, at the fundamental, an octave, an octave and a fifth or two octaves, by itself (Auto) or while a mapped button is held (Hold), with level, onset, sensitivity and drift.
 - **Acoustic Sim v2** (v1.3.19, installed from v1.3.24): Dreadnought, Jumbo, Parlor, Nylon, 12-String Dread, 12-String Jumbo; Body, Tone, Piezo (blends the octave and unison strings on the 12-strings), Level ±12 dB.
 
 ## MIDI mappings on the pedal
 
 OpenRig maps MIDI notes, CCs and program changes to pedal functions (right-click an effect, knob or preset, then press the controller button). Up to **64 mappings are stored on the pedal** and work without the computer. What a mapping can do: select a preset, next / previous preset, bypass, tuner, trails, an effect on or off, an effect parameter or knob value (continuous, e.g. a fader or expression pedal), footswitch mode, A/B split on or off and its blend, save the preset, and **v1.3.26** Freeze (follows press and release, so it holds in Momentary mode), **v1.3.29** Kill Dry on/off, and **v1.3.40** the looper (each loop's record / play / mute, stop, clear and volume, **v1.3.41** its bass / mid / treble, and all loops' play / stop and clear; a mapped loop button lights while that loop records or plays) and auto-save on/off (right-click the Auto-save button; lit while on).
 
+**On/off mappings and latching switches.** A note or CC mapped to an on/off function (an effect, bypass, tuner, trails, the A/B split, Kill Dry, auto-save) flips it each time the value is 64 or more, and ignores values below 64, which it reads as the button being let go. So set the controller's switch to **momentary** (127 on press, 0 on release), or have it send **127 on every press**. A latching switch that alternates 127 and 0 needs two presses per change, because its 0 press does nothing. (A mapping can also **follow the value** instead, v1.3.46: 64 or more on, below 64 off, for latching switches and hold-to-engage buttons; set per mapping in OpenRig.)
+
 Mappings that only the app can do (tap tempo, A/B compare, the DI looper, showing panels, for example), or that don't fit in the 64, work while the controller is connected to the computer with OpenRig running. **App v1.2.32:** OpenRig marks them "app only" and shows how many of the 64 places are used.
 
-Without a mapping, the pedal still answers MIDI directly: program change 0 to 15 = preset 1 to 16, and its built-in CCs:
+**v1.3.46: nothing is built in any more, and one button can do several things.** The pedal does only what is mapped: a controller that isn't set up does nothing, on any channel. OpenRig talks to the pedal in SysEx only, so every note, CC and Program Change on every channel is free to map (before, channel 1's program changes 0–15 and CC 14–36 were OpenRig's own and stayed app only). One note, CC or Program Change can run several functions, and they all run; a mapping on "any channel" and one on the exact channel both fire. When you learn or assign a button that already does something, OpenRig asks first: replace it (the default), add the new function so both run, or tap one and hold the other. A real Note Off counts as a release (hold and follow-the-value mappings), like Note On with velocity 0. ALT + controller button (binding a preset on the pedal) changes only that button's preset mapping, and leaves its other functions alone.
 
-| CC | Function |
+**v1.3.46: tap or hold on one button.** A controller button can run one function on a tap and another on a hold, timed by the pedal itself, so it works without the computer: the hold runs once the button has been down **0.6 s** (the footswitch's hold time) while it's still held, and the tap runs on the release of a shorter press. For example: tap for tap tempo, hold for the tuner. Set it in OpenRig with **Learn MIDI: hold**, or "Runs on: Tap / Hold (0.6 s)" in Assign MIDI manually; a function already on that button "on press" becomes its tap. The button has to send a release (a momentary switch: 127 then 0, or Note On then Note Off). A mapping "on press" on the same button still runs at once, next to the tap or the hold. In the stored mapping, bits 1 and 2 of `arg1` hold the timing on button functions (0 on press, 1 tap, 2 hold); bit 0 is still "follow the value".
+
+**v1.3.47: MMC transport buttons.** Controllers whose buttons send MIDI Machine Control (Play, Stop, Rewind, Fast Forward, Record…) can be mapped like any other button: Learn MIDI picks them up, and Assign MIDI manually has an "MMC" kind with the command list. A factory-fresh Line 6 FBV Shortboard MkII works out of the box this way: A sends CC 64, and B, C, D and Tap send Play, Stop, Rewind and Fast Forward. An MMC command is a press with no release, so it works like a Program Change: it flips on/off functions each time, and has no tap or hold. Any device id counts. It works plugged into the pedal and from the computer (a DAW's transport), and ALT + an MMC button binds it to the current preset. With firmware older than v1.3.47, OpenRig runs MMC mappings itself while it is open and marks them app only. In the stored mapping, `msg_type` 4 is MMC (1 note, 2 CC, 3 Program Change), with the command in `number`.
+
+**Controller displays (OpenRig v1.4.66).** OpenRig can send the preset name, its number, the setlist name and the on/off state of mapped buttons to any MIDI output, for controllers with a display or lights: MIDI pill → "Send to controller displays…". Each message is written the way the controller's manual describes it, so nothing is built in for one brand. This runs in OpenRig on the computer: the pedal doesn't send names to a controller plugged into it.
+
+**Controllers in the pedal's USB port (v1.3.46).** A controller that acts as a USB host, plugged into the pedal's USB-C port in place of the computer (for example an ESP32 touchscreen board from the TonexOneController project), speaks the pedal's public SysEx controller protocol: it picks presets and shows their names, sets the 23 parameters, switches effect blocks and sets their four settings, and can show the tuner, meters and looper. Its edits count as edits made on the pedal, so auto-save keeps them when it's on. The pedal refuses OpenRig's own commands (firmware install, backups, uploads) from anything that hasn't declared itself the editor. OpenRig writes preset names to the pedal on save and rename, which is what a controller shows. The protocol, for people building controllers: `docs/sysex-protocol.md` and `docs/sysex-catalog.json`.
+
+Before v1.3.46 the pedal answered MIDI by itself, without a mapping: program change 0 to 15 = preset 1 to 16, and this chart on any channel. OpenRig's MIDI pill has two **Quick setup** rows that bring either back as ordinary mappings on the channel you pick ("Map presets to Program Change 0–15", "Restore the classic CC chart"), each with a "What it maps" list; a function you already mapped keeps its mapping. The pedal also used to send these CCs (and a program change on a preset switch) to the computer when something changed on it; from v1.3.46 it reports to OpenRig in SysEx only.
+
+| CC | Function (the classic chart, built in before v1.3.46) |
 |---|---|
 | 14 / 15 / 16 / 17 | gain / bass / mid / treble |
 | 18 | volume |
@@ -215,7 +234,7 @@ Without a mapping, the pedal still answers MIDI directly: program change 0 to 15
 | 23 | volume follows the knob on/off |
 | 24 | headphone boost |
 | 25 | input trim |
-| 26 | footswitch mode: 0–29 A/B, 30–59 Stomp, 60–87 Cycle, 88–113 Looper, 114–127 Pedalboard (**v1.3.27**; before, 64 meant Stomp and 127 Cycle). The pedal sends 0, 45, 75, 100, 127 |
+| 26 | footswitch mode: 0–29 A/B, 30–59 Stomp, 60–87 Cycle, 88–113 Looper, 114–127 Pedalboard (**v1.3.27**; before, 64 meant Stomp and 127 Cycle) |
 | 27 / 28 | A slot / B slot (0–15) |
 | 29 | trails on/off |
 | 30 | tuner on/off |
@@ -226,13 +245,13 @@ Without a mapping, the pedal still answers MIDI directly: program change 0 to 15
 | **35** | **v1.3.27** Pedalboard focus (block 0–13) |
 | **36** | **v1.3.29** Kill Dry on/off |
 
-**Switching presets (v1.3.39):** a switch fades the old preset out over 8 ms and the new one in over 10 ms, with no click, also when presets are scrolled through quickly (program changes a few milliseconds apart) and over USB audio. With Trails on (CC 29) the delay and reverb tails ring on across the switch. With Trails off they fade out with the old preset and start clean. A switch to a preset with a different capture warms that capture up first while the old preset keeps playing, so its sound starts 50 to 130 ms after the switch.
+**Switching presets (v1.3.39):** a switch fades the old preset out over 8 ms and the new one in over 10 ms, with no click, also when presets are scrolled through quickly (program changes a few milliseconds apart) and over USB audio. With Trails on the delay and reverb tails ring on across the switch. With Trails off they fade out with the old preset and start clean. A switch to a preset with a different capture warms that capture up first while the old preset keeps playing, so its sound starts 50 to 130 ms after the switch.
 
 ## Controllers plugged into the pedal (v1.3.0)
 
 The pedal's USB port works both ways:
 - **Computer plugged in:** the pedal is a USB audio + MIDI device, exactly as before (OpenRig, DAW, firmware updates).
-- **Controller, hub or powered adapter plugged in:** the pedal reads the controller itself. Its messages go through the same 64 mappings and built-in CCs, so a controller behaves exactly as it does when plugged into the computer: faders, pads, footswitches, program changes.
+- **Controller, hub or powered adapter plugged in:** the pedal reads the controller itself. Its messages go through the same 64 mappings (from v1.3.46 nothing else: an unmapped controller does nothing), so a controller behaves exactly as it does when plugged into the computer: faders, pads, footswitches, program changes.
 
 The pedal decides by itself, within about 2 seconds, with no setting. A computer always gets the normal device mode.
 

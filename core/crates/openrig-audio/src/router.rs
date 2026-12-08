@@ -339,6 +339,41 @@ pub(crate) fn compute_target_fill_frames(cap_period: usize, ren_period_in_cap: u
     (half_swing + jitter_margin).max(128)
 }
 
+/// One leg's status note: a mode fallback ("Output requested X, fell back to Y (why)"), or a
+/// note the backend left without changing the mode (e.g. ALSA converting the format, or no
+/// real-time priority on Linux). Reasons are "; "-separated; one already shown for another leg
+/// (`seen`) is not repeated.
+fn leg_note(
+    leg: &str,
+    requested: LatencyMode,
+    info: &crate::backend::StreamInfo,
+    seen: &mut Vec<String>,
+) -> Option<String> {
+    let fresh: Vec<&str> = info
+        .fallback_reason
+        .as_deref()
+        .unwrap_or("")
+        .split("; ")
+        .filter(|r| !r.is_empty() && !seen.iter().any(|s| s == r))
+        .collect();
+    seen.extend(fresh.iter().map(|r| r.to_string()));
+    let joined = fresh.join("; ");
+    let reason = (!joined.is_empty()).then_some(joined.as_str());
+    if info.actual_mode != requested {
+        let mut msg = format!(
+            "{leg} requested {}, fell back to {}",
+            requested.short_label(),
+            info.actual_mode.short_label()
+        );
+        if let Some(reason) = reason {
+            msg.push_str(&format!(" ({reason})"));
+        }
+        Some(msg)
+    } else {
+        reason.map(|r| format!("{leg}: {r}"))
+    }
+}
+
 fn start_session(
     key: StreamKey,
     src_name: String,
@@ -370,39 +405,17 @@ fn start_session(
     // ~0.5 capture burst (average packet wait) + target ring midpoint + active render queue depth.
     let cap_ms = (cap_info.period_frames as f32 * 1000.0) / cap_info.format.sample_rate as f32;
     let ring_ms = (target_fill as f32 * 1000.0) / cap_info.format.sample_rate as f32;
-    let ren_queue_frames = match ren_info.actual_mode {
-        LatencyMode::Exclusive => ren_info.buffer_frames,
-        LatencyMode::SharedLowLatency | LatencyMode::SharedStandard => ren_info
-            .period_frames
-            .saturating_mul(2)
-            .min(ren_info.buffer_frames),
-    };
-    let ren_ms = (ren_queue_frames as f32 * 1000.0) / ren_info.format.sample_rate as f32;
+    let ren_ms = (ren_info.queue_frames as f32 * 1000.0) / ren_info.format.sample_rate as f32;
     let estimated_latency_ms = 0.5 * cap_ms + ring_ms + ren_ms;
 
-    let mut fallback_notes = Vec::new();
-    if ren_info.actual_mode != key.ren_mode {
-        let mut msg = format!(
-            "Output requested {}, fell back to {}",
-            key.ren_mode.short_label(),
-            ren_info.actual_mode.short_label()
-        );
-        if let Some(reason) = &ren_info.fallback_reason {
-            msg.push_str(&format!(" ({reason})"));
-        }
-        fallback_notes.push(msg);
-    }
-    if cap_info.actual_mode != key.cap_mode {
-        let mut msg = format!(
-            "Input requested {}, fell back to {}",
-            key.cap_mode.short_label(),
-            cap_info.actual_mode.short_label()
-        );
-        if let Some(reason) = &cap_info.fallback_reason {
-            msg.push_str(&format!(" ({reason})"));
-        }
-        fallback_notes.push(msg);
-    }
+    let mut seen_reasons = Vec::new();
+    let fallback_notes: Vec<String> = [
+        leg_note("Output", key.ren_mode, &ren_info, &mut seen_reasons),
+        leg_note("Input", key.cap_mode, &cap_info, &mut seen_reasons),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let fallback_note = (!fallback_notes.is_empty()).then(|| fallback_notes.join(" · "));
 
     // Start both DMA streams together only after both endpoints opened cleanly so capture

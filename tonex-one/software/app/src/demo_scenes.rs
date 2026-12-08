@@ -16,7 +16,7 @@ use eframe::egui;
 use pod_midi::map::{Control, MidiMap, Target};
 use pod_midi::router::Router;
 use pod_midi::tonex::{
-    fx_encode_model, FX_ACOUSTIC, FX_CAB1, FX_CAB2, FX_DELAY, FX_DRIVE, FX_FILTER, FX_FREEZE, FX_MOD2, FX_NAM1, FX_NAM2,
+    fx_encode_model, FX_ACOUSTIC, FX_CAB1, FX_CAB2, FX_DELAY, FX_DRIVE, FX_DRIVE2, FX_FEEDBACK, FX_FILTER, FX_FREEZE, FX_MOD2, FX_NAM1, FX_NAM2,
     FX_PITCH, FX_REVERB, LANE_A, LANE_B,
 };
 use pod_tone3000::api::{Provenance, User};
@@ -118,7 +118,10 @@ pub fn apply(
 
     // Default: hide welcome card so non-welcome scenes stay clean.
     support.set_demo_state(true, false, None, false, false);
-    ensure_connected_visuals(tonex);
+    // `offline-cpu`: no pedal, so the top bar shows the CPU estimate (r/tonex #114)
+    if scene != "offline-cpu" {
+        ensure_connected_visuals(tonex);
+    }
 
     match scene {
         "hero" => {
@@ -229,6 +232,7 @@ pub fn apply(
             fw_boot.risk_accepted = false;
         }
         "footswitch-cycle" => footswitch_cycle(tonex),
+        "cycle-preset-alt" => cycle_preset_alt(tonex),
         "pedalboard" => pedalboard(tonex),
         "fx-limit" => fx_limit(tonex),
         "looper" => looper(tonex),
@@ -338,6 +342,62 @@ pub fn apply(
             ui.demo_midi = Some(Router::new(map));
             crate::views::midi_menu::show_menu_open_for(ctx, Target::TonexFxParam { block: FX_DRIVE, pidx: 1 });
         }
+        "midi-manual" => {
+            tonex.fx[FX_DELAY].enabled = true;
+            tonex.selected_node = TonexSelection::Block(FX_DELAY);
+            tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+            let mut map = MidiMap::default();
+            map.assign(Control::Pc { channel: 1, program: 0 }, Target::TonexPreset { slot: 0 });
+            map.assign(Control::Cc { channel: 1, cc: 21 }, Target::TonexFxParam { block: FX_DELAY, pidx: 0 });
+            let mut open = crate::views::midi_menu::manual_dialog_for(Target::TonexToggleBlock { block: FX_DELAY }, &map, pod_midi::tonex::PedalFw::CURRENT);
+            open.dialog.value.number = 80;
+            open.dialog.value.by_value = true;
+            ui.demo_midi = Some(Router::new(map));
+            ui.manual_midi = Some(open);
+        }
+        "midi-taphold" => {
+            // One stomp button: tap = tap tempo, hold = tuner (the dialog open on the hold).
+            let mut map = MidiMap::default();
+            let stomp = Control::Cc { channel: 0, cc: 80 };
+            map.assign_with(stomp, Target::TonexTapTempo, false, pod_midi::map::Press::Tap);
+            map.assign_with(stomp, Target::TonexTuner, false, pod_midi::map::Press::Hold);
+            map.assign(Control::Pc { channel: 0, program: 0 }, Target::TonexPreset { slot: 0 });
+            let open = crate::views::midi_menu::manual_dialog_for(Target::TonexTuner, &map, pod_midi::tonex::PedalFw::CURRENT);
+            ui.demo_midi = Some(Router::new(map));
+            ui.manual_midi = Some(open);
+        }
+        "midi-shared" => {
+            // Learn MIDI on a footswitch that already selects slot 1: replace, add or tap / hold?
+            let mut map = MidiMap::default();
+            let fs = Control::Cc { channel: 0, cc: 64 };
+            map.assign(fs, Target::TonexPreset { slot: 0 });
+            map.assign(Control::Cc { channel: 0, cc: 65 }, Target::TonexTuner);
+            let mut r = Router::new(map);
+            r.learn(Target::TonexPreset { slot: 1 });
+            r.handle_tonex(pod_midi::Message::Cc { channel: 0, cc: 64, value: 127 }, true);
+            ui.demo_midi = Some(r);
+        }
+        "midi-manual-shared" => {
+            // Assign MIDI manually onto a message that already runs something: Replace or Add.
+            tonex.fx[FX_DELAY].enabled = true;
+            tonex.selected_node = TonexSelection::Block(FX_DELAY);
+            tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+            let mut map = MidiMap::default();
+            map.assign(Control::Cc { channel: 0, cc: 64 }, Target::TonexPreset { slot: 0 });
+            let mut open = crate::views::midi_menu::manual_dialog_for(Target::TonexToggleBlock { block: FX_DELAY }, &map, pod_midi::tonex::PedalFw::CURRENT);
+            open.dialog.value.number = 64;
+            ui.demo_midi = Some(Router::new(map));
+            ui.manual_midi = Some(open);
+        }
+        "flow-active-only" => {
+            // The signal flow with only the blocks that are on.
+            openrig_core::ui_prefs::set_flow_active_only(ctx, "tonex", true);
+            tonex.selected_node = TonexSelection::Block(FX_NAM1);
+            tonex.inspector_filter = crate::tonex::InspectorFilter::ActiveOnly;
+        }
+        "controller-displays" => {
+            ui.displays_open = true; // the app fills the window with demo outputs (in memory)
+        }
         "split-merge" => {
             tonex.split.enabled = true;
             tonex.split.split_type = 1; // Crossover split
@@ -419,7 +479,7 @@ fn scene_block(tonex: &mut TonexManager, scene: &str) -> Option<usize> {
 }
 
 /// The feature scenes of askit.fun's product page (`fx-harmonizer`, `fx-4tap`, `fx-acoustic`,
-/// `fx-freeze`, `fx-cab-dual-ir`, `knob-drawer`): sets one up and returns the block to show on its
+/// `fx-freeze`, `fx-fuzz`, `fx-feedback`, `fx-cab-dual-ir`, `knob-drawer`): sets one up and returns the block to show on its
 /// own, or `None` for another scene (and for `knob-drawer`, which shows no block). Also re-applied
 /// each frame by [`maintain`].
 fn feature_scene(tonex: &mut TonexManager, scene: &str) -> Option<usize> {
@@ -444,12 +504,30 @@ fn feature_scene(tonex: &mut TonexManager, scene: &str) -> Option<usize> {
             tonex.fx_tone.set_dly_kill_dry(true);
             tonex.fx_tone.dly_lo_cc = 60; // ~127 Hz
             tonex.fx_tone.dly_hi_cc = 88;
+            // Own taps (v1.3.46): dotted eighth left, quarter right, a softer echo, the full Time centred
+            let mut u = pod_midi::tonex::TonexMtapUnit::original(FX_DELAY as u8);
+            for (i, (share, pan, lvl, fb)) in [(0.375, 18, 118, 127), (0.5, 110, 104, 90), (0.75, 30, 70, 40), (1.0, 64, 96, 127)].into_iter().enumerate() {
+                u.taps[i] = pod_midi::tonex::TonexMtapTap { time: (share * pod_midi::tonex::MTAP_SYNC_ONE as f32) as u16, fb, pan, lvl };
+            }
+            tonex.mtap.set_for_block(FX_DELAY as u8, Some(u));
             FX_DELAY
         }
         "fx-acoustic" => {
             tonex.fx[FX_FILTER].model = fx_encode_model(FX_FILTER, FX_ACOUSTIC, 4); // 12-String Dread
             tonex.fx[FX_FILTER].p = [84, 76, 96, 64]; // Body, Tone, 12-String, Level
             FX_FILTER
+        }
+        "fx-fuzz" => {
+            // Boost / Fuzz (v1.3.46): Fuzz Face germanium in the Drive slot, Input rolled back a little
+            tonex.fx[FX_DRIVE].model = fx_encode_model(FX_DRIVE, FX_DRIVE2, 1);
+            tonex.fx[FX_DRIVE].p = [110, 60, 62, 112]; // Fuzz, Bias, Volume, Input
+            FX_DRIVE
+        }
+        "fx-feedback" => {
+            // Feedbacker (v1.3.46): Octave, Auto, in the Drive slot ahead of the amp
+            tonex.fx[FX_DRIVE].model = fx_encode_model(FX_DRIVE, FX_FEEDBACK, 1);
+            tonex.fx[FX_DRIVE].p = [90, 50, 100, 40]; // Level, Onset, Sensitivity, Drift
+            FX_DRIVE
         }
         "fx-freeze" => {
             tonex.fx[FX_MOD2].model = fx_encode_model(FX_MOD2, FX_FREEZE, 0); // Latch (Tap to Hold)
@@ -523,6 +601,7 @@ fn looper(tonex: &mut TonexManager) {
     tonex.looper_restart = false;
     tonex.looper_loops = [(2, 110, 127, 42), (1, 127, 100, 18), (0, 127, 127, 0)];
     tonex.looper_tone = [[80, 64, 52], [64, 90, 64], [64, 64, 64]];
+    tonex.looper_modes = Some([pod_midi::tonex::LOOP_MODE_REVERSE, 0, 0]); // loop 1 plays backwards
     tonex.looper_peaks = [0.55, 0.8, 0.0];
 }
 
@@ -549,7 +628,9 @@ fn fw_ram(tonex: &mut TonexManager) {
 /// Only ever called when `OPENRIG_SHOT` is set.
 pub fn maintain(tonex: &mut TonexManager) {
     let Some(scene) = active_scene() else { return };
-    ensure_connected_visuals(tonex);
+    if scene != "offline-cpu" {
+        ensure_connected_visuals(tonex);
+    }
     match scene.as_str() {
         "cpu-warn" => {
             tonex.cpu_pct = 94;
@@ -562,6 +643,7 @@ pub fn maintain(tonex: &mut TonexManager) {
             tonex.tuner_cents = 2;
         }
         "footswitch-cycle" => footswitch_cycle(tonex),
+        "cycle-preset-alt" => cycle_preset_alt(tonex),
         "pedalboard" => pedalboard(tonex),
         "fx-limit" => fx_limit(tonex),
         "looper" => looper(tonex),
@@ -610,6 +692,18 @@ fn footswitch_cycle(tonex: &mut TonexManager) {
     tonex.ext_led_mode = 2;
     tonex.ext_bank_colors = [0, 1, 3, 4];
     tonex.ext_slots[..5].copy_from_slice(&[0, 1, 2, 3, 3]);
+}
+
+/// "cycle-preset-alt": Extended Cycle in 3-light mode (firmware v1.3.46+): Bass / Mid / Treble
+/// count the bank's steps in the bank colour, ALT keeps each preset's own colour.
+fn cycle_preset_alt(tonex: &mut TonexManager) {
+    tonex.show_hardware_drawer = true;
+    tonex.show_knob_drawer = false;
+    tonex.stomp_mode = 2;
+    tonex.ext_count = 8;
+    tonex.ext_led_mode = 4;
+    tonex.ext_bank_colors = [0, 1, 3, 4];
+    tonex.ext_slots[..8].copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
 }
 
 /// "pedalboard": the footswitch drawer in Pedalboard mode, focused on the 6th block in the chain,
@@ -668,6 +762,8 @@ mod tests {
             ("fx-4tap", FX_DELAY, FX_DELAY, 6),
             ("fx-acoustic", FX_FILTER, FX_ACOUSTIC, 4),
             ("fx-freeze", FX_MOD2, FX_FREEZE, 0),
+            ("fx-fuzz", FX_DRIVE, FX_DRIVE2, 1),
+            ("fx-feedback", FX_DRIVE, FX_FEEDBACK, 1),
             ("fx-cab-dual-ir", FX_CAB1, FX_CAB1, 0),
         ] {
             let mut t = showcase();

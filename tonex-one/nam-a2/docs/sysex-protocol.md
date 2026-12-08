@@ -1,0 +1,394 @@
+# OpenRig ToneX One: SysEx Controller Protocol, v1
+
+**Version 1.0 (2026-12-08).** Implemented by OpenRig firmware **v1.3.46** and later (bundled with the
+OpenRig app v1.4.66).
+
+This document is the public, stable contract for hardware and software that controls a ToneX One
+running OpenRig firmware: footswitch boards, touchscreen controllers (for example
+[TonexOneController](https://github.com/Builty/TonexOneController) boards), phone apps and
+scripts. Everything it describes keeps working across firmware updates within protocol major
+version 1.
+
+The pedal understands many more SysEx commands than this. They are private to the OpenRig app and
+firmware (capture and IR upload, firmware install, flash backup, diagnostics, full preset editing)
+and may change in any firmware release. **Every command not listed in this document is private.** A
+controller must not send them: the pedal refuses them from anything but an editor session (see [Roles](#3-sessions-and-roles)).
+
+---
+
+## 1. Connecting
+
+| | |
+|---|---|
+| USB identity | VID `0x1209`, PID `0xA201` (product string "OpenRig…") |
+| Speed | Full speed (12 Mbit/s); ESP32-S3 USB OTG hosts work |
+| Interfaces | Composite: USB Audio Class 1 (two streaming interfaces) + USB-MIDI 1.0 (MIDIStreaming) |
+| MIDI endpoints | Bulk OUT `0x02`, bulk IN `0x82`, 64-byte packets, standard USB-MIDI event packets (CIN `0x4`–`0x7` for SysEx) |
+| Power | The pedal runs from its own 9 V supply; the host provides VBUS like any USB host |
+
+A controller only needs to claim the MIDIStreaming interface. Leave the audio interfaces alone.
+
+The pedal has **one** USB device port, so one host at a time: the computer running OpenRig *or* a
+controller acting as USB host. The pedal is also a USB host itself, for class-compliant MIDI
+controllers plugged *into* it through a powered hub. Those controllers are limited to notes, CCs,
+Program Change and (firmware v1.3.47+) MIDI Machine Control transport commands
+(`F0 7F <device> 06 <01..3F> F7`, e.g. a Line 6 FBV MkII's B/C/D/Tap buttons) through the user's
+on-pedal mappings; the pedal ignores any other SysEx they send. An MMC command from the computer
+also goes through the mappings, like a note or CC, and never reaches this command set.
+The port is either a device (to a host) or a host (to controllers), never both at once, so a controller
+acting as USB host and a controller plugged into the pedal never meet. This protocol is for devices
+that act as the USB host.
+
+## 2. Message format
+
+```
+F0 7D 4E 32 <cmd> <payload...> F7
+```
+
+- `7D` is the MIDI "non-commercial" manufacturer ID; `4E 32` ("N2") marks OpenRig. Ignore any
+  SysEx that doesn't start with these four bytes.
+- Every payload byte is 7-bit (`0x00`–`0x7F`).
+- Commands from the host and replies from the pedal have separate number spaces: the direction
+  tells them apart.
+- **Extension rule:** a later minor version may append bytes to any message. Receivers on both
+  sides must ignore bytes after the fields they know, and must not reject a message for being
+  longer than expected. A command shorter than its required fields gets `ERROR` code 3 from the
+  pedal; a host ignores a pedal message shorter than its fields.
+- Encodings used below:
+  - **slot**: preset number `0`–`15`, shown to users as 1–16.
+  - **u14**: two bytes, low 7 bits first (`lo | hi << 7`).
+  - **name**: 7-bit ASCII (`0x20`–`0x7E`), no terminator, length given by a prefix byte.
+  - **dB7**: a level in 0.5 dB steps: `0` = −63.5 dBFS or below, `127` = 0 dBFS.
+  - **bool**: `0` off, `1` on. Parameters that take a 0–127 value read `64`–`127` as on.
+- Send the pedal messages of at most 320 bytes (its receive buffer). Its largest public reply
+  (`PRESETS`, 16 names of 19 characters) is 344 bytes.
+
+## 3. Sessions and roles
+
+A session starts when the USB host configures the device and ends at USB reset, unplug or
+suspend.
+
+| Role | How it's entered | May send |
+|---|---|---|
+| none | Session start | The public messages in this document |
+| controller | `HELLO` with role 0 | The public messages; may subscribe to streams |
+| editor | `HELLO` with role 1, or the legacy `PING` (`0x01`) the OpenRig app sends | Everything, including private commands |
+
+A host may send `SUBSCRIBE` without `HELLO`; it then stays in role none.
+
+Rules:
+
+1. **Controllers send `HELLO` first.** Any message from the host keeps its subscriptions alive;
+   when it has nothing else to send, it sends `SUBSCRIBE` at least every 2 s. Subscriptions stop
+   when nothing arrives for 5 s.
+2. **Controllers never send `PING` (`0x01`) or `HELLO` role 1.** Both declare an editor session:
+   the pedal then leaves saving to the app (on-pedal autosave pauses) and starts the editor's
+   meter streams.
+3. Edits from a controller count as **edits made on the pedal**, the same as its own knobs and
+   footswitches: autosave (when the user has it on) keeps them, and the pedal reports them to an
+   editor later.
+4. A private command from a non-editor session is not executed; the pedal answers `ERROR` code 2.
+   The pedal checks the role before the payload length.
+5. A later `HELLO` changes the role within the session (a `HELLO` with role 0 turns an editor
+   session into a controller session). While a firmware install or flash backup runs, a `HELLO`
+   that would change the role answers `ERROR` code 4.
+6. The roles guard against mistakes, not attacks: anything with USB access could declare itself
+   an editor. Don't treat the role as security.
+
+**Firmware before v1.3.46** doesn't answer `HELLO`; it used plain CC 14–36 and Program Change
+instead and is out of scope. When no `HELLO_REPLY` arrives within 500 ms, show "update the pedal's
+OpenRig firmware".
+
+## 4. Message reference
+
+### Host → pedal
+
+| Cmd | Name | Payload | Pedal answers with | Since |
+|---|---|---|---|---|
+| `0x28` | HELLO | `<proto_major=1> <proto_minor> <role> <streams> <name_len> <name>` (at least the first 5 bytes) | `HELLO_REPLY` | v1.3.46 |
+| `0x29` | SUBSCRIBE | `<streams>` | (nothing; streams start or stop) | v1.3.46 |
+| `0x26` | SET_PARAM | `<param> <value>` | (nothing) | v1.3.46 |
+| `0x27` | SELECT_PRESET | `<slot>` | (nothing) | v1.3.46 |
+| `0x2D` | PARAMS_GET | (none) | `PARAMS` | v1.3.46 |
+| `0x2A` | PRESETS_GET | (none) | `PRESETS` | v1.3.46 |
+| `0x2C` | BLOCKS_GET | (none) | `BLOCKS` | v1.3.46 |
+| `0x31` | BLOCK_SET_ENABLE | `<block 0..13> <bool>` | (nothing) | v1.3.46 |
+| `0x30` | BLOCK_SET_PARAM | `<block 0..13> <index 0..3> <value>` | (nothing) | v1.3.46 |
+| `0x0B` | LOOPER | `<op> [a] [b]` | `LOOPER_STATE` (except op 6: state only) | v1.3.46 |
+
+Editor only (listed because it feeds what controllers show):
+
+| Cmd | Name | Payload | Pedal answers with | Since |
+|---|---|---|---|---|
+| `0x2B` | PRESET_SET_NAME | `<slot> <name_len 0..19> <name>` | `PRESET_NAME_ACK` | v1.3.46 |
+
+### Pedal → host
+
+| Cmd | Name | Payload | Sent when | Since |
+|---|---|---|---|---|
+| `0x65` | HELLO_REPLY | see below | after `HELLO` | v1.3.46 |
+| `0x5D` | PARAM | `<param> <value>` | a parameter changed on the pedal | v1.3.46 |
+| `0x5E` | PRESET | `<slot>` | a preset was selected on the pedal | v1.3.46 |
+| `0x77` | PARAMS | `<first=14> <count=23> <values...>` | after `PARAMS_GET`, and after a preset change | v1.3.46 |
+| `0x66` | PRESETS | see below | after `PRESETS_GET`, and after a preset is renamed or cleared | v1.3.46 |
+| `0x70` | BLOCKS | see below | after `BLOCKS_GET`, and after a preset change | v1.3.46 |
+| `0x71` | BLOCK | one block record (8 bytes, below) | a block changed on the pedal | v1.3.46 |
+| `0x49` | TUNER | `<active> <note> <cents+64> <locked>` | stream, 25 per second while the tuner is on | v1.3.46 |
+| `0x42` | METERS | `<in dB7> <out dB7> [private bytes]` | stream, 25 per second | v1.3.46 |
+| `0x5C` | LOOPER_STATE | see below | after `LOOPER`, and on looper changes | v1.3.46 |
+| `0x67` | PRESET_NAME_ACK | `<slot> <status>` | after `PRESET_SET_NAME` | v1.3.46 |
+| `0x5F` | ERROR | `<cmd> <code>` | a command was refused | v1.3.46 |
+
+"On the pedal" means the pedal's own knobs and footswitches. A change the host makes itself is
+**not** echoed back (no `PARAM`, `BLOCK` or `PRESET` for it). Keep your own state.
+
+The exception is a preset change, whoever made it: the new preset brings its own values, so the
+pedal always follows it with `PARAMS` and `BLOCKS` (after `PRESET` when it was selected on the
+pedal). In an editor session the OpenRig app gets its own private replies instead.
+
+### 4.1 HELLO (`0x28`) and HELLO_REPLY (`0x65`)
+
+```
+F0 7D 4E 32 28 01 00 <role> <streams> <name_len> <name...> F7
+```
+
+- `role`: `0` controller, `1` editor. A controller always sends 0.
+- `streams` (bit field): bit 0 tuner, bit 1 meters, bit 2 looper state. `0` for none.
+- `name`: up to 16 characters naming the controller ("ToneX Ctrl 2.6"). The pedal reads past it;
+  it may use it later.
+
+Reply:
+
+```
+F0 7D 4E 32 65 <proto_major> <proto_minor> <role> <fw_major> <fw_minor> <fw_patch>
+               <slots=16> <active_slot> <blocks=14> <features_lo7> <features_hi7> <installed> F7
+```
+
+- `role`: the role granted (always the one asked for in v1).
+- `fw_*`: the firmware version, for example `1 3 46`.
+- `installed`: `1` running from flash, `0` loaded into RAM for a test (it won't survive power off).
+- `features` (u14 bit field): bit 0 looper, bit 1 tuner stream, bit 2 meters, bit 3 preset names,
+  bit 4 blocks. Check a bit before using its messages; other bits are reserved and read as 0.
+
+A controller with a newer `proto_minor` than the pedal's uses only what the pedal's minor version
+supports. A different `proto_major` means incompatible: show "update the pedal / controller" and
+send nothing else.
+
+### 4.2 SUBSCRIBE (`0x29`)
+
+`<streams>`, same bits as in `HELLO`. It replaces the current set, and it also works as the 2 s
+keep-alive.
+
+### 4.3 Parameters: SET_PARAM (`0x26`), PARAM (`0x5D`), PARAMS_GET / PARAMS (`0x2D` / `0x77`)
+
+The 23 pedal parameters below. Ids are the CC numbers older firmware used, so mappings and old
+charts read the same. Values are `0`–`127`.
+
+| Id | Parameter | Value |
+|---|---|---|
+| 14 | Gain | 0–127 |
+| 15 | Bass | 0–127 |
+| 16 | Mid | 0–127 |
+| 17 | Treble | 0–127 |
+| 18 | Volume | 0–127 |
+| 19 | Bypass | 64–127 bypassed |
+| 20 | Output routing | 0–31 stereo wet, 32–95 wet left / dry right, 96–127 test riff (private) |
+| 21 | Preset colour | 0–7 |
+| 22 | USB reamp | 64–127 on |
+| 23 | Volume follows the knob | 64–127 on |
+| 24 | Headphone boost | 0–127 |
+| 25 | Input trim | 0–127 |
+| 26 | Footswitch mode | 0–29 A/B, 30–59 Stomp, 60–87 Extended Cycle, 88–113 Looper, 114–127 Pedalboard |
+| 27 | A/B preset A | slot 0–15 |
+| 28 | A/B preset B | slot 0–15 |
+| 29 | Trails | 64–127 on |
+| 30 | Tuner | 64–127 on |
+| 31 | Tuner 3-second hold | 64–127 on |
+| 32 | Mute while tuning | 64–127 on |
+| 33 | Audio Freeze trigger | 64–127 pressed (momentary: send 127, then 0) |
+| 34 | 3-second hold does | 0–63 tuner, 64–127 bypass |
+| 35 | Pedalboard focus | block 0–13 |
+| 36 | Delay Kill Dry | 64–127 on |
+
+```
+F0 7D 4E 32 26 12 50 F7      Volume (18) to 80
+F0 7D 4E 32 5D 0F 40 F7      pedal: Bass (15) is now 64
+F0 7D 4E 32 77 0E 17 <23 values, id 14 first> F7
+```
+
+Unknown ids are ignored. Coalesce knob and fader moves: send at most one `SET_PARAM` per parameter
+every 10 ms, and always send the final value.
+
+### 4.4 Presets: SELECT_PRESET (`0x27`), PRESET (`0x5E`), PRESETS_GET / PRESETS (`0x2A` / `0x66`)
+
+`SELECT_PRESET <slot>` loads a preset; selecting an empty slot, or a slot above 15, does nothing
+(no reply). The pedal
+sends `PRESET <slot>` when one is selected on the pedal, and `PARAMS` then `BLOCKS` after any
+preset change.
+
+```
+F0 7D 4E 32 66 <active_slot> <count=16>
+               16 x ( <flags> <name_len 0..19> <name...> )
+            F7
+```
+
+- `flags`: bit 0 filled (holds a capture), bit 1 unsaved edits (the live preset differs from the
+  stored one; only meaningful for the active slot).
+- `name`: the preset's display name as the OpenRig app shows it; the app writes it with
+  `PRESET_SET_NAME` on save and rename. Before an app that does this has saved the preset, it is
+  the name the capture was uploaded with. Empty for empty slots.
+
+### 4.5 Effect blocks: BLOCKS_GET / BLOCKS (`0x2C` / `0x70`), BLOCK (`0x71`), BLOCK_SET_ENABLE (`0x31`), BLOCK_SET_PARAM (`0x30`)
+
+A preset is a chain of 14 blocks. A block's **id** (0–13) is a fixed slot in the preset; its
+**category** says what effect it currently runs, because the 10 general slots can each hold any
+general effect.
+
+```
+F0 7D 4E 32 70 <active_slot> <count=14> 14 x <block record, in signal-chain order> F7
+F0 7D 4E 32 71 <block record> F7
+
+block record (8 bytes):
+  <id 0..13> <flags> <category> <model> <p0> <p1> <p2> <p3>
+  flags: bit 0 on,
+         bit 1 loaded (Amp / Cab blocks on model 0: the capture or IR is ready; always 1 otherwise),
+         bit 2 long IR (2048 samples; Cab 1, model 0 only)
+```
+
+`BLOCK_SET_ENABLE <id> <bool>` turns a block on or off. `BLOCK_SET_PARAM <id> <index> <value>`
+sets one of its four parameters (`value` 0–127). Block ids above 13 are ignored. Changing a block's
+category or model, the chain order and everything else about a preset is editor-only.
+
+Block ids:
+
+| Id | Slot | Id | Slot |
+|---|---|---|---|
+| 0 | General 1 (default Gate) | 7 | General 6 (default Delay) |
+| 1 | General 2 (default Comp) | 8 | General 7 (default Reverb) |
+| 2 | General 3 (default Drive) | 9 | General 8 (default Pitch) |
+| 3 | Amp 1 (NAM capture) | 10 | General 9 (default Filter) |
+| 4 | Amp 2 (NAM capture) | 11 | General 10 (default Mod 2) |
+| 5 | General 4 (default EQ) | 12 | Cab 1 (IR) |
+| 6 | General 5 (default Mod 1) | 13 | Cab 2 (IR) |
+
+Categories and models (`model` is the variant within the category). Full names and the four
+parameter names of every model are in `sysex-catalog.json`, next to this document:
+
+| Cat | Category | Models |
+|---|---|---|
+| 1 | Gate | 0 Classic Gate, 1 Hard Metal Gate, 2 Downward Expander |
+| 2 | Compressor | 0 Opto, 1 VCA Studio, 2 Dyna, 3 Ross, 4 Blend, 5 CS-3, 6 FET, 7 Squeezer |
+| 3 | Drive | 0 TS808 Overdrive, 1 Klon Centaur, 2 ProCo RAT, 3 Big Muff Fuzz, 4 Bluesbreaker, 5 Treble Booster, 6 Boss SD-1 |
+| 4 | EQ | 0 3-Band Amp Stack, 1 Modern Mid-Scoop, 2 Warm British, 3 Studio Tilt, 4 3-Band Parametric, 5 10-Band Graphic, 6 5 / 10-Band Parametric, 7 5-Band Mesa Mark GEQ |
+| 5 | Filter | 0 Auto-Wah (Env Up), 1 Funk Wah (Env Down), 2 CryBaby Manual Wah, 3 Q-Tron Bandpass, 4 LFO Filter |
+| 6 | Mod 1 | 0 Stereo Chorus, 1 Tri-Chorus, 2 Classic Flanger, 3 Jet Thru-Zero Flanger, 4 Pitch Vibrato |
+| 7 | Mod 2 | 0 4-Stage Phaser, 1 8-Stage Phaser, 2 Uni-Vibe, 3 Optical Tremolo, 4 Harmonic Tremolo, 5 Rotary Speaker |
+| 8 | Pitch | 0 Octave Down (-1), 1 Octave Up, 2 Organ (-1 & +1), 3 Detune Doubler, 4 Whammy Pitch, 5 Drop Tune, 6 Harmonizer |
+| 9 | Delay | 0 Tape Stereo, 1 Ping-Pong, 2 Crisp Digital, 3 Analog BBD, 4 Modulated Delay, 5 Slapback, 6 4-Tap |
+| 10 | Reverb | 0 Hall, 1 Plate, 2 Spring, 3 Studio Room, 4 Ambient Shimmer (+1 Oct) |
+| 11 | Acoustic Sim | 0 Dreadnought, 1 Jumbo, 2 Parlor, 3 Nylon, 4 12-String Dread, 5 12-String Jumbo |
+| 12 | Audio Freeze | 0 Latch (Tap to Hold), 1 Momentary (Hold to Sustain) |
+| 13 | Boost / Fuzz | 0 RC Booster, 1 Fuzz Face (Germanium), 2 Fuzz Face (Silicon) |
+| 14 | Feedbacker | bits 0–1 harmonic (fundamental, octave, octave + fifth, two octaves), bit 2 Hold |
+| 32 | Amp | 0 NAM capture, 1–16 built-in amps |
+| 33 | Cab | 0 custom IR, 1–16 built-in cabs |
+
+`sysex-catalog.json` is generated from OpenRig's effect catalog by a test that fails when the file
+is stale, so the two can't drift. A controller that meets a category or model it
+doesn't know shows its number and labels the parameters "Param 1–4". New firmware may add
+categories and models within protocol v1; it won't renumber existing ones.
+
+### 4.6 Tuner (`0x49`) and meters (`0x42`)
+
+```
+F0 7D 4E 32 49 <active bool> <note> <cents+64> <locked bool> F7
+F0 7D 4E 32 42 <in dB7> <out dB7> [private bytes] F7
+```
+
+- `note`: MIDI note number (69 = A4); `cents+64`: 64 is in tune, 0–127 = −64…+63 cents.
+- Turn the tuner on and off with parameter 30. While on, the pedal streams `TUNER` at 25 per second
+  to a subscribed controller, and sends one `TUNER` with `active` 0 when it turns off.
+- `METERS`: guitar input and pedal output peak since the last message. Bytes after `out` are
+  private (compressor and looper meters) and may change.
+
+### 4.7 Looper: LOOPER (`0x0B`), LOOPER_STATE (`0x5C`)
+
+`LOOPER <op> [a] [b]`. Loop `a`: `0`–`2` = loop 1–3, `3` = all loops, above 3 = the selected loop.
+
+| Op | Does | a | b |
+|---|---|---|---|
+| 1 | Select loop | loop | |
+| 2 | Footswitch tap on the selected loop: empty → record, recording → play, playing → mute, muted → unmute | | |
+| 3 | Clear the selected loop | | |
+| 4 | Stop all | | |
+| 5 | Loop level | loop | 0–127 |
+| 6 | Request `LOOPER_STATE` | | |
+| 7 | Stop loop | loop | |
+| 8 | Loop input level | loop | 0–127 |
+| 9 | Tap loop (select it, then a press) | loop | |
+| 10 | Clear loop | loop | |
+| 11 / 12 / 13 | Loop bass / mid / treble | loop | 0–127, 64 flat (±12 dB) |
+| 14 | Reverse | loop | 0 off, 1 on, 2 flip |
+| 15 | Half speed | loop | 0 off, 1 on, 2 flip |
+
+```
+F0 7D 4E 32 5C <selected 0..3> <memory used %> <restart>
+               3 x ( <state> <level> <length u14, tenths of a second> )
+               [private bytes]
+            F7
+state: 0 empty, 1 recording, 2 playing, 3 muted
+```
+
+There is no overdub: layers go on the three loops, and loops 2 and 3 lock to loop 1's length (see
+the pedal guide). Ops work in any footswitch mode once the looper's memory is ready; before that
+only op 6 answers. Loops are not kept at power off.
+
+### 4.8 PRESET_SET_NAME (`0x2B`, editor) and PRESET_NAME_ACK (`0x67`)
+
+`<slot> <name_len 0..19> <name>`. Stored with the preset in flash. Ack `status`: `0` stored,
+`1` slot empty, `2` flash write failed, `3` not installed (RAM test boot: shown until power off,
+not written to flash). The pedal then sends `PRESETS`. Uploading a capture with a name replaces
+the display name; the OpenRig app writes its own name again afterwards.
+
+### 4.9 ERROR (`0x5F`)
+
+`<cmd> <code>`: `1` unknown command, `2` not allowed in this role, `3` payload too short,
+`4` busy (a firmware install, flash backup or install check is running; try again later). Busy
+refuses `PRESET_SET_NAME` in every role, and a non-editor's `SET_PARAM`, `SELECT_PRESET`,
+`LOOPER` and `BLOCK_SET_*`; reads, `HELLO`, `SUBSCRIBE` and `PING` still work. The pedal never
+answers an `ERROR` it receives (so a MIDI loop can't ping-pong).
+
+## 5. A typical controller session
+
+```
+host  F0 7D 4E 32 28 01 00 00 05 0B 54 6F 6E 65 78 43 74 72 6C 20 32 F7   HELLO, controller, tuner+looper, "TonexCtrl 2"
+pedal F0 7D 4E 32 65 01 00 00 01 03 2E 10 03 0E 1F 00 01 F7               v1.0, fw 1.3.46, 16 slots, preset 4, 14 blocks
+host  F0 7D 4E 32 2A F7                                                   PRESETS_GET
+pedal F0 7D 4E 32 66 03 10 ... F7                                         16 names
+host  F0 7D 4E 32 2C F7                                                   BLOCKS_GET
+pedal F0 7D 4E 32 70 03 0E ... F7
+host  F0 7D 4E 32 2D F7                                                   PARAMS_GET
+pedal F0 7D 4E 32 77 0E 17 ... F7
+...   footswitch 2 pressed:
+host  F0 7D 4E 32 27 05 F7                                                SELECT_PRESET 6
+pedal F0 7D 4E 32 77 0E 17 ... F7                                         the new preset's values
+pedal F0 7D 4E 32 70 05 0E ... F7                                         and its chain
+...   every 2 s:
+host  F0 7D 4E 32 29 05 F7                                                SUBSCRIBE keep-alive
+```
+
+## 6. Versioning
+
+- `proto_major` changes only for a change that breaks existing controllers. Version 1 is the
+  contract in this document.
+- `proto_minor` grows when messages or trailing fields are added. Controllers check `features`
+  bits, not firmware numbers.
+- Every change to this document lands in the same commit as the firmware that implements it, with
+  a line in the changelog below.
+
+### Changelog
+
+- **1.0** (2026-12-08, firmware v1.3.46): first public profile: sessions and roles, parameters,
+  presets with names, effect blocks, tuner / meter / looper streams on subscription, errors.
+- firmware v1.3.49 (still 1.0): the editor can empty a preset slot; `PRESETS` is sent then too, with
+  that slot empty. Nothing new for controllers to send.

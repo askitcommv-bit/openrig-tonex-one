@@ -165,6 +165,60 @@ pub fn read_text(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+/// Files [`read_json_or_set_aside`] moved out of the way this run, for [`take_set_aside`].
+static SET_ASIDE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Renames `path` to `<stem>.unreadable-<unix time>.json` beside it, so whatever the app saves next
+/// can't overwrite it, and returns the new path.
+pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("settings");
+    let mut to = path.with_file_name(format!("{stem}.unreadable-{secs}.json"));
+    for n in 1.. {
+        if !to.exists() {
+            break;
+        }
+        to = path.with_file_name(format!("{stem}.unreadable-{secs}-{n}.json"));
+    }
+    std::fs::rename(path, &to)?;
+    Ok(to)
+}
+
+/// A JSON file the app saves: `None` when there is none yet. A file that is there but can't be read
+/// or parsed (damaged, hand-edited, from a newer version) is set aside ([`set_aside`]) and `None`
+/// returned, so the app starts fresh without losing it; [`take_set_aside`] lists it for a message.
+/// If it can't even be renamed, the app is better off not starting fresh: the error is returned.
+pub fn read_json_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let text = match std::fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(bytes) => bytes,
+    };
+    if let Ok(v) = serde_json::from_slice(&text) {
+        return Ok(Some(v));
+    }
+    let to = set_aside(path)?;
+    SET_ASIDE.lock().unwrap_or_else(|e| e.into_inner()).push(to);
+    Ok(None)
+}
+
+/// The files set aside since the last call (see [`read_json_or_set_aside`]), oldest first.
+pub fn take_set_aside() -> Vec<PathBuf> {
+    std::mem::take(&mut *SET_ASIDE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The user-facing line for files [`take_set_aside`] returned, or `None` when there are none.
+pub fn set_aside_note(files: &[PathBuf]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+    Some(format!(
+        "Some settings couldn't be read, so they start fresh. The old files are kept, never saved over: {}",
+        names.join(", ")
+    ))
+}
+
 /// Atomically writes `bytes` to `path` via a sibling `.tmp` file + rename.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -285,6 +339,26 @@ pub fn sha256_hex(d: &[u8; 32]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unreadable_settings_file_is_set_aside_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("openrig-store-aside-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("favourites.json");
+        assert!(matches!(read_json_or_set_aside::<Vec<u32>>(&path), Ok(None)), "no file yet");
+        std::fs::write(&path, "[1, 2, 3]").unwrap();
+        assert_eq!(read_json_or_set_aside::<Vec<u32>>(&path).unwrap(), Some(vec![1, 2, 3]));
+        std::fs::write(&path, "[1, 2,").unwrap();
+        let _ = take_set_aside();
+        assert!(matches!(read_json_or_set_aside::<Vec<u32>>(&path), Ok(None)));
+        assert!(!path.exists(), "moved out of the way of the next save");
+        let kept = take_set_aside();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "[1, 2,");
+        assert!(set_aside_note(&kept).unwrap().contains("favourites.unreadable-"));
+        assert!(take_set_aside().is_empty() && set_aside_note(&[]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

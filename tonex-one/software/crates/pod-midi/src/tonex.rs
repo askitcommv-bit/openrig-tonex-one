@@ -3,14 +3,16 @@
 //! Speaks standard USB MIDI (Program Change + CC + 7-bit SysEx `F0 7D 4E 32 ... F7`) over `midir`,
 //! so it works natively in Windows alongside DAWs and the existing APC mini MIDI surface.
 
+pub use crate::tonex_proto::{BlockRecord, HelloReply, PedalErrorCode, PresetEntry, PresetNameStatus};
+use crate::tonex_proto::{self as proto, PRESET_NAME_MAX};
 use anyhow::{anyhow, bail, Context, Result};
 use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const PORT_MATCH: &str = "ToneX One";
@@ -50,9 +52,19 @@ pub const FXCAT_DELAY: u8 = 9;
 pub const FXCAT_REVERB: u8 = 10;
 pub const FXCAT_ACOUSTIC: u8 = 11;
 pub const FXCAT_FREEZE: u8 = 12;
+/// Boost / Fuzz (FW v1.3.46): 0 = RC Booster, 1 = Fuzz Face (germanium), 2 = Fuzz Face (silicon).
+pub const FXCAT_DRIVE2: u8 = 13;
+/// Feedbacker (FW v1.3.46): sub bits 0..1 = harmonic (fundamental, octave, octave + fifth, two
+/// octaves), bit 2 = Hold (only while the Freeze trigger is held). See [`FEEDBACK_HOLD`].
+pub const FXCAT_FEEDBACK: u8 = 14;
+pub const FEEDBACK_HOLD: u8 = 4;
 /// UI-only category ids. Not chain slots. Firmware v1.3.19+/v1.3.26+ runs them in any assignable slot.
 pub const FX_ACOUSTIC: usize = 14;
 pub const FX_FREEZE: usize = 15;
+pub const FX_DRIVE2: usize = 16;
+pub const FX_FEEDBACK: usize = 17;
+/// First firmware that runs the Boost / Fuzz category (`FXCAT_DRIVE2`).
+pub const DRIVE2_FW: (u8, u8, u8) = (1, 3, 46);
 
 /// Ordered list of the 10 assignable FX categories (as canonical block IDs) for UI menus.
 pub const ASSIGNABLE_FX_CATEGORIES: [usize; 10] = [
@@ -179,6 +191,13 @@ pub fn delay_plays_ms(sub_model: u8, p0: u8, len: u32) -> f32 {
     dly.min(max) as f32 / 48.0
 }
 
+/// True for every effect type an assignable slot can run: all but Amp and Cab. Whatever the Type
+/// menus offer must pass this, or choosing it does nothing.
+#[inline]
+pub const fn fx_slot_can_run(eff_blk: usize) -> bool {
+    fx_block_to_cat(eff_blk).is_some()
+}
+
 /// Maps a canonical FX block ID to its `FXCAT_*` code (`None` for NAM/CAB).
 #[inline]
 pub const fn fx_block_to_cat(blk: usize) -> Option<u8> {
@@ -195,6 +214,8 @@ pub const fn fx_block_to_cat(blk: usize) -> Option<u8> {
         FX_REVERB => Some(FXCAT_REVERB),
         FX_ACOUSTIC => Some(FXCAT_ACOUSTIC),
         FX_FREEZE => Some(FXCAT_FREEZE),
+        FX_DRIVE2 => Some(FXCAT_DRIVE2),
+        FX_FEEDBACK => Some(FXCAT_FEEDBACK),
         _ => None,
     }
 }
@@ -215,6 +236,8 @@ pub const fn fx_cat_to_block(cat: u8) -> Option<usize> {
         FXCAT_REVERB => Some(FX_REVERB),
         FXCAT_ACOUSTIC => Some(FX_ACOUSTIC),
         FXCAT_FREEZE => Some(FX_FREEZE),
+        FXCAT_DRIVE2 => Some(FX_DRIVE2),
+        FXCAT_FEEDBACK => Some(FX_FEEDBACK),
         _ => None,
     }
 }
@@ -259,6 +282,16 @@ pub const fn fx_encode_model(blk: usize, eff_blk: usize, sub_model: u8) -> u8 {
     }
 }
 
+/// Boost / Fuzz knobs mean different things on the RC Booster (Gain, Treble, Volume, Bass) and on
+/// the Fuzz Faces (Fuzz, Bias, Volume, Input), so switching between them loads these.
+pub const fn drive2_circuit_defaults(sub: u8) -> [u8; 4] {
+    if sub == 0 {
+        [40, 64, 64, 64] // RC Booster: +5 dB, tone flat
+    } else {
+        [100, 64, 60, 127] // Fuzz Face: Bias at the sweet spot, guitar volume full up
+    }
+}
+
 /// Musical out-of-the-box default `(sub_model, params)` when switching an FX slot to `eff_blk`.
 pub const fn default_fx_params_for_category(eff_blk: usize) -> (u8, [u8; 4]) {
     match eff_blk {
@@ -274,6 +307,8 @@ pub const fn default_fx_params_for_category(eff_blk: usize) -> (u8, [u8; 4]) {
         FX_REVERB => (0, [62, 44, 34, 90]),
         FX_ACOUSTIC => (0, [110, 64, 28, 64]),
         FX_FREEZE => (0, [96, 24, 56, 86]),
+        FX_DRIVE2 => (0, drive2_circuit_defaults(0)),
+        FX_FEEDBACK => (0, [96, 64, 90, 30]), // Auto, fundamental: blooms after ~0.6 s, a little drift
         _ => (0, [64, 64, 64, 64]),
     }
 }
@@ -354,6 +389,96 @@ pub fn pb_position_leds(pos: usize) -> (u8, u8) {
     let step = pos % 4;
     let lit = if step == 3 { 0b111 } else { 1u8 << step };
     (lit, GROUP_COLOR[(pos / 4) % 4])
+}
+
+/// Extended Cycle's highest 4-LED indicator mode: 0 off (level meter), 1 1-of-4 + bank colour
+/// (4/bank), 2 1-of-4 + all four (5/bank), 3 binary, 4 three lights + the preset's colour on ALT.
+pub const EXT_LED_MODE_MAX: u8 = 4;
+/// First firmware with Extended Cycle indicator mode 4 (older firmware drops it: the indicator goes off).
+pub const EXT_PRESET_ALT_FW: (u8, u8, u8) = (1, 3, 46);
+
+/// From this firmware the app sets parameters and presets through SysEx only (0x26 / 0x27), the
+/// pedal reports its own changes through SysEx (0x5D / 0x5E), and the pedal has no built-in CC
+/// chart or Program Change preset select: a controller does only what is mapped (fw param_sysex.h).
+pub const SYSEX_PARAMS_FW: (u8, u8, u8) = (1, 3, 46);
+/// First firmware whose MIDI map runs MMC transport commands (`Control::Mmc`) from a controller
+/// plugged into the pedal or from the computer. Older firmware never matches them: app only there.
+pub const MMC_MAP_FW: (u8, u8, u8) = (1, 3, 47);
+/// First firmware that empties a preset slot on request (SysEx 0x4D CLEAR_SLOT, GitHub #26). Older
+/// firmware ignores the command: the slot stays filled on the pedal until it is overwritten.
+pub const CLEAR_SLOT_FW: (u8, u8, u8) = (1, 3, 49);
+
+/// The connected pedal's firmware version, as far as its MIDI map goes: what the pedal can run by
+/// itself ([`pedal_can_store`]) and how the app talks to it. `None` = not known yet, taken to be
+/// the bundled firmware.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PedalFw(pub Option<(u8, u8, u8)>);
+
+impl PedalFw {
+    /// Unknown: as the bundled firmware.
+    pub const CURRENT: PedalFw = PedalFw(None);
+
+    /// Older than [`SYSEX_PARAMS_FW`]: set with CC / Program Change on channel 1, which it keeps
+    /// for itself ([`pedal_reserved`]).
+    pub fn legacy_cc(self) -> bool {
+        self.0.is_some_and(|v| v < SYSEX_PARAMS_FW)
+    }
+
+    /// Runs MMC commands from its MIDI map ([`MMC_MAP_FW`]).
+    pub fn runs_mmc(self) -> bool {
+        self.0.is_none_or(|v| v >= MMC_MAP_FW)
+    }
+
+    /// Empties a preset slot when asked ([`CLEAR_SLOT_FW`]).
+    pub fn clears_slots(self) -> bool {
+        self.0.is_none_or(|v| v >= CLEAR_SLOT_FW)
+    }
+}
+const SYSEX_SET_PARAM: u8 = 0x26;
+const SYSEX_SELECT_SLOT: u8 = 0x27;
+const SYSEX_REPORT_PARAM: u8 = 0x5D;
+const SYSEX_REPORT_SLOT: u8 = 0x5E;
+
+/// Sets pedal parameter `id`: SysEx SET_PARAM, or a CC on channel 1 for firmware before `SYSEX_PARAMS_FW`.
+fn set_param_msg(legacy_cc: bool, id: u8, value: u8) -> Vec<u8> {
+    if legacy_cc {
+        vec![0xB0, id & 0x7F, value & 0x7F]
+    } else {
+        vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_SET_PARAM, id & 0x7F, value & 0x7F, 0xF7]
+    }
+}
+
+/// Selects preset `slot`: SysEx SELECT_SLOT, or a Program Change for firmware before `SYSEX_PARAMS_FW`.
+fn select_slot_msg(legacy_cc: bool, slot: u8) -> Vec<u8> {
+    if legacy_cc {
+        vec![0xC0, slot & 0x0F]
+    } else {
+        vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_SELECT_SLOT, slot & 0x0F, 0xF7]
+    }
+}
+
+/// Extended Cycle's lights for cycle step `step` (0-based) in indicator mode `led_mode`, as the
+/// firmware draws them (`draw_normal_leds` in fw/pedal_ui.c, test fw/tests/test_ext_cycle_leds.c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtLights {
+    /// Lit lights: bit 0 Bass, 1 Mid, 2 Treble, 3 ALT.
+    pub mask: u8,
+    /// Which bank colour (`ext_bank_colors` index) the lit lights show.
+    pub bank: usize,
+    /// ALT shows the preset's own colour, not the bank colour (mode 4).
+    pub alt_preset: bool,
+}
+
+pub fn ext_step_lights(step: usize, led_mode: u8) -> ExtLights {
+    let (mask, bank, alt_preset) = match led_mode {
+        1 => (1u8 << (step % 4), step / 4, false),
+        2 => (if step % 5 < 4 { 1u8 << (step % 5) } else { 0x0F }, step / 5, false),
+        3 if step < 15 => (((step + 1) as u8) & 0x0F, 0, false),
+        3 => (0x0F, 1, false),
+        4 => ((if step % 4 < 3 { 1u8 << (step % 4) } else { 0x07 }) | 0x08, step / 4, true),
+        _ => (0, 0, false),
+    };
+    ExtLights { mask, bank: bank.min(3), alt_preset }
 }
 
 /// What knob `knob` on `layer` does when not reassigned, on firmware `fw` (`None`: not known yet,
@@ -669,6 +794,169 @@ impl TonexFxToneCfg {
     }
 }
 
+/// 4-Tap Modulated delay: per-tap settings (Firmware v1.3.46+). Mirrors the firmware's
+/// `mtap_cfg_t`: two units (one per delay the DSP can run), each tied to one FX block.
+pub const MTAP_TAPS: usize = 4;
+/// `block` of a unit nobody uses.
+pub const MTAP_BLOCK_NONE: u8 = 0x7F;
+/// Unit flag: tap times in milliseconds (Free) instead of shares of the block's Time (Sync).
+pub const MTAP_FLAG_FREE: u8 = 0x01;
+/// Sync time value meaning "100 % of Time" (the 14-bit value runs to ~200 %).
+pub const MTAP_SYNC_ONE: u16 = 8192;
+/// Free time value 16383 = this many milliseconds.
+pub const MTAP_FREE_MS_MAX: f32 = 2000.0;
+/// Level 127 = this linear gain per side.
+pub const MTAP_LEVEL_MAX: f32 = 0.6;
+/// The DSP's original fixed taps: share of Time, left gain, right gain.
+pub const MTAP_ORIGINAL: [(f32, f32, f32); MTAP_TAPS] = [(0.25, 0.42, 0.16), (0.50, 0.16, 0.42), (0.75, 0.46, 0.14), (1.00, 0.14, 0.46)];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TonexMtapTap {
+    /// 14-bit: Sync = share of Time (`MTAP_SYNC_ONE` = 100 %), Free = `0..16383` -> `0..2000 ms`.
+    pub time: u16,
+    /// Share of the block's Feedback this tap sends back (127 = all of it).
+    pub fb: u8,
+    /// 0 = left, 64 = centre, 127 = right.
+    pub pan: u8,
+    /// 0..127 -> 0 .. `MTAP_LEVEL_MAX`.
+    pub lvl: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TonexMtapUnit {
+    pub block: u8,
+    pub flags: u8,
+    pub taps: [TonexMtapTap; MTAP_TAPS],
+}
+
+impl Default for TonexMtapUnit {
+    fn default() -> Self {
+        Self { block: MTAP_BLOCK_NONE, flags: 0, taps: [TonexMtapTap { time: 0, fb: 0, pan: 64, lvl: 0 }; MTAP_TAPS] }
+    }
+}
+
+impl TonexMtapUnit {
+    /// The original fixed taps as editable settings (sounds the same as no settings).
+    pub fn original(block: u8) -> Self {
+        let mut u = Self { block, flags: 0, ..Self::default() };
+        for (t, &(rat, l, r)) in u.taps.iter_mut().zip(MTAP_ORIGINAL.iter()) {
+            let g = l + r;
+            t.time = (rat * MTAP_SYNC_ONE as f32) as u16;
+            t.fb = 127;
+            t.pan = ((r / g) * 127.0 + 0.5) as u8;
+            t.lvl = ((g / MTAP_LEVEL_MAX) * 127.0 + 0.5).min(127.0) as u8;
+        }
+        u
+    }
+    pub fn is_free(&self) -> bool {
+        self.flags & MTAP_FLAG_FREE != 0
+    }
+    /// Switches Sync <-> Free, keeping every tap where it is now in time (`time_ms` = the block's Time).
+    pub fn set_free(&mut self, free: bool, time_ms: f32) {
+        if free == self.is_free() {
+            return;
+        }
+        let ms: [f32; MTAP_TAPS] = std::array::from_fn(|i| self.tap_ms(i, time_ms));
+        self.flags = if free { self.flags | MTAP_FLAG_FREE } else { self.flags & !MTAP_FLAG_FREE };
+        for (i, m) in ms.into_iter().enumerate() {
+            self.set_tap_ms(i, m, time_ms);
+        }
+    }
+    /// Tap `i`'s delay in milliseconds, given the block's Time.
+    pub fn tap_ms(&self, i: usize, time_ms: f32) -> f32 {
+        let v = self.taps[i].time.min(16383) as f32;
+        if self.is_free() { v * MTAP_FREE_MS_MAX / 16383.0 } else { v / MTAP_SYNC_ONE as f32 * time_ms }
+    }
+    /// Tap `i`'s time as a share of the block's Time (Sync; Free taps are converted).
+    pub fn tap_share(&self, i: usize, time_ms: f32) -> f32 {
+        if self.is_free() { self.tap_ms(i, time_ms) / time_ms.max(1.0) } else { self.taps[i].time.min(16383) as f32 / MTAP_SYNC_ONE as f32 }
+    }
+    pub fn set_tap_ms(&mut self, i: usize, ms: f32, time_ms: f32) {
+        let v = if self.is_free() { ms / MTAP_FREE_MS_MAX * 16383.0 } else { ms / time_ms.max(1.0) * MTAP_SYNC_ONE as f32 };
+        self.taps[i].time = v.round().clamp(0.0, 16383.0) as u16;
+    }
+    pub fn set_tap_share(&mut self, i: usize, share: f32, time_ms: f32) {
+        if self.is_free() {
+            self.set_tap_ms(i, share * time_ms, time_ms);
+        } else {
+            self.taps[i].time = (share * MTAP_SYNC_ONE as f32).round().clamp(0.0, 16383.0) as u16;
+        }
+    }
+    /// 22 wire bytes: block, flags, 4 x (time hi7, time lo7, fb, pan, lvl).
+    pub fn to_wire(&self) -> [u8; 22] {
+        let mut w = [0u8; 22];
+        w[0] = self.block & 0x7F;
+        w[1] = self.flags & 0x7F;
+        for (i, t) in self.taps.iter().enumerate() {
+            let o = 2 + i * 5;
+            let v = t.time.min(16383);
+            w[o] = ((v >> 7) & 0x7F) as u8;
+            w[o + 1] = (v & 0x7F) as u8;
+            w[o + 2] = t.fb & 0x7F;
+            w[o + 3] = t.pan & 0x7F;
+            w[o + 4] = t.lvl & 0x7F;
+        }
+        w
+    }
+    pub fn from_wire(w: &[u8]) -> Option<Self> {
+        if w.len() < 22 {
+            return None;
+        }
+        let mut u = Self { block: w[0] & 0x7F, flags: w[1] & 0x7F, ..Self::default() };
+        for (i, t) in u.taps.iter_mut().enumerate() {
+            let o = 2 + i * 5;
+            *t = TonexMtapTap {
+                time: ((w[o] as u16 & 0x7F) << 7) | (w[o + 1] as u16 & 0x7F),
+                fb: w[o + 2] & 0x7F,
+                pan: w[o + 3] & 0x7F,
+                lvl: w[o + 4] & 0x7F,
+            };
+        }
+        Some(u)
+    }
+}
+
+/// A preset's 4-Tap per-tap settings: up to two delay blocks with their own taps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TonexMtapCfg {
+    pub units: [TonexMtapUnit; 2],
+}
+
+impl TonexMtapCfg {
+    /// No block has its own taps: every 4-Tap plays the original ones.
+    pub fn is_empty(&self) -> bool {
+        self.units.iter().all(|u| u.block == MTAP_BLOCK_NONE)
+    }
+    pub fn for_block(&self, block: u8) -> Option<&TonexMtapUnit> {
+        self.units.iter().find(|u| u.block == block)
+    }
+    /// Gives `block` these taps (`Some`) or the original ones back (`None`). A block takes the
+    /// unit it already has, else a free one; with both in use by other blocks the second is
+    /// reused (the DSP runs two delays at most).
+    pub fn set_for_block(&mut self, block: u8, unit: Option<TonexMtapUnit>) {
+        let at = self.units.iter().position(|u| u.block == block);
+        match unit {
+            None => {
+                if let Some(i) = at {
+                    self.units[i] = TonexMtapUnit::default();
+                }
+            }
+            Some(mut u) => {
+                u.block = block;
+                let i = at.or_else(|| self.units.iter().position(|u| u.block == MTAP_BLOCK_NONE)).unwrap_or(1);
+                self.units[i] = u;
+            }
+        }
+    }
+    /// `<1 = stored> 2 x 22 bytes`, as the firmware's FX state dump carries it.
+    pub fn from_dump(w: &[u8]) -> Option<Self> {
+        if w.len() < 45 {
+            return None;
+        }
+        Some(Self { units: [TonexMtapUnit::from_wire(&w[1..23])?, TonexMtapUnit::from_wire(&w[23..45])?] })
+    }
+}
+
 pub const CAB_FLAG_MIC1_MUTE: u8 = 0x01;
 pub const CAB_FLAG_MIC2_MUTE: u8 = 0x02;
 pub const CAB_FLAG_LO_SLOPE_SH: u8 = 2;
@@ -776,9 +1064,14 @@ pub struct TonexFxState {
     pub eq_cuts: Option<[u8; 2]>,
     /// Delay/Reverb cuts + Kill Dry + Gate Clean-Input Sidechain (Firmware v1.3.28+; `None` from older).
     pub fx_tone: Option<TonexFxToneCfg>,
+    /// 4-Tap per-tap settings (Firmware v1.3.46+; `None` from older firmware).
+    pub mtap: Option<TonexMtapCfg>,
     pub blocks: [TonexFxBlock; FX_NUM_BLOCKS],
 }
 
+/// Pedal parameter ids. They are the CC numbers firmware before v1.3.46 took on channel 1 (its
+/// built-in chart); from v1.3.46 they travel in SysEx 0x26 SET_PARAM / 0x5D reports instead, and a
+/// controller reaches them only through a mapping (`Target::TonexParam`, pedal action 7).
 pub const CC_GAIN: u8 = 14;
 pub const CC_BASS: u8 = 15;
 pub const CC_MID: u8 = 16;
@@ -801,6 +1094,40 @@ pub const CC_TUNER_MUTE: u8 = 32;
 pub const CC_FREEZE: u8 = 33;
 pub const CC_STOMP_HOLD_ACT: u8 = 34;
 pub const CC_PB_FOCUS: u8 = 35;
+pub const CC_KILL_DRY: u8 = 36;
+/// Every pedal parameter id: the old built-in CC chart, CC 14..=36.
+pub const PARAM_IDS: std::ops::RangeInclusive<u8> = CC_GAIN..=CC_KILL_DRY;
+
+/// What pedal parameter `id` sets, and how its value 0..127 reads, as the release notes and the
+/// "Restore the classic CC chart" list say it. `None` outside [`PARAM_IDS`].
+pub fn param_name(id: u8) -> Option<(&'static str, &'static str)> {
+    Some(match id {
+        CC_GAIN => ("Gain", "0-127"),
+        CC_BASS => ("Bass", "0-127"),
+        CC_MID => ("Mid", "0-127"),
+        CC_TREBLE => ("Treble", "0-127"),
+        CC_VOLUME => ("Volume", "0-127"),
+        CC_BYPASS => ("Bypass", "64-127 bypassed, 0-63 playing"),
+        CC_ROUTE => ("Output", "0-31 stereo wet, 32-95 wet left / dry right"),
+        CC_COLOR => ("Preset colour", "0-7"),
+        CC_USB_REAMP => ("USB reamp", "64-127 on"),
+        CC_VOL_FOLLOW => ("Volume follows the knob", "64-127 on"),
+        CC_HP_BOOST => ("Headphone boost", "0-127"),
+        CC_INPUT_TRIM => ("Input trim", "0-127"),
+        CC_STOMP_MODE => ("Footswitch mode", "0-29 A/B, 30-59 Stomp, 60-87 Extended Cycle, 88-113 Looper, 114-127 Pedalboard"),
+        CC_AB_SLOT_A => ("A/B preset A", "0-15 = preset 1-16"),
+        CC_AB_SLOT_B => ("A/B preset B", "0-15 = preset 1-16"),
+        CC_TRAILS => ("Trails", "64-127 on"),
+        CC_TUNER => ("Tuner", "64-127 on"),
+        CC_TUNER_HOLD => ("3-second hold", "64-127 on"),
+        CC_TUNER_MUTE => ("Mute while tuning", "64-127 on"),
+        CC_FREEZE => ("Audio Freeze trigger", "64-127 pressed"),
+        CC_STOMP_HOLD_ACT => ("3-second hold does", "0-63 tuner, 64-127 bypass"),
+        CC_PB_FOCUS => ("Pedalboard focus", "block 0-13"),
+        CC_KILL_DRY => ("Delay Kill Dry", "64-127 on"),
+        _ => return None,
+    })
+}
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -877,13 +1204,19 @@ pub enum TonexEvent {
     /// (0..127) from FW v1.3.36+ (`[0; 3]` on older firmware).
     Meters { in_db7: u8, out_db7: u8, comp: [[u8; 3]; 10], looper: [u8; 3] },
     Tuner { active: bool, note: u8, cents: i8, locked: bool },
-    Cc { cc: u8, value: u8 },
-    ProgramChange(u8),
+    /// The pedal changed one of its parameters (`CC_*` id): SysEx 0x5D from v1.3.46, a CC on
+    /// channel 1 from older firmware.
+    Param { id: u8, value: u8 },
+    /// A preset was selected on the pedal: SysEx 0x5E from v1.3.46, a Program Change from older firmware.
+    SlotSelected(u8),
     UploadBeginAck { slot: u8, ok: bool },
     UploadCommitAck { slot: u8, ok: bool },
     IrCommitAck { slot: u8, unit: u8, ok: bool },
     SaveAck { slot: u8, ok: bool },
     CloneAck { slot: u8, ok: bool },
+    /// Answer to CLEAR_SLOT: `status` 0 emptied and saved, 1 refused, 2 emptied until power-off
+    /// (firmware running from RAM), 3 emptied but the flash write failed.
+    ClearAck { slot: u8, status: u8 },
     ExtStompAck,
     FlashInfo(TonexFlashInfo),
     FlashSha256 { status: u8, sha256: [u8; 32] },
@@ -908,6 +1241,8 @@ pub enum TonexEvent {
         restart: bool,
         loops: [(u8, u8, u8, u16); 3],
         tone: [[u8; 3]; 3],
+        /// Each loop's [`LOOP_MODE_REVERSE`] / [`LOOP_MODE_HALF`] bits; `None` before v1.3.46.
+        modes: Option<[u8; 3]>,
     },
     /// Answer to [`TonexMidi::save_midi_map`] (Firmware v1.2.15+).
     MidiMapSaved(MidiMapSave),
@@ -921,6 +1256,20 @@ pub enum TonexEvent {
     /// A preset as stored on the pedal (answer to [`TonexMidi::request_slot_state`]); `None` when
     /// the slot holds no preset.
     SlotState { slot: u8, state: Option<Box<StoredPreset>> },
+    /// HELLO_REPLY (Firmware v1.3.46+): the role granted, the firmware and its features.
+    HelloReply(HelloReply),
+    /// PRESETS (Firmware v1.3.46+): every slot's state and stored name, answer to
+    /// [`TonexMidi::request_presets`] and sent after a preset is renamed, filled or cleared.
+    Presets { active_slot: u8, slots: Vec<PresetEntry> },
+    /// Answer to [`TonexMidi::set_preset_name`] (Firmware v1.3.46+).
+    PresetNameAck { slot: u8, status: PresetNameStatus },
+    /// The pedal refused command `cmd` (Firmware v1.3.46+; older firmware sends no errors).
+    PedalError { cmd: u8, code: PedalErrorCode },
+    /// BLOCKS / BLOCK / PARAMS: the public controller view of the preset (Firmware v1.3.46+).
+    /// An editor has the richer private dumps; decoded for completeness.
+    Blocks { active_slot: u8, blocks: Vec<BlockRecord> },
+    Block(BlockRecord),
+    Params { first: u8, values: Vec<u8> },
 }
 
 /// The pedal's auto-save setting (Firmware v1.3.6+).
@@ -950,7 +1299,7 @@ pub struct StoredPreset {
 /// One mapping of the pedal's own table, as the pedal reports it (Firmware v1.3.0+).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PedalMapEntry {
-    /// 1 note, 2 CC, 3 program change
+    /// 1 note, 2 CC, 3 program change, 4 MMC command ([`MMC_MAP_FW`])
     pub msg_type: u8,
     /// 0..15, or 127 = any channel
     pub channel: u8,
@@ -1002,21 +1351,28 @@ struct TxMsg {
     barrier: Option<u8>,
 }
 
-/// Returns the final index to send when coalescing consecutive unpaced CC messages for the same CC
-/// starting at `start`. Paced messages (`pace_us > 0`, e.g. `TonexMidi::pulse_cc` for Audio Freeze
-/// Latch `0 -> 127 -> 0`) are never coalesced so every edge reaches the pedal in order.
-fn coalesce_cc_end(pending: &[TxMsg], start: usize) -> usize {
-    let msg = &pending[start].bytes;
-    if pending[start].pace_us != 0 || msg.len() != 3 || (msg[0] & 0xF0) != 0xB0 {
-        return start;
+/// What a message sets, when a later message setting the same thing makes it pointless: a CC
+/// (older firmware) or a SysEx SET_PARAM (v1.3.46+), keyed by its number.
+fn coalesce_key(bytes: &[u8]) -> Option<(u8, u8)> {
+    match bytes {
+        [s, cc, _] if s & 0xF0 == 0xB0 => Some((0xB0, *cc)),
+        [0xF0, 0x7D, 0x4E, 0x32, SYSEX_SET_PARAM, id, _, 0xF7] => Some((SYSEX_SET_PARAM, *id)),
+        _ => None,
     }
-    let cc = msg[1];
+}
+
+/// Returns the final index to send when coalescing consecutive unpaced parameter updates for the
+/// same parameter starting at `start` (slider drags). Paced messages (`pace_us > 0`, e.g.
+/// `TonexMidi::pulse_param` for Audio Freeze Latch `0 -> 127 -> 0`) are never coalesced so every
+/// edge reaches the pedal in order.
+fn coalesce_cc_end(pending: &[TxMsg], start: usize) -> usize {
+    let Some(key) = (pending[start].pace_us == 0).then(|| coalesce_key(&pending[start].bytes)).flatten() else {
+        return start;
+    };
     let mut last = start;
     while last + 1 < pending.len()
         && pending[last + 1].pace_us == 0
-        && pending[last + 1].bytes.len() == 3
-        && (pending[last + 1].bytes[0] & 0xF0) == 0xB0
-        && pending[last + 1].bytes[1] == cc
+        && coalesce_key(&pending[last + 1].bytes) == Some(key)
     {
         last += 1;
     }
@@ -1041,6 +1397,90 @@ fn barrier_echo(bytes: &[u8]) -> Option<u8> {
     (bytes.len() >= 8 && bytes[..6] == [0xF0, 0x7D, 0x4E, 0x32, 0x76, 5] && bytes[6] >= BARRIER_TOKEN_FIRST).then(|| bytes[6])
 }
 
+/// Where the TX thread writes: the pedal's MIDI output, or a recorder in tests.
+trait MidiSink: Send + 'static {
+    /// `false` when the port is gone.
+    fn send_bytes(&mut self, bytes: &[u8]) -> bool;
+}
+
+impl MidiSink for MidiOutputConnection {
+    fn send_bytes(&mut self, bytes: &[u8]) -> bool {
+        self.send(bytes).is_ok()
+    }
+}
+
+/// Room for a full 16-slot restore (two captures and two IRs each) with barriers.
+fn tx_channel() -> (SyncSender<TxMsg>, Receiver<TxMsg>) {
+    sync_channel::<TxMsg>(8192)
+}
+
+/// A second way into the TX queue, for the input side. Emptied when the connection is dropped, so
+/// it never keeps the TX thread (and with it the output port) alive.
+type SharedTx = Arc<Mutex<Option<SyncSender<TxMsg>>>>;
+
+/// Shortest gap between two re-declarations of the editor session.
+const REDECLARE_GAP_MS: u64 = 500;
+
+/// Declares the session an editor again when the pedal refuses a private command (`ERROR` code
+/// 2). That happens when the USB session was reset under a connection the OS kept open (CoreMIDI
+/// and ALSA can keep a port across a replug), so the new session never got its declaration.
+struct Redeclare {
+    tx: SharedTx,
+    opening: [Vec<u8>; 2],
+    epoch: Instant,
+    /// When it last went out, in ms since `epoch` plus one (0: never).
+    last_ms: AtomicU64,
+}
+
+impl Redeclare {
+    fn new(tx: SharedTx, opening: [Vec<u8>; 2]) -> Self {
+        Redeclare { tx, opening, epoch: Instant::now(), last_ms: AtomicU64::new(0) }
+    }
+
+    /// Queues HELLO + PING unless they went out less than [`REDECLARE_GAP_MS`] ago. Returns
+    /// whether they were queued.
+    fn on_refused(&self) -> bool {
+        let now = self.epoch.elapsed().as_millis() as u64 + 1;
+        let last = self.last_ms.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < REDECLARE_GAP_MS {
+            return false;
+        }
+        let Ok(guard) = self.tx.lock() else { return false };
+        let Some(tx) = guard.as_ref() else { return false };
+        self.last_ms.store(now, Ordering::Relaxed);
+        for m in &self.opening {
+            let _ = tx.try_send(TxMsg { bytes: m.clone(), pace_us: 0, barrier: None });
+        }
+        true
+    }
+}
+
+/// What the MIDI input callback does with each message from the pedal.
+struct InputSide {
+    /// The last barrier token the pedal answered, for the TX thread.
+    echo: Arc<AtomicU8>,
+    events: Sender<TonexEvent>,
+    redeclare: Redeclare,
+    waker: Waker,
+}
+
+impl InputSide {
+    fn handle(&self, bytes: &[u8]) {
+        // Upload flow-control echoes are for the TX thread only, never the app.
+        if let Some(token) = barrier_echo(bytes) {
+            self.echo.store(token, Ordering::Relaxed);
+            return;
+        }
+        let Some(ev) = parse_incoming(bytes) else { return };
+        if matches!(ev, TonexEvent::PedalError { code: PedalErrorCode::NotAllowed, .. }) {
+            self.redeclare.on_refused();
+        }
+        if self.events.send(ev).is_ok() {
+            (self.waker)();
+        }
+    }
+}
+
 struct AsyncMidiOut {
     tx: SyncSender<TxMsg>,
     dead: Arc<AtomicBool>,
@@ -1058,10 +1498,9 @@ impl Drop for AsyncMidiOut {
 }
 
 impl AsyncMidiOut {
-    /// `echo` holds the last barrier token the pedal answered (set by the MIDI input callback).
-    fn new(mut output: MidiOutputConnection, echo: Arc<AtomicU8>) -> Self {
-        // Room for a full 16-slot restore (two captures and two IRs each) with barriers.
-        let (tx, rx) = sync_channel::<TxMsg>(8192);
+    /// `echo` holds the last barrier token the pedal answered (set by the MIDI input callback);
+    /// `(tx, rx)` is the queue from [`tx_channel`].
+    fn new(mut output: Box<dyn MidiSink>, echo: Arc<AtomicU8>, (tx, rx): (SyncSender<TxMsg>, Receiver<TxMsg>)) -> Self {
         let dead = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         let closed_bg = Arc::clone(&closed);
@@ -1096,9 +1535,9 @@ impl AsyncMidiOut {
                     }
                     let ms = epoch.elapsed().as_millis().max(1) as u64;
                     flight_bg.store(ms, Ordering::Relaxed);
-                    let res = output.send(&pending[i].bytes);
+                    let sent = output.send_bytes(&pending[i].bytes);
                     flight_bg.store(0, Ordering::Relaxed);
-                    if res.is_err() {
+                    if !sent {
                         dead_bg.store(true, Ordering::Relaxed);
                         return;
                     }
@@ -1203,10 +1642,19 @@ pub struct TonexMidi {
     input: Option<MidiInputConnection<()>>,
     output: AsyncMidiOut,
     events: Receiver<TonexEvent>,
+    /// The pedal's firmware: before `SYSEX_PARAMS_FW` parameters and presets go as CC and Program
+    /// Change. Unknown until the first ping reply says (`set_firmware`).
+    fw: PedalFw,
+    /// The input side's way into the TX queue (see [`Redeclare`]); emptied on drop.
+    redeclare_tx: SharedTx,
 }
 
 impl Drop for TonexMidi {
     fn drop(&mut self) {
+        // Let the TX thread end with this connection: the input side mustn't keep its queue open.
+        if let Ok(mut tx) = self.redeclare_tx.lock() {
+            tx.take();
+        }
         // Close WinMM MIDI IN off the UI thread! If ToneX One's USB-MIDI driver is wedged in a
         // kernel IRP on the TX side, `midiInStop`/`midiInReset`/`midiInClose` blocks until USB
         // unplug — detaching the close guarantees the UI window never freezes.
@@ -1229,8 +1677,11 @@ fn pace_us(us: u64) {
 }
 
 impl TonexMidi {
-    /// Finds and opens the `"ToneX One NAM A2-Lite"` USB MIDI IN + OUT ports.
-    pub fn connect(waker: Waker) -> Result<Self> {
+    /// Finds and opens the `"ToneX One NAM A2-Lite"` USB MIDI IN + OUT ports and opens the editor
+    /// session: the first things the pedal hears are HELLO (role editor, named `editor_name`, e.g.
+    /// "OpenRig 1.4.66") and PING (see [`proto::editor_opening`]). Opening the ports blocks on a
+    /// wedged driver: call this off the UI thread.
+    pub fn connect(waker: Waker, editor_name: &str) -> Result<Self> {
         let midi_in = MidiInput::new(MIDI_IN_CLIENT)?;
         let in_port = midi_in
             .ports()
@@ -1246,42 +1697,48 @@ impl TonexMidi {
             .find(|p| midi_out.port_name(p).is_ok_and(|n| n.contains(PORT_MATCH)))
             .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI output not found"))?;
 
-        let (tx, rx) = channel();
+        let opening = proto::editor_opening(editor_name);
+        let (ev_tx, ev_rx) = channel();
         let echo = Arc::new(AtomicU8::new(0));
-        let echo_in = Arc::clone(&echo);
+        let queue = tx_channel();
+        let redeclare_tx: SharedTx = Arc::new(Mutex::new(Some(queue.0.clone())));
+        let side = InputSide {
+            echo: Arc::clone(&echo),
+            events: ev_tx,
+            redeclare: Redeclare::new(Arc::clone(&redeclare_tx), opening.clone()),
+            waker,
+        };
         let input = midi_in
-            .connect(
-                &in_port,
-                "tonex-a2-in",
-                move |_, bytes, _| {
-                    // Upload flow-control echoes are for the TX thread only, never the app.
-                    if let Some(token) = barrier_echo(bytes) {
-                        echo_in.store(token, Ordering::Relaxed);
-                        return;
-                    }
-                    if let Some(ev) = parse_incoming(bytes) {
-                        if tx.send(ev).is_ok() {
-                            waker();
-                        }
-                    }
-                },
-                (),
-            )
+            .connect(&in_port, "tonex-a2-in", move |_, bytes, _| side.handle(bytes), ())
             .map_err(|e| anyhow!("opening ToneX MIDI input: {e}"))?;
 
-        let output = AsyncMidiOut::new(
-            midi_out
-                .connect(&out_port, "tonex-a2-out")
-                .map_err(|e| anyhow!("opening ToneX MIDI output: {e}"))?,
-            echo,
-        );
+        let output = midi_out
+            .connect(&out_port, "tonex-a2-out")
+            .map_err(|e| anyhow!("opening ToneX MIDI output: {e}"))?;
+        let output = AsyncMidiOut::new(Box::new(output), echo, queue);
+        Ok(Self::open_session(port_name, Some(input), output, ev_rx, redeclare_tx, opening))
+    }
 
-        let mut dev = TonexMidi { port_name, input: Some(input), output, events: rx };
-        let _ = dev.ping();
+    /// Builds the connection and opens the session on it. Every [`TonexMidi`] is made here, so
+    /// none can send a private command before the editor declaration: a new USB session (replug,
+    /// RAM test boot, firmware install reboot, back to the installed firmware) always means a new
+    /// connection, and the declaration is the first thing queued on it.
+    fn open_session(
+        port_name: String,
+        input: Option<MidiInputConnection<()>>,
+        output: AsyncMidiOut,
+        events: Receiver<TonexEvent>,
+        redeclare_tx: SharedTx,
+        opening: [Vec<u8>; 2],
+    ) -> Self {
+        let mut dev = TonexMidi { port_name, input, output, events, fw: PedalFw::CURRENT, redeclare_tx };
+        for m in &opening {
+            let _ = dev.output.send(m);
+        }
         let _ = dev.request_fx_state();
         // While the pedal is idle: tells the TX thread at once whether this firmware answers barriers.
         let _ = dev.output.barrier();
-        Ok(dev)
+        dev
     }
 
     pub fn is_stalled(&self) -> bool {
@@ -1306,29 +1763,56 @@ impl TonexMidi {
         self.output.barrier().map_err(|e| anyhow!("{e}"))
     }
 
+    /// The legacy PING: asks for telemetry, and keeps the session an editor on every firmware.
     pub fn ping(&mut self) -> Result<()> {
-        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x01, 0xF7]).map_err(|e| anyhow!("{e}"))
+        self.output.send(&proto::ping_msg()).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Asks for every slot's stored name and state (Firmware v1.3.46+; answered by
+    /// [`TonexEvent::Presets`]).
+    pub fn request_presets(&mut self) -> Result<()> {
+        self.output.send(&proto::presets_get_msg()).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Stores `name` as preset `slot`'s display name on the pedal, the name controllers show
+    /// (Firmware v1.3.46+; answered by [`TonexEvent::PresetNameAck`]). Made pedal-safe and cut to
+    /// 19 characters ([`proto::pedal_name`]).
+    pub fn set_preset_name(&mut self, slot: u8, name: &str) -> Result<()> {
+        self.output.send(&proto::preset_set_name_msg(slot, name)).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Tells the connection which firmware answered the ping, so parameters and presets go the way
+    /// it understands (SysEx from `SYSEX_PARAMS_FW`, CC / Program Change before).
+    pub fn set_firmware(&mut self, ver: Option<(u8, u8, u8)>) {
+        self.fw = PedalFw(ver);
     }
 
     pub fn select_slot(&mut self, slot: u8) -> Result<()> {
-        self.output.send(&[0xC0, slot & 0x0F]).map_err(|e| anyhow!("{e}"))
+        self.output.send(&select_slot_msg(self.fw.legacy_cc(), slot)).map_err(|e| anyhow!("{e}"))
     }
 
-    pub fn set_cc(&mut self, cc: u8, value: u8) -> Result<()> {
-        self.output.send(&[0xB0, cc & 0x7F, value & 0x7F]).map_err(|e| anyhow!("{e}"))
+    /// Sets pedal parameter `id` (`CC_*`).
+    pub fn set_param(&mut self, id: u8, value: u8) -> Result<()> {
+        self.output.send(&set_param_msg(self.fw.legacy_cc(), id, value)).map_err(|e| anyhow!("{e}"))
     }
 
-    /// Sends a non-coalesced `0 -> 127 -> 0` pulse on `cc` (2 ms between edges) for edge-triggered
-    /// latches like Audio Freeze, bypassing `AsyncMidiOut`'s slider-drag CC coalescer.
-    pub fn pulse_cc(&mut self, cc: u8) -> Result<()> {
-        let c = cc & 0x7F;
-        self.output.send_paced(&[0xB0, c, 0], 2000)?;
-        self.output.send_paced(&[0xB0, c, 127], 2000)?;
-        self.output.send_paced(&[0xB0, c, 0], 2000)
+    /// Sends a non-coalesced `0 -> 127 -> 0` pulse on parameter `id` (2 ms between edges) for
+    /// edge-triggered latches like Audio Freeze, bypassing `AsyncMidiOut`'s slider-drag coalescer.
+    pub fn pulse_param(&mut self, id: u8) -> Result<()> {
+        for v in [0, 127, 0] {
+            self.output.send_paced(&set_param_msg(self.fw.legacy_cc(), id, v), 2000)?;
+        }
+        Ok(())
     }
 
     pub fn save_slot_params(&mut self, slot: u8) -> Result<()> {
         self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x20, slot & 0x0F, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Empties `slot` on the pedal (Firmware v1.3.49+; slot 0 is refused, the active slot is
+    /// switched away from first). Answer: [`TonexEvent::ClearAck`].
+    pub fn clear_slot(&mut self, slot: u8) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x4D, slot & 0x0F, 0xF7]).map_err(|e| anyhow!("{e}"))
     }
 
     pub fn clone_slot(&mut self, src_slot: u8, dst_slot: u8) -> Result<()> {
@@ -1351,7 +1835,7 @@ impl TonexMidi {
         msg[3] = 0x32;
         msg[4] = 0x34;
         msg[5] = count.clamp(2, NUM_SLOTS as u8);
-        msg[6] = led_mode.min(3);
+        msg[6] = led_mode.min(EXT_LED_MODE_MAX);
         for i in 0..4 {
             msg[7 + i] = bank_colors[i] & 7;
         }
@@ -1483,6 +1967,23 @@ impl TonexMidi {
             0xF7,
         ];
         self.output.send(&msg).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Sets one 4-Tap unit (`0..=1`) of a slot (`0..=15`) or the live preset (`0x7F`) (`0x4B`,
+    /// Firmware v1.3.46+; the pedal answers `0x64`). A unit whose block is `MTAP_BLOCK_NONE` frees it.
+    pub fn set_mtap_unit(&mut self, slot_or_live: u8, unit: u8, u: &TonexMtapUnit) -> Result<()> {
+        let mut msg = vec![0xF0, 0x7D, 0x4E, 0x32, 0x4B, slot_or_live & 0x7F, unit & 1];
+        msg.extend_from_slice(&u.to_wire());
+        msg.push(0xF7);
+        self.output.send(&msg).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Sends both 4-Tap units of a preset.
+    pub fn set_mtap(&mut self, slot_or_live: u8, c: &TonexMtapCfg) -> Result<()> {
+        for (i, u) in c.units.iter().enumerate() {
+            self.set_mtap_unit(slot_or_live, i as u8, u)?;
+        }
+        Ok(())
     }
 
     /// Sends the 32-byte 7-bit clean 10-band Graphic / 3- & 10-band Parametric EQ config (`0x3B`).
@@ -1622,12 +2123,10 @@ impl TonexMidi {
             .send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x00, 0xF7])
             .map_err(|e| anyhow!("{e}"))?;
         let mut count = 0usize;
-        for (m, stored) in map.mappings.iter().zip(pedal_stored(map)) {
+        for (m, stored) in map.mappings.iter().zip(pedal_stored(map, self.fw)) {
             let Some((action, arg0, arg1)) = stored.then(|| pedal_map_entry(&m.target)).flatten() else { continue };
-            let (msg_type, ch, num) = match m.control {
-                crate::map::Control::Note { channel, note } => (1u8, channel & 0x0F, note & 0x7F),
-                crate::map::Control::Cc { channel, cc } => (2u8, channel & 0x0F, cc & 0x7F),
-            };
+            let arg1 = pedal_map_arg1(m, arg1);
+            let (msg_type, ch, num) = pedal_control(m.control);
             let pkt = [0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x01, msg_type, ch, num, action, arg0, arg1, 0xF7];
             self.output.send(&pkt).map_err(|e| anyhow!("{e}"))?;
             if lights && target_has_state(&m.target) {
@@ -1733,9 +2232,7 @@ impl TonexMidi {
 
         // 1. UPLOAD_BEGIN_IR (0x15 <slot> <cab_unit> [name...])
         let mut begin = vec![0xF0, 0x7D, 0x4E, 0x32, 0x15, slot, unit];
-        for b in name.bytes().take(19) {
-            begin.push(if b.is_ascii_graphic() || b == b' ' { b & 0x7F } else { b'_' });
-        }
+        begin.extend_from_slice(proto::pedal_name(name, PRESET_NAME_MAX).as_bytes());
         begin.push(0xF7);
         self.output.send_paced(&begin, 600).map_err(|e| anyhow!("{e}"))?;
 
@@ -1818,9 +2315,8 @@ impl TonexMidi {
         } else {
             vec![0xF0, 0x7D, 0x4E, 0x32, 0x13, slot, unit]
         };
-        for b in name.bytes().take(19) {
-            begin.push(if b.is_ascii_graphic() || b == b' ' { b & 0x7F } else { b'_' });
-        }
+        // The pedal keeps the capture's name as the preset's name until one is set (0x2B).
+        begin.extend_from_slice(proto::pedal_name(name, PRESET_NAME_MAX).as_bytes());
         begin.push(0xF7);
         self.output.send_paced(&begin, 600).map_err(|e| anyhow!("{e}"))?;
 
@@ -2211,6 +2707,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
         let mut knobs_parsed = None;
         let mut cuts_parsed = None;
         let mut fx_tone_parsed = None;
+        let mut mtap_parsed = None;
         if bytes.len() >= mo + 24 + 1 {
             for u in 0..2 {
                 let b = mo + u * 12;
@@ -2255,6 +2752,10 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
                             flags: bytes[ko + 23] & 0x7F,
                         });
                     }
+                    // Firmware v1.3.46+: 45 bytes of 4-Tap per-tap settings (ko + 24..69).
+                    if bytes.len() >= ko + 24 + 45 + 1 {
+                        mtap_parsed = TonexMtapCfg::from_dump(&bytes[ko + 24..ko + 69]);
+                    }
                     knobs_parsed = Some(k);
                 }
             }
@@ -2273,6 +2774,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
             knobs: knobs_parsed,
             eq_cuts: cuts_parsed,
             fx_tone: fx_tone_parsed,
+            mtap: mtap_parsed,
             blocks,
         });
     }
@@ -2290,6 +2792,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
         knobs: None,
         eq_cuts: None,
         fx_tone: None,
+        mtap: None,
         blocks,
     });
 }
@@ -2299,15 +2802,24 @@ fn unpack_u32_7(bytes: &[u8]) -> u32 {
 }
 
 fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
+    // Firmware before v1.3.46 reports its changes as CC on channel 1 and Program Change.
     if bytes.len() >= 3 && (bytes[0] & 0xF0) == 0xB0 {
-        return Some(TonexEvent::Cc { cc: bytes[1] & 0x7F, value: bytes[2] & 0x7F });
+        return Some(TonexEvent::Param { id: bytes[1] & 0x7F, value: bytes[2] & 0x7F });
     }
     if bytes.len() >= 2 && (bytes[0] & 0xF0) == 0xC0 {
-        return Some(TonexEvent::ProgramChange(bytes[1] & 0x7F));
+        return Some(TonexEvent::SlotSelected(bytes[1] & 0x7F));
+    }
+    // The public protocol's replies (Firmware v1.3.46+).
+    if let Some(ev) = proto::parse_reply(bytes) {
+        return Some(ev);
     }
     if bytes.len() >= 7 && bytes[0] == 0xF0 && bytes[1] == 0x7D && bytes[2] == 0x4E && bytes[3] == 0x32 {
         let cmd = bytes[4];
         match cmd {
+            SYSEX_REPORT_PARAM if bytes.len() >= 8 => {
+                return Some(TonexEvent::Param { id: bytes[5] & 0x7F, value: bytes[6] & 0x7F });
+            }
+            SYSEX_REPORT_SLOT => return Some(TonexEvent::SlotSelected(bytes[5] & 0x0F)),
             0x41 if bytes.len() >= 22 => {
                 let valid_mask = (bytes[10] as u16) | ((bytes[11] as u16) << 7) | (((bytes[12] & 0x03) as u16) << 14);
                 let fw_patch = if bytes.len() >= 23 && bytes[21] != 0xF7 {
@@ -2399,6 +2911,7 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
             }
             0x60 if bytes.len() >= 8 => return Some(TonexEvent::SaveAck { slot: bytes[5], ok: bytes[6] == 0 }),
             0x61 if bytes.len() >= 8 => return Some(TonexEvent::CloneAck { slot: bytes[5], ok: bytes[6] == 0 }),
+            0x5B if bytes.len() >= 8 => return Some(TonexEvent::ClearAck { slot: bytes[5], status: bytes[6] }),
             0x68 if bytes.len() >= 24 => {
                 let end = bytes.len() - usize::from(*bytes.last().unwrap_or(&0) == 0xF7);
                 let raw = unpack_7bit(&bytes[5..end]);
@@ -2498,12 +3011,14 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                         }
                     }
                 }
+                let modes = (bytes.len() >= 36).then(|| [bytes[32] & 3, bytes[33] & 3, bytes[34] & 3]);
                 return Some(TonexEvent::LooperState {
                     selected: bytes[5] & 3,
                     mem_pct: bytes[6] & 0x7F,
                     restart: bytes[7] & 1 == 1,
                     loops,
                     tone,
+                    modes,
                 });
             }
             0x62 if bytes.len() >= 10 => {
@@ -2619,6 +3134,15 @@ pub const ALL_LOOPS: u8 = 3;
 /// Loop `a`'s Bass; Mid and Treble are the next two ops, `b` = 0..127, 64 = flat, -12..+12 dB
 /// (Firmware v1.3.41+).
 pub const LOOPER_TONE_BASS: u8 = 11;
+/// Loop `a` plays backwards / at half speed: `b` = 0 off, 1 on, 2 flip (all loops: on for every
+/// loop holding audio unless all of them have it). Firmware v1.3.46+.
+pub const LOOPER_REVERSE: u8 = 14;
+pub const LOOPER_HALF: u8 = 15;
+/// First firmware with looper reverse / half speed.
+pub const LOOP_MODES_FW: (u8, u8, u8) = (1, 3, 46);
+/// Bits of a loop's mode byte in the looper state (Firmware v1.3.46+).
+pub const LOOP_MODE_REVERSE: u8 = 1;
+pub const LOOP_MODE_HALF: u8 = 2;
 /// A loop tone band's value that leaves it flat.
 pub const LOOP_TONE_FLAT: u8 = 64;
 /// The loop tone bands, in op / band order.
@@ -2628,6 +3152,31 @@ pub const LOOP_TONE_BANDS: [&str; 3] = ["Bass", "Mid", "Treble"];
 pub fn loop_tone_db(v: u8) -> f32 {
     let d = (v & 0x7F) as f32 - 64.0;
     if d <= 0.0 { d * 12.0 / 64.0 } else { d * 12.0 / 63.0 }
+}
+
+/// `arg1` flag of an on/off entry in the pedal's table: follow the value (Firmware v1.3.46+).
+pub const PEDAL_MAP_BY_VALUE: u8 = 0x01;
+/// `arg1` bits 1..2 of a button entry: when it runs, 0 press / 1 tap / 2 hold (Firmware v1.3.46+,
+/// `fw/midi_map.h` MM_ARG1_PRESS_*). Knob entries use arg1 for a parameter index instead.
+pub const PEDAL_MAP_PRESS_SHIFT: u8 = 1;
+pub const PEDAL_MAP_PRESS_MASK: u8 = 0x06;
+
+/// The arg1 the pedal stores for `m`: its entry's own arg1 plus "by value" and tap / hold.
+pub fn pedal_map_arg1(m: &crate::map::Mapping, base: u8) -> u8 {
+    use crate::map::Press;
+    let mut arg1 = base;
+    if m.by_value && m.target.is_switch() {
+        arg1 |= PEDAL_MAP_BY_VALUE; // Firmware v1.3.46+; older firmware flips on every press
+    }
+    if m.target.takes_press() {
+        let p = match m.press {
+            Press::Any => 0,
+            Press::Tap => 1,
+            Press::Hold => 2,
+        };
+        arg1 = (arg1 & !PEDAL_MAP_PRESS_MASK) | (p << PEDAL_MAP_PRESS_SHIFT);
+    }
+    arg1
 }
 
 /// How many MIDI mappings the pedal holds and runs without the app.
@@ -2657,19 +3206,37 @@ pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
         Target::TonexLoopLevel { index } => Some((19, (*index).min(ALL_LOOPS), 0)),
         Target::TonexAutosave => Some((20, 0, 0)),
         Target::TonexLoopTone { index, band } => Some((21, (*index).min(ALL_LOOPS), (*band).min(2))),
+        Target::TonexLoopReverse { index } => Some((22, (*index).min(ALL_LOOPS), 0)),
+        Target::TonexLoopHalf { index } => Some((23, (*index).min(ALL_LOOPS), 0)),
         _ => None,
     }
 }
 
 /// For each mapping of `map`, in order: is it in the pedal's table? The first
+/// How the pedal's table names `control`: message type (1 note, 2 CC, 3 program change, 4 MMC
+/// command from [`MMC_MAP_FW`]), channel (127 = any channel; always for MMC) and number (the MMC
+/// command).
+pub fn pedal_control(control: crate::map::Control) -> (u8, u8, u8) {
+    use crate::map::{Control, ANY_CHANNEL};
+    let ch = |c: u8| if c == ANY_CHANNEL { 127 } else { c & 0x0F };
+    match control {
+        Control::Note { channel, note } => (1, ch(channel), note & 0x7F),
+        Control::Cc { channel, cc } => (2, ch(channel), cc & 0x7F),
+        Control::Pc { channel, program } => (3, ch(channel), program & 0x7F),
+        Control::Mmc { cmd } => (4, 127, cmd & 0x7F),
+    }
+}
+
 /// The app mapping for an entry of the pedal's table (inverse of [`pedal_map_entry`]), or `None`
-/// for what the app can't express (program change triggers, unknown actions).
+/// for what the app can't express (unknown actions).
 pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
-    use crate::map::{Control, Light, Mapping, Target};
-    let channel = if e.channel == 127 { 0 } else { e.channel & 0x0F };
+    use crate::map::{Control, Light, Mapping, Target, ANY_CHANNEL};
+    let channel = if e.channel == 127 { ANY_CHANNEL } else { e.channel & 0x0F };
     let control = match e.msg_type {
         1 => Control::Note { channel, note: e.number & 0x7F },
         2 => Control::Cc { channel, cc: e.number & 0x7F },
+        3 => Control::Pc { channel, program: e.number & 0x7F },
+        4 => Control::Mmc { cmd: e.number & 0x7F },
         _ => return None,
     };
     let target = match e.action {
@@ -2692,10 +3259,19 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         19 => Target::TonexLoopLevel { index: e.arg0.min(ALL_LOOPS) },
         20 => Target::TonexAutosave,
         21 => Target::TonexLoopTone { index: e.arg0.min(ALL_LOOPS), band: e.arg1.min(2) },
+        22 => Target::TonexLoopReverse { index: e.arg0.min(ALL_LOOPS) },
+        23 => Target::TonexLoopHalf { index: e.arg0.min(ALL_LOOPS) },
         _ => return None,
     };
     let light = (e.flags & 1 != 0).then_some(Light { on: e.on & 0x7F, off: e.off & 0x7F });
-    Some(Mapping { control, target, light })
+    let by_value = target.is_switch() && e.arg1 & PEDAL_MAP_BY_VALUE != 0;
+    let press = match (target.takes_press(), (e.arg1 & PEDAL_MAP_PRESS_MASK) >> PEDAL_MAP_PRESS_SHIFT) {
+        (true, 1) => crate::map::Press::Tap,
+        (true, 2) => crate::map::Press::Hold,
+        _ => crate::map::Press::Any,
+    };
+    let press = crate::map::press_for(control, &target, by_value, press);
+    Some(Mapping { control, target, light, by_value, press })
 }
 
 /// What a controller's light shows for a mapped function.
@@ -2712,6 +3288,10 @@ pub struct TonexLedState {
     pub delay_kill_dry: bool,
     /// Per looper loop: recording or playing.
     pub loops_on: [bool; 3],
+    /// Per looper loop: holds audio (anything but empty).
+    pub loops_audio: [bool; 3],
+    /// Per looper loop: its mode byte ([`LOOP_MODE_REVERSE`] | [`LOOP_MODE_HALF`]).
+    pub loop_modes: [u8; 3],
     pub autosave: bool,
 }
 
@@ -2732,9 +3312,21 @@ pub fn target_is_on(target: &crate::map::Target, s: &TonexLedState) -> Option<bo
         Target::TonexDelayKillDry => s.delay_kill_dry,
         Target::TonexLoopTap { index } if *index == ALL_LOOPS => s.loops_on.iter().any(|&on| on),
         Target::TonexLoopTap { index } => *s.loops_on.get(*index as usize)?,
+        Target::TonexLoopReverse { index } => loop_mode_on(s, *index, LOOP_MODE_REVERSE)?,
+        Target::TonexLoopHalf { index } => loop_mode_on(s, *index, LOOP_MODE_HALF)?,
         Target::TonexAutosave => s.autosave,
         _ => return None,
     })
+}
+
+/// Loop `index` has mode `bit`; all loops ([`ALL_LOOPS`]): every loop holding audio has it (and one
+/// does), as the firmware's `looper_mode_on` lights it.
+pub fn loop_mode_on(s: &TonexLedState, index: u8, bit: u8) -> Option<bool> {
+    if index == ALL_LOOPS {
+        let with_audio: Vec<u8> = (0..3).filter(|&i| s.loops_audio[i]).map(|i| s.loop_modes[i]).collect();
+        return Some(!with_audio.is_empty() && with_audio.iter().all(|m| m & bit != 0));
+    }
+    Some(s.loop_modes.get(index as usize)? & bit != 0)
 }
 
 /// Does `target` have an on/off state a controller light can show?
@@ -2742,13 +3334,40 @@ pub fn target_has_state(target: &crate::map::Target) -> bool {
     target_is_on(target, &TonexLedState::default()).is_some()
 }
 
+/// Firmware before `SYSEX_PARAMS_FW` (`legacy_cc`) only: the messages OpenRig itself sends that
+/// pedal (channel 1: program changes 0..15 pick a preset, CC 14..36 set its controls). A mapping on
+/// one of them, on channel 1 or any channel, is never stored on such a pedal: it would run it on
+/// OpenRig's own messages too. From v1.3.46 OpenRig talks to the pedal in SysEx only, so nothing is
+/// reserved.
+pub fn pedal_reserved(control: crate::map::Control, fw: PedalFw) -> bool {
+    use crate::map::{Control, ANY_CHANNEL};
+    let ch = control.channel();
+    fw.legacy_cc()
+        && (ch == 0 || ch == ANY_CHANNEL)
+        && match control {
+            Control::Cc { cc, .. } => (14..=36).contains(&cc),
+            Control::Pc { program, .. } => program < 16,
+            Control::Note { .. } | Control::Mmc { .. } => false,
+        }
+}
+
+/// Can the pedal run `m` by itself (memory aside)? See [`pedal_reserved`]. A tap or hold mapping
+/// needs firmware v1.3.46 (older firmware would run it on every press), the same firmware that
+/// dropped `legacy_cc`; an MMC command needs [`MMC_MAP_FW`].
+pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
+    pedal_map_entry(&m.target).is_some()
+        && !pedal_reserved(m.control, fw)
+        && !(fw.legacy_cc() && !m.press.is_any())
+        && (fw.runs_mmc() || !matches!(m.control, crate::map::Control::Mmc { .. }))
+}
+
 /// [`PEDAL_MIDI_MAP_MAX`] mappings the pedal can run are; the rest work only while the app runs.
-pub fn pedal_stored(map: &crate::map::MidiMap) -> Vec<bool> {
+pub fn pedal_stored(map: &crate::map::MidiMap, fw: PedalFw) -> Vec<bool> {
     let mut n = 0usize;
     map.mappings
         .iter()
         .map(|m| {
-            let fits = pedal_map_entry(&m.target).is_some() && n < PEDAL_MIDI_MAP_MAX;
+            let fits = pedal_can_store(m, fw) && n < PEDAL_MIDI_MAP_MAX;
             n += fits as usize;
             fits
         })
@@ -2757,9 +3376,9 @@ pub fn pedal_stored(map: &crate::map::MidiMap) -> Vec<bool> {
 
 /// Would learning a mapping for `target` find the pedal's table full? (Re-learning a target that
 /// already has a mapping replaces it, so that never counts.)
-pub fn pedal_map_full_for(map: &crate::map::MidiMap, target: &crate::map::Target) -> bool {
+pub fn pedal_map_full_for(map: &crate::map::MidiMap, target: &crate::map::Target, fw: PedalFw) -> bool {
     pedal_map_entry(target).is_some()
-        && map.mappings.iter().filter(|m| &m.target != target && pedal_map_entry(&m.target).is_some()).count() >= PEDAL_MIDI_MAP_MAX
+        && map.mappings.iter().filter(|m| &m.target != target && pedal_can_store(m, fw)).count() >= PEDAL_MIDI_MAP_MAX
 }
 
 /// Long cab IR length (Firmware v1.2.11+: CAB 1 only, using CAB 2's memory).
@@ -3130,10 +3749,107 @@ pub fn nam_level_cc_for_db(db: f32) -> (u8, f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_clear_slot_answer_reads_slot_and_status_and_old_firmware_cant_clear() {
+        let ev = parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x5B, 0x05, 0x02, 0xF7]);
+        assert!(matches!(ev, Some(TonexEvent::ClearAck { slot: 5, status: 2 })), "{ev:?}");
+        assert!(PedalFw(Some((1, 3, 49))).clears_slots());
+        assert!(!PedalFw(Some((1, 3, 47))).clears_slots(), "v1.3.47 ignores CLEAR_SLOT");
+        assert!(PedalFw::CURRENT.clears_slots(), "unknown = the bundled firmware");
+    }
+
+    #[test]
+    fn mmc_buttons_travel_to_the_pedal_from_v1_3_47_and_stay_app_only_before() {
+        use super::*;
+        use crate::map::{Control, Mapping, MidiMap, Target};
+        // The FBV MkII's B button (MMC Play) selecting slot 3.
+        let play = Control::Mmc { cmd: 0x02 };
+        assert_eq!(pedal_control(play), (4, 127, 0x02), "type 4, any channel, the command");
+        let m = Mapping::new(play, Target::TonexPreset { slot: 2 });
+        let (action, arg0, arg1) = pedal_map_entry(&m.target).unwrap();
+        let e = PedalMapEntry { msg_type: 4, channel: 127, number: 0x02, action, arg0, arg1, flags: 0, on: 0, off: 0 };
+        assert_eq!(pedal_entry_mapping(&e), Some(m.clone()), "a mapping made on the pedal reads back the same");
+
+        let mut map = MidiMap::default();
+        map.assign(play, Target::TonexPreset { slot: 2 });
+        map.assign(Control::Cc { channel: 0, cc: 64 }, Target::TonexBypass);
+        assert_eq!(pedal_stored(&map, PedalFw::CURRENT), vec![true, true]);
+        assert_eq!(pedal_stored(&map, PedalFw(Some(MMC_MAP_FW))), vec![true, true]);
+        assert_eq!(pedal_stored(&map, PedalFw(Some((1, 3, 46)))), vec![false, true], "v1.3.46 can't run MMC: app only");
+        assert!(!pedal_reserved(play, PedalFw(Some((1, 3, 40)))), "never one of OpenRig's own messages");
+        assert!(PedalFw::CURRENT.runs_mmc() && !PedalFw::CURRENT.legacy_cc());
+        assert!(PedalFw(Some((1, 3, 45))).legacy_cc() && !PedalFw(Some((1, 3, 45))).runs_mmc());
+    }
+
+    #[test]
+    fn looper_reverse_and_half_speed_map_light_and_travel_to_the_pedal() {
+        use super::*;
+        use crate::map::Target;
+        for (t, action) in [(Target::TonexLoopReverse { index: 1 }, 22u8), (Target::TonexLoopHalf { index: ALL_LOOPS }, 23)] {
+            let (a, arg0, arg1) = pedal_map_entry(&t).unwrap();
+            assert_eq!(a, action);
+            let e = PedalMapEntry { msg_type: 2, channel: 0, number: 70, action: a, arg0, arg1: arg1 | PEDAL_MAP_BY_VALUE, flags: 0, on: 0, off: 0 };
+            let m = pedal_entry_mapping(&e).unwrap();
+            assert_eq!(m.target, t);
+            assert!(m.by_value, "latching switches work on them too");
+        }
+        let mut s = TonexLedState { loops_audio: [true, true, false], loop_modes: [LOOP_MODE_REVERSE, 0, LOOP_MODE_HALF], ..Default::default() };
+        assert_eq!(target_is_on(&Target::TonexLoopReverse { index: 0 }, &s), Some(true));
+        assert_eq!(target_is_on(&Target::TonexLoopHalf { index: 2 }, &s), Some(true));
+        assert_eq!(target_is_on(&Target::TonexLoopReverse { index: ALL_LOOPS }, &s), Some(false), "loop 2 isn't reversed");
+        s.loop_modes[1] = LOOP_MODE_REVERSE;
+        assert_eq!(target_is_on(&Target::TonexLoopReverse { index: ALL_LOOPS }, &s), Some(true), "every loop with audio");
+        assert_eq!(target_is_on(&Target::TonexLoopHalf { index: ALL_LOOPS }, &s), Some(false), "empty loop 3 doesn't count");
+    }
+
+    #[test]
+    fn boost_fuzz_is_category_13_in_any_assignable_slot() {
+        use super::*;
+        for slot in [FX_DRIVE, FX_GATE, FX_MOD2] {
+            let m = fx_encode_model(slot, FX_DRIVE2, 2);
+            assert_eq!(m, (13 << 3) | 2, "slot {slot}");
+            assert_eq!(fx_effective_block(slot, m), FX_DRIVE2);
+            assert_eq!(fx_sub_model(slot, m), 2);
+        }
+        assert_eq!(fx_block_to_cat(FX_DRIVE2), Some(FXCAT_DRIVE2));
+        assert_eq!(fx_cat_to_block(FXCAT_DRIVE2), Some(FX_DRIVE2));
+        assert_eq!(default_fx_params_for_category(FX_DRIVE2), (0, [40, 64, 64, 64]));
+        assert_eq!(drive2_circuit_defaults(1), drive2_circuit_defaults(2), "Ge and Si share their knobs");
+    }
+
+    #[test]
+    fn feedbacker_is_category_14_with_harmonic_and_hold_bits() {
+        use super::*;
+        for slot in [FX_DRIVE, FX_GATE, FX_MOD2] {
+            let m = fx_encode_model(slot, FX_FEEDBACK, FEEDBACK_HOLD | 3);
+            assert_eq!(m, (14 << 3) | 7, "slot {slot}");
+            assert_eq!(fx_effective_block(slot, m), FX_FEEDBACK);
+            assert_eq!(fx_sub_model(slot, m), FEEDBACK_HOLD | 3);
+        }
+        assert_eq!(fx_block_to_cat(FX_FEEDBACK), Some(FXCAT_FEEDBACK));
+        assert_eq!(fx_cat_to_block(FXCAT_FEEDBACK), Some(FX_FEEDBACK));
+    }
+
     use super::*;
 
     /// User request 2026-12-07: Factory ALT Mid is the compressor, as printed on the pedal (firmware
     /// v1.3.43); the label follows the pedal's firmware.
+    #[test]
+    fn ext_mode_4_keeps_the_preset_colour_on_alt() {
+        // The same map as fw/tests/test_ext_cycle_leds.c: A Bass, B Mid, C Treble, D all three, in
+        // the bank colour; ALT always lit, in the preset's colour.
+        const LIT: [u8; 4] = [1, 2, 4, 7];
+        for step in 0..NUM_SLOTS {
+            let l = ext_step_lights(step, 4);
+            assert_eq!(l, ExtLights { mask: LIT[step % 4] | 8, bank: step / 4, alt_preset: true }, "step {step}");
+        }
+        // The other modes are unchanged.
+        assert_eq!(ext_step_lights(3, 1), ExtLights { mask: 8, bank: 0, alt_preset: false });
+        assert_eq!(ext_step_lights(9, 2), ExtLights { mask: 0x0F, bank: 1, alt_preset: false });
+        assert_eq!(ext_step_lights(15, 3), ExtLights { mask: 0x0F, bank: 1, alt_preset: false });
+        assert_eq!(ext_step_lights(4, 0).mask, 0);
+    }
+
     #[test]
     fn pb_position_leds_match_the_firmware() {
         // The same table as fw/tests/test_pedalboard_leds.c (WANT_LIT / WANT_COL): keep them equal.
@@ -3209,6 +3925,89 @@ mod tests {
     }
 
     #[test]
+    fn dump_carries_the_4tap_settings_before_the_scalars() {
+        let mut taps = TonexMtapCfg::default();
+        let mut u = TonexMtapUnit::original(FX_DELAY as u8);
+        u.taps[2] = TonexMtapTap { time: 12345, fb: 30, pan: 0, lvl: 99 };
+        u.flags = MTAP_FLAG_FREE;
+        taps.set_for_block(FX_DELAY as u8, Some(u));
+        let with = |scalars: Option<[u8; 7]>, opcode: u8, mt: Option<&TonexMtapCfg>| {
+            let mut v = state_dump(opcode, 4, None);
+            v.pop();
+            v.extend([0, 127, 0, 127, 0]); // fx_tone (v1.3.28+)
+            if let Some(mt) = mt {
+                v.push(1);
+                for u in &mt.units {
+                    v.extend(u.to_wire());
+                }
+            }
+            if let Some(sc) = scalars {
+                v.extend(sc);
+            }
+            v.push(0xF7);
+            v
+        };
+        let live = with(None, 0x73, Some(&taps));
+        let Some(TonexEvent::FxState(st)) = parse_incoming(&live) else { panic!("live dump") };
+        assert_eq!(st.mtap, Some(taps));
+        assert!(st.fx_tone.is_some());
+        let stored = with(Some([1, 2, 3, 4, 5, 6, 0]), 0x63, Some(&taps));
+        let Some(TonexEvent::SlotState { state: Some(sp), .. }) = parse_incoming(&stored) else { panic!("stored dump") };
+        assert_eq!(sp.fx.mtap, Some(taps));
+        assert_eq!((sp.gain, sp.volume), (1, 5));
+        // Older firmware: no taps in the dump.
+        let old = with(Some([1, 2, 3, 4, 5, 6, 0]), 0x63, None);
+        let Some(TonexEvent::SlotState { state: Some(sp), .. }) = parse_incoming(&old) else { panic!("old dump") };
+        assert_eq!(sp.fx.mtap, None);
+        assert!(sp.fx.fx_tone.is_some());
+    }
+
+    #[test]
+    fn mtap_units_round_trip_and_the_original_taps() {
+        let o = TonexMtapUnit::original(FX_DELAY as u8);
+        assert_eq!(TonexMtapUnit::from_wire(&o.to_wire()), Some(o));
+        assert!(o.to_wire().iter().all(|b| b & 0x80 == 0));
+        for (i, &(rat, l, r)) in MTAP_ORIGINAL.iter().enumerate() {
+            assert!((o.tap_share(i, 500.0) - rat).abs() < 1e-3);
+            let g = o.taps[i].lvl as f32 / 127.0 * MTAP_LEVEL_MAX;
+            let p = o.taps[i].pan as f32 / 127.0;
+            assert!((g * (1.0 - p) - l).abs() < 0.01 && (g * p - r).abs() < 0.01, "tap {i}");
+        }
+        // Sync <-> Free keeps every tap where it is in time.
+        let mut u = o;
+        u.set_free(true, 400.0);
+        assert!(u.is_free());
+        for i in 0..MTAP_TAPS {
+            assert!((u.tap_ms(i, 400.0) - o.tap_ms(i, 400.0)).abs() < 0.2, "tap {i}");
+            assert!((u.tap_ms(i, 999.0) - o.tap_ms(i, 400.0)).abs() < 0.2, "Free ignores Time");
+        }
+        u.set_free(false, 400.0);
+        for i in 0..MTAP_TAPS {
+            // Free steps (0.12 ms) are coarser than Sync steps at this Time: back within a step or two
+            assert!((u.taps[i].time as i32 - o.taps[i].time as i32).abs() <= 2, "tap {i}");
+        }
+    }
+
+    #[test]
+    fn mtap_blocks_keep_their_unit() {
+        let mut c = TonexMtapCfg::default();
+        assert!(c.is_empty() && c.for_block(FX_DELAY as u8).is_none());
+        c.set_for_block(FX_DELAY as u8, Some(TonexMtapUnit::original(0)));
+        c.set_for_block(FX_MOD2 as u8, Some(TonexMtapUnit::original(0)));
+        assert_eq!((c.units[0].block, c.units[1].block), (FX_DELAY as u8, FX_MOD2 as u8));
+        let mut u = TonexMtapUnit::original(0);
+        u.taps[0].lvl = 1;
+        c.set_for_block(FX_DELAY as u8, Some(u));
+        assert_eq!(c.units[0].taps[0].lvl, 1);
+        assert_eq!(c.units[1].block, FX_MOD2 as u8);
+        c.set_for_block(FX_DELAY as u8, None);
+        assert_eq!(c.units[0].block, MTAP_BLOCK_NONE);
+        assert!(c.for_block(FX_MOD2 as u8).is_some());
+        c.set_for_block(FX_MOD2 as u8, None);
+        assert!(c.is_empty());
+    }
+
+    #[test]
     fn stored_preset_reply_for_an_empty_slot() {
         assert_eq!(parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x63, 9, 0xF7]), Some(TonexEvent::SlotState { slot: 9, state: None }));
     }
@@ -3228,20 +4027,20 @@ mod tests {
         for i in 0..70u8 {
             map.assign(Control::Cc { channel: 1, cc: i }, Target::TonexParam { cc: i });
         }
-        let stored = pedal_stored(&map);
+        let stored = pedal_stored(&map, PedalFw::CURRENT);
         assert!(!stored[0], "tap tempo is not something the pedal does");
         assert_eq!(stored.iter().filter(|&&b| b).count(), PEDAL_MIDI_MAP_MAX);
         assert!(stored[1..65].iter().all(|&b| b) && stored[65..].iter().all(|&b| !b));
-        assert!(pedal_map_full_for(&map, &Target::TonexBypass));
-        assert!(!pedal_map_full_for(&map, &Target::TonexTapTempo), "app-only targets never fill it");
-        assert!(pedal_map_full_for(&map, &Target::TonexParam { cc: 69 }), "#70 was already past the limit");
+        assert!(pedal_map_full_for(&map, &Target::TonexBypass, PedalFw::CURRENT));
+        assert!(!pedal_map_full_for(&map, &Target::TonexTapTempo, PedalFw::CURRENT), "app-only targets never fill it");
+        assert!(pedal_map_full_for(&map, &Target::TonexParam { cc: 69 }, PedalFw::CURRENT), "#70 was already past the limit");
         // Re-learning a stored target replaces it.
         let mut small = MidiMap::default();
         for i in 0..64u8 {
             small.assign(Control::Cc { channel: 1, cc: i }, Target::TonexParam { cc: i });
         }
-        assert!(!pedal_map_full_for(&small, &Target::TonexParam { cc: 5 }));
-        assert!(pedal_map_full_for(&small, &Target::TonexBypass));
+        assert!(!pedal_map_full_for(&small, &Target::TonexParam { cc: 5 }, PedalFw::CURRENT));
+        assert!(pedal_map_full_for(&small, &Target::TonexBypass, PedalFw::CURRENT));
     }
 
     /// Firmware v1.3.41 appends each loop's Bass / Mid / Treble to the looper state; older
@@ -3263,7 +4062,22 @@ mod tests {
             e => panic!("{e:?}"),
         }
         match parse_incoming(&old) {
-            Some(TonexEvent::LooperState { tone, .. }) => assert_eq!(tone, [[LOOP_TONE_FLAT; 3]; 3]),
+            Some(TonexEvent::LooperState { tone, modes, .. }) => {
+                assert_eq!(tone, [[LOOP_TONE_FLAT; 3]; 3]);
+                assert_eq!(modes, None);
+            }
+            e => panic!("{e:?}"),
+        }
+        // v1.3.46: one mode byte per loop after the tone
+        let mut new = b.clone();
+        new.pop();
+        new.extend([1, 2, 3, 0xF7]);
+        match parse_incoming(&new) {
+            Some(TonexEvent::LooperState { modes, .. }) => assert_eq!(modes, Some([1, 2, 3])),
+            e => panic!("{e:?}"),
+        }
+        match parse_incoming(&b) {
+            Some(TonexEvent::LooperState { modes, .. }) => assert_eq!(modes, None, "v1.3.41..45"),
             e => panic!("{e:?}"),
         }
         assert_eq!(loop_tone_db(64), 0.0);
@@ -3379,9 +4193,83 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires live ToneX One running firmware v1.3.46+ over USB (RAM only: slot 15's taps, cleared after)"]
+    fn live_4tap_round_trip() {
+        let mut dev = TonexMidi::connect(Arc::new(|| {}), "OpenRig test").expect("connect to live ToneX One");
+        let mut u = TonexMtapUnit::original(FX_DELAY as u8);
+        u.set_free(true, 300.0);
+        u.taps[1] = TonexMtapTap { time: 9000, fb: 33, pan: 5, lvl: 77 };
+        let mut cfg = TonexMtapCfg::default();
+        cfg.set_for_block(FX_DELAY as u8, Some(u));
+        let read = |dev: &mut TonexMidi| -> Option<TonexMtapCfg> {
+            dev.request_slot_state(15).expect("ask slot 15");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if let Some(TonexEvent::SlotState { slot: 15, state }) = dev.poll_timeout(std::time::Duration::from_millis(20)) {
+                    return state.expect("slot 15 holds a preset (run fw/mtap_probe.py first)").fx.mtap;
+                }
+            }
+            None
+        };
+        dev.set_mtap(15, &cfg).expect("send taps");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(read(&mut dev), Some(cfg));
+        dev.set_mtap(15, &TonexMtapCfg::default()).expect("clear taps");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(read(&mut dev).is_some_and(|c| c.is_empty()));
+    }
+
+    #[test]
+    #[ignore = "requires live ToneX One running firmware v1.3.46+ over USB (RAM only: bypass, gain, preset put back)"]
+    fn live_sysex_params_round_trip() {
+        let mut dev = TonexMidi::connect(Arc::new(|| {}), "OpenRig test").expect("connect to live ToneX One");
+        let telemetry = |dev: &mut TonexMidi| {
+            while dev.poll().is_some() {}
+            dev.ping().expect("ping");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if let Some(TonexEvent::Telemetry(t)) = dev.poll() {
+                    return t;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("no ping reply");
+        };
+        let start = telemetry(&mut dev);
+        let ver = (start.fw_major, start.fw_minor, start.fw_patch);
+        assert!(ver >= SYSEX_PARAMS_FW, "needs v1.3.46+, got {ver:?}");
+        dev.set_firmware(Some(ver));
+        assert!(!dev.fw.legacy_cc(), "SysEx for this firmware");
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(60));
+
+        dev.set_param(CC_BYPASS, 127).unwrap();
+        pause();
+        assert!(telemetry(&mut dev).bypass, "SysEx SET_PARAM bypasses");
+        let gain = (start.gain + 31) % 128;
+        dev.set_param(CC_BYPASS, 0).unwrap();
+        for g in [10, 50, gain] {
+            dev.set_param(CC_GAIN, g).unwrap(); // a drag: only the last value need arrive
+        }
+        pause();
+        let t = telemetry(&mut dev);
+        assert!(!t.bypass && t.gain == gain, "gain {gain} after a drag, got {}", t.gain);
+        let other = (0..16u8).find(|&s| s != start.active_slot && start.valid_mask >> s & 1 == 1).expect("another preset");
+        dev.select_slot(other).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(telemetry(&mut dev).active_slot, other, "SysEx SELECT_SLOT");
+
+        dev.set_param(CC_GAIN, start.gain).unwrap();
+        dev.set_param(CC_BYPASS, if start.bypass { 127 } else { 0 }).unwrap();
+        dev.select_slot(start.active_slot).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let back = telemetry(&mut dev);
+        assert_eq!((back.active_slot, back.gain, back.bypass), (start.active_slot, start.gain, start.bypass), "put back");
+    }
+
+    #[test]
     #[ignore = "requires live ToneX One running NAM A2-Lite firmware over USB"]
     fn live_hardware_smoke_test() {
-        let mut dev = TonexMidi::connect(Arc::new(|| {})).expect("connect to live ToneX One");
+        let mut dev = TonexMidi::connect(Arc::new(|| {}), "OpenRig test").expect("connect to live ToneX One");
         println!("Connected to live MIDI port: {}", dev.port_name());
         dev.ping().expect("send ping");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -3582,8 +4470,54 @@ mod tests {
             assert_eq!(m.control, Control::Cc { channel: 4, cc: i as u8 });
             assert_eq!(m.light, Some(Light { on: 5, off: 3 }));
         }
-        let pc = PedalMapEntry { msg_type: 3, channel: 0, number: 1, action: 1, arg0: 0, arg1: 0, flags: 0, on: 0, off: 0 };
-        assert!(pedal_entry_mapping(&pc).is_none(), "program change triggers have no app control");
+        let pc = PedalMapEntry { msg_type: 3, channel: 127, number: 1, action: 1, arg0: 0, arg1: 0, flags: 0, on: 0, off: 0 };
+        let m = pedal_entry_mapping(&pc).expect("program changes come back too");
+        assert_eq!(m.control, Control::Pc { channel: crate::map::ANY_CHANNEL, program: 1 }, "127 = any channel");
+        assert_eq!(pedal_control(m.control), (3, 127, 1), "and go back to the pedal the same");
+        assert_eq!(pedal_control(Control::Note { channel: 15, note: 60 }), (1, 15, 60));
+        // Firmware before v1.3.46: OpenRig's own messages to the pedal (channel 1) are never stored there.
+        assert!(pedal_reserved(Control::Pc { channel: 0, program: 0 }, PedalFw(Some((1, 3, 40)))));
+        assert!(pedal_reserved(Control::Cc { channel: crate::map::ANY_CHANNEL, cc: 19 }, PedalFw(Some((1, 3, 40)))));
+        assert!(!pedal_reserved(Control::Pc { channel: 1, program: 0 }, PedalFw(Some((1, 3, 40)))));
+        assert!(!pedal_reserved(Control::Pc { channel: 0, program: 16 }, PedalFw(Some((1, 3, 40)))));
+        assert!(!pedal_reserved(Control::Cc { channel: 0, cc: 80 }, PedalFw(Some((1, 3, 40)))));
+        let mut map = crate::map::MidiMap::default();
+        map.assign(Control::Pc { channel: 0, program: 2 }, Target::TonexTuner);
+        map.assign(Control::Pc { channel: 1, program: 2 }, Target::TonexBypass);
+        assert_eq!(pedal_stored(&map, PedalFw(Some((1, 3, 40)))), vec![false, true]);
+        // From v1.3.46 OpenRig talks SysEx, so every message is the user's to map, on the pedal too.
+        assert!(!pedal_reserved(Control::Pc { channel: 0, program: 0 }, PedalFw::CURRENT));
+        assert!(!pedal_reserved(Control::Cc { channel: 0, cc: 19 }, PedalFw::CURRENT));
+        assert_eq!(pedal_stored(&map, PedalFw::CURRENT), vec![true, true]);
+        // Tap / hold travel in arg1 bits 1..2 of button entries (fw midi_map.h MM_ARG1_PRESS_*), both ways.
+        {
+            use crate::map::{Mapping, Press};
+            let stomp = Control::Cc { channel: 0, cc: 80 };
+            let mut tap = Mapping::new(stomp, Target::TonexTapTempo);
+            tap.target = Target::TonexPreset { slot: 3 };
+            tap.press = Press::Tap;
+            let mut hold = Mapping::new(stomp, Target::TonexTuner);
+            hold.press = Press::Hold;
+            for m in [&tap, &hold] {
+                let (action, arg0, arg1) = pedal_map_entry(&m.target).unwrap();
+                let arg1 = pedal_map_arg1(m, arg1);
+                assert_eq!(arg1, if m.press == Press::Tap { 0x02 } else { 0x04 });
+                let e = PedalMapEntry { msg_type: 2, channel: 0, number: 80, action, arg0, arg1, flags: 0, on: 0, off: 0 };
+                assert_eq!(pedal_entry_mapping(&e).unwrap(), *m, "back the same");
+            }
+            let mut knob = Mapping::new(Control::Cc { channel: 0, cc: 7 }, Target::TonexFxParam { block: 2, pidx: 3 });
+            knob.press = Press::Hold; // can't happen through the map, but the encoding must not touch a pidx
+            assert_eq!(pedal_map_arg1(&knob, 3), 3, "a knob's arg1 is its parameter");
+            assert!(pedal_can_store(&hold, PedalFw::CURRENT));
+            assert!(!pedal_can_store(&hold, PedalFw(Some((1, 3, 40)))), "older firmware would run a hold on every press: app only");
+        }
+        // "On/Off by value" travels in arg1 for on/off targets only.
+        let (action, arg0, arg1) = pedal_map_entry(&Target::TonexToggleBlock { block: FX_DELAY }).unwrap();
+        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 80, action, arg0, arg1: arg1 | PEDAL_MAP_BY_VALUE, flags: 0, on: 0, off: 0 };
+        assert!(pedal_entry_mapping(&e).unwrap().by_value);
+        let fx = pedal_map_entry(&Target::TonexFxParam { block: FX_DELAY, pidx: 1 }).unwrap();
+        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 81, action: fx.0, arg0: fx.1, arg1: fx.2, flags: 0, on: 0, off: 0 };
+        assert!(!pedal_entry_mapping(&e).unwrap().by_value, "a setting's pidx is not the flag");
     }
 
     #[test]
@@ -3618,13 +4552,12 @@ mod tests {
 
     #[test]
     fn mapping_files_without_lights_still_load() {
-        use crate::map::{Light, MidiMap};
+        use crate::map::{Light, MidiMap, Target};
         let old = r#"{"mappings":[{"control":{"Note":{"channel":0,"note":56}},"target":"TonexBypass"}]}"#;
         let mut map = MidiMap::from_json(old).expect("old file loads");
         assert_eq!(map.mappings[0].light, None);
         assert!(!map.to_json().contains("light"), "no light written when automatic");
-        let c = map.mappings[0].control;
-        assert!(map.set_light(c, Some(Light { on: 1, off: 3 })));
+        assert!(map.set_light(&Target::TonexBypass, Some(Light { on: 1, off: 3 })));
         let again = MidiMap::from_json(&map.to_json()).unwrap();
         assert_eq!(again.mappings[0].light, Some(Light { on: 1, off: 3 }));
     }
@@ -3908,6 +4841,48 @@ mod tests {
     }
 
     #[test]
+    fn sysex_params_go_as_sysex_and_as_cc_only_to_older_firmware() {
+        assert_eq!(set_param_msg(false, CC_GAIN, 100), vec![0xF0, 0x7D, 0x4E, 0x32, 0x26, 14, 100, 0xF7]);
+        assert_eq!(select_slot_msg(false, 9), vec![0xF0, 0x7D, 0x4E, 0x32, 0x27, 9, 0xF7]);
+        assert_eq!(set_param_msg(true, CC_GAIN, 100), vec![0xB0, 14, 100]);
+        assert_eq!(select_slot_msg(true, 9), vec![0xC0, 9]);
+        assert_eq!(set_param_msg(false, 0xFF, 0xFF)[5..7], [0x7F, 0x7F], "7-bit");
+        assert_eq!(select_slot_msg(false, 0x13)[5], 3, "slot 0..15");
+        assert!(SYSEX_PARAMS_FW <= crate::tonex::EXT_PRESET_ALT_FW, "ships with v1.3.46");
+    }
+
+    #[test]
+    fn sysex_params_reports_parse_like_the_old_cc_and_program_change() {
+        let sysex = parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x5D, CC_BYPASS, 127, 0xF7]);
+        assert_eq!(sysex, Some(TonexEvent::Param { id: CC_BYPASS, value: 127 }));
+        assert_eq!(parse_incoming(&[0xB0, CC_BYPASS, 127]), sysex, "older firmware: CC on channel 1");
+        let slot = parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x5E, 9, 0xF7]);
+        assert_eq!(slot, Some(TonexEvent::SlotSelected(9)));
+        assert_eq!(parse_incoming(&[0xC0, 9]), slot, "older firmware: Program Change");
+    }
+
+    #[test]
+    fn sysex_params_slider_drags_coalesce_per_parameter() {
+        let msg = |id: u8, v: u8, pace_us: u32| TxMsg { bytes: set_param_msg(false, id, v), pace_us, barrier: None };
+        let send_seq = |batch: &[TxMsg]| -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < batch.len() {
+                i = coalesce_cc_end(batch, i);
+                out.push(batch[i].bytes.clone());
+                i += 1;
+            }
+            out
+        };
+        let drags = [msg(CC_VOLUME, 10, 0), msg(CC_VOLUME, 40, 0), msg(CC_VOLUME, 95, 0), msg(CC_GAIN, 5, 0), msg(CC_GAIN, 6, 0)];
+        assert_eq!(send_seq(&drags), vec![set_param_msg(false, CC_VOLUME, 95), set_param_msg(false, CC_GAIN, 6)]);
+        let pulse = [msg(CC_FREEZE, 0, 2000), msg(CC_FREEZE, 127, 2000), msg(CC_FREEZE, 0, 2000)];
+        assert_eq!(send_seq(&pulse).len(), 3, "freeze latch edges never merge");
+        let other = [TxMsg { bytes: select_slot_msg(false, 1), pace_us: 0, barrier: None }, TxMsg { bytes: select_slot_msg(false, 2), pace_us: 0, barrier: None }];
+        assert_eq!(send_seq(&other).len(), 2, "preset selects are not slider drags");
+    }
+
+    #[test]
     fn meters_sysex_parses_legacy_and_looper_peaks() {
         // Legacy 38-byte 0x42 packet (pre-v1.3.36): looper peaks default to [0, 0, 0].
         let mut legacy = vec![0xF0, 0x7D, 0x4E, 0x32, 0x42, 90, 82];
@@ -3934,5 +4909,119 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    //! The editor declaration on every new USB session, without a pedal: the TX thread writes to
+    //! a recorder instead of a MIDI port.
+    use super::*;
+
+    type Log = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    struct Recorder(Log);
+
+    impl MidiSink for Recorder {
+        fn send_bytes(&mut self, bytes: &[u8]) -> bool {
+            self.0.lock().unwrap().push(bytes.to_vec());
+            true
+        }
+    }
+
+    /// A connection built exactly as [`TonexMidi::connect`] builds it, minus the ports.
+    fn recorded_session() -> (TonexMidi, Log, SharedTx) {
+        let log: Log = Arc::default();
+        let queue = tx_channel();
+        let shared: SharedTx = Arc::new(Mutex::new(Some(queue.0.clone())));
+        let out = AsyncMidiOut::new(Box::new(Recorder(Arc::clone(&log))), Arc::new(AtomicU8::new(0)), queue);
+        let (_events_tx, events) = channel();
+        let dev = TonexMidi::open_session("test".into(), None, out, events, Arc::clone(&shared), proto::editor_opening("OpenRig 1.4.66"));
+        (dev, log, shared)
+    }
+
+    fn wait_for(log: &Log, n: usize) -> Vec<Vec<u8>> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while log.lock().unwrap().len() < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        log.lock().unwrap().clone()
+    }
+
+    fn cmd(m: &[u8]) -> u8 {
+        m[4]
+    }
+
+    #[test]
+    fn a_new_session_declares_the_editor_before_anything_else() {
+        let (mut dev, log, _) = recorded_session();
+        // Private commands right away, as the flash backup and install jobs and finish_connect do.
+        dev.save_slot_params(3).unwrap();
+        dev.request_flash_info().unwrap();
+        dev.set_preset_name(3, "Lead").unwrap();
+        let sent = wait_for(&log, 7);
+        assert!(sent.len() >= 7, "only {} messages went out", sent.len());
+        assert_eq!(cmd(&sent[0]), proto::CMD_HELLO, "HELLO first");
+        assert_eq!(sent[0][7], proto::ROLE_EDITOR, "as the editor");
+        assert_eq!(&sent[0][10..10 + sent[0][9] as usize], b"OpenRig 1.4.66");
+        assert_eq!(sent[1], proto::ping_msg(), "then the legacy PING older firmware needs");
+        assert!(sent[2..].iter().all(|m| cmd(m) != proto::CMD_HELLO), "declared once");
+        assert_eq!(cmd(&sent[6]), proto::CMD_PRESET_SET_NAME);
+    }
+
+    #[test]
+    fn a_refused_private_command_declares_the_editor_again_at_most_every_500_ms() {
+        let queue = tx_channel();
+        let shared: SharedTx = Arc::new(Mutex::new(Some(queue.0.clone())));
+        let (events_tx, events) = channel();
+        let woken = Arc::new(AtomicU64::new(0));
+        let w = Arc::clone(&woken);
+        let side = InputSide {
+            echo: Arc::new(AtomicU8::new(0)),
+            events: events_tx,
+            redeclare: Redeclare::new(Arc::clone(&shared), proto::editor_opening("OpenRig 1.4.66")),
+            waker: Arc::new(move || {
+                w.fetch_add(1, Ordering::Relaxed);
+            }),
+        };
+        let refused = [0xF0, 0x7D, 0x4E, 0x32, 0x5F, 0x20, 0x02, 0xF7];
+        side.handle(&refused);
+        assert_eq!(events.try_recv().ok(), Some(TonexEvent::PedalError { cmd: 0x20, code: PedalErrorCode::NotAllowed }));
+        assert_eq!(woken.load(Ordering::Relaxed), 1, "the app hears about it");
+        let queued: Vec<Vec<u8>> = queue.1.try_iter().map(|m| m.bytes).collect();
+        assert_eq!(queued, proto::editor_opening("OpenRig 1.4.66").to_vec());
+
+        // A burst of refusals (a queue of private commands) re-declares once.
+        side.handle(&refused);
+        side.handle(&refused);
+        assert_eq!(queue.1.try_iter().count(), 0);
+        // Other errors never do.
+        side.handle(&[0xF0, 0x7D, 0x4E, 0x32, 0x5F, 0x45, 0x04, 0xF7]);
+        assert_eq!(queue.1.try_iter().count(), 0);
+        assert_eq!(events.try_iter().count(), 3);
+
+        std::thread::sleep(Duration::from_millis(REDECLARE_GAP_MS + 20));
+        side.handle(&refused);
+        assert_eq!(queue.1.try_iter().count(), 2, "again after the gap");
+    }
+
+    #[test]
+    fn dropping_the_connection_closes_the_input_sides_way_into_the_queue() {
+        let (dev, _log, shared) = recorded_session();
+        assert!(shared.lock().unwrap().is_some());
+        drop(dev);
+        assert!(shared.lock().unwrap().is_none(), "the TX thread (and the output port) can close");
+        let r = Redeclare::new(shared, proto::editor_opening("x"));
+        assert!(!r.on_refused());
+    }
+
+    #[test]
+    fn upload_names_are_pedal_safe() {
+        let (mut dev, log, _) = recorded_session();
+        let ir = [0i16; CAB_IR_SAMPLES];
+        dev.upload_ir_unit(2, 0, "Crème 4×12 — V30 cab", &ir, 1.0, true).unwrap();
+        let sent = wait_for(&log, 5);
+        let begin = sent.iter().find(|m| cmd(m) == 0x15).expect("IR upload begin");
+        assert_eq!(&begin[7..begin.len() - 1], b"Creme 4x12 - V30 ca");
     }
 }

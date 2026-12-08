@@ -42,6 +42,11 @@ impl KeyMap {
         self.inner.start_learn(target);
     }
 
+    /// Learns a key that runs `target` when held 0.6 s; a tap on it keeps running what it did.
+    pub fn start_learn_hold(&mut self, target: Target) {
+        self.inner.start_learn_press(target, openrig_core::Press::Hold);
+    }
+
     pub fn cancel_learn(&mut self) {
         self.inner.cancel_learn();
     }
@@ -78,7 +83,7 @@ impl KeyMap {
 /// Momentary mode each press toggles the hold.
 fn dispatch_target(target: &Target, tonex: &TonexManager, out: &mut Vec<Intent>) {
     let action = match target {
-        Target::TonexFreezeTrigger => Some(TonexAction::FreezeTrigger(if tonex.freeze_is_momentary() { !tonex.freeze_active } else { true })),
+        Target::TonexFreezeTrigger => Some(TonexAction::FreezeTrigger(if tonex.freeze_trigger_holds() { !tonex.freeze_active } else { true })),
         t => press_action(t),
     };
     if let Some(a) = action {
