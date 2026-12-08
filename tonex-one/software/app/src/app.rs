@@ -236,6 +236,7 @@ impl RigModule for TonexOneRig {
             match kind {
                 pod_device::hub::ChainKind::Nam => {
                     self.tonex.upload_file_unit(slot, unit, &path);
+                    self.tonex.forget_undo(slot);
                 }
                 pod_device::hub::ChainKind::Ir => {
                     self.tonex.apply(crate::tonex::TonexIntent::PickIrFile {
@@ -272,6 +273,16 @@ impl RigModule for TonexOneRig {
                 out.push(Intent::Tonex(crate::tonex::TonexIntent::SaveSlot(
                     self.tonex.active_slot,
                 )));
+            }
+            let (undo, redo) = ctx.input(|i| {
+                let z = i.modifiers.command && i.key_pressed(egui::Key::Z);
+                let y = i.modifiers.command && i.key_pressed(egui::Key::Y);
+                (z && !i.modifiers.shift, (z && i.modifiers.shift) || y)
+            });
+            if undo {
+                out.push(Intent::Tonex(crate::tonex::TonexIntent::Undo));
+            } else if redo {
+                out.push(Intent::Tonex(crate::tonex::TonexIntent::Redo));
             }
         }
 

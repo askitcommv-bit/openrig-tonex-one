@@ -136,6 +136,30 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                         {
                             out.push(Intent::Tonex(TonexIntent::Reconnect));
                         }
+                        // Right to left: Redo sits right of Undo. Shortcut names as the platform
+                        // writes them (Cmd on macOS).
+                        let short = |shift: bool| {
+                            let mods = if shift { egui::Modifiers::COMMAND | egui::Modifiers::SHIFT } else { egui::Modifiers::COMMAND };
+                            ctx.format_shortcut(&egui::KeyboardShortcut::new(mods, egui::Key::Z))
+                        };
+                        let redo = tonex.redo_label();
+                        if ui
+                            .add_enabled(redo.is_some(), egui::Button::new("Redo"))
+                            .on_hover_text(format!("Redo: {} ({})", redo.unwrap_or_default(), short(true)))
+                            .on_disabled_hover_text("Nothing to redo on this preset")
+                            .clicked()
+                        {
+                            out.push(Intent::Tonex(TonexIntent::Redo));
+                        }
+                        let undo = tonex.undo_label();
+                        if ui
+                            .add_enabled(undo.is_some(), egui::Button::new("Undo"))
+                            .on_hover_text(format!("Undo: {} ({})", undo.unwrap_or_default(), short(false)))
+                            .on_disabled_hover_text("Nothing to undo on this preset")
+                            .clicked()
+                        {
+                            out.push(Intent::Tonex(TonexIntent::Undo));
+                        }
                         let midi_router = midi.and_then(|(_, r, _)| r);
                         openrig_core::widgets::panels_menu_button_with(
                             ui,
