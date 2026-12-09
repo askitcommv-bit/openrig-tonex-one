@@ -2,6 +2,51 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.81] - 2026-12-09 (Bundled Firmware v1.3.51)
+
+### New
+- **Choose what goes to the computer and what you hear, separately** (OUTPUT card; Gear Forum, hubula and Sascha Franck). Install firmware v1.3.51 from the Firmware page to get it.
+  - **USB to computer** (what your DAW records, Windows' "ToneX One Line Out"): Stereo amp, L amp · R dry, Stereo dry, or None. Stereo dry sends the clean guitar to amp plugins.
+  - **Headphones / line out** (what you hear): the same four. None with "Mix in computer playback" on is direct monitoring off: you hear only what the computer plays back, your plugins included.
+  - Each row has **Global / Per preset**. Presets on Global share one value: change it on any of them and they all follow. A Per preset preset keeps its own, saved with the preset. Footswitch and MIDI preset changes follow it too.
+  - Your presets sound as before: stereo wet presets start on Global (Stereo amp), and wet left / dry right presets keep that on both outputs as their own.
+
+### Fixed
+- **Looper layers stay in time with loop 1** (r/tonex, mirapibe). Install firmware v1.3.51 from the Firmware page to get it.
+  - Closing loop 2 or 3 a little late trims the take back to the cycle, as before, but the layer was then heard late by as much as you were late. Now it plays exactly where you played it.
+  - After stop all, starting the loops again put a layer recorded part-way into loop 1 back at its own start, out of time. Now every loop comes back where it belongs.
+  - Reverse and half speed now keep a loop on loop 1's beat. Turned on at any moment, the loop turns over in time, with a short crossfade so it doesn't click. A loop set to reverse while it records lines up too.
+  - The white flash on a playing loop now marks its top in time with loop 1.
+- **A new loop no longer takes on another loop's reverse, half speed, tone or level.** Every new or re-recorded loop starts forward, at normal speed, flat and at full level. With all loops selected, reverse and half speed only turn loops that hold audio. And a quick ALT + knob flick no longer also steps to the next loop, which could make the knobs set a different loop than the one you meant.
+- **The OUTPUT card lines up.** Every label sits on the same line as its buttons and menus, and each row's controls start at the same place. "Alternative PC outputs" is always below the pedal outputs.
+
+### Firmware v1.3.51
+- Looper sync (#151): a cycle-phase counter and a per-loop top frame keep every loop that is a whole number of cycles in time, also reversed or at half speed. A late close carries on from where the take ran to, stop all and restart starts every loop from its own top, and a mode change moves the read head to the nearest in-time place with an 8 ms crossfade from the old head. A take starts with fresh playback settings (record level kept), clear resets them, all-loops modes skip empty loops, and an ALT + knob mode flip ends the ALT tap at once.
+- Output modes: separate USB and headphone mixes of amp and dry, or off (per channel, ~5 ms crossfade, no clicks), each Global or per preset. SysEx SET_PARAM 37–41 (USB mode, Headphones mode, their per-preset flags, playback mix), PARAMS now carries ids 14–41. The Global values are kept in flash next to the MIDI-map LED block; a preset's choice uses its existing output byte, so the preset layout is unchanged. The internal test riff is a live switch (SET_PARAM 20 ≥ 96).
+
+## [v1.4.80] - 2026-12-09 (Bundled Firmware v1.3.50)
+
+### Fixed
+- **No more thump or click when switching presets.** Install firmware v1.3.50 from the Firmware page to get it. (#25)
+  - Switching into a preset with a NAM capture (a loud high-gain one most of all) could thump, because the capture played while it was still settling. Now it warms up out of earshot and comes in once it's ready. The second NAM block of a preset joins the same way when you turn it on.
+  - With a note ringing, switching could click when a preset had Chorus, Flanger, Rotary or Pitch on. Those effects replayed a few milliseconds of the old preset's sound before catching up. Now they start clean, and with trails on, effects placed after the Delay / Reverb keep ringing through the switch.
+  - The guitar signal fades down and back up with the output during a switch, so the new preset's amp and effects aren't hit by a full-level note.
+
+### Firmware v1.3.50
+- Preset switches warm a NAM capture up in the spare engine before it's heard, and seed the capture's DC filter, so it comes in without a step. A NAM turned on while its engine still warms up waits until it's ready. The modulation and pitch delay lines are cleared in the background during a switch, except the ones trails keep. The chain input fades with the output, and a switch takes about as long to set up as in v1.3.49.
+
+## [v1.4.79] - 2026-12-09 (Bundled Firmware v1.3.49)
+
+### Changed
+- **Undo, Redo and Panels in the top bar are icons.** Undo and Redo are curved arrows (the hover names the step, "Undo: Gain"), and Panels is a window-layout icon that turns amber while a section is hidden (the hover says how many are shown). They're drawn by OpenRig, so they look the same on Windows, macOS and Linux.
+
+## [v1.4.78] - 2026-12-09 (Bundled Firmware v1.3.49)
+
+### New
+- **Stage view: a full-screen screen for playing live.** Press **Stage** in the top bar (Esc leaves, and the window goes back to how it was). The playing preset's number and name in very large text, what the tone is made of (amp or NAM capture, cab or IR, and the tempo when a Delay or Mod is synced to it), big Gain / Bass / Mid / Treble / Volume sliders, every effect as a big on/off switch (keys 1-9 switch the first nine, and its ⚙ opens its four main settings), and the preset's notes. The big buttons along the bottom do what the pedal's footswitch does in its current mode: A/B, Cycle, Stomp Bypass, Looper or Pedalboard. Space taps, ← / → and Page Up / Page Down step (page-turner pedals work), B bypasses and T shows a big tuner. Changes work as in the editor: the preset shows UNSAVED and nothing is written until you Save. (robbah99, #27)
+- **Preset notes.** Right-click a preset > **Notes…** to write the song, capo, cues or which pickup. A preset with notes shows ✎ in the list, hovering it shows them, and Stage view shows them in large text. They're saved with the preset and its exports; nothing goes to the pedal. (robbah99, #27)
+- **Undo / redo for preset edits.** **Undo** and **Redo** next to Reconnect, or Ctrl+Z and Ctrl+Shift+Z / Ctrl+Y (Cmd on macOS). Each preset keeps its own history of up to 100 steps for the session, a whole slider drag is one step, and the hover text names the step ("Undo: Gain"). Undo takes back only what that step changed, so a knob turned on the pedal afterwards stays. Loading a capture or IR, importing, swapping presets or switching setlists clears the history, because those can't be replayed. (robbah99, #28)
+
 ## [v1.4.77] - 2026-12-08 (Bundled Firmware v1.3.49)
 
 ### Fixed

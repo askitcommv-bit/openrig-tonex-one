@@ -48,28 +48,6 @@ pub struct AudioPanelResponse {
     pub input_send_toggled: Option<bool>,
 }
 
-fn inline_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
-    let widget_text: egui::WidgetText = text.into();
-    let galley = widget_text.into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Body,
-    );
-    let row_h = ui
-        .spacing()
-        .interact_size
-        .y
-        .max(galley.size().y + ui.spacing().button_padding.y * 2.0);
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(galley.size().x, row_h), egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
-        ui.painter().galley(pos, galley, ui.visuals().text_color());
-    }
-    resp
-}
-
 /// Renders the complete OpenRig low-latency audio monitoring & USB re-amp routing controls.
 pub fn show_dual_rig_panel(
     ui: &mut egui::Ui,
@@ -83,13 +61,25 @@ pub fn show_dual_rig_panel(
     let salt = labels.id_salt;
     let rig = labels.rig_name;
 
+    // A form: labels in one column (as wide as the widest), every row's controls starting at the
+    // same x, label and controls on one centre line.
+    let mirror_label = format!("Mirror {rig} to PC:");
+    let reamp_label = format!("USB Re-Amp to {rig}:");
+    let label_w = crate::widgets::form_label_width(
+        ui,
+        &[
+            &mirror_label,
+            "Monitor Vol:",
+            "Engine:",
+            "Monitor Mix:",
+            &reamp_label,
+        ],
+    ) + 12.0;
     // 1. Monitor toggle + PC output selector + Refresh
-    ui.horizontal_wrapped(|ui| {
+    crate::widgets::form_row(ui, label_w, &mirror_label, |ui| {
         if ui
-            .checkbox(
-                &mut cfg.listen_enabled,
-                format!("Mirror {rig} to PC Output:"),
-            )
+            .checkbox(&mut cfg.listen_enabled, "")
+            .on_hover_text(format!("Play {rig}'s sound on the PC output picked here"))
             .changed()
         {
             resp.config_changed = true;
@@ -123,8 +113,7 @@ pub fn show_dual_rig_panel(
     });
 
     // 1b. Live Monitor Volume (-24 .. +24 dB with transparent soft-limiter) + aligned dB readout & peak meter
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Monitor Vol:").size(11.5).color(theme::MUTED));
+    crate::widgets::form_row(ui, label_w, "Monitor Vol:", |ui| {
         let mut slider_resp = ui
             .add(
                 crate::rig::primary_slider(ui, &mut cfg.monitor_gain_db, -24.0..=24.0)
@@ -142,9 +131,16 @@ pub fn show_dual_rig_panel(
         if slider_resp.changed() {
             resp.config_changed = true;
         }
-        if crate::rig::typable_f32(ui, "monitor_gain", 58.0, &mut cfg.monitor_gain_db, -24.0..=24.0, |db| format!("{db:+.1} dB"), |n| n as f32, |t: String| {
-            RichText::new(t).monospace().size(11.5).color(theme::TEXT)
-        }) {
+        if crate::rig::typable_f32(
+            ui,
+            "monitor_gain",
+            58.0,
+            &mut cfg.monitor_gain_db,
+            -24.0..=24.0,
+            |db| format!("{db:+.1} dB"),
+            |n| n as f32,
+            |t: String| RichText::new(t).monospace().size(11.5).color(theme::TEXT),
+        ) {
             resp.config_changed = true;
         }
         if telemetry.monitor.active {
@@ -162,7 +158,10 @@ pub fn show_dual_rig_panel(
                     theme::OK
                 };
                 p.rect_filled(
-                    egui::Rect::from_min_size(mrect.min, egui::vec2(mrect.width() * lvl, mrect.height())),
+                    egui::Rect::from_min_size(
+                        mrect.min,
+                        egui::vec2(mrect.width() * lvl, mrect.height()),
+                    ),
                     3.0,
                     col,
                 );
@@ -172,44 +171,47 @@ pub fn show_dual_rig_panel(
 
     // 2. Engine mode + Buffer size + DAW-shareable policy
     if labels.show_engine_controls {
-        ui.horizontal_wrapped(|ui| {
-        inline_label(ui, RichText::new("Engine:").size(11.5).color(theme::MUTED));
-        let prev_mode = cfg.latency_mode;
-        egui::ComboBox::from_id_salt(format!("{salt}_latency_mode"))
-            .selected_text(cfg.latency_mode.label())
-            .width(185.0)
-            .show_ui(ui, |ui| {
-                for &candidate in LatencyMode::available() {
-                    ui.selectable_value(&mut cfg.latency_mode, candidate, candidate.label());
-                }
-            });
-        if cfg.latency_mode != prev_mode {
-            resp.config_changed = true;
-        }
+        crate::widgets::form_row(ui, label_w, "Engine:", |ui| {
+            let prev_mode = cfg.latency_mode;
+            egui::ComboBox::from_id_salt(format!("{salt}_latency_mode"))
+                .selected_text(cfg.latency_mode.label())
+                .width(185.0)
+                .show_ui(ui, |ui| {
+                    for &candidate in LatencyMode::available() {
+                        ui.selectable_value(&mut cfg.latency_mode, candidate, candidate.label());
+                    }
+                });
+            if cfg.latency_mode != prev_mode {
+                resp.config_changed = true;
+            }
 
-        inline_label(ui, RichText::new("Buffer:").size(11.5).color(theme::MUTED));
-        let prev_buf = cfg.buffer_preference;
-        egui::ComboBox::from_id_salt(format!("{salt}_buffer_pref"))
-            .selected_text(cfg.buffer_preference.label())
-            .width(110.0)
-            .show_ui(ui, |ui| {
-                for candidate in [
-                    BufferPreference::AutoLowest,
-                    BufferPreference::Samples32,
-                    BufferPreference::Samples64,
-                    BufferPreference::Samples128,
-                    BufferPreference::Samples256,
-                    BufferPreference::Samples512,
-                ] {
-                    ui.selectable_value(&mut cfg.buffer_preference, candidate, candidate.label());
-                }
-            });
-        if cfg.buffer_preference != prev_buf {
-            resp.config_changed = true;
-        }
+            ui.label(RichText::new("Buffer:").size(11.5).color(theme::MUTED));
+            let prev_buf = cfg.buffer_preference;
+            egui::ComboBox::from_id_salt(format!("{salt}_buffer_pref"))
+                .selected_text(cfg.buffer_preference.label())
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for candidate in [
+                        BufferPreference::AutoLowest,
+                        BufferPreference::Samples32,
+                        BufferPreference::Samples64,
+                        BufferPreference::Samples128,
+                        BufferPreference::Samples256,
+                        BufferPreference::Samples512,
+                    ] {
+                        ui.selectable_value(
+                            &mut cfg.buffer_preference,
+                            candidate,
+                            candidate.label(),
+                        );
+                    }
+                });
+            if cfg.buffer_preference != prev_buf {
+                resp.config_changed = true;
+            }
 
-        if cfg.latency_mode == LatencyMode::Exclusive {
-            if ui
+            if cfg.latency_mode == LatencyMode::Exclusive {
+                if ui
                 .checkbox(
                     &mut cfg.keep_rig_daw_shareable,
                     format!("Keep {rig} DAW-shareable"),
@@ -221,16 +223,12 @@ pub fn show_dual_rig_panel(
             {
                 resp.config_changed = true;
             }
-        }
-    });
+            }
+        });
     }
 
     // 3. Channel mix
-    ui.horizontal_wrapped(|ui| {
-        inline_label(
-            ui,
-            RichText::new("Monitor Mix:").size(11.5).color(theme::MUTED),
-        );
+    crate::widgets::form_row(ui, label_w, "Monitor Mix:", |ui| {
         let prev_mix = cfg.monitor_mix;
         ui.selectable_value(&mut cfg.monitor_mix, ChannelMix::Stereo, "Stereo");
         ui.selectable_value(
@@ -250,13 +248,13 @@ pub fn show_dual_rig_panel(
 
     // 4. Optional USB Re-Amp / Input Send
     if labels.show_reamp_send {
-        ui.horizontal_wrapped(|ui| {
-            let prev_send = cfg.input_send_enabled;
+        let prev_send = cfg.input_send_enabled;
+        crate::widgets::form_row(ui, label_w, &reamp_label, |ui| {
             if ui
-                .checkbox(
-                    &mut cfg.input_send_enabled,
-                    format!("Send PC Audio Input to {rig} (USB Re-Amp):"),
-                )
+                .checkbox(&mut cfg.input_send_enabled, "")
+                .on_hover_text(format!(
+                    "Send this PC audio input to {rig} over USB (re-amp)"
+                ))
                 .changed()
             {
                 resp.config_changed = true;
@@ -315,4 +313,82 @@ pub fn show_dual_rig_panel(
     }
 
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Centre line (y) of each drawn text in the final layout pass, by its text.
+    fn text_centres(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, f32)> {
+        let mut out = Vec::new();
+        for s in shapes {
+            if let egui::Shape::Text(t) = &s.shape {
+                out.push((
+                    t.galley.text().to_string(),
+                    t.pos.y + t.galley.rect.center().y,
+                ));
+            }
+        }
+        out
+    }
+
+    /// The user's red-line check: in every row of the panel, the label's text and the controls'
+    /// text sit on one centre line (within a pixel), with the engine controls shown.
+    #[test]
+    fn every_panel_row_shares_one_text_centre_line() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx); // the shipped font and padding: egui's defaults hide the 3 px offset
+        let labels = AudioPanelLabels {
+            rig_name: "ToneX",
+            id_salt: "t",
+            left_mono_label: "Left (Wet) Centered",
+            right_mono_label: "Right (Dry) Centered",
+            show_reamp_send: true,
+            show_engine_controls: true,
+        };
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let mut cfg = DualRigConfig::default();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_dual_rig_panel(
+                        ui,
+                        &labels,
+                        &mut cfg,
+                        &DualRigTelemetry::default(),
+                        &[],
+                        &[],
+                    );
+                });
+            });
+            shapes = out.shapes;
+        }
+        let texts = text_centres(&shapes);
+        let y = |needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t.starts_with(needle))
+                .unwrap_or_else(|| panic!("{needle:?} not drawn; drawn: {texts:?}"))
+                .1
+        };
+        let rows: &[&[&str]] = &[
+            &["Mirror ToneX to PC:", "(Select output device)", "Refresh"],
+            &["Monitor Vol:", "+6.0 dB"],
+            &["Engine:", "Buffer:"],
+            &["Monitor Mix:", "Stereo", "Left (Wet) Centered"],
+            &["USB Re-Amp to ToneX:", "(Select guitar interface)"],
+        ];
+        for row in rows {
+            let c = y(row[0]);
+            for item in &row[1..] {
+                assert!(
+                    (y(item) - c).abs() <= 1.0,
+                    "{item:?} at {} vs {:?} at {c}",
+                    y(item),
+                    row[0]
+                );
+            }
+        }
+    }
 }

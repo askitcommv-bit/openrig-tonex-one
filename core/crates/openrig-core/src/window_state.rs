@@ -54,7 +54,8 @@ impl WindowState {
     ) -> Option<WindowState> {
         ctx.input(|i| {
             let vp = i.viewport();
-            if vp.minimized == Some(true) {
+            // Minimized or full screen (e.g. a stage view): keep the normal window's size and place.
+            if vp.minimized == Some(true) || vp.fullscreen == Some(true) {
                 return prev.cloned();
             }
             let maximized = vp.maximized.unwrap_or(false);
@@ -108,5 +109,53 @@ pub fn apply_to_viewport(
         vb
     } else {
         vb.with_inner_size(default_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{pos2, vec2, Rect, ViewportId, ViewportInfo};
+
+    const PREV: WindowState = WindowState { x: 10.0, y: 20.0, width: 1200.0, height: 800.0, maximized: false };
+
+    /// What `capture` saves for a 1920x1080 window at (100, 80) in the given state.
+    fn capture_as(fullscreen: bool, minimized: bool) -> Option<WindowState> {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        let rect = Rect::from_min_size(pos2(100.0, 80.0), vec2(1920.0, 1080.0));
+        raw.viewports.insert(
+            ViewportId::ROOT,
+            ViewportInfo {
+                fullscreen: Some(fullscreen),
+                minimized: Some(minimized),
+                maximized: Some(false),
+                outer_rect: Some(rect),
+                inner_rect: Some(rect),
+                ..Default::default()
+            },
+        );
+        ctx.begin_pass(raw);
+        let out = WindowState::capture(&ctx, Some(&PREV), [1200.0, 800.0]);
+        let _ = ctx.end_pass();
+        out
+    }
+
+    #[test]
+    fn a_normal_window_is_captured() {
+        let ws = capture_as(false, false).unwrap();
+        assert_eq!((ws.x, ws.y, ws.width, ws.height), (100.0, 80.0, 1920.0, 1080.0));
+    }
+
+    #[test]
+    fn full_screen_keeps_the_normal_window_size_and_place() {
+        // A full-screen view (ToneX Stage view) quit while full screen must not become the
+        // normal window's size at the next launch.
+        assert_eq!(capture_as(true, false), Some(PREV));
+    }
+
+    #[test]
+    fn minimized_keeps_the_normal_window_size_and_place() {
+        assert_eq!(capture_as(false, true), Some(PREV));
     }
 }

@@ -129,7 +129,7 @@ Editor only (listed because it feeds what controllers show):
 | `0x65` | HELLO_REPLY | see below | after `HELLO` | v1.3.46 |
 | `0x5D` | PARAM | `<param> <value>` | a parameter changed on the pedal | v1.3.46 |
 | `0x5E` | PRESET | `<slot>` | a preset was selected on the pedal | v1.3.46 |
-| `0x77` | PARAMS | `<first=14> <count=23> <values...>` | after `PARAMS_GET`, and after a preset change | v1.3.46 |
+| `0x77` | PARAMS | `<first=14> <count=28> <values...>` (23 before v1.3.51) | after `PARAMS_GET`, and after a preset change | v1.3.46 |
 | `0x66` | PRESETS | see below | after `PRESETS_GET`, and after a preset is renamed or cleared | v1.3.46 |
 | `0x70` | BLOCKS | see below | after `BLOCKS_GET`, and after a preset change | v1.3.46 |
 | `0x71` | BLOCK | one block record (8 bytes, below) | a block changed on the pedal | v1.3.46 |
@@ -192,7 +192,7 @@ charts read the same. Values are `0`–`127`.
 | 17 | Treble | 0–127 |
 | 18 | Volume | 0–127 |
 | 19 | Bypass | 64–127 bypassed |
-| 20 | Output routing | 0–31 stereo wet, 32–95 wet left / dry right, 96–127 test riff (private) |
+| 20 | Output routing (before v1.3.51) | 0–31 stereo wet, 32–95 wet left / dry right, 96–127 test riff (private). From v1.3.51: 96–127 test riff on, below turns it off; with the riff already off, 0–31 / 32–95 set both outputs (ids 37 / 38) to Stereo amp / L amp · R dry |
 | 21 | Preset colour | 0–7 |
 | 22 | USB reamp | 64–127 on |
 | 23 | Volume follows the knob | 64–127 on |
@@ -209,6 +209,19 @@ charts read the same. Values are `0`–`127`.
 | 34 | 3-second hold does | 0–63 tuner, 64–127 bypass |
 | 35 | Pedalboard focus | block 0–13 |
 | 36 | Delay Kill Dry | 64–127 on |
+| 37 | USB output (v1.3.51) | 0 Stereo amp, 1 L amp · R dry, 2 Stereo dry, 3 Off |
+| 38 | Headphones / line out (v1.3.51) | 0 Stereo amp, 1 L amp · R dry, 2 Stereo dry, 3 Off |
+| 39 | USB output per preset (v1.3.51) | 64–127 this preset keeps its own mode, 0–63 Global |
+| 40 | Headphones per preset (v1.3.51) | 64–127 this preset keeps its own mode, 0–63 Global |
+| 41 | Mix in computer playback (v1.3.51) | 64–127 on (default): what the computer plays is heard on the headphones / line out |
+
+**Output modes (v1.3.51).** Each preset, per output, follows one shared **Global** value or keeps
+its **own** mode. Setting 37 / 38 while the preset follows Global changes the Global value (every
+Global preset plays it); while it is Per preset, only that preset. Turning 39 / 40 on starts the
+own mode at what plays now; off makes the preset play the Global value. The Global values and 41
+are pedal settings, kept in flash; a preset's choice is saved with the preset (its output byte in
+`0x35` / `0x63`: bit 6 set = this format, bits 0–1 USB mode, 2–3 Headphones mode, bit 4 USB per
+preset, bit 5 Headphones per preset; 0 / 1 = an older preset, stereo wet / wet left · dry right).
 
 ```
 F0 7D 4E 32 26 12 50 F7      Volume (18) to 80

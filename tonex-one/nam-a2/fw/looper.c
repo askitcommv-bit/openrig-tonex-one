@@ -30,6 +30,10 @@ typedef struct {
     uint32_t length;   /* frames */
     uint32_t pos;
     uint32_t close_at; /* non-zero: keep recording until this length */
+    uint32_t top;      /* frame heard at the cycle's top (where its recording met the cycle) */
+    uint32_t xf_pos;   /* the old read head, faded out over xf_n frames after a synced jump */
+    uint16_t xf_n;
+    uint8_t  xf_sub, xf_rev, xf_half;
     uint16_t tail_xfd;     /* current live-tail crossfade frame */
     uint16_t tail_xfd_len; /* non-zero while baking initial 8 ms live tail into [0..tail_xfd_len) */
     float    peak;         /* peak audio amplitude since last looper_take_peaks() */
@@ -47,6 +51,7 @@ static int16_t *g_pool;
 static uint32_t g_pool_frames;
 static uint32_t g_used;
 static uint32_t g_cycle;
+static uint32_t g_cph;   /* phase in the cycle of the frame being (or last) played, 0..g_cycle-1 */
 static loop_t   g_loop[LOOP_N];
 static uint8_t  g_sel;   /* 0..2, or SEL_ALL */
 static uint8_t  g_ready;
@@ -100,6 +105,7 @@ static void reclaim_if_all_empty(void) {
     if (!any_audio()) {
         g_used = 0;
         g_cycle = 0;
+        g_cph = 0;
         g_restart = 0;
     }
 }
@@ -127,6 +133,7 @@ COLD_TEXT void looper_init(void) {
     g_ready = 0;
     g_used = 0;
     g_cycle = 0;
+    g_cph = 0;
     g_restart = g_from = g_took_back = g_clear_arm = g_defer = 0;
     g_last_press = 0;
     if (!sdram_ok()) return;
@@ -282,7 +289,7 @@ COLD_TEXT void looper_tone_knob(int band, float pos) {
 
 /* Volume sets the selected loop's playback level. With all loops selected it turns every loop
  * that holds audio up or down by the same amount, so their balance stays (no pickup needed). */
-void looper_sel_knob(float pos) {
+COLD_TEXT void looper_sel_knob(float pos) {
     pos = clamp01(pos);
     if (g_sel == SEL_ALL) {
         float prev = g_pick_vol.last;
@@ -349,9 +356,82 @@ COLD_TEXT static void looper_fade_edges(loop_t *L) {
     }
 }
 
+/* Sync (#151). A loop whose length is a whole number of cycles stays in time with the cycle:
+ * its frame `top` is heard on the cycle's top. Recording meets the cycle wherever it starts,
+ * so `top` is the frame the cycle wrapped on while it recorded. Reversed and half speed loops
+ * keep their tops on the cycle's tops too. Each step moves T (the frame heard, x2 at half speed)
+ * by one, so the rule holds by itself once set:
+ *   forward  pos      = top + phase        reverse  pos      = top - 1 - phase
+ *   half     2pos+sub = 2top + phase       half rev 2pos-sub = 2top - 2 - phase   (mod cycle) */
+static int synced(const loop_t *L) {
+    return g_cycle != 0u && L->length != 0u && (L->length % g_cycle) == 0u;
+}
+
+/* Moves a synced loop's read head to where its mode plays in time on the next frame, as near
+ * as it can to what it reads now (was_rev / was_half = how it read until now). fade: while
+ * heard, the old head fades out over 8 ms so the jump can't click. Interrupts masked. */
+COLD_TEXT static void loop_align(loop_t *L, uint8_t was_rev, uint8_t was_half, int fade) {
+    if (!synced(L)) return;
+    int32_t c = (int32_t)g_cycle, n = (int32_t)L->length, n2 = 2 * n;
+    int32_t ph = (int32_t)((g_cph + 1u) % g_cycle);
+    int32_t top = (int32_t)L->top, p = (int32_t)L->pos, s = L->sub ? 1 : 0;
+    int32_t cur2 = !was_half ? 2 * p : (was_rev ? 2 * p - s : 2 * p + s);
+    cur2 = ((cur2 % n2) + n2) % n2;                       /* the frame heard now, x2 */
+    int32_t ref, want, per;
+    if (L->half) { ref = cur2; per = n2; want = L->rev ? 2 * top - 2 - ph : 2 * top + ph; }
+    else         { ref = cur2 / 2; per = n; want = L->rev ? top - 1 - ph : top + ph; }
+    int32_t d = ((want - ref) % c + c) % c;
+    if (d > c / 2) d -= c;                                /* the nearest place that is in time */
+    int32_t u = ((ref + d) % per + per) % per;
+    if (fade && L->gain > 0.0001f) {
+        L->xf_pos = L->pos;
+        L->xf_sub = L->sub;
+        L->xf_rev = was_rev;
+        L->xf_half = was_half;
+        L->xf_n = (uint16_t)XFD_N;
+    }
+    if (!L->half)    { L->pos = (uint32_t)u; L->sub = 0; }
+    else if (L->rev) { L->pos = (uint32_t)(((u + 1) >> 1) % n); L->sub = (uint8_t)(u & 1); }
+    else             { L->pos = (uint32_t)(u >> 1); L->sub = (uint8_t)(u & 1); }
+}
+
+/* Stopped before its seam was baked: fade its edges instead, and line up its modes now. */
+COLD_TEXT static void seam_cut(loop_t *L) {
+    looper_fade_edges(L);
+    uint32_t pm = irq_save();
+    L->tail_xfd_len = 0;
+    if (L->rev | L->half) loop_align(L, 0u, 0u, 0);
+    irq_restore(pm);
+}
+
+/* A new take starts from scratch: forward, normal speed, flat tone, full level. Nothing set on
+ * this loop before, or on another loop, carries over (user report 2026-12-09). The record level
+ * (In) is kept: it shapes the recording itself and is set before recording. Not while heard. */
+COLD_TEXT static void loop_fresh(int i) {
+    loop_t *L = &g_loop[i];
+    L->rev = L->half = L->sub = 0;
+    L->xf_n = 0;
+    set_level(i, 127u);
+    for (int b = 0; b < LEQ_BANDS; b++) {
+        L->tone_cc[b] = LEQ_FLAT_CC;
+        L->tone[b] = (float)LEQ_FLAT_CC * (1.0f / 127.0f);
+    }
+    leq_design(&L->eq, L->tone_cc);
+    memset(&L->eqz, 0, sizeof L->eqz);
+    if (i == (int)g_sel) { /* the knobs pick the fresh values up without a jump */
+        g_pick_vol.caught = 0;
+        for (int b = 0; b < LEQ_BANDS; b++) g_pick[b].caught = 0;
+    }
+}
+
 static void start_rec(int i) {
     loop_t *L = &g_loop[i];
     if (g_used >= g_pool_frames) return;
+    loop_fresh(i);
+    uint32_t pm = irq_save();
+    /* Its first frame is the next one: the cycle's top is that many frames in. */
+    L->top = g_cycle ? (g_cycle - (g_cph + 1u) % g_cycle) % g_cycle : 0u;
+    L->xf_n = 0;
     L->state = LOOP_REC;
     L->start = g_used;
     L->length = 0;
@@ -361,6 +441,7 @@ static void start_rec(int i) {
     L->tail_xfd_len = 0;
     L->gain = 0.0f;
     L->peak = 0.0f;
+    irq_restore(pm);
 }
 
 static void finish_rec(int i, uint32_t length) {
@@ -385,14 +466,22 @@ static void finish_rec(int i, uint32_t length) {
     uint32_t pm = irq_save();
     uint32_t recorded = L->length;
     L->length = length;
-    L->pos = 0;
+    /* A take trimmed back to the cycle grid (a late press) has run on past its end: it goes on
+     * from there, so it stays where it was played against the cycle. */
+    L->pos = (recorded - length) % length;
+    L->sub = 0;
     L->close_at = 0;
     if (L->start + length > g_used) g_used = L->start + length;
-    if (g_cycle == 0u) g_cycle = length;
+    if (g_cycle == 0u) {
+        g_cycle = length;
+        g_cph = length - 1u; /* the next frame is the cycle's top */
+        L->top = 0;
+    }
     if (recorded > length && g_pool && max_n >= 16u) {
         L->tail_xfd = 0;
         L->tail_xfd_len = 0;
-        L->state = LOOP_MUTE;
+        L->state = LOOP_MUTE; /* runs on silently, in time, while the tail is crossfaded in */
+        loop_align(L, 0u, 0u, 0);
         irq_restore(pm);
         uint32_t extra = recorded - length;
         uint32_t n = extra < max_n ? extra : max_n;
@@ -405,7 +494,6 @@ static void finish_rec(int i, uint32_t length) {
             g_pool[dst + 1u] = (int16_t)((float)g_pool[src + 1u] * iw + (float)g_pool[dst + 1u] * w);
         }
         pm = irq_save();
-        L->pos = 0;
         L->state = LOOP_PLAY;
         irq_restore(pm);
     } else {
@@ -485,11 +573,13 @@ COLD_TEXT static void clear_loop(int i) {
     if (i < 0 || i >= LOOP_N) return;
     loop_t *L = &g_loop[i];
     L->state = LOOP_EMPTY;
+    loop_fresh(i);
     L->length = 0;
     L->pos = 0;
     L->close_at = 0;
     L->tail_xfd = 0;
     L->tail_xfd_len = 0;
+    L->xf_n = 0;
     L->gain = 0.0f;
     L->peak = 0.0f;
     uint32_t top = 0;
@@ -507,10 +597,7 @@ COLD_TEXT static void stop_all(void) {
     for (int i = 0; i < LOOP_N; i++) {
         g_loop[i].was_on = (g_loop[i].state == LOOP_PLAY) ? 1u : 0u;
         if (g_loop[i].state == LOOP_PLAY || g_loop[i].state == LOOP_MUTE) {
-            if (g_loop[i].tail_xfd_len > 0u) {
-                looper_fade_edges(&g_loop[i]);
-                g_loop[i].tail_xfd_len = 0;
-            }
+            if (g_loop[i].tail_xfd_len > 0u) seam_cut(&g_loop[i]);
             /* Ramp gain smoothly to 0 in looper_sample instead of hard-cutting (zero click!). */
             g_loop[i].state = LOOP_MUTE;
         }
@@ -518,16 +605,28 @@ COLD_TEXT static void stop_all(void) {
     g_restart = 1u;
 }
 
+/* Every loop from the top as heard, together: a synced loop from its own top, so loops recorded
+ * part-way into the cycle come back exactly where they were played (#151). */
 COLD_TEXT static void restart_all(void) {
+    uint32_t pm = irq_save();
+    if (g_cycle) g_cph = g_cycle - 1u; /* the next frame is the cycle's top */
     for (int i = 0; i < LOOP_N; i++) {
-        if (g_loop[i].length == 0u || g_loop[i].state == LOOP_EMPTY) continue;
-        g_loop[i].pos = g_loop[i].rev ? g_loop[i].length - 1u : 0u; /* from the top as heard */
-        g_loop[i].sub = 0;
-        g_loop[i].gain = 0.0f;
-        if (g_loop[i].was_on) g_loop[i].state = LOOP_PLAY;
-        else g_loop[i].state = LOOP_MUTE;
+        loop_t *L = &g_loop[i];
+        if (L->length == 0u || L->state == LOOP_EMPTY) continue;
+        L->sub = 0;
+        L->xf_n = 0;
+        if (synced(L)) {
+            L->pos = L->top;
+            loop_align(L, 0u, 0u, 0);
+        } else {
+            L->pos = L->rev ? L->length - 1u : 0u;
+        }
+        L->gain = 0.0f;
+        if (L->was_on) L->state = LOOP_PLAY;
+        else L->state = LOOP_MUTE;
     }
     g_restart = 0;
+    irq_restore(pm);
 }
 
 static void press_now(void) {
@@ -551,10 +650,7 @@ COLD_TEXT static void stop_one(int i) {
         if (g_cycle && n >= g_cycle) n = (n / g_cycle) * g_cycle;
         if (n >= 48u) {
             finish_rec(i, n);
-            if (g_loop[i].tail_xfd_len > 0u) {
-                looper_fade_edges(&g_loop[i]);
-                g_loop[i].tail_xfd_len = 0;
-            }
+            if (g_loop[i].tail_xfd_len > 0u) seam_cut(&g_loop[i]);
             g_loop[i].state = LOOP_MUTE;
         } else {
             L->state = LOOP_EMPTY;
@@ -702,19 +798,31 @@ COLD_TEXT static void set_mode(int i, int which, uint8_t b) {
     if (which < 0 || which > 1) return;
     if (i == SEL_ALL) {
         if (b >= 2u) b = looper_mode_on(SEL_ALL, which) == 2 ? 0u : 1u;
-        for (int k = 0; k < LOOP_N; k++) set_mode(k, which, b);
+        for (int k = 0; k < LOOP_N; k++) /* every loop holding audio, like the knobs */
+            if (g_loop[k].state != LOOP_EMPTY) set_mode(k, which, b);
         return;
     }
     if (i < 0 || i >= LOOP_N) return;
-    uint8_t *m = mode_of(&g_loop[i], which);
+    loop_t *L = &g_loop[i];
+    uint8_t *m = mode_of(L, which);
     uint8_t v = (b >= 2u) ? (uint8_t)!*m : (uint8_t)(b != 0u);
-    if (which == 1 && v != *m) g_loop[i].sub = 0;
+    if (v == *m) return;
+    uint32_t pm = irq_save();
+    uint8_t was_rev = L->rev, was_half = L->half;
     *m = v;
+    if (L->tail_xfd_len > 0u) {
+        /* Still playing forward while its seam is baked: it lines up when that ends. */
+    } else if (synced(L) && (L->state == LOOP_PLAY || L->state == LOOP_MUTE)) {
+        loop_align(L, was_rev, was_half, 1); /* in time with the cycle at once (#151) */
+    } else if (which == 1) {
+        L->sub = 0;
+    }
+    irq_restore(pm);
 }
 
 /* 1 if loop i plays with mode `which` on; i = SEL_ALL: 2 if every loop holding audio has it,
  * 1 if some do, 0 if none (or none holds audio). */
-int looper_mode_on(int i, int which) {
+COLD_TEXT int looper_mode_on(int i, int which) {
     if (which < 0 || which > 1) return 0;
     if (i == SEL_ALL) {
         int with = 0, n = 0;
@@ -796,8 +904,26 @@ void looper_take_peaks(float pk[3]) {
 }
 
 __attribute__((section(".itcm")))
+/* Reads the frame (pos, sub) of loop L as its mode reads it; returns the frame after it. */
+static inline uint32_t head_read(const loop_t *L, uint32_t pos, uint8_t sub, uint8_t rev,
+                                 uint8_t half, float *l, float *r) {
+    uint32_t idx = (L->start + pos) * 2u;
+    float sl = (float)g_pool[idx]      * (1.0f / 32768.0f);
+    float sr = (float)g_pool[idx + 1u] * (1.0f / 32768.0f);
+    uint32_t next = rev ? (pos ? pos - 1u : L->length - 1u) : (pos + 1u < L->length ? pos + 1u : 0u);
+    if (half && sub) { /* the frame halfway to the next one */
+        uint32_t j = (L->start + next) * 2u;
+        sl = 0.5f * (sl + (float)g_pool[j]      * (1.0f / 32768.0f));
+        sr = 0.5f * (sr + (float)g_pool[j + 1u] * (1.0f / 32768.0f));
+    }
+    *l = sl;
+    *r = sr;
+    return next;
+}
+
 void looper_sample(float *l, float *r) {
     if (!g_ready || !l || !r) return;
+    if (g_cycle && ++g_cph >= g_cycle) g_cph = 0;
     float in_l = *l, in_r = *r;
     float add_l = 0.0f, add_r = 0.0f;
     for (int i = 0; i < LOOP_N; i++) {
@@ -827,20 +953,25 @@ void looper_sample(float *l, float *r) {
         if (L->length == 0u || (L->state != LOOP_PLAY && L->state != LOOP_MUTE)) continue;
         float tgt = (L->state == LOOP_PLAY) ? L->level : 0.0f;
         L->gain += (tgt - L->gain) * (1.0f / 96.0f);
-        uint32_t idx = (L->start + L->pos) * 2u;
-        float sl = (float)g_pool[idx]      * (1.0f / 32768.0f);
-        float sr = (float)g_pool[idx + 1u] * (1.0f / 32768.0f);
         /* Reverse / half speed wait until the seam is baked (the first 8 ms after recording). */
         int moded = (L->tail_xfd_len == 0u);
-        uint32_t next = L->pos + 1u < L->length ? L->pos + 1u : 0u;
-        if (moded && L->rev) next = L->pos ? L->pos - 1u : L->length - 1u;
-        if (moded && L->half && L->sub) { /* the frame halfway to the next one */
-            uint32_t j = (L->start + next) * 2u;
-            sl = 0.5f * (sl + (float)g_pool[j]      * (1.0f / 32768.0f));
-            sr = 0.5f * (sr + (float)g_pool[j + 1u] * (1.0f / 32768.0f));
+        int realign = 0;
+        float sl, sr;
+        uint32_t next = head_read(L, L->pos, L->sub, (uint8_t)(moded && L->rev),
+                                  (uint8_t)(moded && L->half), &sl, &sr);
+        if (L->xf_n) { /* a synced jump: the old head fades out */
+            float ol, orr;
+            uint32_t on = head_read(L, L->xf_pos, L->xf_sub, L->xf_rev, L->xf_half, &ol, &orr);
+            float w = smoothstep_u(XFD_N - L->xf_n, XFD_N);
+            sl = ol + w * (sl - ol);
+            sr = orr + w * (sr - orr);
+            if (L->xf_half) L->xf_sub ^= 1u;
+            if (!L->xf_half || !L->xf_sub) L->xf_pos = on;
+            L->xf_n--;
         }
         float out_l, out_r;
         if (L->tail_xfd_len > 0u && L->state == LOOP_PLAY) {
+            uint32_t idx = (L->start + L->pos) * 2u;
             uint32_t k = L->tail_xfd;
             float w = smoothstep_u(k, L->tail_xfd_len);
             float iw = 1.0f - w;
@@ -854,7 +985,10 @@ void looper_sample(float *l, float *r) {
             out_l = (w * sl) * L->gain;
             out_r = (w * sr) * L->gain;
             L->tail_xfd++;
-            if (L->tail_xfd >= L->tail_xfd_len) L->tail_xfd_len = 0u;
+            if (L->tail_xfd >= L->tail_xfd_len) {
+                L->tail_xfd_len = 0u;
+                realign = (L->rev | L->half) != 0u; /* modes set: now line them up (#151) */
+            }
         } else {
             out_l = sl * L->gain;
             out_r = sr * L->gain;
@@ -873,12 +1007,13 @@ void looper_sample(float *l, float *r) {
             if (L->sub) continue; /* stay on this frame for the in-between one */
         }
         L->pos = next;
+        if (realign) loop_align(L, 0u, 0u, 1);
     }
     *l = in_l + add_l;
     *r = in_r + add_r;
 }
 
-void looper_draw_leds(uint32_t tick) {
+COLD_TEXT void looper_draw_leds(uint32_t tick) {
     static const int led[LOOP_N] = { LED_BASS, LED_MID, LED_TREB };
     int pulse = ((tick / 25u) & 1u) != 0u;
     for (int i = 0; i < LOOP_N; i++) {
@@ -889,7 +1024,10 @@ void looper_draw_leds(uint32_t tick) {
         else if (st == LOOP_REC) color = 2;
         else if (st == LOOP_PLAY) { /* green, purple reversed, cyan half speed, blue both */
             static const uint8_t play_col[4] = { 0u, 5u, 4u, 1u };
-            int top = g_loop[i].rev ? (g_loop[i].pos + 480u >= g_loop[i].length) : (g_loop[i].pos < 480u);
+            const loop_t *L = &g_loop[i]; /* flash at its top: on the cycle's top when synced */
+            uint32_t from_top = L->rev ? (L->top + L->length - 1u - L->pos) % L->length
+                                       : (L->pos + L->length - L->top) % L->length;
+            int top = from_top < 480u;
             color = top ? 6 : play_col[(g_loop[i].rev ? 1 : 0) | (g_loop[i].half ? 2 : 0)];
         }
         else if (st == LOOP_MUTE) color = 3;

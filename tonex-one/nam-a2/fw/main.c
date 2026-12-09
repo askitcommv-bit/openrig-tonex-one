@@ -19,6 +19,7 @@
 #include "looper.h"
 #include "freeze.h"
 #include "pedal_ui.h"
+#include "out_route.h"
 
 extern uint32_t __itcm_start, __itcm_end, __itcm_lma;
 extern uint32_t __data_start, __data_end, __data_lma;
@@ -153,6 +154,13 @@ COLD_TEXT static void send_slot_report(uint8_t slot) {
 }
 
 static void apply_param(uint8_t param, uint8_t val);
+COLD_TEXT static void apply_route_param(uint8_t param, uint8_t val);
+/* Out of line in SDRAM: on-chip code space is full (v1.3.51). */
+COLD_TEXT static uint8_t route_legacy_cold(void) {
+    return out_route_legacy_view(dsp_state()->route_mode, dsp_state()->out_hp_g);
+}
+COLD_TEXT static uint8_t route_wire7_cold(uint8_t b) { return out_route_to_wire7(b); }
+COLD_TEXT static uint8_t route_from_wire7_cold(uint8_t w) { return out_route_from_wire7(w); }
 COLD_TEXT static void dispatch_midi_map(const midi_map_msg_t *m);
 
 /* Fast IEEE-754 log2 -> 0..127 dB meter (-63.5 dB .. 0.0 dB, 0.5 dB/step) */
@@ -231,7 +239,7 @@ COLD_TEXT static void send_ping_reply(void) {
         f_to_cc(st->treble),
         f_to_cc(st->volume),
         st->bypass & 1u,
-        st->route_mode & 0x7Fu,
+        route_legacy_cold(), /* v1.3.51: older apps read 0/1 */
         st->color_idx & 7u,
         FW_VERSION_PATCH,                      /* patch (fw_version.h): 46 -> v1.3.46 delay lines cleared at start-up (no power-on noise); see CHANGELOG */
         g_booted_from_flash,                   /* v1.2.13+: 1 = started from flash (installed), 0 = RAM */
@@ -395,7 +403,7 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
         out[k++] = f_to_cc(st->treble);
         out[k++] = f_to_cc(st->volume);
         out[k++] = st->color_idx & 7u;
-        out[k++] = st->route_mode & 0x7Fu;
+        out[k++] = route_wire7_cold(st->route_mode);
     }
     out[k++] = 0xF7;
     usb_midi_send_sysex(out, k);
@@ -830,10 +838,52 @@ typedef struct {
     uint32_t  crc32;                     /* CRC32 over all bytes before crc32 */
 } openrig_persist_ext_t;
 
+/* v1.3.51: the Global output modes, after the LED block. Older firmware erases it on a header save
+ * (the Global values then start at Stereo amp with computer playback on, as before). */
+#define PERSIST_OUT_MAGIC 0x3154554Fu /* "OUT1" */
+typedef struct {
+    uint32_t magic;
+    uint8_t  usb_g;
+    uint8_t  hp_g;
+    uint8_t  hp_mix_off;                 /* 0 = computer playback on the headphones (default) */
+    uint8_t  reserved;
+    uint32_t crc32;                      /* CRC32 over all bytes before crc32 */
+} openrig_persist_out_t;
+
 typedef struct {
     openrig_persist_hdr_t hdr;
     openrig_persist_ext_t ext;
+    openrig_persist_out_t out;
 } openrig_persist_sector_t;
+
+COLD_TEXT static void persist_out_fill(openrig_persist_out_t *o) {
+    const dsp_state_t *st = dsp_state();
+    memset(o, 0, sizeof(*o));
+    o->magic = PERSIST_OUT_MAGIC;
+    o->usb_g = st->out_usb_g;
+    o->hp_g = st->out_hp_g;
+    o->hp_mix_off = st->hp_mix_usb ? 0u : 1u;
+    o->crc32 = qspi_crc32((const uint8_t *)o, (uint32_t)offsetof(openrig_persist_out_t, crc32));
+}
+
+COLD_TEXT static int persist_out_valid(const openrig_persist_out_t *o) {
+    return o->magic == PERSIST_OUT_MAGIC &&
+           o->crc32 == qspi_crc32((const uint8_t *)o, (uint32_t)offsetof(openrig_persist_out_t, crc32));
+}
+
+COLD_TEXT static int persist_out_same(const openrig_persist_out_t *o) {
+    openrig_persist_out_t now;
+    persist_out_fill(&now);
+    return persist_out_valid(o) && memcmp(o, &now, sizeof(now)) == 0;
+}
+
+COLD_TEXT static void persist_out_load(const openrig_persist_out_t *o) {
+    dsp_state_t *st = dsp_state();
+    if (!persist_out_valid(o)) return; /* dsp_init defaults */
+    st->out_usb_g = out_clamp(OUT_USB, o->usb_g);
+    st->out_hp_g = out_clamp(OUT_HP, o->hp_g);
+    st->hp_mix_usb = o->hp_mix_off ? 0u : 1u;
+}
 
 COLD_TEXT static void persist_ext_fill(openrig_persist_ext_t *x, uint8_t mc) {
     dsp_state_t *st = dsp_state();
@@ -885,7 +935,9 @@ static void persist_load_from_flash(void) {
 COLD_TEXT static void persist_restore_presets(int from_flash) {
     openrig_persist_hdr_t hdr;
     openrig_persist_ext_t ext;
+    openrig_persist_out_t outm;
     uint8_t *pool = (uint8_t *)0x20248000u;
+    memset(&outm, 0, sizeof(outm));
 
     if (from_flash) {
         const volatile uint32_t *orbg = (const volatile uint32_t *)(0x60000000u + QSPI_OPENRIG_MAGIC_OFF);
@@ -908,6 +960,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
             return;
         }
         memcpy(&ext, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, ext)), sizeof(ext));
+        memcpy(&outm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, out)), sizeof(outm));
     } else {
         if (!qspi_ensure_ready() || qspi_is_openrig_installed() != 1) return;
         if (!qspi_ro_read(QSPI_PERSIST_HDR_OFF, (uint8_t *)&hdr, (uint32_t)sizeof(hdr))) return;
@@ -934,6 +987,8 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
                           (uint8_t *)&ext, (uint32_t)sizeof(ext))) {
             memset(&ext, 0, sizeof(ext));
         }
+        (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, out),
+                           (uint8_t *)&outm, (uint32_t)sizeof(outm));
     }
 
     dsp_state_t *st = dsp_state();
@@ -944,6 +999,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
     st->hp_boost_cc     = hdr.hp_boost_cc & 0x7Fu;
     st->input_trim_cc   = hdr.input_trim_cc & 0x7Fu;
     st->trails_en       = hdr.trails_en ? 1u : 0u;
+    persist_out_load(&outm);
     st->tuner_hold_en   = hdr.tuner_hold_en ? 1u : 0u;
     st->tuner_mute      = hdr.tuner_mute ? 1u : 0u;
     g_boot_autosave_en    = (hdr.autosave_en == 1u) ? 1u : 0u;
@@ -1098,6 +1154,7 @@ COLD_TEXT static int persist_save_to_flash(void) {
             sec.hdr.hdr_crc32 = qspi_crc32((const uint8_t *)&sec.hdr,
                                        (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
             persist_ext_fill(&sec.ext, mc);
+            persist_out_fill(&sec.out);
             if (qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)&sec,
                                            (uint32_t)sizeof(sec)) == 0) {
                 ok = 0;
@@ -1133,7 +1190,7 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             sec.ext.reserved[0] == (dsp_state()->stomp_hold_action & 1u) &&
             sec.ext.reserved[1] == (uint8_t)(dsp_state()->stomp_lock_mask & 0xFFu) &&
             sec.ext.reserved[2] == (uint8_t)((dsp_state()->stomp_lock_mask >> 8) & 0xFFu) &&
-            memcmp(sec.ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0) {
+            memcmp(sec.ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0 && persist_out_same(&sec.out)) {
             res = 1u;
         } else {
             hdr->stomp_mode = dsp_state()->stomp_mode;
@@ -1143,6 +1200,7 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             memcpy(hdr->midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t));
             hdr->hdr_crc32 = qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
             persist_ext_fill(&sec.ext, mc);
+            persist_out_fill(&sec.out);
             res = qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)&sec, (uint32_t)sizeof(sec)) ? 0u : 3u;
         }
     }
@@ -1225,7 +1283,7 @@ COLD_TEXT static void proto_send_params(void) {
     PV(PARAM_TREBLE)           = f_to_cc(st->treble);
     PV(PARAM_VOLUME)           = f_to_cc(st->volume);
     PV(PARAM_BYPASS)           = ONOFF(st->bypass);
-    PV(PARAM_ROUTE)            = param_route_value(st->route_mode);
+    PV(PARAM_ROUTE)            = st->test_riff ? 127u : param_route_value(out_route_legacy_view(st->route_mode, st->out_hp_g));
     PV(PARAM_COLOR)            = st->color_idx & 7u;
     PV(PARAM_USB_REAMP)        = ONOFF(st->usb_reamp);
     PV(PARAM_VOL_FOLLOWS_KNOB) = ONOFF(st->vol_follow_knob);
@@ -1242,6 +1300,11 @@ COLD_TEXT static void proto_send_params(void) {
     PV(PARAM_STOMP_HOLD)       = ONOFF(st->stomp_hold_action);
     PV(PARAM_PB_FOCUS)         = st->pb_focus & 0x7Fu;
     PV(PARAM_KILL_DRY)         = ONOFF(st->fx_tone.flags & FX_TONE_FLAG_KILL_DRY);
+    PV(PARAM_OUT_USB)          = out_route_effective(st->route_mode, OUT_USB, st->out_usb_g);
+    PV(PARAM_OUT_HP)           = out_route_effective(st->route_mode, OUT_HP, st->out_hp_g);
+    PV(PARAM_OUT_USB_OWN)      = ONOFF(out_route_is_own(st->route_mode, OUT_USB));
+    PV(PARAM_OUT_HP_OWN)       = ONOFF(out_route_is_own(st->route_mode, OUT_HP));
+    PV(PARAM_HP_MIX)           = ONOFF(st->hp_mix_usb);
 #undef PV
 #undef ONOFF
     uint8_t msg[PROTO_PARAMS_LEN];
@@ -1751,7 +1814,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         }
         int defer_live = (slot == dsp_state()->active_slot && g_silent_active_dirty) ? 1 : 0;
         int ok = dsp_write_slot_state((int)slot, cc_to_f(p[1]), cc_to_f(p[2]), cc_to_f(p[3]),
-                                      cc_to_f(p[4]), cc_to_f(p[5]), p[6] & 7u, p[7] & 0x03u,
+                                      cc_to_f(p[4]), cc_to_f(p[5]), p[6] & 7u, route_from_wire7_cold(p[7]),
                                       ord, fxb, lanes_ptr, sp_ptr, mics_ptr, defer_live);
         if (ok && defer_live) {
             g_silent_active_dirty = 0u;
@@ -2454,11 +2517,40 @@ static void sysex_push(uint8_t b) {
     }
 }
 
+/* Output modes (v1.3.51, out_route.h). A Global value or the playback mix changed -> saved to the
+ * header (a preset's own mode is saved with the preset, like any edit). */
+COLD_TEXT static void apply_route_param(uint8_t param, uint8_t val) {
+    dsp_state_t *st = dsp_state();
+    uint8_t ug = st->out_usb_g, hg = st->out_hp_g, mix = st->hp_mix_usb;
+    uint8_t b = st->route_mode;
+    switch (param) {
+    case PARAM_ROUTE: { /* >= 96 test riff on; below: riff off, else (riff already off) old route */
+        uint8_t was = st->test_riff;
+        st->test_riff = (param_route_from_value(val) == 2u) ? 1u : 0u;
+        if (!st->test_riff && !was) b = out_route_set_legacy(b, param_route_from_value(val), &ug, &hg);
+        break;
+    }
+    case PARAM_OUT_USB:     b = out_route_set_mode(b, OUT_USB, val & 3u, &ug); break;
+    case PARAM_OUT_HP:      b = out_route_set_mode(b, OUT_HP, val & 3u, &hg); break;
+    case PARAM_OUT_USB_OWN: b = out_route_set_own(b, OUT_USB, val >= 64u, ug); break;
+    case PARAM_OUT_HP_OWN:  b = out_route_set_own(b, OUT_HP, val >= 64u, hg); break;
+    default:                mix = (val >= 64u) ? 1u : 0u; break;
+    }
+    st->route_mode = b;
+    if (ug != st->out_usb_g || hg != st->out_hp_g || mix != st->hp_mix_usb) {
+        st->out_usb_g = ug;
+        st->out_hp_g = hg;
+        st->hp_mix_usb = mix;
+        (void)persist_save_header_settings();
+    }
+}
+
 /* Sets one pedal parameter (param_sysex.h): from OpenRig (SysEx 0x26 SET_PARAM) or a mapping
  * (MM_ACT_SET_KNOB_CC). Before v1.3.46 any CC 14..36 on any channel landed here too. */
 static void apply_param(uint8_t param, uint8_t val) {
     dsp_state_t *st = dsp_state();
     if ((param >= PARAM_GAIN && param <= PARAM_TREBLE) || param == PARAM_ROUTE || param == PARAM_COLOR
+        || (param >= PARAM_OUT_USB && param <= PARAM_OUT_HP_OWN)
         || (param == PARAM_VOLUME && !st->vol_follow_knob)) controller_edit();
     switch (param) {
     case 14: st->gain       = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); pedal_ui_flash_led(LED_ALT,  10u); break;
@@ -2467,7 +2559,7 @@ static void apply_param(uint8_t param, uint8_t val) {
     case 17: st->treble     = cc_to_f(val); dsp_sync_legacy_knobs_to_fx(); pedal_ui_flash_led(LED_TREB, 10u); break;
     case 18: st->volume     = cc_to_f(val); pedal_ui_flash_led(LED_ALT, 10u); break;
     case 19: st->bypass     = (val >= 64u) ? 1u : 0u; break;
-    case 20: st->route_mode = param_route_from_value(val); break;
+    case 20: apply_route_param(param, val); break;
     case 21: st->color_idx       = val & 7u; break;
     case 22: st->usb_reamp       = (val >= 64u) ? 1u : 0u; break;
     case 23: st->vol_follow_knob = (val >= 64u) ? 1u : 0u; break;
@@ -2495,6 +2587,7 @@ static void apply_param(uint8_t param, uint8_t val) {
         else            st->fx_tone.flags &= (uint8_t)~FX_TONE_FLAG_KILL_DRY;
         send_fx_state_reply();
         break;
+    case 37: case 38: case 39: case 40: case 41: apply_route_param(param, val); break;
     default: break;
     }
 }

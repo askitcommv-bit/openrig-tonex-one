@@ -491,10 +491,15 @@ float fx_pitch_voice_step(const int16_t *buf, uint32_t mask, uint32_t wr,
 }
 
 void fx_reset_pre_time_state(void) {
+    fx_reset_pre_time_keep(0u, 0u);
+}
+
+void fx_reset_pre_time_keep(uint16_t keep_slots, uint8_t keep_pitch) {
     for (int i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
-        fx_reset_slot_state(i);
+        if (!((keep_slots >> i) & 1u)) fx_reset_slot_state(i);
     }
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        if ((keep_pitch >> k) & 1u) continue;
         g_pitch[k].lp_l = g_pitch[k].lp_r = 0.0f;
         g_pitch[k].v1.inited = 0u;
         g_pitch[k].v2.inited = 0u;
@@ -505,6 +510,39 @@ void fx_reset_pre_time_state(void) {
         g_pitch[k].harm_tick      = 0u;
         g_pitch[k].harm_last_cfg  = 0xFFFFu;
     }
+}
+
+/* The rings: Mod 1 A/B, rotary A/B, pitch A/B, one side each (bit k/2 of the keep mask). */
+COLD_TEXT static int fx_ring(uint32_t r, uint8_t **p, uint32_t *n) {
+    switch (r) {
+    case 0u:  *p = (uint8_t *)FXRAM->mod_l;     *n = sizeof(FXRAM->mod_l);     return 1;
+    case 1u:  *p = (uint8_t *)FXRAM->mod_r;     *n = sizeof(FXRAM->mod_r);     return 1;
+    case 2u:  *p = (uint8_t *)REVRAM->mod_b_l;  *n = sizeof(REVRAM->mod_b_l);  return 1;
+    case 3u:  *p = (uint8_t *)REVRAM->mod_b_r;  *n = sizeof(REVRAM->mod_b_r);  return 1;
+    case 4u:  *p = (uint8_t *)FXRAM->mod2_l;    *n = sizeof(FXRAM->mod2_l);    return 1;
+    case 5u:  *p = (uint8_t *)FXRAM->mod2_r;    *n = sizeof(FXRAM->mod2_r);    return 1;
+    case 6u:  *p = (uint8_t *)REVRAM->mod2_b_l; *n = sizeof(REVRAM->mod2_b_l); return 1;
+    case 7u:  *p = (uint8_t *)REVRAM->mod2_b_r; *n = sizeof(REVRAM->mod2_b_r); return 1;
+    case 8u:  *p = (uint8_t *)FXRAM->pitch_buf; *n = sizeof(FXRAM->pitch_buf); return 1;
+    case 9u:  *p = (uint8_t *)g_pitch_buf_b;    *n = sizeof(g_pitch_buf_b);    return 1;
+    default:  return 0;
+    }
+}
+
+COLD_TEXT int fx_ring_clear_step(fx_ring_job_t *job, uint8_t keep, uint32_t max_bytes) {
+    uint8_t *p;
+    uint32_t n;
+    while (fx_ring(job->ring, &p, &n)) {
+        uint32_t bit = (job->ring < 8u) ? (job->ring >> 1) : (job->ring - 4u);
+        if ((keep >> bit) & 1u) { job->ring++; job->off = 0u; continue; }
+        uint32_t c = n - job->off;
+        if (c > max_bytes) c = max_bytes;
+        memset(p + job->off, 0, c);
+        job->off += c;
+        if (job->off >= n) { job->ring++; job->off = 0u; }
+        return 0;
+    }
+    return 1;
 }
 
 #define DLY_MARGIN 128u /* ring samples beyond the delay time: modulation swing + interpolation */

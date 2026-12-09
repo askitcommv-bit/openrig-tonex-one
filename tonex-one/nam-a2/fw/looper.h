@@ -18,7 +18,7 @@ COLD_TEXT uint8_t looper_selected(void);          /* 0..2 = loop 1..3, 3 = all l
 COLD_TEXT void looper_select(uint8_t i);          /* as an ALT tap would select it */
 /* Looper mode knobs (all loops selected: they move every loop that holds audio together). */
 COLD_TEXT void looper_tone_knob(int band, float pos); /* Bass/Mid/Treble = the selected loop's tone */
-void looper_sel_knob(float pos);                      /* Volume = the selected loop's level */
+COLD_TEXT void looper_sel_knob(float pos);            /* Volume = the selected loop's level */
 void looper_stomp_press(uint32_t tick);
 void looper_stomp_hold(uint32_t ticks);
 void looper_stomp_release(uint32_t ticks);
@@ -38,13 +38,13 @@ COLD_TEXT void looper_cmd(uint8_t op, uint8_t a, uint8_t b, uint32_t now);
 int  looper_loop_on(int i);
 /* Playback modes (v1.3.46), ops 14 / 15 (b = 0 off, 1 on, 2 flip): which 0 = reverse, 1 = half
  * speed. 1 if loop i has it; i = 3 (all): 2 every loop holding audio, 1 some, 0 none. */
-int  looper_mode_on(int i, int which);
+COLD_TEXT int  looper_mode_on(int i, int which);
 /* ALT held in Looper mode: Bass = direction, Mid = speed of the selected loop (turn back: reverse /
  * half speed). begin at the ALT press; turn returns 1 when it changed a mode. */
 COLD_TEXT void looper_alt_begin(float bass, float mid);
 COLD_TEXT int  looper_alt_turn(int knob, float pos);
 COLD_TEXT void looper_send_state(void);
-void looper_draw_leds(uint32_t tick);
+COLD_TEXT void looper_draw_leds(uint32_t tick);
 
 /* 1 while the hold has passed 1 s and a release will clear (red blink). */
 int looper_clear_armed(void);

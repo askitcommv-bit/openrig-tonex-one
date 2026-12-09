@@ -13,6 +13,7 @@ pub mod auto_backup;
 pub mod controller_display;
 #[cfg(feature = "fx")]
 pub mod fx_card;
+pub mod icons;
 pub mod key_map;
 pub mod mapping;
 pub mod meta;

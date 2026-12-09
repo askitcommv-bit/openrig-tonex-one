@@ -106,7 +106,7 @@ typedef struct {
     float      volume;
     uint8_t    active_slot;
     uint8_t    bypass;
-    uint8_t    route_mode;
+    uint8_t    route_mode;      /* live preset's output byte (out_route.h; v1.3.51) */
     uint8_t    color_idx;
     uint8_t    usb_reamp;       /* 0 = clean stereo USB playback to 1/4" HP, 1 = USB DI into NAM */
     uint8_t    vol_follow_knob; /* 1 = keep live volume across preset changes, 0 = recall per-preset */
@@ -122,6 +122,10 @@ typedef struct {
     uint8_t    ext_bank_colors[4]; /* Palette index 0..6 for Banks 1..4 */
     uint8_t    ext_step;        /* Active step index (0..ext_count-1) in Extended Cycle mode */
     uint8_t    alt_layer;       /* 0 = Main knobs (Vol/B/M/T), 1 = ALT knobs (Gain/Gate/Comp/Rev) */
+    uint8_t    out_usb_g;       /* v1.3.51: Global USB mode (OUT_AMP..OUT_OFF) */
+    uint8_t    out_hp_g;        /* v1.3.51: Global Headphones mode (OUT_AMP..OUT_OFF) */
+    uint8_t    hp_mix_usb;      /* v1.3.51: 1 = computer playback plays on the headphones (default) */
+    uint8_t    test_riff;       /* v1.3.51: live-only internal test riff (was route_mode 2) */
     uint8_t    trails_en;       /* 1 = Delay & Reverb Spillover/Trails + Gapless switching (default ON) */
     uint8_t    tuner_hold_en;     /* 1 = Hold Stomp 3.0s runs stomp_hold_action (CC 31, default ON) */
     uint8_t    tuner_mute;        /* 1 = Mute guitar output while Tuner is active (CC 32, default ON) */

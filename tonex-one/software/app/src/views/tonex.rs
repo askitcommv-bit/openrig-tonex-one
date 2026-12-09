@@ -14,6 +14,7 @@ use crate::tonex::{
 };
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
 use pod_midi::tonex_models as tm;
+use pod_midi::tonex_out::{self, OutMode, Output};
 use openrig_core::views::audio_panel::{show_dual_rig_panel, AudioPanelLabels};
 use openrig_core::views::eq_panel::{cut_sliders, show_multiband_eq_panel, CutSlope, EqPanelMode};
 use openrig_core::views::looper_panel::{
@@ -617,6 +618,7 @@ pub fn show_library(
                     let setlist_on_pedal = tonex.is_active_setlist_on_pedal();
                     let mask = if setlist_on_pedal { tonex.valid_mask } else { 0 };
                     let mut start_rename: Option<(u8, String)> = None;
+                    let mut start_notes: Option<u8> = None;
                     for s in 0..NUM_SLOTS {
                         let s_u8 = s as u8;
                         let is_active = setlist_on_pedal && active == s_u8;
@@ -625,6 +627,7 @@ pub fn show_library(
                         let is_renaming = tonex.renaming_slot.as_ref().is_some_and(|(rs, _, _)| *rs == s_u8);
                         let loaded_hw = (mask & (1u16 << s)) != 0;
                         let raw_name = tonex.presets()[s].name.clone();
+                        let notes = tonex.presets()[s].notes.trim().to_string();
                         let title = if raw_name.is_empty() {
                             if loaded_hw { format!("Slot {} (Loaded)", s + 1) } else { format!("Slot {} (Empty)", s + 1) }
                         } else {
@@ -665,9 +668,10 @@ pub fn show_library(
                         let (rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
                         let row_id = ui.make_persistent_id(("tonex_slot_row", s));
                         let row_sense = if is_renaming { Sense::hover() } else { Sense::click_and_drag() };
+                        let row_tip = "Click to select · Double-click to rename · Drag to swap · Right-click: Rename / Notes / Duplicate / Save / MIDI";
                         let resp = ui
                             .interact(rect, row_id, row_sense)
-                            .on_hover_text("Click to select · Double-click to rename · Drag to swap · Right-click: Rename / Duplicate / Save / MIDI");
+                            .on_hover_text(if notes.is_empty() { row_tip.to_owned() } else { format!("{notes}\n\n{row_tip}") });
                         if !is_renaming {
                             resp.dnd_set_drag_payload(DraggedTonexSlot(s_u8));
                         }
@@ -766,6 +770,10 @@ pub fn show_library(
                             if used > 0.0 {
                                 title_right = (title_right - used - 3.0).max(title_left);
                             }
+                            if !notes.is_empty() {
+                                painter.text(pos2(title_right, top_cy), egui::Align2::RIGHT_CENTER, "✎", egui::FontId::proportional(12.0), theme::MUTED);
+                                title_right = (title_right - 16.0).max(title_left);
+                            }
 
                             let title_rect = egui::Rect::from_min_max(
                                 pos2(title_left, rect.top() + 3.0),
@@ -843,6 +851,10 @@ pub fn show_library(
                                 start_rename = Some((s_u8, raw_name.clone()));
                                 ui.close_menu();
                             }
+                            if ui.button("Notes…").on_hover_text("Your own notes for this preset: song, cues, pickup… Shown in Stage view.").clicked() {
+                                start_notes = Some(s_u8);
+                                ui.close_menu();
+                            }
                             if ui.button("Duplicate to Slot…").clicked() {
                                 out.push(Intent::Tonex(TonexIntent::OpenDuplicateModal(s_u8)));
                                 ui.close_menu();
@@ -877,6 +889,9 @@ pub fn show_library(
                     }
                     if let Some((slot, name)) = start_rename {
                         tonex.renaming_slot = Some((slot, name, true));
+                    }
+                    if let Some(slot) = start_notes {
+                        tonex.editing_notes = Some((tonex.active_setlist, slot, tonex.presets()[slot as usize].notes.clone()));
                     }
                 });
             };
@@ -938,6 +953,54 @@ pub fn show_clear_slot_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mu
         Some(true) => out.push(Intent::Tonex(TonexIntent::ClearSlot(slot))),
         Some(false) => out.push(Intent::Tonex(TonexIntent::CancelClearSlot)),
         None => {}
+    }
+}
+
+/// Modal editor for a preset's notes (`TonexManager::editing_notes`).
+pub fn show_notes_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out: &mut Vec<Intent>) {
+    let Some((setlist, slot, mut draft)) = tonex.editing_notes.clone() else { return };
+    let idx = (slot as usize).min(NUM_SLOTS - 1);
+    let title = {
+        let n = tonex.setlists.get(setlist).and_then(|sl| sl.slots.get(idx)).map_or("", |p| p.name.as_str());
+        if n.is_empty() { format!("Slot {:02}", idx + 1) } else { format!("{:02} \"{n}\"", idx + 1) }
+    };
+    let mut close = false;
+
+    let modal = egui::Modal::new(egui::Id::new("tonex-notes-dialog")).show(ctx, |ui| {
+        ui.set_width(460.0);
+        ui.heading(format!("Notes · {title}"));
+        ui.add_space(4.0);
+        ui.label(RichText::new("Song, cues, capo, which pickup… Shown in Stage view. Saved with the preset and its exports; nothing goes to the pedal.").size(11.5).color(theme::MUTED));
+        ui.add_space(6.0);
+        let r = ui.add(
+            egui::TextEdit::multiline(&mut draft)
+                .desired_width(f32::INFINITY)
+                .desired_rows(8)
+                .char_limit(2000)
+                .hint_text("e.g. Capo 2 · neck pickup · solo after the 2nd chorus"),
+        );
+        if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+            r.request_focus();
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button(RichText::new("Save").strong().color(theme::OK)).clicked() {
+                out.push(Intent::Tonex(TonexIntent::SetSlotNotes { setlist, slot, notes: draft.trim_end().to_string() }));
+                close = true;
+            }
+            if ui.button("Cancel").clicked() {
+                close = true;
+            }
+        });
+    });
+
+    // Esc cancels; a stray click beside the dialog doesn't throw the typing away. (Read Esc before
+    // `should_close`, which consumes it.)
+    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if close || (modal.should_close() && esc) {
+        tonex.editing_notes = None;
+    } else {
+        tonex.editing_notes = Some((setlist, slot, draft));
     }
 }
 
@@ -1575,7 +1638,7 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
         LooperMode::Armed => theme::WARN,
         LooperMode::Playing => theme::OK,
         LooperMode::Idle => {
-            if tonex.route_mode == 2 { theme::WARN } else { Color32::from_rgb(75, 200, 220) }
+            if tonex.test_riff { theme::WARN } else { Color32::from_rgb(75, 200, 220) }
         }
     };
     let trim_db = if tonex.input_trim_cc <= 64 {
@@ -1587,7 +1650,7 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
         LooperMode::Recording => "● Rec DI",
         LooperMode::Armed => "Armed…",
         LooperMode::Playing => "DI Loop ▶",
-        LooperMode::Idle => if tonex.route_mode == 2 { "Test Riff" } else { "Guitar In" },
+        LooperMode::Idle => if tonex.test_riff { "Test Riff" } else { "Guitar In" },
     };
     let input = IoTile {
         tag: "INPUT".into(),
@@ -1601,7 +1664,7 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
     };
     let output = IoTile {
         tag: "OUTPUT".into(),
-        title: format!("Out · {}", if tonex.route_mode == 1 { "W/D" } else { "Stereo" }),
+        title: format!("Out · {}", out_short(tonex.out_mode(Output::Headphones))),
         badge: format!("{}%", (tonex.volume as u32 * 100) / 127),
         color: Color32::from_rgb(75, 215, 130),
         fill: Color32::from_rgb(24, 34, 30),
@@ -1731,7 +1794,7 @@ impl InspectorHost for TonexCards<'_, '_> {
     }
 }
 
-fn midi_note_label(note: u8) -> String {
+pub(super) fn midi_note_label(note: u8) -> String {
     const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
     let name = NAMES[(note % 12) as usize];
     let oct = (note as i32 / 12) - 1;
@@ -1790,7 +1853,7 @@ fn show_tuner_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
 
 /// Returns the LED color actually displayed on the physical ToneX One pedal for `slot`, plus
 /// `Some((cycle_step, led_mask))` when Extended Cycle 4-LED indicator mode governs that slot.
-fn slot_pedal_led_color(tonex: &TonexManager, slot: u8) -> (Color32, Option<(usize, u8)>) {
+pub(super) fn slot_pedal_led_color(tonex: &TonexManager, slot: u8) -> (Color32, Option<(usize, u8)>) {
     if tonex.stomp_mode == 2 && tonex.ext_led_mode != 0 {
         let count = (tonex.ext_count as usize).clamp(2, NUM_SLOTS);
         if let Some(step) = (0..count).find(|&i| tonex.ext_slots[i] == slot) {
@@ -1860,7 +1923,7 @@ fn preset_color_swatches(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
     }
 }
 
-fn looper_fold_label(tonex: &TonexManager, arrow: &str) -> (String, Color32) {
+pub(super) fn looper_fold_label(tonex: &TonexManager, arrow: &str) -> (String, Color32) {
     let recording = tonex.looper_loops.iter().any(|l| l.0 == 1);
     let playing = tonex.looper_loops.iter().any(|l| l.0 == 2);
     let muted = tonex.looper_loops.iter().any(|l| l.0 == 3);
@@ -2508,7 +2571,7 @@ fn input_inspector_card(
         LooperMode::Recording => theme::ERR,
         LooperMode::Armed => theme::WARN,
         LooperMode::Playing => theme::OK,
-        LooperMode::Idle => if tonex.route_mode == 2 { theme::WARN } else { Color32::from_rgb(75, 200, 220) },
+        LooperMode::Idle => if tonex.test_riff { theme::WARN } else { Color32::from_rgb(75, 200, 220) },
     };
     let selected = tonex.selected_node == TonexSelection::Input;
     let frame = card_frame(selected, color);
@@ -2530,7 +2593,7 @@ fn input_inspector_card(
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 inline_label(ui, RichText::new("Input Source:").size(12.0).color(theme::MUTED));
-                let mut is_riff = tonex.route_mode == 2;
+                let mut is_riff = tonex.test_riff;
                 let prev = is_riff;
                 ui.selectable_value(&mut is_riff, false, "1/4\" Guitar Jack")
                     .on_hover_text("Process live guitar from ToneX One's 1/4\" instrument input");
@@ -2855,21 +2918,24 @@ fn output_inspector_card(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("PEDAL OUTPUT (1/4\" & USB)")
+                            RichText::new("PEDAL OUTPUTS")
                                 .strong()
                                 .size(11.0)
                                 .color(color),
                         );
                         ui.add_space(6.0);
+                        show_output_modes(ui, tonex, out);
+                        ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            inline_label(ui, RichText::new("Output Mode:").size(12.0).color(theme::MUTED));
+                            inline_label(ui, RichText::new("Split preset:").size(12.0).color(theme::MUTED));
                             #[derive(Copy, Clone, PartialEq, Eq)]
                             enum OutputRouteChoice {
                                 StereoWet,
                                 WetLeftDryRight,
                                 FohCabStageAmp,
                             }
-                            let mut choice = if tonex.route_mode == 1 {
+                            let legacy_fw = !tonex.pedal_fw().out_modes();
+                            let mut choice = if legacy_fw && tonex.route_mode == 1 {
                                 OutputRouteChoice::WetLeftDryRight
                             } else if tonex.is_foh_amp_split() {
                                 OutputRouteChoice::FohCabStageAmp
@@ -2877,10 +2943,12 @@ fn output_inspector_card(
                                 OutputRouteChoice::StereoWet
                             };
                             let prev = choice;
-                            ui.selectable_value(&mut choice, OutputRouteChoice::StereoWet, "Stereo Wet")
-                                .on_hover_text("True stereo wet output on both Left and Right (ideal for headphones, FRFR, or stereo rig)");
-                            ui.selectable_value(&mut choice, OutputRouteChoice::WetLeftDryRight, "L=Wet / R=Dry")
-                                .on_hover_text("Left outputs processed rig; Right outputs clean dry guitar DI for simultaneous recording or re-amping");
+                            ui.selectable_value(&mut choice, OutputRouteChoice::StereoWet, if legacy_fw { "Stereo Wet" } else { "None" })
+                                .on_hover_text("No split: one signal path, in stereo");
+                            if legacy_fw {
+                                ui.selectable_value(&mut choice, OutputRouteChoice::WetLeftDryRight, "L=Wet / R=Dry")
+                                    .on_hover_text("Left outputs processed rig; Right outputs clean dry guitar DI for simultaneous recording or re-amping");
+                            }
                             ui.selectable_value(&mut choice, OutputRouteChoice::FohCabStageAmp, "FOH L (Cab) · Stage Amp R (No Cab)")
                                 .on_hover_text("Parallel Split: Left output goes through Cab 1 to FOH, Right output bypasses Cab for a stage power amp / cab");
                             if choice != prev {
@@ -2948,16 +3016,9 @@ fn output_inspector_card(
                     });
             };
 
-            if ui.available_width() >= 820.0 {
-                ui.columns(2, |cols| {
-                    show_pedal_col(&mut cols[0], out);
-                    show_alt_col(&mut cols[1], out);
-                });
-            } else {
-                show_pedal_col(ui, out);
-                ui.add_space(8.0);
-                show_alt_col(ui, out);
-            }
+            show_pedal_col(ui, out);
+            ui.add_space(8.0);
+            show_alt_col(ui, out);
         })
         .response;
 
@@ -2967,8 +3028,68 @@ fn output_inspector_card(
     resp
 }
 
+fn out_short(m: OutMode) -> &'static str {
+    match m {
+        OutMode::StereoAmp => "Stereo",
+        OutMode::AmpLeftDryRight => "Amp/Dry",
+        OutMode::StereoDry => "Dry",
+        OutMode::Off => "None",
+    }
+}
+
+/// OUTPUT card (v1.3.51, tracker #157): what the computer records over USB and what plays on the
+/// headphones / line out. Each row follows the shared Global value or keeps this preset's own mode.
+fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    let supported = tonex.pedal_fw().out_modes();
+    let rows = [
+        (Output::Usb, "USB to computer", "What your DAW records (Windows: \"ToneX One Line Out\")",
+         tonex_out::PARAM_OUT_USB, tonex_out::PARAM_OUT_USB_OWN),
+        (Output::Headphones, "Headphones / line out", "What you hear from the pedal's 1/4\" output",
+         tonex_out::PARAM_OUT_HP, tonex_out::PARAM_OUT_HP_OWN),
+    ];
+    ui.add_enabled_ui(supported, |ui| {
+        // A form: names in one column, every row's choices starting at one x, all on one centre line.
+        let label_w = openrig_core::widgets::form_label_width(ui, &[rows[0].1, rows[1].1]) + 12.0;
+        for (o, name, hint, p_mode, p_own) in rows {
+            let cur = tonex.out_mode(o);
+            let own = tonex_out::is_own(tonex.route_mode, o);
+            openrig_core::widgets::form_row(ui, label_w, name, |ui| {
+                for &m in OutMode::choices(o) {
+                    let tip = format!("{hint}. {}", m.hint(o));
+                    if ui.selectable_label(cur == m, m.label()).on_hover_text(tip).clicked() && m != cur {
+                        out.push(Intent::Tonex(TonexIntent::SetCc { cc: p_mode, value: m as u8 }));
+                    }
+                }
+                ui.add_space(12.0);
+                let g = ui.selectable_label(!own, "Global")
+                    .on_hover_text("Same on every preset set to Global: a change here changes them all");
+                let p = ui.selectable_label(own, "Per preset")
+                    .on_hover_text("This preset keeps its own mode (saved with the preset)");
+                if (g.clicked() && own) || (p.clicked() && !own) {
+                    out.push(Intent::Tonex(TonexIntent::SetCc { cc: p_own, value: if own { 0 } else { 127 } }));
+                }
+            });
+            if o == Output::Headphones {
+                let mut mix = tonex.hp_mix_usb;
+                openrig_core::widgets::form_row(ui, label_w, "", |ui| {
+                    if ui
+                        .checkbox(&mut mix, "Mix in computer playback")
+                        .on_hover_text("Hear what the computer plays (DAW, plugins, backing tracks) on the headphones / line out. A pedal setting, for every preset")
+                        .changed()
+                    {
+                        out.push(Intent::Tonex(TonexIntent::SetCc { cc: tonex_out::PARAM_HP_MIX, value: if mix { 127 } else { 0 } }));
+                    }
+                });
+            }
+        }
+    });
+    if !supported {
+        ui.label(RichText::new("Needs pedal firmware v1.3.51: update the firmware to choose these.").size(11.0).color(theme::WARN));
+    }
+}
+
 /// The model / capture name a block tile shows.
-fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
+pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
     let fb = tonex.fx[blk];
     let eff_blk = fx_effective_block(blk, fb.model);
     let sub_m = fx_sub_model(blk, fb.model);
@@ -4921,6 +5042,41 @@ mod tests {
     }
 
     use super::*;
+
+    /// PEDAL OUTPUTS (#157): each row's name and its choices share one centre line with the
+    /// shipped theme, and Global sits at the same x in both rows.
+    #[test]
+    fn output_mode_rows_line_up() {
+        let ctx = egui::Context::default();
+        openrig_core::theme::apply(&ctx);
+        let tonex = crate::tonex::TonexManager::new(ctx.clone());
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let mut out = Vec::new();
+            shapes = ctx
+                .run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| show_output_modes(ui, &tonex, &mut out));
+                })
+                .shapes;
+        }
+        let texts: Vec<(String, egui::Pos2)> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos + t.galley.rect.center().to_vec2())),
+                _ => None,
+            })
+            .collect();
+        let all = |n: &str| texts.iter().filter(|(t, _)| t == n).map(|(_, p)| *p).collect::<Vec<_>>();
+        let (usb, hp) = (all("USB to computer")[0], all("Headphones / line out")[0]);
+        for (i, name) in [usb, hp].iter().enumerate() {
+            for item in ["Stereo amp", "None", "Global", "Per preset"] {
+                let p = all(item)[i];
+                assert!((p.y - name.y).abs() <= 0.5, "row {i}: {item:?} at {} vs name at {}", p.y, name.y);
+            }
+        }
+        assert_eq!(all("Global")[0].x, all("Global")[1].x, "Global lines up in both rows");
+        assert_eq!(all("Stereo amp")[0].x, all("Stereo amp")[1].x, "choices start at one x");
+    }
 
     /// laxu (Gear Forum #43): EQ voicings grouped. Every firmware sub-model 0..7 appears exactly once.
     #[test]

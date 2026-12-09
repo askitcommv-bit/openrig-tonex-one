@@ -499,8 +499,9 @@ static void half_speed_takes_twice_as_long_an_octave_down(void) {
 
 static void reverse_waits_for_the_seam_and_restarts_from_the_end(void) {
     reset();
-    looper_cmd(14u, 0u, 1u, g_tick);                    /* set on an empty loop: kept */
-    tap_stomp(); run_frames(48000u); tap_stomp();
+    tap_stomp(); run_frames(1000u);
+    looper_cmd(14u, 0u, 1u, g_tick);                    /* set while recording */
+    run_frames(47000u); tap_stomp();
     CHECK(g_loop[0].tail_xfd_len > 0u);
     uint32_t before = g_loop[0].pos;
     run_frames(10u);
@@ -551,6 +552,184 @@ static void state_report_carries_each_loops_modes(void) {
     CHECK(g_last_syx[32] == 1u && g_last_syx[33] == 2u && g_last_syx[34] == 3u);
 }
 
+/* ---- sync between loops (#151) ---------------------------------------------------------- */
+
+/* 1 if loop i reads, on the next frame, the frame that is in time with the cycle (see the rule
+ * above loop_align in looper.c). */
+static int in_time(int i) {
+    const loop_t *L = &g_loop[i];
+    long long c = g_cycle, ph = (g_cph + 1u) % g_cycle, p = L->pos, s = L->sub, t = L->top, x;
+    if (!L->half) x = L->rev ? p - t + 1 + ph : p - t - ph;
+    else          x = L->rev ? 2 * p - s - 2 * t + 2 + ph : 2 * p + s - 2 * t - ph;
+    return ((x % c) + c) % c == 0;
+}
+
+/* Runs n frames; input 0.2 on frame `at` (or none). */
+static void run_with_mark(uint32_t n, uint32_t at) {
+    for (uint32_t k = 0; k < n; k++) {
+        float v = (k == at) ? 0.2f : 0.0f, l = v, r = v;
+        looper_sample(&l, &r);
+    }
+}
+
+/* Over one cycle of silence, counts the frames where loop 1's mark (0.3) and loop 2's (0.2) are
+ * heard together (0.5) and apart. In time = together once, never apart. */
+static void count_marks(int *together, int *apart) {
+    *together = *apart = 0;
+    for (uint32_t k = 0; k < 48000u; k++) {
+        float l = 0.0f, r = 0.0f;
+        looper_sample(&l, &r);
+        if (l > 0.45f) (*together)++;
+        else if (l > 0.12f) (*apart)++;
+    }
+}
+
+/* Loop 1 (1 s) has a mark at frame 1000. Loop 2 starts recording 10000 frames into the cycle,
+ * its player hits a mark on loop 1's mark, and the closing press comes `late` frames after the
+ * cycle (trimmed back to one cycle). */
+static void layered_loops(uint32_t late) {
+    reset();
+    tap_stomp();
+    for (uint32_t k = 0; k < 48000u; k++) {
+        float v = (k == 1000u) ? 0.3f : 0.0f, l = v, r = v;
+        looper_sample(&l, &r);
+    }
+    tap_stomp();                                 /* loop 1 closes: cycle = 1 s */
+    run_frames(0);
+    run_with_mark(10000u, 0xFFFFFFFFu);
+    looper_select(1u);
+    tap_stomp();                                 /* loop 2 records from 10000 into the cycle */
+    CHECK(g_loop[1].state == LOOP_REC && g_loop[1].top == 38000u);
+    run_with_mark(48000u + late, 39000u);        /* its mark on loop 1's (cycle frame 1000) */
+    tap_stomp();
+    CHECK(g_loop[1].state == LOOP_PLAY && g_loop[1].length == 48000u);
+    run_with_mark(2000u, 0xFFFFFFFFu);
+}
+
+static void a_late_close_stays_where_it_was_played(void) {
+    layered_loops(600u);                         /* 12.5 ms late */
+    CHECK(in_time(0) && in_time(1));
+    int together, apart;
+    count_marks(&together, &apart);
+    CHECK(together == 1 && apart == 0);
+}
+
+static void stop_all_and_restart_keeps_layers_in_time(void) {
+    layered_loops(0u);
+    looper_cmd(4u, 0u, 0u, g_tick);              /* stop all */
+    run_frames(777u);
+    tap_stomp();                                 /* all from the top */
+    CHECK(g_loop[0].pos == 0u && g_loop[1].pos == 38000u);
+    CHECK(in_time(0) && in_time(1));
+    int together, apart;
+    count_marks(&together, &apart);
+    CHECK(together == 1 && apart == 0);
+    layered_loops(900u);                         /* the same after a late close */
+    looper_cmd(4u, 0u, 0u, g_tick);
+    tap_stomp();
+    count_marks(&together, &apart);
+    CHECK(together == 1 && apart == 0);
+}
+
+static void reverse_at_different_times_stays_on_the_cycle(void) {
+    layered_loops(300u);
+    looper_cmd(14u, 0u, 1u, g_tick);             /* loop 1 reversed */
+    CHECK(in_time(0));
+    run_frames(7001u);
+    looper_cmd(14u, 1u, 1u, g_tick);             /* loop 2 reversed 7001 frames later */
+    CHECK(in_time(0) && in_time(1));
+    run_frames(1000u);                           /* past the 8 ms crossfade */
+    int together, apart;
+    count_marks(&together, &apart);
+    CHECK(together == 1 && apart == 0);
+    looper_cmd(14u, 0u, 0u, g_tick);             /* and forward again, apart */
+    run_frames(12345u);
+    looper_cmd(14u, 1u, 0u, g_tick);
+    run_frames(1000u);
+    count_marks(&together, &apart);
+    CHECK(together == 1 && apart == 0);
+}
+
+/* Every mode change at odd moments, on loops recorded at odd places, keeps every loop in time;
+ * so do stop all and restart. */
+static void every_mode_change_keeps_loops_in_time(void) {
+    reset();
+    tap_stomp(); run_frames(4801u); tap_stomp();                 /* cycle = 4801 frames */
+    run_frames(1234u); looper_select(1u); tap_stomp(); run_frames(9700u); tap_stomp();
+    run_frames(333u);  looper_select(2u); tap_stomp(); run_frames(4801u * 3u + 2000u); tap_stomp();
+    run_frames(5000u);
+    CHECK(g_loop[1].length == 9602u && g_loop[2].length == 4801u * 3u);
+    uint32_t seed = 12345u;
+    int bad = 0;
+    for (int step = 0; step < 300; step++) {
+        seed = seed * 1103515245u + 12345u;
+        uint32_t which = (seed >> 8) % 3u, loop = (seed >> 12) % 4u, n = (seed >> 16) % 3001u;
+        if (which < 2u) looper_cmd((uint8_t)(14u + which), (uint8_t)loop, 2u, g_tick);
+        else if ((seed >> 20) % 4u == 0u) { looper_cmd(4u, 0u, 0u, g_tick); run_frames(n); tap_stomp(); }
+        for (int i = 0; i < LOOP_N; i++) bad += !in_time(i);
+        run_frames(n);
+        for (int i = 0; i < LOOP_N; i++) bad += !in_time(i);
+    }
+    CHECK(bad == 0);
+}
+
+/* A loop set to reverse while it records lines up once its seam is baked; one stopped while
+ * recording lines up at once. */
+static void modes_set_while_recording_line_up(void) {
+    reset();
+    tap_stomp(); run_frames(48000u); tap_stomp();
+    run_frames(5000u);
+    looper_select(1u); tap_stomp(); run_frames(3000u);
+    looper_cmd(14u, 1u, 1u, g_tick);                             /* loop 2: reverse, recording */
+    run_frames(44000u); tap_stomp();                             /* early: closes on the grid */
+    run_frames(2000u);
+    CHECK(g_loop[1].state == LOOP_PLAY && g_loop[1].tail_xfd_len == 0u && g_loop[1].rev && in_time(1));
+    looper_select(2u); tap_stomp(); run_frames(3000u);
+    looper_cmd(15u, 2u, 1u, g_tick);                             /* loop 3: half speed, recording */
+    run_frames(47000u);
+    looper_cmd(7u, 2u, 0u, g_tick);                              /* stop loop 3 while recording */
+    CHECK(g_loop[2].state == LOOP_MUTE && g_loop[2].length == 48000u && in_time(2));
+    run_frames(3333u);
+    CHECK(in_time(0) && in_time(1) && in_time(2));
+}
+
+/* User report 2026-12-09: a new loop played reversed / at half speed after another loop was
+ * changed. Every take starts forward, normal speed, flat, full level; the other loops keep theirs. */
+static int fresh(int i) {
+    const loop_t *L = &g_loop[i];
+    return !L->rev && !L->half && L->level_cc == 127u && L->eq.flat &&
+           L->tone_cc[0] == LEQ_FLAT_CC && L->tone_cc[1] == LEQ_FLAT_CC && L->tone_cc[2] == LEQ_FLAT_CC;
+}
+static void a_new_take_starts_from_scratch(void) {
+    reset();
+    tap_stomp(); run_frames(48000u); tap_stomp();              /* loop 1 */
+    looper_cmd(14u, 0u, 1u, g_tick); looper_cmd(15u, 0u, 1u, g_tick);
+    looper_cmd(13u, 0u, 20u, g_tick); looper_cmd(5u, 0u, 70u, g_tick);
+    looper_select(1u);                                         /* loop 2, empty, selected: */
+    looper_cmd(14u, 4u, 1u, g_tick);                           /* reverse (as ALT + Bass would) */
+    looper_tone_knob(2, 0.5f); looper_tone_knob(2, 0.1f);      /* Treble down */
+    looper_cmd(14u, SEL_ALL, 1u, g_tick); looper_cmd(13u, SEL_ALL, 30u, g_tick);
+    tap_stomp(); run_frames(48000u); tap_stomp();              /* record it */
+    CHECK(g_loop[1].state == LOOP_PLAY && fresh(1));
+    CHECK(g_loop[0].rev && g_loop[0].half && g_loop[0].level_cc == 70u && g_loop[0].tone_cc[2] == 30u);
+    for (float t = 0.5f; t < 0.91f; t += 0.05f) looper_tone_knob(2, t); /* Treble now: loop 2 only */
+    CHECK(g_loop[1].tone_cc[2] > LEQ_FLAT_CC && g_loop[0].tone_cc[2] == 30u);
+    looper_cmd(10u, 0u, 0u, g_tick);                           /* clear loop 1 */
+    CHECK(g_loop[0].state == LOOP_EMPTY && fresh(0));
+    looper_select(0u); tap_stomp(); run_frames(48000u); tap_stomp(); /* and record it again */
+    CHECK(g_loop[0].state == LOOP_PLAY && fresh(0) && !fresh(1));
+}
+
+static void all_loops_modes_skip_empty_loops(void) {
+    reset();
+    tap_stomp(); run_frames(48000u); tap_stomp();
+    looper_cmd(14u, SEL_ALL, 2u, g_tick);                      /* flip all: loop 1 only holds audio */
+    looper_cmd(15u, SEL_ALL, 1u, g_tick);
+    CHECK(g_loop[0].rev && g_loop[0].half);
+    CHECK(!g_loop[1].rev && !g_loop[1].half && !g_loop[2].rev && !g_loop[2].half);
+    CHECK(looper_mode_on(SEL_ALL, 0) == 2);
+}
+
 int main(void) {
     struct { const char *name; void (*fn)(void); } tests[] = {
         { "alt_out_of_recording_first_loop_closes_it", alt_out_of_recording_first_loop_closes_it },
@@ -579,6 +758,13 @@ int main(void) {
         { "all_loops_flip_together", all_loops_flip_together },
         { "alt_held_knobs_set_direction_and_speed", alt_held_knobs_set_direction_and_speed },
         { "state_report_carries_each_loops_modes", state_report_carries_each_loops_modes },
+        { "a_late_close_stays_where_it_was_played", a_late_close_stays_where_it_was_played },
+        { "stop_all_and_restart_keeps_layers_in_time", stop_all_and_restart_keeps_layers_in_time },
+        { "reverse_at_different_times_stays_on_the_cycle", reverse_at_different_times_stays_on_the_cycle },
+        { "every_mode_change_keeps_loops_in_time", every_mode_change_keeps_loops_in_time },
+        { "modes_set_while_recording_line_up", modes_set_while_recording_line_up },
+        { "a_new_take_starts_from_scratch", a_new_take_starts_from_scratch },
+        { "all_loops_modes_skip_empty_loops", all_loops_modes_skip_empty_loops },
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

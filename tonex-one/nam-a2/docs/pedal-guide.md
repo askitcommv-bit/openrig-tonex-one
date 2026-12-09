@@ -2,7 +2,7 @@
 
 Reference for the user guide (askit website, `website/includes/openrig_pedal_guide.php`) and support answers. Written from the firmware source (`fw/main.c`, `fw/pedal_ui.c`, `fw/looper.c`, `fw/freeze.c`, `fw/dsp.c`, `fw/fx.c`, `fw/usb_role.c`, `fw/usb_host.c`), so it describes what the pedal really does. Keep it in step with the firmware: when a behaviour changes, change this file in the same commit, and the website guide with it.
 
-Versions: this describes firmware **v1.3.49**, which OpenRig **v1.4.77** installs. A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
+Versions: this describes firmware **v1.3.50**, which OpenRig **v1.4.80** installs. A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
 
 ## Footswitch (stomp)
 
@@ -49,7 +49,7 @@ Three stereo loops, shown on **Bass, Mid and Treble** (loop 1, 2, 3). Each has i
 | **Hold ALT + turn Bass / Mid** (**v1.3.46**) | the selected loop plays **backwards** (Bass turned down) or forwards again (Bass turned up), at **half speed** (Mid turned down) or normal speed (Mid turned up). A small turn is enough, and turning back and forth flips it back and forth. With **All loops** selected it sets every loop. Holding ALT for this isn't an ALT tap (the selected loop stays), and the knobs' tone settings don't jump afterwards. Also in OpenRig's loop cards, or from a key or MIDI button |
 | **Volume knob** | **v1.3.40:** the selected loop's playback level, taken over the same way (v1.3.42: a loop at 100% turns down as soon as you turn Volume down, wherever the knob sits). With **All loops** selected, it turns every loop that holds audio up or down by the same amount, so their balance stays. Before v1.3.40: master volume. In Looper mode the master volume stays where it was; it follows the Volume knob again in the other modes |
 
-- **Loops 2 and 3 follow loop 1.** Loop 1 sets the length; loops 2 and 3 round to a whole number of loop-1 cycles (at least one). Close early and recording carries on to the next cycle (the light stays red); close late and the take is trimmed back. The length is forgotten once all three loops are empty.
+- **Loops 2 and 3 follow loop 1.** Loop 1 sets the length; loops 2 and 3 round to a whole number of loop-1 cycles (at least one). Close early and recording carries on to the next cycle (the light stays red); close late and the take is trimmed back. **v1.3.51:** every layer plays exactly where you played it against loop 1, also after a late close, after stop all and start again, and reversed or at half speed. Every new or re-recorded loop starts forward, at normal speed, with flat tone and full level, whatever was set on any loop before. The length is forgotten once all three loops are empty.
 - Each loop's **record level** is set in OpenRig (the Looper card's In slider); the default is full level.
 - **v1.3.41 loop tone:** Bass is a shelf below about 120 Hz, Mid a wide bell at 800 Hz, Treble a shelf above about 3.5 kHz. It changes how the loop plays back, never what was recorded, so it can be changed (or undone) while the loop plays. OpenRig's Looper card has the same three sliders per loop, in dB (double-click: flat). A loop keeps its level and tone when it is cleared; power-off resets them (full level, flat).
 - **What it records:** the pedal's final stereo output (after the whole rig, bypass and master volume), never the other loops. Playback is added after master volume, so the master volume doesn't change loop levels.

@@ -327,7 +327,7 @@ static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
             board_led_set(LED_ALT, 0, 0, 0);
         } else if (st->alt_layer && ((tick_count / 20u) & 1u)) {
             board_led_set(LED_ALT, 0, 0, 0);
-        } else if (st->route_mode == 2) {
+        } else if (st->test_riff) {
             board_led_set(LED_ALT, 1, 1, ((tick_count / 15u) & 1u) ? 1 : 0);
         } else {
             board_led_color_idx(LED_ALT, st->color_idx);
@@ -407,7 +407,10 @@ void pedal_ui_tick(const board_controls_t *cur, uint32_t tick_count, int skip_le
     /* Looper mode, ALT held: Bass = the selected loop's direction, Mid = its speed (turn back:
      * reverse / half speed). The press then isn't an ALT tap, and the loop lights show the mode. */
     if (st->stomp_mode == 3u && cur->alt_pressed) {
-        if (looper_alt_turn(0, cur->bass) | looper_alt_turn(1, cur->mid)) g_alt_learned = 1u;
+        if (looper_alt_turn(0, cur->bass) | looper_alt_turn(1, cur->mid)) {
+            g_alt_learned = 1u;
+            g_alt_long_fired = 1; /* now, so a quick release isn't also an ALT tap (next loop) */
+        }
         g_prev_ctrl.bass = cur->bass;
         g_prev_ctrl.mid = cur->mid;
     }

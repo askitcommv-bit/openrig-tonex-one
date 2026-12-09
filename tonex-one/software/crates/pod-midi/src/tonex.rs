@@ -429,6 +429,11 @@ impl PedalFw {
         self.0.is_none_or(|v| v >= MMC_MAP_FW)
     }
 
+    /// Has output modes: USB and Headphones, Global / Per preset ([`crate::tonex_out::OUT_MODES_FW`]).
+    pub fn out_modes(self) -> bool {
+        self.0.is_none_or(|v| v >= crate::tonex_out::OUT_MODES_FW)
+    }
+
     /// Empties a preset slot when asked ([`CLEAR_SLOT_FW`]).
     pub fn clears_slots(self) -> bool {
         self.0.is_none_or(|v| v >= CLEAR_SLOT_FW)
@@ -1768,6 +1773,12 @@ impl TonexMidi {
         self.output.send(&proto::ping_msg()).map_err(|e| anyhow!("{e}"))
     }
 
+    /// Asks for the pedal's parameters (answered by [`TonexEvent::Params`]).
+    pub fn request_params(&mut self) -> Result<()> {
+        // PARAMS_GET (0x2D) -> PARAMS (0x77): v1.3.51+ carries the output modes (ids 37..41).
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x2D, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
     /// Asks for every slot's stored name and state (Firmware v1.3.46+; answered by
     /// [`TonexEvent::Presets`]).
     pub fn request_presets(&mut self) -> Result<()> {
@@ -1879,7 +1890,7 @@ impl TonexMidi {
             treble & 0x7F,
             volume & 0x7F,
             color_idx & 7,
-            route_mode & 3,
+            route_mode & 0x7F, // tonex_out::slot_wire: v1.3.51 output byte, or 0 / 1 for older firmware
         ]);
         for &b in order {
             msg.push(b & 0x0F);
@@ -3044,7 +3055,7 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                                 treble: v[3] & 0x7F,
                                 volume: v[4] & 0x7F,
                                 color_idx: v[5] & 7,
-                                route_mode: v[6] & 0x7F,
+                                route_mode: crate::tonex_out::norm(v[6] & 0x7F),
                                 fx,
                             })),
                         });
@@ -3899,7 +3910,7 @@ mod tests {
             panic!("not a stored preset: {:?}", parse_incoming(&msg));
         };
         assert_eq!(slot, 5);
-        assert_eq!((sp.gain, sp.bass, sp.mid, sp.treble, sp.volume, sp.color_idx, sp.route_mode), (11, 22, 33, 44, 55, 3, 1));
+        assert_eq!((sp.gain, sp.bass, sp.mid, sp.treble, sp.volume, sp.color_idx, sp.route_mode), (11, 22, 33, 44, 55, 3, crate::tonex_out::norm(1))); // old L wet / R dry: both outputs Per preset, L amp · R dry
         assert_eq!(sp.fx.blocks[3].p, [3, 13, 23, 33]);
         assert!(sp.fx.blocks[3].enabled && !sp.fx.blocks[2].enabled);
         assert!(sp.fx.split.enabled);

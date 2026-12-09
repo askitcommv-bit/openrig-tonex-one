@@ -105,7 +105,8 @@ static void the_app_messages_carry_the_old_numbers(void) {
     /* The ids are the old CC numbers, so mappings made with action 7 (MM_ACT_SET_KNOB_CC) keep working. */
     CHECK(PARAM_GAIN == 14 && PARAM_VOLUME == 18 && PARAM_BYPASS == 19 && PARAM_STOMP_MODE == 26, "knob and switch ids");
     CHECK(PARAM_TUNER == 30 && PARAM_FREEZE == 33 && PARAM_PB_FOCUS == 35 && PARAM_KILL_DRY == 36, "setting ids");
-    CHECK(PARAM_LAST - PARAM_FIRST + 1 == 23, "23 parameters, CC 14..36");
+    CHECK(PARAM_OUT_USB == 37 && PARAM_OUT_HP == 38 && PARAM_HP_MIX == 41, "output mode ids (v1.3.51)");
+    CHECK(PARAM_LAST - PARAM_FIRST + 1 == 28, "28 parameters, 14..41");
 
     uint8_t p[PARAM_REPORT_LEN];
     param_report_sysex(p, PARAM_BYPASS, 127u);

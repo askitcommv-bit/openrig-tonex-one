@@ -51,7 +51,14 @@ enum {
     PARAM_STOMP_HOLD = 34,
     PARAM_PB_FOCUS = 35,        /* block 0..FX_NUM_BLOCKS-1 */
     PARAM_KILL_DRY = 36,
-    PARAM_FIRST = PARAM_GAIN, PARAM_LAST = PARAM_KILL_DRY
+    /* v1.3.51 output modes (out_route.h). A mode set while the preset follows Global changes the
+     * Global value (every Global preset); while it is Per preset, only that preset. */
+    PARAM_OUT_USB = 37,         /* 0 Stereo amp, 1 L amp · R dry, 2 Stereo dry, 3 Off */
+    PARAM_OUT_HP = 38,          /* 0..2 as USB, 3 Off */
+    PARAM_OUT_USB_OWN = 39,     /* >= 64: this preset keeps its own USB mode (else Global) */
+    PARAM_OUT_HP_OWN = 40,      /* >= 64: this preset keeps its own Headphones mode */
+    PARAM_HP_MIX = 41,          /* >= 64: computer playback plays on the headphones (pedal setting) */
+    PARAM_FIRST = PARAM_GAIN, PARAM_LAST = PARAM_HP_MIX
 };
 
 /* Footswitch mode 0..4 (A/B, Stomp, Extended Cycle, Looper, Pedalboard) <-> PARAM_STOMP_MODE value.

@@ -149,6 +149,18 @@ static void alt_held_knob_turn_in_looper_mode_is_not_a_tap(void) {
     CHECK(g_sel == 1u);                         /* a plain tap still selects */
 }
 
+/* ALT held, Bass flicked back and ALT let go on the very next tick: the flip counts, the release
+ * is not also a tap (it used to select the next loop, so the knobs then set another loop). */
+static void quick_alt_flick_is_not_a_tap(void) {
+    printf("quick_alt_flick_is_not_a_tap\n");
+    reset(3u, 0u, 0u);
+    g_ctrl.bass = 0.5f;
+    g_ctrl.alt_pressed = 1; run(3);
+    g_ctrl.bass = 0.3f; run(1);                 /* the turn flips the mode on this tick */
+    g_ctrl.alt_pressed = 0; run(20);            /* and ALT is up on the next */
+    CHECK(g_sel == 0u);
+}
+
 static void a_hold_is_not_a_tap(void) {
     printf("a_hold_is_not_a_tap\n");
     reset(0u, 0u, 0u);
@@ -164,6 +176,7 @@ int main(void) {
     a_tap_in_looper_mode_selects_the_next_loop();
     slow_taps_are_not_a_run();
     a_hold_is_not_a_tap();
+    quick_alt_flick_is_not_a_tap();
     if (g_failed) { printf("test_alt_taps: FAILED\n"); return 1; }
     printf("test_alt_taps: all passed\n");
     return 0;

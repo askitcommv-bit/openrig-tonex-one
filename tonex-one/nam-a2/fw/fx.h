@@ -211,6 +211,14 @@ int  fx_reset_state_step(fx_reset_job_t *job, uint32_t max_bytes);
  * Not while a fx_reset_state_step job is running (it sizes its work from the same marks). */
 int  fx_background_step(uint32_t max_samples);
 void fx_reset_pre_time_state(void); /* Reset pre-Delay/Reverb transient filters at 0.0 without touching trails! */
+/* The same, except the state slots in keep_slots and the pitch instances in keep_pitch (the
+ * effects that carry the tails through a switch, sw_keep.h). */
+void fx_reset_pre_time_keep(uint16_t keep_slots, uint8_t keep_pitch);
+/* Clears the ring memory of Mod 1 / rotary / pitch (sw_keep.h SW_RING_* bits, kept when set in
+ * `keep`), up to max_bytes a call; returns 1 when done. Start with a zeroed job. Only at 0.0, with
+ * the effects that read a cleared ring reset too (fx_reset_pre_time_keep). */
+typedef struct { uint32_t ring, off; } fx_ring_job_t;
+int  fx_ring_clear_step(fx_ring_job_t *job, uint8_t keep, uint32_t max_bytes);
 void fx_reset_slot_state(int slot_idx); /* Clear a single assignable slot's DSP state when its category changes */
 
 /* A gate's detector level, gain and hold. A preset switch hands the outgoing preset's gate state

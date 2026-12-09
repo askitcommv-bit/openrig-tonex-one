@@ -10,6 +10,7 @@ use eframe::egui;
 use openrig_core::views::eq_panel::MultiBandEqCfg;
 use crate::pedal_session::PedalSession;
 use pod_midi::router::TonexAction;
+use pod_midi::tonex_out::{self, OutMode, Output};
 use pod_midi::tonex::{
     self, default_block_lanes, default_cab_mics, default_fx_blocks, default_fx_params_for_category,
     delay_p0_for_ms_sdram, fx_effective_block, fx_encode_model, fx_is_assignable, fx_slot_can_run, fx_sub_model,
@@ -177,6 +178,9 @@ pub struct TonexPreset {
     pub nam1_meta_note: String,
     #[serde(default)]
     pub nam2_meta_note: String,
+    /// The player's own notes for this preset (song, cues, pickup…): app-only, never sent to the pedal.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
     #[serde(default)]
     pub cab1_ir_path: Option<String>,
     #[serde(default)]
@@ -305,6 +309,7 @@ impl Default for TonexPreset {
             nam2_name: String::new(),
             nam1_meta_note: String::new(),
             nam2_meta_note: String::new(),
+            notes: String::new(),
             cab1_ir_path: None,
             cab1_ir_name: String::new(),
             cab2_ir_path: None,
@@ -480,6 +485,119 @@ pub struct UnsavedChanges {
     pub knobs: bool,
 }
 
+/// Undo steps kept per preset; the oldest go first.
+const UNDO_MAX_STEPS: usize = 100;
+/// Edits of the same setting closer together than this are one undo step (a slider drag, a
+/// mouse wheel, a MIDI knob sweep).
+const UNDO_MERGE_WINDOW: Duration = Duration::from_millis(1000);
+/// Tap Tempo taps can be up to 2 s apart (30 BPM): a tap sequence is one step.
+const UNDO_TEMPO_MERGE_WINDOW: Duration = Duration::from_millis(2500);
+
+/// `cur` with every field that differs between `from` and `to` set to `to`'s value (per FX block
+/// setting; the chain order as a whole). The custom IRs are never part of a step.
+fn patch_snapshot(cur: &SavedSnapshot, from: &SavedSnapshot, to: &SavedSnapshot) -> SavedSnapshot {
+    let mut out = cur.clone();
+    macro_rules! take {
+        ($($f:ident),*) => {$(
+            if from.$f != to.$f {
+                out.$f = to.$f.clone();
+            }
+        )*};
+    }
+    take!(gain, bass, mid, treble, volume, color_idx, route_mode, chain_order, block_lane, split, eq_ext, fx_tone, mtap, knobs, knob_mode);
+    for u in 0..2 {
+        if from.cab_mics[u] != to.cab_mics[u] {
+            out.cab_mics[u] = to.cab_mics[u];
+        }
+    }
+    for b in 0..FX_NUM_BLOCKS {
+        let (f, t, o) = (&from.fx[b], &to.fx[b], &mut out.fx[b]);
+        if f.enabled != t.enabled {
+            o.enabled = t.enabled;
+        }
+        if f.model != t.model {
+            o.model = t.model;
+        }
+        for i in 0..f.p.len() {
+            if f.p[i] != t.p[i] {
+                o.p[i] = t.p[i];
+            }
+        }
+    }
+    out
+}
+
+/// [`patch_snapshot`] for the pedal-wide settings.
+fn patch_globals(cur: UndoGlobals, from: UndoGlobals, to: UndoGlobals) -> UndoGlobals {
+    let mut out = cur;
+    macro_rules! take {
+        ($($f:ident),*) => {$(
+            if from.$f != to.$f {
+                out.$f = to.$f;
+            }
+        )*};
+    }
+    take!(volume, vol_follow_knob, hp_boost_cc, input_trim_cc, bpm, delay_sync, mod1_sync, mod2_sync, global_knobs);
+    out
+}
+
+/// Pedal-wide settings that live outside the preset but are edited next to it (Input / Output).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct UndoGlobals {
+    volume: u8,
+    vol_follow_knob: bool,
+    hp_boost_cc: u8,
+    input_trim_cc: u8,
+    /// Tempo and the Delay / Mod sync divisions (the preset holds the times they produced).
+    bpm: f32,
+    delay_sync: TempoSubdiv,
+    mod1_sync: TempoSubdiv,
+    mod2_sync: TempoSubdiv,
+    /// The knob map shared by presets set to Global (edited as a Global preset's knobs).
+    global_knobs: TonexKnobMap,
+}
+
+/// One undo (or redo) step: the preset's live edit state (and the pedal-wide Input / Output
+/// settings) before and after the edit. Undo and redo put back only what the step itself changed,
+/// so later changes made elsewhere (the pedal's knobs, another preset's Input Trim…) stay.
+#[derive(Debug, Clone)]
+struct UndoStep {
+    before: SavedSnapshot,
+    after: SavedSnapshot,
+    g_before: UndoGlobals,
+    g_after: UndoGlobals,
+    label: String,
+    /// Edits with the same key inside [`UNDO_MERGE_WINDOW`] fold into this step.
+    merge_key: Option<String>,
+    at: Instant,
+    /// The redo steps this step replaced: back, if merging ends it where it started.
+    dropped_future: Vec<UndoStep>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UndoHistory {
+    past: Vec<UndoStep>,
+    future: Vec<UndoStep>,
+    /// The newest step was just recorded (no undo / redo since): only then may edits merge into it.
+    mergeable: bool,
+}
+
+/// What an intent does to the undo history.
+enum UndoKind {
+    /// An edit of the live preset: record the state before it, if it changed anything.
+    Record { label: String, merge_key: Option<String> },
+    /// Loads files onto the pedal (captures, IRs) or replaces the preset in this slot: its steps
+    /// can't be replayed any more.
+    ForgetSlot(u8),
+    /// Changes which presets are where: every preset's steps go.
+    ForgetAll,
+    /// Like `ForgetSlot` / `ForgetAll` (`None`), but only when it changed something: these open
+    /// a file dialog first, which can be cancelled, or an import that can fail.
+    ForgetIfChanged(Option<u8>),
+    /// Doesn't touch the live preset's settings.
+    Keep,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SavedSnapshot {
     slot: u8,
@@ -636,6 +754,8 @@ pub enum TonexIntent {
     SetCc { cc: u8, value: u8 },
     ToggleBypass,
     RenameSlot { slot: u8, name: String },
+    /// Set a preset's notes (saved to the bank at once; app-only, nothing goes to the pedal).
+    SetSlotNotes { setlist: usize, slot: u8, notes: String },
     SaveSlot(u8),
     RevertSlot(u8),
     /// Save the pedal's stored preset for `slot` into `tonex_presets.json` (resolves PedalDiffersFromPc).
@@ -736,6 +856,9 @@ pub enum TonexIntent {
     CopyFxBlock(usize),
     PasteFxBlock(usize),
     SetBlockCategory { block: usize, target_cat_block: usize },
+    /// Undo / redo the active preset's last live edit (Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y).
+    Undo,
+    Redo,
 }
 
 /// Human-readable title for a canonical FX block category.
@@ -950,7 +1073,15 @@ pub struct TonexManager {
     pub treble: u8,
     pub volume: u8,
     pub bypass: bool,
+    /// The live preset's output byte (`pod_midi::tonex_out`: USB / Headphones, Global or Per preset).
     pub route_mode: u8,
+    /// Shared Global output values (firmware v1.3.51+, read from the pedal) and "Mix in computer
+    /// playback" on the headphones: pedal settings, not part of a preset.
+    pub out_usb_g: OutMode,
+    pub out_hp_g: OutMode,
+    pub hp_mix_usb: bool,
+    /// The pedal's internal test riff as the guitar (live only; was route 2).
+    pub test_riff: bool,
     pub color_idx: u8,
     pub vol_follow_knob: bool,
     pub hp_boost_cc: u8,
@@ -980,6 +1111,8 @@ pub struct TonexManager {
     pub clear_prompt: Option<u8>,
     /// Inline preset rename state in the sidebar: `(slot, draft_text, just_opened)`.
     pub renaming_slot: Option<(u8, String, bool)>,
+    /// Preset notes editor: `(setlist, slot, draft_text)`.
+    pub editing_notes: Option<(usize, u8, String)>,
     pub nam1_ready: bool,
     pub nam2_ready: bool,
     pub cab1_ir_ready: bool,
@@ -1068,6 +1201,12 @@ pub struct TonexManager {
     /// Per-slot unsaved edits kept in memory for the lifetime of the open app (across preset
     /// switches AND unplug/replug) — never written to ToneX One slot RAM or disk until Save.
     unsaved_drafts: [Option<SavedSnapshot>; NUM_SLOTS],
+    /// Per-slot undo / redo of live edits, for the lifetime of the open app.
+    undo: [UndoHistory; NUM_SLOTS],
+    /// > 0 while an intent runs, so intents it runs itself don't record their own undo steps.
+    undo_nesting: u8,
+    /// The setlist `undo` belongs to: another one active (by any route) means the history goes.
+    undo_setlist: usize,
     pending_mic_send: [Option<TonexCabMicCfg>; 2],
     last_mic_tx: Instant,
     pending_eq_send: Option<MultiBandEqCfg>,
@@ -1240,6 +1379,10 @@ impl TonexManager {
             volume: 64,
             bypass: false,
             route_mode: 0,
+            out_usb_g: OutMode::StereoAmp,
+            out_hp_g: OutMode::StereoAmp,
+            hp_mix_usb: true,
+            test_riff: false,
             color_idx: 0,
             vol_follow_knob: bank.vol_follow_knob,
             hp_boost_cc: bank.hp_boost_cc,
@@ -1264,6 +1407,7 @@ impl TonexManager {
             dup_modal: None,
             clear_prompt: None,
             renaming_slot: None,
+            editing_notes: None,
             nam1_ready: true,
             nam2_ready: false,
             cab1_ir_ready: false,
@@ -1326,6 +1470,9 @@ impl TonexManager {
             suppress_hw_readback_until: None,
             baseline: None,
             unsaved_drafts: [const { None }; NUM_SLOTS],
+            undo: Default::default(),
+            undo_nesting: 0,
+            undo_setlist: 0,
             pending_mic_send: [None, None],
             last_mic_tx: Instant::now() - Duration::from_secs(1),
             pending_eq_send: None,
@@ -1400,6 +1547,8 @@ impl TonexManager {
     fn switch_setlist(&mut self, idx: usize) {
         self.active_setlist = idx;
         self.unsaved_drafts = [const { None }; NUM_SLOTS];
+        self.undo = Default::default();
+        self.undo_setlist = idx;
         self.pedal_stored = [const { None }; NUM_SLOTS];
         self.save_bank();
         if self.device.is_some() {
@@ -1480,7 +1629,7 @@ impl TonexManager {
             && a.treble == b.treble
             && (self.vol_follow_knob || a.volume == b.volume)
             && a.color_idx == b.color_idx
-            && a.route_mode == b.route_mode
+            && tonex_out::norm(a.route_mode) == tonex_out::norm(b.route_mode)
             && a.chain_order == b.chain_order
             && a.block_lane == b.block_lane
             && a.split == b.split
@@ -1586,7 +1735,7 @@ impl TonexManager {
         }
         c.volume = (!self.vol_follow_knob && base.volume != cur.volume).then_some(base.volume);
         c.color_idx = (base.color_idx != cur.color_idx).then_some(base.color_idx);
-        c.route_mode = (base.route_mode != cur.route_mode).then_some(base.route_mode);
+        c.route_mode = (tonex_out::norm(base.route_mode) != tonex_out::norm(cur.route_mode)).then_some(base.route_mode);
         c.split = (base.split != cur.split).then_some(base.split);
         c.cab_mics = [
             base.cab_mics[0] != cur.cab_mics[0] || base.cab_ir[0] != cur.cab_ir[0],
@@ -1701,6 +1850,7 @@ impl TonexManager {
     /// Writes `snap` into the pedal's stored slot `slot` (RAM; not the active live DSP).
     fn write_snapshot_to_slot(&mut self, slot: u8, snap: &SavedSnapshot) {
         let knobs = snap.knob_mode.resolve(snap.knobs, self.global_knobs).to_wire();
+        let out_modes = self.pedal_fw().out_modes();
         if let Some(dev) = self.device.as_mut() {
             let _ = dev.write_slot_state(
                 slot,
@@ -1710,7 +1860,7 @@ impl TonexManager {
                 snap.treble,
                 snap.volume,
                 snap.color_idx & 7,
-                snap.route_mode & 3,
+                tonex_out::slot_wire(snap.route_mode, out_modes),
                 &snap.chain_order,
                 &snap.fx,
                 &snap.block_lane,
@@ -1764,18 +1914,16 @@ impl TonexManager {
     /// When `hw` is provided (from `0x73`), only differing FX order/enable/model/params are sent,
     /// avoiding a 90-message USB-MIDI burst while still updating every modified parameter cleanly.
     fn send_snapshot_live_diff(&mut self, snap: &SavedSnapshot, hw: Option<&TonexFxState>) {
+        let out_modes = self.pedal_fw().out_modes();
         if let Some(dev) = self.device.as_mut() {
             let _ = dev.set_param(CC_GAIN, snap.gain);
             let _ = dev.set_param(CC_BASS, snap.bass);
             let _ = dev.set_param(CC_MID, snap.mid);
             let _ = dev.set_param(CC_TREBLE, snap.treble);
             let _ = dev.set_param(CC_COLOR, snap.color_idx & 7);
-            let route_cc = match snap.route_mode {
-                0 => 0,
-                1 => 64,
-                _ => 127,
-            };
-            let _ = dev.set_param(CC_ROUTE, route_cc);
+            for (p, v) in tonex_out::live_params(snap.route_mode, out_modes) {
+                let _ = dev.set_param(p, v);
+            }
             if !self.vol_follow_knob {
                 let _ = dev.set_param(CC_VOLUME, snap.volume);
             }
@@ -2580,7 +2728,8 @@ impl TonexManager {
                     }
                 }
                 // Controller-facing state: the app keeps its own (FX_STATE, slot reads).
-                TonexEvent::Blocks { .. } | TonexEvent::Block(_) | TonexEvent::Params { .. } => {}
+                TonexEvent::Params { first, values } => self.apply_params_report(first, &values),
+                TonexEvent::Blocks { .. } | TonexEvent::Block(_) => {}
                 _ => {}
             }
         }
@@ -2603,6 +2752,9 @@ impl TonexManager {
         self.fw_from_flash = t.booted_from_flash;
         if let Some(dev) = self.device.as_mut() {
             dev.set_firmware(next_ver); // SysEx parameters from v1.3.46, CC before
+            if boot_changed && tonex::PedalFw(next_ver).out_modes() {
+                let _ = dev.request_params(); // the Global output values live on the pedal
+            }
         }
         if boot_changed {
             self.fw_installed = None;
@@ -2653,7 +2805,9 @@ impl TonexManager {
             self.mid = t.mid;
             self.treble = t.treble;
             self.volume = t.volume;
-            self.route_mode = t.route_mode;
+            if !self.pedal_fw().out_modes() {
+                self.route_mode = t.route_mode; // v1.3.51+ reports only the old view: the app keeps its own
+            }
             self.color_idx = t.color_idx;
             self.fx[FX_NAM1].p[0] = t.gain;
             self.fx[FX_EQ].p[0] = t.bass;
@@ -2888,6 +3042,60 @@ impl TonexManager {
 
 
 
+    /// Makes the pedal's live preset play `self.route_mode`'s output modes (never the Global values).
+    fn push_route_live(&mut self) {
+        let out_modes = self.pedal_fw().out_modes();
+        if let Some(dev) = self.device.as_mut() {
+            for (p, v) in tonex_out::live_params(self.route_mode, out_modes) {
+                let _ = dev.set_param(p, v);
+            }
+        }
+    }
+
+    /// The pedal's internal test riff as the guitar (live only).
+    fn set_test_riff(&mut self, on: bool) {
+        if self.test_riff != on {
+            self.test_riff = on;
+            if let Some(dev) = self.device.as_mut() {
+                let _ = dev.set_param(CC_ROUTE, if on { 127 } else { 0 });
+            }
+        }
+    }
+
+    /// PARAMS (0x77): the Global output values and the playback mix (v1.3.51+). The live preset's
+    /// own output byte stays the app's (it came with the preset).
+    fn apply_params_report(&mut self, first: u8, values: &[u8]) {
+        let get = |id: u8| id.checked_sub(first).and_then(|i| values.get(i as usize)).copied();
+        let (Some(usb), Some(hp), Some(usb_own), Some(hp_own), Some(mix)) = (
+            get(tonex_out::PARAM_OUT_USB),
+            get(tonex_out::PARAM_OUT_HP),
+            get(tonex_out::PARAM_OUT_USB_OWN),
+            get(tonex_out::PARAM_OUT_HP_OWN),
+            get(tonex_out::PARAM_HP_MIX),
+        ) else {
+            return;
+        };
+        if usb_own < 64 {
+            self.out_usb_g = tonex_out::clamp(Output::Usb, OutMode::from_u8(usb));
+        }
+        if hp_own < 64 {
+            self.out_hp_g = OutMode::from_u8(hp);
+        }
+        self.hp_mix_usb = mix >= 64;
+        if let Some(r) = get(CC_ROUTE) {
+            self.test_riff = r >= 96;
+        }
+    }
+
+    /// What an output plays for the live preset.
+    pub fn out_mode(&self, out: Output) -> OutMode {
+        let g = match out {
+            Output::Usb => self.out_usb_g,
+            Output::Headphones => self.out_hp_g,
+        };
+        tonex_out::effective(self.route_mode, out, g)
+    }
+
     fn apply_cc_local(&mut self, cc: u8, value: u8) {
         match cc {
             CC_GAIN => {
@@ -2908,7 +3116,25 @@ impl TonexManager {
             }
             CC_VOLUME => self.volume = value,
             CC_BYPASS => self.bypass = value >= 64,
-            CC_ROUTE => self.route_mode = if value < 32 { 0 } else if value < 96 { 1 } else { 2 },
+            CC_ROUTE => {
+                // As the pedal does: >= 96 test riff on; below, riff off, else (already off) the
+                // old one-route-for-both value, by the Global / Per preset rule.
+                let was = self.test_riff;
+                self.test_riff = value >= 96;
+                if !self.test_riff && !was {
+                    let legacy = u8::from(value >= 32);
+                    self.route_mode = if self.pedal_fw().out_modes() {
+                        tonex_out::set_legacy(self.route_mode, legacy, &mut self.out_usb_g, &mut self.out_hp_g)
+                    } else {
+                        legacy
+                    };
+                }
+            }
+            tonex_out::PARAM_OUT_USB => self.route_mode = tonex_out::set_mode(self.route_mode, Output::Usb, OutMode::from_u8(value), &mut self.out_usb_g),
+            tonex_out::PARAM_OUT_HP => self.route_mode = tonex_out::set_mode(self.route_mode, Output::Headphones, OutMode::from_u8(value), &mut self.out_hp_g),
+            tonex_out::PARAM_OUT_USB_OWN => self.route_mode = tonex_out::set_own(self.route_mode, Output::Usb, value >= 64, self.out_usb_g),
+            tonex_out::PARAM_OUT_HP_OWN => self.route_mode = tonex_out::set_own(self.route_mode, Output::Headphones, value >= 64, self.out_hp_g),
+            tonex_out::PARAM_HP_MIX => self.hp_mix_usb = value >= 64,
             CC_COLOR => self.color_idx = value & 7,
             CC_VOL_FOLLOW => self.vol_follow_knob = value >= 64,
             CC_HP_BOOST => self.hp_boost_cc = value.min(127),
@@ -3101,7 +3327,15 @@ impl TonexManager {
                 // From a controller mid-song: no dialog. With two delays on, the pedal plays both at
                 // up to 217 ms and the Time knob's note says so.
                 if block < FX_NUM_BLOCKS {
-                    self.set_fx_enable(block, !self.fx[block].enabled);
+                    let before = (self.undo_nesting == 0).then(|| (self.live_snapshot(), self.undo_globals()));
+                    let on = !self.fx[block].enabled;
+                    self.set_fx_enable(block, on);
+                    // Undoable like the same switch in the app (it skips apply() for the dialog).
+                    if let Some((snap, globals)) = before {
+                        self.forget_undo_of_other_setlist();
+                        let title = block_category_title(fx_effective_block(block, self.fx[block].model));
+                        self.record_undo(snap, globals, format!("{title} {}", if on { "on" } else { "off" }), None);
+                    }
                 }
             }
             TonexAction::SaveSlot => self.apply(TonexIntent::SaveSlot(self.active_slot)),
@@ -3171,7 +3405,8 @@ impl TonexManager {
 
     /// True when the rig is configured for the one-click FOH L (Cab 1) / Stage Amp R (No Cab) split.
     pub fn is_foh_amp_split(&self) -> bool {
-        self.route_mode == 0
+        // From v1.3.51 the output rows are separate from the split, so only the split counts.
+        (self.pedal_fw().out_modes() || tonex_out::legacy_route(self.route_mode) == 0)
             && self.split.enabled
             && self.split.split_type == 0
             && self.split.pan_a == 0
@@ -3333,6 +3568,7 @@ impl TonexManager {
         if uploaded_any {
             std::thread::sleep(Duration::from_millis(2));
         }
+        let out_modes = self.pedal_fw().out_modes();
         if let Some(dev) = self.device.as_mut() {
             let _ = dev.write_slot_state(
                 slot,
@@ -3342,7 +3578,7 @@ impl TonexManager {
                 p.treble,
                 p.volume,
                 p.color_idx & 7,
-                p.route_mode & 3,
+                tonex_out::slot_wire(p.route_mode, out_modes),
                 &p.chain_order,
                 &p.fx,
                 &p.block_lane,
@@ -3467,8 +3703,316 @@ impl TonexManager {
         }
     }
 
+    /// Runs `intent`, keeping the active preset's undo history in step with it.
     pub fn apply(&mut self, intent: TonexIntent) {
+        // An intent handler that runs another intent is still one step: only the outer one records.
+        if self.undo_nesting > 0 {
+            return self.apply_intent(intent);
+        }
+        self.forget_undo_of_other_setlist();
+        let kind = self.undo_kind(&intent);
+        let before = matches!(kind, UndoKind::Record { .. }).then(|| (self.live_snapshot(), self.undo_globals()));
+        let fingerprint = match kind {
+            UndoKind::ForgetIfChanged(slot) => Some(self.undo_fingerprint(slot)),
+            _ => None,
+        };
+        self.undo_nesting += 1;
+        self.apply_intent(intent);
+        self.undo_nesting -= 1;
+        self.forget_undo_of_other_setlist();
+        match kind {
+            UndoKind::Record { label, merge_key } => {
+                if let Some((snap, globals)) = before {
+                    self.record_undo(snap, globals, label, merge_key);
+                }
+            }
+            UndoKind::ForgetSlot(slot) => self.undo[(slot as usize).min(NUM_SLOTS - 1)] = UndoHistory::default(),
+            UndoKind::ForgetAll => self.undo = Default::default(),
+            UndoKind::ForgetIfChanged(slot) => {
+                if fingerprint.as_ref() != Some(&self.undo_fingerprint(slot)) {
+                    match slot {
+                        Some(slot) => self.forget_undo(slot),
+                        None => self.undo = Default::default(),
+                    }
+                }
+            }
+            UndoKind::Keep => {}
+        }
+    }
+
+    /// Drops `slot`'s undo history (its preset was replaced, or a capture / IR loaded into it).
+    pub fn forget_undo(&mut self, slot: u8) {
+        self.undo[(slot as usize).min(NUM_SLOTS - 1)] = UndoHistory::default();
+    }
+
+    /// The history is for one setlist's presets; the pedal (on connect) or an import can make
+    /// another setlist active without going through `switch_setlist`.
+    fn forget_undo_of_other_setlist(&mut self) {
+        if self.undo_setlist != self.active_setlist {
+            self.undo = Default::default();
+            self.undo_setlist = self.active_setlist;
+        }
+    }
+
+    /// What a [`UndoKind::ForgetIfChanged`] intent could change: `slot`'s preset (or every
+    /// setlist) and the live state.
+    fn undo_fingerprint(&self, slot: Option<u8>) -> String {
+        let presets = match slot {
+            Some(slot) => serde_json::to_string(&self.presets().get(slot as usize)),
+            None => serde_json::to_string(&self.setlists),
+        };
+        format!("{}|{}|{:?}", self.active_setlist, presets.unwrap_or_default(), self.live_snapshot())
+    }
+
+    /// The live state belongs to the active slot: not while a slot switch still waits for the
+    /// pedal's readback (the live values are still the old slot's then).
+    fn undo_ready(&self) -> bool {
+        self.device.is_none() || self.draft_replayed_slot == Some(self.active_slot)
+    }
+
+    fn undo_kind(&self, intent: &TonexIntent) -> UndoKind {
+        let block_title = |block: usize| {
+            let model = self.fx.get(block).map_or(0, |b| b.model);
+            block_category_title(fx_effective_block(block, model))
+        };
+        let record = |label: String, merge_key: Option<String>| UndoKind::Record { label, merge_key };
         match intent {
+            TonexIntent::SetCc { cc, .. } => {
+                let name = match *cc {
+                    CC_GAIN => "Gain",
+                    CC_BASS => "Bass",
+                    CC_MID => "Mid",
+                    CC_TREBLE => "Treble",
+                    CC_VOLUME => "Volume",
+                    CC_ROUTE => "Routing",
+                    tonex_out::PARAM_OUT_USB | tonex_out::PARAM_OUT_USB_OWN => "USB output",
+                    tonex_out::PARAM_OUT_HP | tonex_out::PARAM_OUT_HP_OWN => "Headphones output",
+                    CC_COLOR => "Colour",
+                    CC_INPUT_TRIM => "Input Trim",
+                    CC_HP_BOOST => "HP Boost",
+                    CC_VOL_FOLLOW => "Volume follows knob",
+                    _ => "Setting",
+                };
+                record(name.into(), Some(format!("cc{cc}")))
+            }
+            TonexIntent::SetFxEnable { block, enabled } => {
+                record(format!("{} {}", block_title(*block), if *enabled { "on" } else { "off" }), None)
+            }
+            TonexIntent::SetFxModel { block, .. } => record(format!("{} type", block_title(*block)), None),
+            TonexIntent::SetFxParam { block, pidx, .. } => {
+                record(format!("{} setting", block_title(*block)), Some(format!("p{block}.{pidx}")))
+            }
+            TonexIntent::ApplyFxPreset { block, .. } => record(format!("{} preset", block_title(*block)), None),
+            TonexIntent::SetBlockCategory { block, .. } => {
+                record(format!("{} effect type", block_title(*block)), None)
+            }
+            TonexIntent::MoveFxBlockTo { .. }
+            | TonexIntent::SetBlockLane { .. }
+            | TonexIntent::MoveBlockToLane { .. } => record("Signal chain order".into(), None),
+            TonexIntent::SetSplitCfg(_) => record("Split / merge".into(), Some("split".into())),
+            TonexIntent::ApplyFohAmpSplit | TonexIntent::SetOutputStereoWet => record("Output routing".into(), None),
+            TonexIntent::SetCabMic { unit, .. } => record(format!("Cab {} mics", unit + 1), Some(format!("mic{unit}"))),
+            TonexIntent::SetEqExt(_) => record("EQ".into(), Some("eq".into())),
+            TonexIntent::SetFxTone(_) => record("Delay / Reverb tone".into(), Some("tone".into())),
+            TonexIntent::SetMtap(_) => record("4-Tap delay".into(), Some("mtap".into())),
+            TonexIntent::SetKnob { .. } | TonexIntent::SetKnobMode(_) => record("Knob assignment".into(), None),
+            TonexIntent::TapTempo | TonexIntent::SetBpm(_) | TonexIntent::SetTempoSync { .. } => {
+                record("Tempo".into(), Some("tempo".into()))
+            }
+            TonexIntent::DelayCapAnswer(_) => record("Delay time".into(), None),
+            TonexIntent::RevertSlot(slot) if *slot != self.active_slot => UndoKind::ForgetSlot(*slot),
+            TonexIntent::RevertSlot(_) => record("Reset to saved".into(), None),
+            TonexIntent::UploadCaptureFile { slot, .. }
+            | TonexIntent::ClearNam2(slot)
+            | TonexIntent::LoadIrFile { slot, .. }
+            | TonexIntent::ClearIr { slot, .. }
+            | TonexIntent::PullSlotFromPedal(slot)
+            | TonexIntent::PushSlotToPedal(slot)
+            | TonexIntent::ClearSlot(slot) => UndoKind::ForgetSlot(*slot),
+            TonexIntent::DuplicateSlot { dst_setlist, dst_slot, .. } if *dst_setlist == self.active_setlist => {
+                UndoKind::ForgetSlot(*dst_slot)
+            }
+            // Swap in other NAM Levels / a whole other tone that the history doesn't track.
+            // The first press only takes Reference B; the swaps change the tone.
+            TonexIntent::ToggleAbCompare if self.ab_compare.is_none() => UndoKind::Keep,
+            TonexIntent::ToggleAbCompare => UndoKind::ForgetSlot(self.active_slot),
+            // These two change the selected preset (the active one, unless a switch to it failed).
+            TonexIntent::SetAutoLevelNam(_) | TonexIntent::PasteFxBlock(_) => UndoKind::ForgetSlot(self.selected_slot),
+            TonexIntent::IrPromptAnswer(IrPromptChoice::Cancel) => UndoKind::Keep,
+            TonexIntent::IrPromptAnswer(_) => match &self.ir_prompt {
+                Some(IrPrompt::LongIr { slot, .. } | IrPrompt::MemoryFull { slot, .. }) => UndoKind::ForgetSlot(*slot),
+                None => UndoKind::Keep,
+            },
+            TonexIntent::PickCaptureFile { slot, .. }
+            | TonexIntent::PickIrFile { slot, .. }
+            | TonexIntent::ImportPreset(slot) => UndoKind::ForgetIfChanged(Some(*slot)),
+            TonexIntent::ImportSetlist | TonexIntent::ImportFullBackup => UndoKind::ForgetIfChanged(None),
+            TonexIntent::SwapSlots { .. }
+            | TonexIntent::PushAllSaved
+            | TonexIntent::LoadArtistSetlist => UndoKind::ForgetAll,
+            _ => UndoKind::Keep,
+        }
+    }
+
+    /// Adds `before` as an undo step if the intent changed the active preset (and stayed on it).
+    fn record_undo(&mut self, before: SavedSnapshot, globals: UndoGlobals, label: String, merge_key: Option<String>) {
+        let after = self.live_snapshot();
+        let globals_now = self.undo_globals();
+        if !self.undo_ready() || after.slot != before.slot || (after == before && globals_now == globals) {
+            return;
+        }
+        let h = &mut self.undo[(before.slot as usize).min(NUM_SLOTS - 1)];
+        if before.cab_ir != after.cab_ir || before.cab1_ir_long != after.cab1_ir_long {
+            // A custom IR went on or off the pedal: earlier steps can't put the old one back.
+            *h = UndoHistory::default();
+            return;
+        }
+        let now = Instant::now();
+        if let (Some(key), Some(top), true) = (merge_key.as_ref(), h.past.last_mut(), h.mergeable) {
+            let window = if key == "tempo" { UNDO_TEMPO_MERGE_WINDOW } else { UNDO_MERGE_WINDOW };
+            if top.merge_key.as_ref() == Some(key) && now.duration_since(top.at) < window {
+                top.at = now;
+                // Only what this edit changed: a knob turned on the pedal meanwhile stays out.
+                top.after = patch_snapshot(&top.after, &before, &after);
+                top.g_after = patch_globals(top.g_after, globals, globals_now);
+                if top.before == top.after && top.g_before == top.g_after {
+                    // Dragged back to where it started: nothing to undo, and what could be redone comes back.
+                    if let Some(top) = h.past.pop() {
+                        h.future = top.dropped_future;
+                    }
+                }
+                return;
+            }
+        }
+        // Only a step that can still merge (the newest, with a merge key) can end up a no-op.
+        if let Some(prev) = h.past.last_mut() {
+            prev.dropped_future = Vec::new();
+        }
+        let dropped_future = if merge_key.is_some() { std::mem::take(&mut h.future) } else { Vec::new() };
+        h.future.clear();
+        h.past.push(UndoStep { before, after, g_before: globals, g_after: globals_now, label, merge_key, at: now, dropped_future });
+        h.mergeable = true;
+        if h.past.len() > UNDO_MAX_STEPS {
+            h.past.remove(0);
+        }
+    }
+
+    fn undo_globals(&self) -> UndoGlobals {
+        UndoGlobals {
+            volume: self.volume,
+            vol_follow_knob: self.vol_follow_knob,
+            hp_boost_cc: self.hp_boost_cc,
+            input_trim_cc: self.input_trim_cc,
+            bpm: self.bpm,
+            delay_sync: self.delay_sync,
+            mod1_sync: self.mod1_sync,
+            mod2_sync: self.mod2_sync,
+            global_knobs: self.global_knobs,
+        }
+    }
+
+    /// What Undo would take back on the active preset (for the button's hover text).
+    pub fn undo_label(&self) -> Option<&str> {
+        if !self.undo_ready() || self.undo_setlist != self.active_setlist {
+            return None;
+        }
+        self.undo[(self.active_slot as usize).min(NUM_SLOTS - 1)].past.last().map(|s| s.label.as_str())
+    }
+
+    /// What Redo would put back on the active preset.
+    pub fn redo_label(&self) -> Option<&str> {
+        if !self.undo_ready() || self.undo_setlist != self.active_setlist {
+            return None;
+        }
+        self.undo[(self.active_slot as usize).min(NUM_SLOTS - 1)].future.last().map(|s| s.label.as_str())
+    }
+
+    /// Undo (`back`) or redo one step on the active preset: shows it and sends the pedal only what
+    /// differs from what is playing now.
+    fn step_history(&mut self, back: bool) {
+        if !self.undo_ready() {
+            return;
+        }
+        let slot = (self.active_slot as usize).min(NUM_SLOTS - 1);
+        let h = &mut self.undo[slot];
+        let Some(step) = (if back { h.past.pop() } else { h.future.pop() }) else {
+            return;
+        };
+        let cur = self.live_snapshot();
+        if step.before.slot != cur.slot || step.before.cab_ir != cur.cab_ir || step.before.cab1_ir_long != cur.cab1_ir_long {
+            self.undo[slot] = UndoHistory::default();
+            self.status = Some("Undo history cleared: this preset's cab IR changed since".into());
+            return;
+        }
+        let (from, to, g_from, g_to) = if back {
+            (&step.after, &step.before, step.g_after, step.g_before)
+        } else {
+            (&step.before, &step.after, step.g_before, step.g_after)
+        };
+        let target = patch_snapshot(&cur, from, to);
+        let globals = self.undo_globals();
+        let g = patch_globals(globals, g_from, g_to);
+        let label = step.label.clone();
+        let moved = UndoStep { dropped_future: Vec::new(), ..step.clone() };
+        self.undo[slot].mergeable = false;
+        if back {
+            self.undo[slot].future.push(moved);
+        } else {
+            self.undo[slot].past.push(moved);
+        }
+        // Debounced Mic / EQ sends not out yet: the pedal may not have `cur`, so send everything.
+        let pending =
+            self.pending_mic_send.iter().any(Option::is_some) || self.pending_eq_send.is_some() || self.pending_mtap_send.is_some();
+        self.clear_pending_slot_sends();
+        let known = (!pending).then(|| TonexFxState {
+            slot: cur.slot,
+            nam1_ready: false,
+            nam2_ready: false,
+            cab1_ir_ready: false,
+            cab2_ir_ready: false,
+            order: cur.chain_order,
+            lanes: cur.block_lane,
+            split: cur.split,
+            cab_mics: cur.cab_mics,
+            eq_ext: Some(cur.eq_ext.to_bytes()),
+            knobs: Some(cur.knob_mode.resolve(cur.knobs, self.global_knobs).to_wire()),
+            eq_cuts: Some([cur.eq_ext.low_cut_cc, cur.eq_ext.high_cut_cc]),
+            fx_tone: Some(cur.fx_tone),
+            mtap: Some(cur.mtap),
+            blocks: cur.fx,
+        });
+        self.set_from_snapshot(&target);
+        self.send_snapshot_live_diff(&target, known.as_ref());
+        // Input / Output settings the step changed, through SetCc, which also keeps them in the bank.
+        if g.vol_follow_knob != globals.vol_follow_knob {
+            self.apply_intent(TonexIntent::SetCc { cc: CC_VOL_FOLLOW, value: if g.vol_follow_knob { 127 } else { 0 } });
+        }
+        if g.volume != globals.volume {
+            self.apply_intent(TonexIntent::SetCc { cc: CC_VOLUME, value: g.volume });
+        }
+        if g.hp_boost_cc != globals.hp_boost_cc {
+            self.apply_intent(TonexIntent::SetCc { cc: CC_HP_BOOST, value: g.hp_boost_cc });
+        }
+        if g.input_trim_cc != globals.input_trim_cc {
+            self.apply_intent(TonexIntent::SetCc { cc: CC_INPUT_TRIM, value: g.input_trim_cc });
+        }
+        // The Delay / Mod times came back with the preset; the tempo they were set from comes with them.
+        self.bpm = g.bpm;
+        self.delay_sync = g.delay_sync;
+        self.mod1_sync = g.mod1_sync;
+        self.mod2_sync = g.mod2_sync;
+        if g.global_knobs != globals.global_knobs {
+            self.global_knobs = g.global_knobs;
+            self.push_global_knobs();
+        }
+        self.arm_readback_suppression(500);
+        self.status = Some(format!("{}: {}", if back { "Undo" } else { "Redo" }, label));
+    }
+
+    fn apply_intent(&mut self, intent: TonexIntent) {
+        match intent {
+            TonexIntent::Undo => self.step_history(true),
+            TonexIntent::Redo => self.step_history(false),
             TonexIntent::Reconnect => self.try_connect(),
             TonexIntent::SelectSlot(slot) => {
                 let slot = slot & 0x0F;
@@ -3565,6 +4109,10 @@ impl TonexManager {
                         // Keep the same setlist active, whose index moves down when one before it goes.
                         if idx < self.active_setlist {
                             self.active_setlist -= 1;
+                            if self.undo_setlist == self.active_setlist + 1 {
+                                // Same setlist, new index: its undo history stays.
+                                self.undo_setlist = self.active_setlist;
+                            }
                         }
                         self.save_bank();
                     }
@@ -3593,6 +4141,14 @@ impl TonexManager {
                     // when it is pushed.
                     if self.is_active_setlist_on_pedal() {
                         self.sync_pedal_name(slot);
+                    }
+                }
+            }
+            TonexIntent::SetSlotNotes { setlist, slot, notes } => {
+                if let Some(p) = self.setlists.get_mut(setlist).and_then(|sl| sl.slots.get_mut(slot as usize)) {
+                    if p.notes != notes {
+                        p.notes = notes;
+                        self.save_bank();
                     }
                 }
             }
@@ -3929,18 +4485,16 @@ impl TonexManager {
                                 self.route_mode = ro;
                                 self.chain_order = ord;
                                 self.fx = fx;
+                                let out_modes = self.pedal_fw().out_modes();
                                 if let Some(dev) = self.device.as_mut() {
                                     let _ = dev.set_param(CC_GAIN, g);
                                     let _ = dev.set_param(CC_BASS, ba);
                                     let _ = dev.set_param(CC_MID, mi);
                                     let _ = dev.set_param(CC_TREBLE, tr);
                                     let _ = dev.set_param(CC_COLOR, co & 7);
-                                    let route_cc = match ro {
-                                        0 => 0,
-                                        1 => 64,
-                                        _ => 127,
-                                    };
-                                    let _ = dev.set_param(CC_ROUTE, route_cc);
+                                    for (p, v) in tonex_out::live_params(ro, out_modes) {
+                                        let _ = dev.set_param(p, v);
+                                    }
                                     if !self.vol_follow_knob {
                                         let _ = dev.set_param(CC_VOLUME, vo);
                                     }
@@ -4134,9 +4688,13 @@ impl TonexManager {
                 }
                 self.fx[FX_CAB1].enabled = true;
                 self.fx[FX_CAB2].enabled = false;
-                self.route_mode = 0; // Stereo Wet so L = FOH (Cab) and R = Stage Amp (No Cab)
+                // Stereo so L = FOH (Cab) and R = Stage Amp (No Cab); from v1.3.51 the output rows
+                // set that themselves.
+                if !self.pedal_fw().out_modes() {
+                    self.route_mode = 0;
+                    self.push_route_live();
+                }
                 if let Some(dev) = self.device.as_mut() {
-                    let _ = dev.set_param(CC_ROUTE, 0);
                     let _ = dev.set_fx_enable(FX_CAB1 as u8, true);
                     let _ = dev.set_fx_enable(FX_CAB2 as u8, false);
                     let _ = dev.set_split_cfg(&self.split, &self.block_lane);
@@ -4145,7 +4703,10 @@ impl TonexManager {
             }
             TonexIntent::SetOutputStereoWet => {
                 let was_foh = self.is_foh_amp_split();
-                self.route_mode = 0;
+                if !self.pedal_fw().out_modes() {
+                    self.route_mode = 0;
+                    self.push_route_live();
+                }
                 if was_foh {
                     self.split.enabled = false;
                     self.split.pan_a = 64;
@@ -4153,7 +4714,6 @@ impl TonexManager {
                     self.block_lane = default_block_lanes();
                 }
                 if let Some(dev) = self.device.as_mut() {
-                    let _ = dev.set_param(CC_ROUTE, 0);
                     if was_foh {
                         let _ = dev.set_split_cfg(&self.split, &self.block_lane);
                     }
@@ -4667,15 +5227,15 @@ impl TonexManager {
                     self.finish_di_record_routing(has_audio);
                 } else {
                     // Remember previous route_mode (except internal Test Riff -> restore to Stereo Wet)
-                    let restore_mode = if self.route_mode == 2 { 0 } else { self.route_mode };
-                    self.di_pre_rec_route = Some(restore_mode);
+                    self.di_pre_rec_route = Some(self.route_mode);
+                    self.set_test_riff(false);
                     // Turn off USB Re-Amp during recording so we record live 1/4" guitar cleanly,
                     // and switch ToneX One to L=Wet / R=Dry so Right USB channel carries pure dry DI!
                     if let Some(dev) = self.device.as_mut() {
                         let _ = dev.set_param(CC_USB_REAMP, 0);
-                        let _ = dev.set_param(CC_ROUTE, 64); // L=Wet / R=Dry
                     }
-                    self.route_mode = 1;
+                    self.route_mode = 1; // L amp / R dry, so the right USB channel carries the dry DI
+                    self.push_route_live();
                     self.di_looper.start_record();
                 }
             }
@@ -4693,12 +5253,7 @@ impl TonexManager {
                     }
                     LooperMode::Idle => {
                         if self.di_looper.start_play() {
-                            if self.route_mode == 2 {
-                                self.route_mode = 0;
-                                if let Some(dev) = self.device.as_mut() {
-                                    let _ = dev.set_param(CC_ROUTE, 0);
-                                }
-                            }
+                            self.set_test_riff(false);
                             self.set_di_reamp(true);
                         }
                     }
@@ -4741,11 +5296,8 @@ impl TonexManager {
                 Ok(name) => {
                     self.di_save_name = name.clone();
                     if self.di_looper.start_play() {
-                        if self.route_mode == 2 {
-                            self.route_mode = 0;
-                            if let Some(dev) = self.device.as_mut() {
-                                let _ = dev.set_param(CC_ROUTE, 0);
-                            }
+                        {
+                            self.set_test_riff(false);
                         }
                         self.set_di_reamp(true);
                     }
@@ -5427,10 +5979,7 @@ impl TonexManager {
     fn finish_di_record_routing(&mut self, start_playing: bool) {
         let restore = self.di_pre_rec_route.take().unwrap_or(0);
         self.route_mode = restore;
-        let route_cc = if restore == 1 { 64 } else { 0 };
-        if let Some(dev) = self.device.as_mut() {
-            let _ = dev.set_param(CC_ROUTE, route_cc);
-        }
+        self.push_route_live();
         self.set_di_reamp(start_playing);
     }
 
@@ -5840,9 +6389,10 @@ impl Drop for TonexManager {
             if !self.audio.input_send_enabled {
                 let _ = dev.set_param(CC_USB_REAMP, 0);
             }
-            if let Some(restore) = self.di_pre_rec_route.take() {
-                let _ = dev.set_param(CC_ROUTE, if restore == 1 { 64 } else { 0 });
-            }
+        }
+        if let Some(restore) = self.di_pre_rec_route.take() {
+            self.route_mode = restore;
+            self.push_route_live();
         }
     }
 }
@@ -5870,6 +6420,18 @@ mod knob_mode_tests {
         assert_eq!(p.knob_mode(), KnobMode::Global);
         let json = serde_json::to_string(&TonexPreset::default()).unwrap();
         assert!(!json.contains("knob_mode"), "unset mode isn't written");
+    }
+
+    #[test]
+    fn notes_round_trip_and_old_presets_have_none() {
+        let mut p = TonexPreset::default();
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("notes"), "empty notes aren't written");
+        let old: TonexPreset = serde_json::from_str(&json).unwrap();
+        assert!(old.notes.is_empty());
+        p.notes = "Capo 2 · neck pickup\nSolo after 2nd chorus".into();
+        let back: TonexPreset = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.notes, p.notes);
     }
 }
 
@@ -6011,6 +6573,54 @@ mod preset_data_tests {
         t.gain = 64;
         t.color_idx = 0;
         assert_eq!(infer_pedal_setlist_from_bank(&setlists, &t), None);
+    }
+
+    #[test]
+    fn output_modes_follow_the_users_three_preset_example() {
+        // Presets 1, 2 on Global (Stereo amp), preset 3 Per preset Stereo dry (tracker #157).
+        let mut mgr = TonexManager::new(eframe::egui::Context::default());
+        let mut g = OutMode::StereoAmp;
+        let own_dry = tonex_out::set_mode(tonex_out::set_own(0, Output::Headphones, true, g), Output::Headphones, OutMode::StereoDry, &mut g);
+        for (k, b) in [0u8, 0, own_dry].into_iter().enumerate() {
+            mgr.presets_mut()[k].route_mode = b;
+        }
+        let hp = |m: &TonexManager| m.out_mode(Output::Headphones);
+        mgr.apply(TonexIntent::SelectSlot(0));
+        mgr.apply(TonexIntent::SetCc { cc: tonex_out::PARAM_OUT_HP, value: OutMode::Off as u8 });
+        assert_eq!(hp(&mgr), OutMode::Off);
+        mgr.apply(TonexIntent::SelectSlot(1));
+        assert_eq!(hp(&mgr), OutMode::Off, "preset 2 follows Global");
+        mgr.apply(TonexIntent::SelectSlot(2));
+        assert_eq!(hp(&mgr), OutMode::StereoDry, "preset 3 keeps its own");
+        mgr.apply(TonexIntent::SetCc { cc: tonex_out::PARAM_OUT_HP, value: OutMode::AmpLeftDryRight as u8 });
+        assert_eq!((hp(&mgr), mgr.out_hp_g), (OutMode::AmpLeftDryRight, OutMode::Off), "only preset 3 changes");
+        mgr.apply(TonexIntent::SetCc { cc: tonex_out::PARAM_OUT_HP_OWN, value: 0 });
+        assert_eq!(hp(&mgr), OutMode::Off, "preset 3 on Global plays Off");
+        mgr.apply(TonexIntent::SetCc { cc: tonex_out::PARAM_OUT_HP, value: OutMode::StereoDry as u8 });
+        mgr.apply(TonexIntent::SelectSlot(0));
+        assert_eq!(hp(&mgr), OutMode::StereoDry, "and from then on it follows");
+        assert_eq!(mgr.out_mode(Output::Usb), OutMode::StereoAmp, "USB untouched");
+        // Old presets load as before: route 1 (L wet / R dry) stays that on both outputs.
+        mgr.presets_mut()[3].route_mode = 1;
+        mgr.apply(TonexIntent::SelectSlot(3));
+        assert_eq!((hp(&mgr), mgr.out_mode(Output::Usb)), (OutMode::AmpLeftDryRight, OutMode::AmpLeftDryRight));
+    }
+
+    #[test]
+    fn the_test_riff_is_a_live_switch_that_leaves_the_outputs_alone() {
+        let mut mgr = TonexManager::new(eframe::egui::Context::default());
+        mgr.apply(TonexIntent::SetCc { cc: CC_ROUTE, value: 127 });
+        assert!(mgr.test_riff);
+        mgr.apply(TonexIntent::SetCc { cc: CC_ROUTE, value: 0 });
+        assert!(!mgr.test_riff);
+        assert_eq!((mgr.out_usb_g, mgr.out_hp_g), (OutMode::StereoAmp, OutMode::StereoAmp));
+        mgr.apply_params_report(14, &{
+            let mut v = vec![0u8; 28];
+            v[(tonex_out::PARAM_OUT_HP - 14) as usize] = 3;
+            v[(tonex_out::PARAM_HP_MIX - 14) as usize] = 0;
+            v
+        });
+        assert_eq!((mgr.out_hp_g, mgr.hp_mix_usb), (OutMode::Off, false), "Global values read from the pedal");
     }
 
     #[test]
@@ -6587,5 +7197,266 @@ mod editor_name_tests {
         assert!(name.starts_with("OpenRig "));
         assert!(name.len() <= pod_midi::tonex_proto::HELLO_NAME_MAX, "{name}");
         assert!(name.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+    }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::*;
+
+    fn mgr() -> TonexManager {
+        let mut m = TonexManager::new(egui::Context::default());
+        m.keep_bank_files = true;
+        m
+    }
+
+    fn set(m: &mut TonexManager, block: usize, pidx: usize, value: u8) {
+        m.apply(TonexIntent::SetFxParam { block, pidx, value });
+    }
+
+    #[test]
+    fn a_slider_drag_is_one_step_and_redo_puts_it_back() {
+        let mut m = mgr();
+        let start = m.fx[FX_DELAY].p[1];
+        for v in [10, 20, 30] {
+            set(&mut m, FX_DELAY, 1, v);
+        }
+        assert_eq!(m.undo_label(), Some("Stereo Delay setting"));
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.fx[FX_DELAY].p[1], start);
+        assert_eq!(m.undo_label(), None, "the whole drag was one step");
+        m.apply(TonexIntent::Redo);
+        assert_eq!(m.fx[FX_DELAY].p[1], 30);
+        assert_eq!(m.redo_label(), None);
+    }
+
+    #[test]
+    fn separate_settings_are_separate_steps_and_a_new_edit_drops_redo() {
+        let mut m = mgr();
+        let (d, r) = (m.fx[FX_DELAY].p[1], m.fx[FX_REVERB].p[1]);
+        set(&mut m, FX_DELAY, 1, d.wrapping_add(1) & 0x7F);
+        set(&mut m, FX_REVERB, 1, r.wrapping_add(1) & 0x7F);
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.fx[FX_REVERB].p[1], r);
+        assert_ne!(m.fx[FX_DELAY].p[1], d, "only the last step went back");
+        assert!(m.redo_label().is_some());
+        set(&mut m, FX_REVERB, 2, 5);
+        assert_eq!(m.redo_label(), None, "a new edit replaces what could be redone");
+        m.apply(TonexIntent::Undo);
+        m.apply(TonexIntent::Undo);
+        assert_eq!((m.fx[FX_DELAY].p[1], m.fx[FX_REVERB].p[1]), (d, r));
+    }
+
+    #[test]
+    fn dragging_back_to_the_start_leaves_no_step() {
+        let mut m = mgr();
+        let start = m.fx[FX_DELAY].p[1];
+        set(&mut m, FX_DELAY, 1, start.wrapping_add(5) & 0x7F);
+        set(&mut m, FX_DELAY, 1, start);
+        assert_eq!(m.undo_label(), None);
+    }
+
+    #[test]
+    fn tempo_comes_back_with_undo() {
+        let mut m = mgr();
+        m.apply(TonexIntent::SetBpm(120.0));
+        m.undo = Default::default();
+        m.apply(TonexIntent::SetBpm(90.0));
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.bpm, 120.0);
+    }
+
+    #[test]
+    fn another_setlist_becoming_active_drops_the_history() {
+        let mut m = mgr();
+        assert!(m.setlists.len() >= 2);
+        let v = m.fx[FX_DELAY].p[1].wrapping_add(1) & 0x7F;
+        set(&mut m, FX_DELAY, 1, v);
+        assert!(m.undo_label().is_some());
+        // As on connect, when the pedal turns out to hold another setlist.
+        m.active_setlist = (m.active_setlist + 1) % m.setlists.len();
+        assert_eq!(m.undo_label(), None);
+        let v = m.fx[FX_DELAY].p[1];
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.fx[FX_DELAY].p[1], v, "the other setlist's step isn't applied");
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_is_not_a_step() {
+        let mut m = mgr();
+        let v = m.fx[FX_DELAY].p[1];
+        set(&mut m, FX_DELAY, 1, v);
+        assert_eq!(m.undo_label(), None);
+    }
+
+    #[test]
+    fn the_same_setting_after_a_pause_is_a_new_step() {
+        let mut m = mgr();
+        let start = m.fx[FX_DELAY].p[1];
+        set(&mut m, FX_DELAY, 1, 10);
+        m.undo[m.active_slot as usize].past.last_mut().unwrap().at -= UNDO_MERGE_WINDOW;
+        set(&mut m, FX_DELAY, 1, 20);
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.fx[FX_DELAY].p[1], 10);
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.fx[FX_DELAY].p[1], start);
+    }
+
+    #[test]
+    fn history_is_per_preset_and_a_capture_load_clears_it() {
+        let mut m = mgr();
+        m.active_slot = 0;
+        set(&mut m, FX_DELAY, 1, 11);
+        assert!(m.undo_label().is_some());
+        m.active_slot = 1;
+        assert_eq!(m.undo_label(), None, "preset 2 has its own history");
+        m.active_slot = 0;
+        assert!(m.undo_label().is_some());
+        m.apply(TonexIntent::ClearNam2(0));
+        assert_eq!(m.undo_label(), None, "files changed on the pedal: nothing to replay");
+        assert_eq!(m.undo_nesting, 0);
+    }
+
+    #[test]
+    fn input_and_output_settings_undo_too() {
+        let mut m = mgr();
+        m.vol_follow_knob = true;
+        let (trim, boost, vol) = (m.input_trim_cc, m.hp_boost_cc, m.volume);
+        m.apply(TonexIntent::SetCc { cc: CC_INPUT_TRIM, value: trim ^ 0x10 });
+        m.apply(TonexIntent::SetCc { cc: CC_HP_BOOST, value: boost ^ 0x10 });
+        m.apply(TonexIntent::SetCc { cc: CC_VOLUME, value: vol ^ 0x10 });
+        assert_eq!(m.undo_label(), Some("Volume"));
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.volume, vol, "output volume even while it follows the knob");
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.hp_boost_cc, boost);
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.input_trim_cc, trim);
+        m.apply(TonexIntent::Redo);
+        assert_eq!(m.input_trim_cc, trim ^ 0x10);
+    }
+
+    #[test]
+    fn undo_keeps_changes_it_did_not_make() {
+        let mut m = mgr();
+        let start = m.fx[FX_DELAY].p[1];
+        set(&mut m, FX_DELAY, 1, start.wrapping_add(9) & 0x7F);
+        // The pedal's Gain knob turned afterwards (comes in from the pedal, not through apply).
+        m.gain = m.gain.wrapping_add(20) & 0x7F;
+        let gain = m.gain;
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.fx[FX_DELAY].p[1], start);
+        assert_eq!(m.gain, gain, "the knob turn stays");
+    }
+
+    #[test]
+    fn undo_on_one_preset_keeps_pedal_wide_settings_changed_on_another() {
+        let mut m = mgr();
+        m.active_slot = 0;
+        let v = m.fx[FX_DELAY].p[1].wrapping_add(3) & 0x7F;
+        set(&mut m, FX_DELAY, 1, v);
+        m.active_slot = 1;
+        let trim = m.input_trim_cc.wrapping_add(10) & 0x7F;
+        m.apply(TonexIntent::SetCc { cc: CC_INPUT_TRIM, value: trim });
+        m.active_slot = 0;
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.input_trim_cc, trim);
+    }
+
+    #[test]
+    fn a_drag_back_to_the_start_keeps_redo() {
+        let mut m = mgr();
+        let start = m.fx[FX_REVERB].p[1];
+        set(&mut m, FX_REVERB, 1, start.wrapping_add(4) & 0x7F);
+        m.apply(TonexIntent::Undo);
+        assert!(m.redo_label().is_some());
+        let e = m.fx[FX_EQ].p[0];
+        set(&mut m, FX_EQ, 0, e.wrapping_add(4) & 0x7F);
+        set(&mut m, FX_EQ, 0, e);
+        assert!(m.redo_label().is_some(), "nudged and put back: nothing changed, redo stays");
+        let d = m.fx[FX_DELAY].p[2];
+        set(&mut m, FX_DELAY, 2, d.wrapping_add(4) & 0x7F);
+        assert_eq!(m.redo_label(), None, "a real edit drops redo");
+    }
+
+    #[test]
+    fn discarding_another_presets_edits_drops_its_history() {
+        let mut m = mgr();
+        m.active_slot = 0;
+        let v = m.fx[FX_DELAY].p[1].wrapping_add(3) & 0x7F;
+        set(&mut m, FX_DELAY, 1, v);
+        m.active_slot = 1;
+        m.apply(TonexIntent::RevertSlot(0));
+        m.active_slot = 0;
+        assert_eq!(m.undo_label(), None);
+    }
+
+    #[test]
+    fn a_knob_turned_during_a_drag_stays_out_of_the_step() {
+        let mut m = mgr();
+        let start = m.fx[FX_DELAY].p[2];
+        set(&mut m, FX_DELAY, 2, start.wrapping_add(3) & 0x7F);
+        m.gain = m.gain.wrapping_add(20) & 0x7F; // the pedal's Gain knob, mid-drag
+        let gain = m.gain;
+        set(&mut m, FX_DELAY, 2, start.wrapping_add(6) & 0x7F);
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.fx[FX_DELAY].p[2], start);
+        assert_eq!(m.gain, gain);
+    }
+
+    #[test]
+    fn an_edit_after_undo_does_not_merge_into_an_older_step() {
+        let mut m = mgr();
+        let (d, r) = (m.fx[FX_DELAY].p[1], m.fx[FX_REVERB].p[1]);
+        set(&mut m, FX_DELAY, 1, d.wrapping_add(5) & 0x7F);
+        set(&mut m, FX_REVERB, 1, r.wrapping_add(5) & 0x7F);
+        m.apply(TonexIntent::Undo);
+        set(&mut m, FX_DELAY, 1, d.wrapping_add(9) & 0x7F);
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.fx[FX_DELAY].p[1], d.wrapping_add(5) & 0x7F, "only the new edit went back");
+    }
+
+    #[test]
+    fn global_knob_assignments_are_undoable() {
+        let mut m = mgr();
+        m.apply(TonexIntent::SetKnobMode(KnobMode::Global));
+        let before = m.global_knobs;
+        m.apply(TonexIntent::SetKnob { layer: 0, knob: 1, target: Some(TonexKnobTarget { block: FX_REVERB as u8, pidx: 2 }) });
+        assert_ne!(m.global_knobs, before);
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.global_knobs, before);
+    }
+
+    #[test]
+    fn taking_an_a_b_reference_keeps_the_history() {
+        let mut m = mgr();
+        let v = m.fx[FX_DELAY].p[1].wrapping_add(3) & 0x7F;
+        set(&mut m, FX_DELAY, 1, v);
+        m.apply(TonexIntent::ToggleAbCompare);
+        assert!(m.undo_label().is_some());
+    }
+
+    #[test]
+    fn four_tap_settings_are_undoable() {
+        let mut m = mgr();
+        let before = m.mtap;
+        let mut cfg = m.mtap;
+        cfg.units[0].block = FX_DELAY as u8;
+        m.apply(TonexIntent::SetMtap(cfg));
+        assert_ne!(m.mtap, before);
+        m.apply(TonexIntent::Undo);
+        assert_eq!(m.mtap, before);
+    }
+
+    #[test]
+    fn history_is_capped() {
+        let mut m = mgr();
+        for i in 0..(UNDO_MAX_STEPS + 20) {
+            set(&mut m, FX_DELAY, i % 4, (i % 100) as u8 + 1);
+            if let Some(top) = m.undo[m.active_slot as usize].past.last_mut() {
+                top.at -= UNDO_MERGE_WINDOW;
+            }
+        }
+        assert_eq!(m.undo[m.active_slot as usize].past.len(), UNDO_MAX_STEPS);
     }
 }

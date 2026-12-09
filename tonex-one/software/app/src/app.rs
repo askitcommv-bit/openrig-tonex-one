@@ -245,6 +245,7 @@ impl RigModule for TonexOneRig {
             match kind {
                 pod_device::hub::ChainKind::Nam => {
                     self.tonex.upload_file_unit(slot, unit, &path);
+                    self.tonex.forget_undo(slot);
                 }
                 pod_device::hub::ChainKind::Ir => {
                     self.tonex.apply(crate::tonex::TonexIntent::PickIrFile {
@@ -269,6 +270,15 @@ impl RigModule for TonexOneRig {
             out.push(Intent::MidiCancelLearn);
         }
 
+        if self.ui.stage_view {
+            // Stage view has no text fields: a button focused by Tab would take the keys (and
+            // Space would click it, e.g. Exit), so nothing keeps the focus there.
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         let typing = ctx.wants_keyboard_input()
             || self.tonex.renaming_slot.is_some()
             || shell.modal_blocks_shortcuts();
@@ -276,11 +286,79 @@ impl RigModule for TonexOneRig {
             self.key_map
                 .handle_input(ctx, &self.tonex, typing, &mut out, &mut shell.notice);
         let key_learning = self.key_map.learning();
-        if !key_consumed && key_learning.is_none() && !typing {
+        let stage = self.ui.stage_view;
+        if stage {
+            // Stage view: Esc leaves; arrows / Page Up / Page Down (page-turner pedals) step presets.
+            // Not while a prompt is open or a MIDI learn waits: Esc belongs to those then.
+            let modal_open = ctx.memory(|m| m.top_modal_layer().is_some());
+            if !key_consumed && key_learning.is_none() && learning.is_none() && !typing && !modal_open {
+                // Only a fresh press counts: a held key (or a page-turner that auto-repeats) mustn't
+                // flip bypass or an effect back and forth, or skip through presets. Shift is allowed,
+                // as digits need it on some keyboard layouts (AZERTY).
+                let once = |key: egui::Key| {
+                    ctx.input(|i| {
+                        i.events.iter().any(|e| {
+                            matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. }
+                                if *k == key && !modifiers.command && !modifiers.ctrl && !modifiers.alt)
+                        })
+                    })
+                };
+                let esc = once(egui::Key::Escape);
+                let prev = once(egui::Key::ArrowLeft) || once(egui::Key::PageUp);
+                let next = once(egui::Key::ArrowRight) || once(egui::Key::PageDown);
+                let tuner = once(egui::Key::T);
+                if esc {
+                    out.push(Intent::StageView(false));
+                }
+                // Like the pedal's footswitch in its current mode: Space taps, arrows step, B bypasses.
+                if let Some(intent) = (prev || next).then(|| views::stage::step_intent(&self.tonex, next)).flatten() {
+                    out.push(intent);
+                }
+                if let Some(intent) = once(egui::Key::Space).then(|| views::stage::tap_intent(&self.tonex)).flatten() {
+                    out.push(intent);
+                }
+                if once(egui::Key::B) {
+                    out.push(Intent::Tonex(crate::tonex::TonexIntent::ToggleBypass));
+                }
+                if tuner && self.tonex.is_connected() {
+                    let value = if self.tonex.tuner_active { 0 } else { 127 };
+                    out.push(Intent::Tonex(crate::tonex::TonexIntent::SetCc { cc: pod_midi::tonex::CC_TUNER, value }));
+                }
+                // 1-9 switch the effect chips on / off, in order.
+                const DIGITS: [egui::Key; 9] = [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                    egui::Key::Num6,
+                    egui::Key::Num7,
+                    egui::Key::Num8,
+                    egui::Key::Num9,
+                ];
+                let pressed: Vec<usize> = (1..=9).filter(|&n| once(DIGITS[n - 1])).collect();
+                for n in pressed {
+                    if let Some(intent) = views::stage::toggle_intent(&self.tonex, n) {
+                        out.push(Intent::Tonex(intent));
+                    }
+                }
+            }
+        }
+        if !stage && !key_consumed && key_learning.is_none() && !typing {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
                 out.push(Intent::Tonex(crate::tonex::TonexIntent::SaveSlot(
                     self.tonex.active_slot,
                 )));
+            }
+            let (undo, redo) = ctx.input(|i| {
+                let z = i.modifiers.command && i.key_pressed(egui::Key::Z);
+                let y = i.modifiers.command && i.key_pressed(egui::Key::Y);
+                (z && !i.modifiers.shift, (z && i.modifiers.shift) || y)
+            });
+            if undo {
+                out.push(Intent::Tonex(crate::tonex::TonexIntent::Undo));
+            } else if redo {
+                out.push(Intent::Tonex(crate::tonex::TonexIntent::Redo));
             }
         }
 
@@ -290,15 +368,17 @@ impl RigModule for TonexOneRig {
             .as_ref()
             .map(|r| (crate::demo_scenes::DEMO_MIDI_NAME, Some(r), None))
             .or(self.midi.as_ref().map(|m| (m.name(), Some(m.router()), m.just_pressed())));
-        views::top_bar::show(
-            ctx,
-            shell,
-            midi_for_bar,
-            &self.tonex,
-            self.fw_boot.sdp_present,
-            &mut out,
-        );
-        views::status_bar::show(ctx, shell, &self.tonex, learning, key_learning, &mut out);
+        if !stage {
+            views::top_bar::show(
+                ctx,
+                shell,
+                midi_for_bar,
+                &self.tonex,
+                self.fw_boot.sdp_present,
+                &mut out,
+            );
+            views::status_bar::show(ctx, shell, &self.tonex, learning, key_learning, &mut out);
+        }
 
         // A preset-bank note stays until dismissed (`error` is cleared by any success), and while
         // presets aren't being saved a short reminder stays for good, so no work is lost unawares.
@@ -326,14 +406,19 @@ impl RigModule for TonexOneRig {
             self.tonex.error = None;
         }
 
-        views::tonex::show_library(ctx, shell, &mut self.tonex, router, &mut out);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(theme::BG).inner_margin(16.0))
-            .show(ctx, |ui| {
-                views::tonex::show_workspace(ui, ctx, &mut self.tonex, router, &mut out);
-            });
-        views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
-        views::tonex::show_clear_slot_popup(ctx, &self.tonex, &mut out);
+        if stage {
+            views::stage::show(ctx, &self.tonex, &mut out);
+        } else {
+            views::tonex::show_library(ctx, shell, &mut self.tonex, router, &mut out);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::default().fill(theme::BG).inner_margin(16.0))
+                .show(ctx, |ui| {
+                    views::tonex::show_workspace(ui, ctx, &mut self.tonex, router, &mut out);
+                });
+            views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
+            views::tonex::show_clear_slot_popup(ctx, &self.tonex, &mut out);
+            views::tonex::show_notes_dialog(ctx, &mut self.tonex, &mut out);
+        }
         views::tonex::show_cpu_warn_popup(ctx, &mut self.tonex);
         views::tonex::show_limit_popup(ctx, &mut self.tonex);
         views::tonex::show_delay_cap_popup(ctx, &self.tonex, &mut out);
@@ -509,6 +594,20 @@ impl TonexOneRig {
             Intent::KeyClear => {
                 self.key_map.clear();
                 shell.notice = Some("Cleared all keyboard key mappings".into());
+            }
+            Intent::StageView(on) => {
+                if on == self.ui.stage_view {
+                    return;
+                }
+                self.ui.stage_view = on;
+                // Leaving goes back to how the window was (it may have been full screen already).
+                let fullscreen = if on {
+                    self.ui.was_fullscreen = self.ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    true
+                } else {
+                    self.ui.was_fullscreen
+                };
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
             }
             Intent::Tonex(crate::tonex::TonexIntent::BrowseTone3000 { slot, nam_unit }) => {
                 self.ui.tone3000.open = true;

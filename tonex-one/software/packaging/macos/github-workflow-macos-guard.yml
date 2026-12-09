@@ -1,0 +1,118 @@
+# Makes sure the latest release always gets its macOS build.
+#
+# Lives here, inside the ToneX One repo, and is meant to sit at `.github/workflows/macos-guard.yml`
+# in the public openrig-tonex-one repository, next to `macos.yml` (the "macOS build" workflow).
+# Copy it there when publishing (see packaging/mirror-root/NOTE.md).
+#
+# Why: GitHub sometimes never hands the build a Mac runner ("The job was not acquired by Runner of
+# type hosted even after multiple attempts"), cancels it after 15 minutes, and the release is left
+# with only the Windows .exe (v1.4.77, 2026-12-08). It can also miss the tag push entirely.
+#
+# What it does, on every "macOS build" run that ends without success, and every hour as a backstop:
+#   - latest published release already has its -macOS.dmg      -> nothing to do
+#   - a macOS build for that tag is queued or running          -> wait for it
+#   - release under 20 minutes old and no build started yet    -> wait (the tag push starts one)
+#   - last build failed in a real step (compile, test, sign)   -> no retry: report it (a retry
+#                                                                 can't fix code)
+#   - last build never got a runner, or was cancelled          -> re-run it
+#   - no build ever started for the tag                        -> start one on the tag
+# The build re-runs on the tag itself, so its "Attach to the tag's release" step uploads the
+# .dmg/.zip/.sha256. After MAX_ATTEMPTS builds it gives up and reports. Reports fail this workflow,
+# which emails the repo owner; the hourly check only logs a warning, so one problem sends one email.
+#
+# Test locally (no change made): DRY_RUN=1 GH_REPO=askitcommv-bit/openrig-tonex-one bash guard.sh
+# with the `run:` block below saved as guard.sh.
+
+name: macOS release guard
+
+on:
+  workflow_run:
+    workflows: ["macOS build"]
+    types: [completed]
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write   # re-run or start the macOS build
+  contents: read   # read the releases and their assets
+
+concurrency:
+  group: macos-release-guard
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    # A build that just succeeded needs no check.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the latest release has its macOS build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TRIGGER: ${{ github.event_name }}
+          MAX_ATTEMPTS: "12"
+          WAIT_FOR_TAG_RUN_S: "1200"
+        run: |
+          set -euo pipefail
+          DRY_RUN="${DRY_RUN:-0}"
+          TRIGGER="${TRIGGER:-workflow_dispatch}"
+          MAX_ATTEMPTS="${MAX_ATTEMPTS:-12}"
+          WAIT_FOR_TAG_RUN_S="${WAIT_FOR_TAG_RUN_S:-1200}"
+          WORKFLOW=macos.yml
+
+          act() {  # act <description> <command...>
+            echo "$1"
+            if [ "$DRY_RUN" = 1 ]; then echo "  (dry run, not done: ${*:2})"; else "${@:2}"; fi
+          }
+          report() {  # one email per problem: fail only when a build just finished
+            echo "::warning::$1"
+            if [ "$TRIGGER" = workflow_run ] || [ "$TRIGGER" = workflow_dispatch ]; then exit 1; fi
+            exit 0
+          }
+
+          # Only gh is needed: its --jq filters stand in for jq.
+          # TAG (local tests only) checks that release instead of the latest one.
+          if [ -n "${TAG:-}" ]; then endpoint="releases/tags/$TAG"; else endpoint="releases/latest"; fi
+          IFS=$'	' read -r tag dmgs published < <(gh api "repos/$GH_REPO/$endpoint"             --jq '[.tag_name, ([.assets[].name | select(endswith("-macOS.dmg"))] | length), .published_at] | @tsv')
+          if [ "$dmgs" -gt 0 ]; then echo "$tag has its macOS build."; exit 0; fi
+          echo "$tag has no macOS build yet."
+
+          # active runs, all runs, attempts so far, then the newest run's id, attempt and conclusion.
+          IFS=$'	' read -r active count attempts id attempt conclusion < <(
+            gh api "repos/$GH_REPO/actions/workflows/$WORKFLOW/runs?branch=$tag&per_page=100" --jq '
+              .workflow_runs as $r | ($r | max_by(.created_at)) as $last
+              | [ ([$r[] | select(.status != "completed")] | length), ($r | length),
+                  ([$r[].run_attempt] | add // 0),
+                  ($last.id // 0), ($last.run_attempt // 0), ($last.conclusion // "none") ] | @tsv')
+          if [ "$active" -gt 0 ]; then
+            echo "A macOS build for $tag is queued or running; waiting for it."; exit 0
+          fi
+
+          if [ "$count" -eq 0 ]; then
+            age=$(( $(date +%s) - $(date -d "$published" +%s) ))
+            if [ "$age" -lt "$WAIT_FOR_TAG_RUN_S" ]; then
+              echo "$tag was published ${age}s ago; waiting for the tag push to start its build."; exit 0
+            fi
+            act "No macOS build ever started for $tag: starting one on the tag."               gh workflow run "$WORKFLOW" --ref "$tag"
+            exit 0
+          fi
+
+          if [ "$attempts" -ge "$MAX_ATTEMPTS" ]; then
+            report "$tag still has no macOS build after $attempts attempts. Check the macOS build runs."
+          fi
+
+          # The newest run's latest attempt tells a runner problem from a real failure.
+          failed_steps=$(gh api "repos/$GH_REPO/actions/runs/$id/attempts/$attempt/jobs"             --jq '[.jobs[].steps[]? | select(.conclusion == "failure") | .name] | join(", ")')
+          if [ -n "$failed_steps" ]; then
+            report "The macOS build for $tag failed in: $failed_steps (run $id). Not retrying: fix the build, then re-run it."
+          fi
+          if [ "$conclusion" = success ]; then
+            # Built, but the files aren't on the release (e.g. the release was made after the
+            # build finished): a fresh run on the tag attaches them.
+            act "The macOS build for $tag succeeded (run $id) but its files aren't on the release: building again to attach them."               gh workflow run "$WORKFLOW" --ref "$tag"
+            exit 0
+          fi
+          act "The macOS build for $tag ended '$conclusion' without a failed step (run $id, attempt $attempt): no runner, or cancelled. Re-running it ($attempts of $MAX_ATTEMPTS)."             gh run rerun "$id"

@@ -24,6 +24,66 @@ pub fn choice_row_height(ui: &egui::Ui) -> f32 {
     (text_h + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y)
 }
 
+/// Size of a form row's label text (muted, like "Monitor Vol:").
+pub const FORM_LABEL_TEXT: f32 = 11.5;
+
+/// Width of a form's label column: its widest label, so every row's controls start at one x.
+pub fn form_label_width(ui: &egui::Ui, labels: &[&str]) -> f32 {
+    ui.fonts(|f| {
+        labels
+            .iter()
+            .map(|t| {
+                f.layout_no_wrap(
+                    t.to_string(),
+                    egui::FontId::proportional(FORM_LABEL_TEXT),
+                    theme::MUTED,
+                )
+                .size()
+                .x
+            })
+            .fold(0.0, f32::max)
+    })
+}
+
+/// One form row: a label in a column `label_w` wide, then the row's controls, all on one centre
+/// line. The row's height is fixed up front (a button's height): egui lays a row out in one pass,
+/// so a label centred before a taller dropdown or chip is added would otherwise sit above it.
+pub fn form_row<R>(
+    ui: &mut egui::Ui,
+    label_w: f32,
+    label: &str,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let button_h =
+        ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+    let h = choice_row_height(ui).max(button_h);
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(
+        vec2(w, h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_height(h);
+            // egui places a dropdown as if it were `interact_size.y` tall, then draws it a button's
+            // height: with the theme's 5 px padding that is 3 px low. Use the real height in this row.
+            ui.spacing_mut().interact_size.y = h;
+            ui.allocate_ui_with_layout(
+                vec2(label_w, h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(label_w);
+                    ui.label(
+                        RichText::new(label)
+                            .size(FORM_LABEL_TEXT)
+                            .color(theme::MUTED),
+                    );
+                },
+            );
+            add(ui)
+        },
+    )
+    .inner
+}
+
 /// Label in front of a row of exclusive choices, e.g. "View:" or "Footswitch:".
 pub fn choice_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
     // Centred on the height of the controls next to it, so its text lines up with theirs.
@@ -567,6 +627,48 @@ pub fn apply_wheel_u8_distinct(
 mod tests {
     use super::*;
 
+    /// A form row's label, checkbox, chip and dropdown share one centre line with the shipped theme.
+    /// egui places a dropdown as if it were `interact_size.y` tall: this caught it 3 px low.
+    #[test]
+    fn form_row_items_share_one_centre_line() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            shapes = ctx
+                .run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        super::form_row(ui, 120.0, "Engine:", |ui| {
+                            ui.checkbox(&mut true, "Mix");
+                            let _ = ui.selectable_label(true, "Stereo amp");
+                            egui::ComboBox::from_id_salt("c")
+                                .selected_text("Auto")
+                                .show_ui(ui, |_| {});
+                        });
+                    });
+                })
+                .shapes;
+        }
+        let centres: Vec<(String, f32)> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_string(),
+                    t.pos.y + t.galley.rect.center().y,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(centres.len(), 4, "{centres:?}");
+        for (t, y) in &centres {
+            assert!(
+                (y - centres[0].1).abs() <= 0.5,
+                "{t:?} at {y} vs label at {}: {centres:?}",
+                centres[0].1
+            );
+        }
+    }
+
     #[test]
     fn wheel_f32_steps_by_exact_tenth_db() {
         let mut v = -6.1_f32;
@@ -659,7 +761,7 @@ mod tests {
 
         // 1. Open Panels popup
         let (btn, _, _) = step(&mut clicked_map, vec![]);
-        let btn_pt = pos2(btn.left() + 25.0, btn.center().y);
+        let btn_pt = pos2(btn.left() + 10.0, btn.center().y);
         step(&mut clicked_map, vec![
             egui::Event::PointerMoved(btn_pt),
             egui::Event::PointerButton { pos: btn_pt, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
@@ -813,15 +915,14 @@ pub fn panels_menu_button_with(
 ) {
     let ctx = ui.ctx().clone();
     let hidden_count = panels.iter().filter(|p| !panel_visible(&ctx, p.key)).count();
-    let label = if hidden_count > 0 {
-        RichText::new(format!("Panels ({}/{}) ▾", panels.len() - hidden_count, panels.len()))
-            .color(theme::WARN)
+    // An icon, tinted as a warning while some sections are hidden (the hover says how many).
+    let tint = (hidden_count > 0).then_some(theme::WARN);
+    let hover = if hidden_count > 0 {
+        format!("Panels: show or hide workspace sections ({} of {} shown)", panels.len() - hidden_count, panels.len())
     } else {
-        RichText::new("Panels ▾").color(theme::TEXT)
+        "Panels: show or hide workspace sections".to_string()
     };
-    let btn = ui
-        .button(label)
-        .on_hover_text("Show or hide workspace sections");
+    let btn = crate::icons::icon_button_colored(ui, crate::icons::Icon::Panels, true, tint).on_hover_text(hover);
     let popup_id = ui.make_persistent_id((id_salt, "panels_menu"));
     if btn.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup_id));

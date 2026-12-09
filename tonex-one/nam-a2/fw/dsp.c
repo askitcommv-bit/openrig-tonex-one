@@ -10,6 +10,10 @@
 #include "codec.h"
 #include "tuner.h"
 #include "sw_fade.h"
+#include "nam_plan.h"
+#include "nam_dcb.h"
+#include "sw_keep.h"
+#include "out_route.h"
 #include "../deps/tone3000-embedded/engines/cortex-m7/a2lite/nam_a2lite.h"
 #include "nam_loader.h"
 #include "../deps/tone3000-embedded/namb/namb_reader.h"
@@ -121,19 +125,37 @@ static uint8_t  g_eng_cap[2]     __attribute__((section(".dtcm")));
 static uint32_t g_eng_hash[2]    __attribute__((section(".dtcm")));
 
 static uint8_t  g_sw_state       __attribute__((section(".dtcm"))) = SW_IDLE;
-static uint8_t  g_sw_swap_nam1   __attribute__((section(".dtcm"))) = 0u;
-static uint8_t  g_sw_bg_eng      __attribute__((section(".dtcm"))) = 1u;
-static uint8_t  g_sw_cap_idx     __attribute__((section(".dtcm"))) = DSP_CAP_NONE;
-static uint32_t g_sw_hash        __attribute__((section(".dtcm"))) = 0u;
-static uint32_t g_sw_prewarm_rem __attribute__((section(".dtcm"))) = 0u;
+/* An engine warming up in the background (nam_warm_step, nam_plan.h): before the fade-out, the
+ * NAM the incoming preset plays (g_sw_warm, SW_PREWARM); after the fade-in, a NAM it holds but has
+ * off (g_late, by unit), where nobody hears it. */
+typedef struct {
+    uint8_t  eng;   /* NAM_PLAN_NO_ENG when idle */
+    uint8_t  cap;
+    uint8_t  start; /* the first slice loads the capture (when `load`) and resets the engine */
+    uint8_t  load;
+    uint8_t  hold;  /* late: the output stays at 0.0 (SW_HOLDZERO) until this engine is warm */
+    uint32_t h;
+    uint32_t rem;   /* samples of silence still to run */
+} nam_warm_t;
+static nam_warm_t g_sw_warm  __attribute__((section(".dtcm"))) = { NAM_PLAN_NO_ENG, 0u, 0u, 0u, 0u, 0u, 0u };
+static uint8_t g_sw_warm_unit __attribute__((section(".dtcm"))) = 0u; /* unit g_sw_warm serves */
+static nam_warm_t g_late[2]  __attribute__((section(".dtcm"))) = { { NAM_PLAN_NO_ENG, 0u, 0u, 0u, 0u, 0u, 0u },
+                                                                   { NAM_PLAN_NO_ENG, 0u, 0u, 0u, 0u, 0u, 0u } };
+static uint8_t g_sw_late[2]  __attribute__((section(".dtcm"))) = { 0u, 0u }; /* unit warms after the commit */
+static uint8_t g_sw_set_roles __attribute__((section(".dtcm"))) = 0u; /* the commit sets g_sw_eng_of */
+static uint8_t g_sw_eng_of[2] __attribute__((section(".dtcm"))) = { 0u, 1u };
+/* Per-engine DC blocker on the NAM output (nam_dcb.h), indexed like g_inst; seeded settled with
+ * the engine's level at silence when its warm-up ends. */
+static nam_dcb_t g_nam_dcb[2] __attribute__((section(".dtcm")));
 static uint16_t g_sw_fade_pos    __attribute__((section(".dtcm"))) = 0u;   /* samples into SW_HOLDZERO */
 static float    g_sw_t           __attribute__((section(".dtcm"))) = 1.0f; /* fade phase (sw_fade.h) */
 static uint8_t  g_cs_step        __attribute__((section(".dtcm"))) = 0u; /* next commit_step() */
 static uint8_t  g_cs_hold        __attribute__((section(".dtcm"))) = 0u; /* SW_HOLDZERO after the commit */
 static fx_reset_job_t g_cs_fx    __attribute__((section(".dtcm")));       /* trails off: effect memory clear */
+static fx_ring_job_t  g_cs_ring  __attribute__((section(".dtcm")));       /* trails on: ring memory clear */
+static uint8_t        g_cs_keep_rings __attribute__((section(".dtcm")));  /* rings the tails flow through */
 static fx_gate_state_t g_cs_gate;     /* the outgoing preset's gate, handed to the incoming one */
 static int8_t          g_cs_gate_ok;  /* 1 = g_cs_gate holds a running gate's state */
-static uint8_t  g_sw_bg_load; /* spare engine's weights still to load (first prewarm slice) */
 static uint32_t g_pw_cyc_per_smp __attribute__((section(".dtcm"))) = 4000u; /* prewarm cost, cycles/sample */
 static uint8_t  g_sw_pending_nam1_ready __attribute__((section(".dtcm"))) = 1u;
 static uint8_t  g_sw_pending_nam2_ready __attribute__((section(".dtcm"))) = 0u;
@@ -161,6 +183,10 @@ static float      g_out_gain_slew            __attribute__((section(".dtcm"))) =
  * volume_before_time_fx). Slewed so moving between the two never changes the level heard. */
 static float      g_vol_split_slew           __attribute__((section(".dtcm"))) = 0.0f;
 static float      g_bypass_slew              __attribute__((section(".dtcm"))) = 0.0f; /* 0=active, 1=bypass */
+/* Output modes (v1.3.51): amp share of USB L/R, Headphones L/R, Headphones level, USB level.
+ * Set in dsp_init: a .data initialiser isn't loaded on every boot path, and a
+ * NaN here never slews back (it played as permanent USB silence). */
+static float      g_out_w[6];
 
 /* Last active Delay & Reverb parameters for Spillover / Trails */
 static fx_block_t g_last_dly_cfg[FX_TIME_INSTANCES] __attribute__((section(".dtcm")));
@@ -218,7 +244,7 @@ static uint32_t g_usb_rx_rd = 0;
 static int      g_hw_clock_seen = 0;
 
 /* ============================================================================
- * Built-in 3-Voice Karplus-Strong Electric Guitar DI Riff Synth (route_mode==2)
+ * Built-in 3-Voice Karplus-Strong Electric Guitar DI Riff Synth (test_riff, was route_mode 2)
  * Produces realistic plucked electric guitar power chords, palm-muted chugs,
  * and single-note rock phrases at calibrated guitar DI level (~-18 dBFS RMS)
  * so users can audition any NAM A2-Lite amp capture without plugging a guitar.
@@ -577,7 +603,7 @@ COLD_TEXT static void init_default_slot_params(preset_slot_t *s, uint8_t color, 
     s->volume       = 0.5f;
     s->color_idx    = color;
     s->bypass       = 0;
-    s->route_mode   = 0;
+    s->route_mode   = OR_NEW; /* both outputs Global */
     s->nam1_cap_idx = DSP_CAP_NONE;
     s->nam2_cap_idx = DSP_CAP_NONE;
     s->cab1_ir_idx  = CAB_IR_NONE;
@@ -969,13 +995,38 @@ __attribute__((noinline)) static int weights_equal(const float *a, const float *
     return 1;
 }
 
-static int engine_matches_cap(uint8_t eng, uint8_t cap_idx, uint32_t h) {
-    if (eng > 1u || !g_eng_valid[eng] || cap_idx >= DSP_CAP_POOL_SIZE) return 0;
-    if (g_eng_hash[eng] != h) return 0;
-    uint8_t loaded_cap = g_eng_cap[eng];
-    if (loaded_cap >= DSP_CAP_POOL_SIZE || CAP_POOL[loaded_cap].valid != CAP_VALID_MAGIC) return 0;
-    if (loaded_cap == cap_idx) return 1;
-    return weights_equal(CAP_POOL[loaded_cap].weights, CAP_POOL[cap_idx].weights);
+/* Whether each engine holds each wanted capture: holds[eng][unit]. An engine holds a capture when
+ * it loaded that pool slot, or another slot with the same weights. Comparing weights reads 1871
+ * words of SDRAM (~57 us), so each distinct pair is compared once: two presets often keep the same
+ * capture in different slots, and a switch between them asks about it up to six times. */
+static void engines_holding(const uint8_t want[2], const uint8_t cap[2], const uint32_t h[2],
+                            uint8_t holds[2][2]) {
+    uint8_t cmp_a[2] = { 0xFFu, 0xFFu }, cmp_b[2] = { 0xFFu, 0xFFu }, cmp_eq[2] = { 0u, 0u };
+    int n_cmp = 0;
+    for (int u = 0; u < 2; u++) {
+        for (uint8_t e = 0; e < 2u; e++) {
+            uint8_t r = 0u;
+            uint8_t lc = g_eng_cap[e];
+            if (want[u] && g_eng_valid[e] && cap[u] < DSP_CAP_POOL_SIZE && g_eng_hash[e] == h[u] &&
+                lc < DSP_CAP_POOL_SIZE && CAP_POOL[lc].valid == CAP_VALID_MAGIC) {
+                if (lc == cap[u]) {
+                    r = 1u;
+                } else {
+                    int k = 0;
+                    while (k < n_cmp && !(cmp_a[k] == lc && cmp_b[k] == cap[u])) k++;
+                    if (k == n_cmp && n_cmp < 2) {
+                        cmp_a[k] = lc;
+                        cmp_b[k] = cap[u];
+                        cmp_eq[k] = (uint8_t)weights_equal(CAP_POOL[lc].weights, CAP_POOL[cap[u]].weights);
+                        n_cmp++;
+                    }
+                    r = (k < n_cmp) ? cmp_eq[k]
+                                    : (uint8_t)weights_equal(CAP_POOL[lc].weights, CAP_POOL[cap[u]].weights);
+                }
+            }
+            holds[e][u] = r;
+        }
+    }
 }
 
 /* Musical audio-taper Master Volume curve:
@@ -1037,28 +1088,56 @@ COLD_TEXT static void gate_handover_give(void) {
     g_cs_gate_ok = 0;
 }
 
+static int late_arm(void);
+
 /* One step of putting the new preset in place at 0.0 (SW_COMMIT). Returns 1 when done, having set
  * the next state. Each step stays under ~0.3 ms; nothing runs the effects until the last one.
  * Steps that take several slices (cab builds, clearing the effect memory) repeat until done. */
-enum { CS_NAM1, CS_NAM2, CS_TONE, CS_CUSTOM_IRS, CS_CAB_BEGIN, CS_CAB_BUILD, CS_RESET, CS_FX_CLEAR };
-static int commit_step(void) {
+enum { CS_NAM1, CS_NAM2, CS_TONE, CS_CUSTOM_IRS, CS_CAB_BEGIN, CS_CAB_BUILD, CS_RESET, CS_RINGS, CS_FX_CLEAR };
+
+/* Trails on: what the commit leaves alone, from the new chain (sw_keep.h). */
+COLD_TEXT static sw_keep_t switch_keep(void) {
+    sw_keep_in_t in;
+    assign_time_fx_instances(g_dsp.fx, &g_dsp.mtap); /* the pitch instances of the new chain */
+    for (uint8_t b = 0; b < FX_NUM_BLOCKS; b++) {
+        const fx_block_t *f = &g_dsp.fx[b];
+        uint8_t cat = fx_effective_cat(b, f->model);
+        int sidx = fx_slot_index(b);
+        in.order[b]   = g_dsp.chain_order[b];
+        in.lane[b]    = g_dsp.block_lane[b];
+        in.enabled[b] = f->enabled;
+        in.slot[b]    = (sidx >= 0) ? (uint8_t)sidx : SW_NO_SLOT;
+        in.inst[b]    = SW_NO_INST;
+        in.kind[b]    = SW_KIND_PLAIN;
+        if (cat == FXCAT_DELAY || cat == FXCAT_REVERB) { /* cat_is_time_fx */
+            in.kind[b] = SW_KIND_TIME;
+        } else if (cat == FXCAT_MOD) {
+            in.kind[b] = SW_KIND_MOD1;
+        } else if (cat == FXCAT_MOD2 && fx_sub_model(f->model) >= 5u) {
+            in.kind[b] = SW_KIND_ROT;
+        } else if (cat == FXCAT_PITCH) {
+            in.kind[b] = SW_KIND_PITCH;
+            in.inst[b] = g_time_inst[b];
+        }
+    }
+    in.split = g_dsp.split.enabled ? 1u : 0u;
+    return sw_keep(&in);
+}
+COLD_TEXT static int commit_step(void) {
     switch (g_cs_step++) {
     case CS_NAM1:
         g_cs_hold = 0u;
         g_cs_fx.region = 0u;
         g_cs_fx.off = 0u;
-        if (g_sw_swap_nam1) {
-            g_eng_valid[g_sw_bg_eng] = 1u;
-            g_eng_cap[g_sw_bg_eng]   = g_sw_cap_idx;
-            g_eng_hash[g_sw_bg_eng]  = g_sw_hash;
-            g_nam1_eng = g_sw_bg_eng;
-            g_nam2_eng = g_sw_bg_eng ^ 1u;
-            g_sw_swap_nam1 = 0u;
+        if (g_sw_set_roles) {
+            g_nam1_eng = g_sw_eng_of[0];
+            g_nam2_eng = g_sw_eng_of[1];
+            g_sw_set_roles = 0u;
         }
         if (g_sw_reload_n1) {
             g_sw_pending_nam1_ready = (uint8_t)load_nam_unit_fast_nowarm(g_nam1_eng, g_sw_reload_n1_cap, g_sw_reload_n1_h);
             g_sw_reload_n1 = 0u;
-            g_cs_hold = 1u;
+            if (!g_sw_late[0]) g_cs_hold = 1u; /* a NAM that is off warms after the fade-in */
         }
         return 0;
     case CS_NAM2:
@@ -1066,7 +1145,7 @@ static int commit_step(void) {
             g_nam2_eng = g_nam1_eng ^ 1u;
             g_sw_pending_nam2_ready = (uint8_t)load_nam_unit_fast_nowarm(g_nam2_eng, g_sw_reload_n2_cap, g_sw_reload_n2_h);
             g_sw_reload_n2 = 0u;
-            g_cs_hold = 1u;
+            if (!g_sw_late[1]) g_cs_hold = 1u;
         }
         g_dsp.nam1_ready = g_sw_pending_nam1_ready;
         g_dsp.nam2_ready = g_sw_pending_nam2_ready;
@@ -1100,11 +1179,22 @@ static int commit_step(void) {
         nam_align_reset_all();
         g_xo_lp1_l = g_xo_lp2_l = g_xo_lp1_r = g_xo_lp2_r = 0.0f;
         if (g_dsp.trails_en) {
-            fx_reset_pre_time_state();
-            break; /* Delay / Reverb keep their tails */
+            /* Delay / Reverb keep their tails, and so does whatever runs after them. The effects
+             * ahead of them start from 0.0, memory included (sw_keep.h). */
+            sw_keep_t k = switch_keep();
+            fx_reset_pre_time_keep(k.slots, (uint8_t)(k.rings >> 4));
+            g_cs_keep_rings = k.rings;
+            g_cs_ring.ring = 0u;
+            g_cs_ring.off  = 0u;
+            return 0;
         }
         freeze_reset();
+        g_cs_step = CS_FX_CLEAR;
         return 0;
+    case CS_RINGS:
+        g_cs_step = CS_RINGS;
+        if (!fx_ring_clear_step(&g_cs_ring, g_cs_keep_rings, SW_COMMIT_CLEAR_BYTES)) return 0;
+        break;
     default:
         /* Trails off: clear Delay / Reverb memory a chunk per step (their output is at 0.0) */
         g_cs_step = CS_FX_CLEAR;
@@ -1112,6 +1202,7 @@ static int commit_step(void) {
         break;
     }
     gate_handover_give();
+    if (late_arm()) g_cs_hold = 1u;
     g_sw_state    = g_cs_hold ? SW_HOLDZERO : SW_FADEIN;
     g_sw_fade_pos = 0u;
     return 1;
@@ -1123,21 +1214,21 @@ static void commit_run(uint32_t t0) {
     }
 }
 
-/* Spare-engine warm-up (SW_PREWARM): as many samples as fit the slice, sized from the cost per
- * sample measured last time; when done, the fade-out to the new preset starts. */
-static void prewarm_run(uint32_t t0) {
-    if (g_sw_bg_load) {
-        g_sw_bg_load = 0u;
-        uint8_t bg = g_sw_bg_eng;
-        if (nam_loader_load(&g_w[bg], CAP_POOL[g_sw_cap_idx].weights, DSP_A2LITE_WEIGHTS) != 0) {
-            g_sw_swap_nam1 = 0u; /* cannot happen (fixed weight count): the old engine plays on */
-            g_sw_pending_nam1_ready = 0u;
-            g_sw_prewarm_rem = 0u;
-            g_sw_state = SW_FADEOUT;
-            return;
+/* One slice of warming an engine: as many samples of silence as fit the slice, sized from the cost
+ * per sample measured last time. Returns 1 when warm, -1 when the capture would not load, else 0. */
+static int nam_warm_step(nam_warm_t *j, uint32_t t0) {
+    uint8_t e = j->eng;
+    if (j->start) {
+        j->start = 0u;
+        if (j->load) {
+            g_eng_valid[e] = 0u;
+            if (nam_loader_load(&g_w[e], CAP_POOL[j->cap].weights, DSP_A2LITE_WEIGHTS) != 0) return -1;
+            g_eng_valid[e] = 1u;
+            g_eng_cap[e]   = j->cap;
+            g_eng_hash[e]  = j->h;
         }
-        nam_a2lite_init(&g_inst[bg], &g_w[bg], &g_st[bg]);
-        return;
+        nam_a2lite_init(&g_inst[e], &g_w[e], &g_st[e]);
+        return 0;
     }
     float zero[SW_PREWARM_MAX_SAMPLES], out[SW_PREWARM_MAX_SAMPLES];
     memset(zero, 0, sizeof(zero));
@@ -1145,18 +1236,92 @@ static void prewarm_run(uint32_t t0) {
     float *out_p[1] = { out };
     uint32_t want = SW_SLICE_CYC / g_pw_cyc_per_smp;
     if (want < SW_PREWARM_MIN_SAMPLES) want = SW_PREWARM_MIN_SAMPLES;
-    while (want > 0u && g_sw_prewarm_rem > 0u) {
+    while (want > 0u && j->rem > 0u) {
         uint32_t n = SW_PREWARM_MAX_SAMPLES;
         if (n > want) n = want;
-        if (n > g_sw_prewarm_rem) n = g_sw_prewarm_rem;
+        if (n > j->rem) n = j->rem;
         uint32_t c0 = board_cycles();
-        nam_a2lite_process(&g_inst[g_sw_bg_eng], in_p, out_p, (int)n);
+        nam_a2lite_process(&g_inst[e], in_p, out_p, (int)n);
         g_pw_cyc_per_smp = (board_cycles() - c0) / n + 1u;
-        g_sw_prewarm_rem -= n;
+        j->rem -= n;
         want -= n;
+        if (j->rem == 0u) nam_dcb_seed(&g_nam_dcb[e & 1u], out[n - 1u]);
         if ((uint32_t)(board_cycles() - t0) >= SW_SLICE_CYC) break;
     }
-    if (g_sw_prewarm_rem == 0u) g_sw_state = SW_FADEOUT;
+    return j->rem == 0u;
+}
+
+static void nam_warm_begin(nam_warm_t *j, uint8_t eng, uint8_t cap, uint32_t h, uint8_t load) {
+    j->cap   = cap;
+    j->h     = h;
+    j->load  = load;
+    j->start = 1u;
+    j->hold  = 0u;
+    j->rem   = NAM_A2LITE_PREWARM_SAMPLES;
+    j->eng   = eng;
+}
+
+/* SW_PREWARM: the NAM the incoming preset plays, in an engine the old preset isn't playing, while
+ * the old preset plays on; when warm, the fade-out starts. */
+static void prewarm_run(uint32_t t0) {
+    int r = nam_warm_step(&g_sw_warm, t0);
+    if (r == 0) return;
+    if (r < 0) {
+        /* cannot happen (fixed weight count): the old engines stay as they are, this NAM stays silent */
+        g_sw_set_roles = 0u;
+        if (g_sw_warm_unit == 0u) g_sw_pending_nam1_ready = 0u;
+        else                      g_sw_pending_nam2_ready = 0u;
+    }
+    g_sw_warm.eng = NAM_PLAN_NO_ENG;
+    g_sw_state = SW_FADEOUT;
+}
+
+static int nam_block_plays(const fx_block_t *fx, uint8_t blk);
+
+/* After the commit: the NAMs the new preset holds but has off warm in the background (their
+ * capture was loaded at the commit). One switched on during the switch itself (between the plan
+ * and the commit) would be heard from the fade-in: the output stays at 0.0 until it is warm
+ * (`hold`). Returns 1 when one of them holds the output. */
+static int late_arm(void) {
+    int hold = 0;
+    for (int u = 0; u < 2; u++) {
+        g_late[u].eng = NAM_PLAN_NO_ENG;
+        if (!g_sw_late[u]) continue;
+        g_sw_late[u] = 0u;
+        if (!(u ? g_sw_pending_nam2_ready : g_sw_pending_nam1_ready)) continue;
+        uint8_t e = u ? g_nam2_eng : g_nam1_eng;
+        nam_warm_begin(&g_late[u], e, g_eng_cap[e], g_eng_hash[e], 0u);
+        g_late[u].hold = (uint8_t)nam_block_plays(g_dsp.fx, u ? FX_NAM2 : FX_NAM1);
+        hold |= g_late[u].hold;
+    }
+    return hold;
+}
+
+static int late_holding(void) {
+    return (g_late[0].eng != NAM_PLAN_NO_ENG && g_late[0].hold) ||
+           (g_late[1].eng != NAM_PLAN_NO_ENG && g_late[1].hold);
+}
+
+static void late_cancel(void) {
+    g_late[0].eng = g_late[1].eng = NAM_PLAN_NO_ENG;
+}
+
+static int late_run(uint32_t t0) {
+    for (int u = 0; u < 2; u++) {
+        if (g_late[u].eng == NAM_PLAN_NO_ENG) continue;
+        if (nam_warm_step(&g_late[u], t0) != 0) g_late[u].eng = NAM_PLAN_NO_ENG;
+        return 1; /* one job per slice */
+    }
+    return 0;
+}
+
+/* An engine being warmed in the background isn't played, so no NAM is ever heard cold. During
+ * SW_PREWARM the one warming belongs to the incoming preset. A NAM switched on while its engine
+ * warms after a switch comes in once warm (at most ~0.1 s later): until then the block passes the
+ * signal on as if it were off. */
+static int nam_engine_playable(uint8_t eng) {
+    if (g_sw_state == SW_PREWARM && g_sw_warm.eng == eng) return 0;
+    return g_late[0].eng != eng && g_late[1].eng != eng;
 }
 
 int dsp_background_step(void) {
@@ -1165,6 +1330,8 @@ int dsp_background_step(void) {
         commit_run(t0);
     } else if (g_sw_state == SW_PREWARM) {
         prewarm_run(t0);
+    } else if (late_run(t0)) {
+        return 1;
     } else {
         return fx_background_step(SW_DLY_TIDY_SAMPLES);
     }
@@ -1188,6 +1355,13 @@ COLD_TEXT static int load_nam_unit_sync(uint8_t eng, uint8_t cap_idx, uint32_t h
         for (int done = 0; done < 1024; done += DSP_BLOCK_SIZE) {
             nam_a2lite_process(&g_inst[eng], in_p, out_p, DSP_BLOCK_SIZE);
         }
+    }
+    {   /* the DC blocker, settled at the warm engine's level at silence */
+        float z[8] = { 0 }, o[8];
+        const float *ip[1] = { z };
+        float *op[1] = { o };
+        nam_a2lite_process(&g_inst[eng], ip, op, 8);
+        nam_dcb_seed(&g_nam_dcb[eng & 1u], o[7]);
     }
     g_eng_valid[eng] = 1u;
     g_eng_cap[eng]   = cap_idx;
@@ -1229,6 +1403,39 @@ void dsp_set_input_trim_cc(uint8_t cc_val) {
     g_dsp.in_trim_lin = db_to_lin_fast(db - analog_db);
 }
 
+/* The NAM block `blk` plays in a chain: on, and the NAM model (not the amp sim). */
+static int nam_block_plays(const fx_block_t *fx, uint8_t blk) {
+    return fx[blk].enabled && fx[blk].model == 0u;
+}
+
+/* nam_plan.h's inputs for a switch to slot `s`, from what the engines hold and what is heard now. */
+static nam_plan_t nam_plan_for(const preset_slot_t *s, int want1, int want2, const uint8_t holds[2][2]) {
+    nam_plan_in_t in;
+    memset(&in, 0, sizeof(in));
+    int snap = (g_sw_state == SW_PREWARM || g_sw_state == SW_FADEOUT); /* the old chain still plays */
+    const fx_block_t *heard_fx = snap ? g_aud_fx : g_dsp.fx;
+    uint8_t ready1 = snap ? g_aud_nam1_ready : g_dsp.nam1_ready;
+    uint8_t ready2 = snap ? g_aud_nam2_ready : g_dsp.nam2_ready;
+    if (ready1 && nam_block_plays(heard_fx, FX_NAM1)) in.heard[g_nam1_eng & 1u] = 1u;
+    if (ready2 && nam_block_plays(heard_fx, FX_NAM2)) in.heard[g_nam2_eng & 1u] = 1u;
+    in.cur_eng_of[0] = g_nam1_eng;
+    in.cur_eng_of[1] = g_nam2_eng;
+    in.committing    = (g_sw_state == SW_COMMIT);
+    const uint8_t blk[2] = { FX_NAM1, FX_NAM2 };
+    in.want[0] = (uint8_t)want1;
+    in.want[1] = (uint8_t)want2;
+    for (int u = 0; u < 2; u++) {
+        if (!in.want[u]) continue;
+        /* a stomp-locked block keeps its live on/off across the switch (dsp_select_slot) */
+        int locked = (g_dsp.stomp_lock_mask & (uint16_t)(1u << blk[u])) != 0u;
+        fx_block_t b = s->fx[blk[u]];
+        if (locked) b.enabled = g_dsp.fx[blk[u]].enabled;
+        in.audible[u] = (uint8_t)(b.enabled && b.model == 0u);
+        for (uint8_t e = 0; e < 2u; e++) in.holds[e][u] = holds[e][u];
+    }
+    return nam_plan(&in);
+}
+
 int dsp_select_slot(int slot) {
     if (slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
     preset_slot_t *s = &SLOTS[slot];
@@ -1239,68 +1446,71 @@ int dsp_select_slot(int slot) {
     uint32_t h1 = want_nam1 ? weights_hash(CAP_POOL[s->nam1_cap_idx].weights) : 0u;
     uint32_t h2 = want_nam2 ? weights_hash(CAP_POOL[s->nam2_cap_idx].weights) : 0u;
 
-    int same_nam1 = want_nam1 && engine_matches_cap(g_nam1_eng, s->nam1_cap_idx, h1);
-    int same_nam2 = want_nam2 && engine_matches_cap(g_nam2_eng, s->nam2_cap_idx, h2);
+    uint8_t holds[2][2];
+    {
+        const uint8_t want[2] = { (uint8_t)want_nam1, (uint8_t)want_nam2 };
+        const uint8_t cap[2]  = { s->nam1_cap_idx, s->nam2_cap_idx };
+        const uint32_t h[2]   = { h1, h2 };
+        engines_holding(want, cap, h, holds);
+    }
+    int same_nam1 = holds[g_nam1_eng & 1u][0];
+    int same_nam2 = holds[g_nam2_eng & 1u][1];
 
+    late_cancel(); /* this switch plans the engines again */
+    g_sw_late[0] = g_sw_late[1] = 0u;
     if (!g_hw_clock_seen) {
         /* Boot-time initial load before codec IRQ starts: full synchronous prewarm */
         g_sw_state = SW_IDLE;
-        g_sw_swap_nam1 = 0u;
+        g_sw_warm.eng = NAM_PLAN_NO_ENG;
+        g_sw_set_roles = 0u;
         g_nam1_eng = 0u;
         g_nam2_eng = 1u;
         g_dsp.nam1_ready = want_nam1 ? (uint8_t)load_nam_unit_sync(0u, s->nam1_cap_idx, h1, 1) : 0u;
         g_dsp.nam2_ready = want_nam2 ? (uint8_t)load_nam_unit_sync(1u, s->nam2_cap_idx, h2, 1) : 0u;
-    } else if (g_sw_state != SW_COMMIT && !want_nam2 && !g_aud_nam2_ready && !g_dsp.nam2_ready) {
-        /* Single-NAM -> Single-NAM (99% of switches): 100% GAPLESS + CLICKLESS! */
-        snapshot_old_audio_chain();
+    } else {
+        nam_plan_t p = nam_plan_for(s, want_nam1, want_nam2, (const uint8_t (*)[2])holds);
+        g_sw_warm.eng = NAM_PLAN_NO_ENG;
         g_sw_pending_nam1_ready = want_nam1 ? 1u : 0u;
-        g_sw_pending_nam2_ready = 0u;
-        if (same_nam1 || !want_nam1) {
-            /* Identical NAM capture -> skip prewarm, immediately enter 8 ms fade-out -> swap at 0.0 -> 10 ms fade-in! */
-            g_sw_swap_nam1 = 0u;
-            g_sw_reload_n1 = 0u;
-            g_sw_reload_n2 = 0u;
-            g_sw_prewarm_rem = 0u;
-            if (g_sw_state != SW_FADEOUT) {
+        g_sw_pending_nam2_ready = want_nam2 ? 1u : 0u;
+        g_sw_reload_n1_cap = s->nam1_cap_idx;
+        g_sw_reload_n1_h   = h1;
+        g_sw_reload_n2_cap = s->nam2_cap_idx;
+        g_sw_reload_n2_h   = h2;
+        if (p.path != NAM_PLAN_RELOAD) {
+            /* Gapless: fade out, put the preset in place at 0.0, fade in; the NAM it plays warmed
+             * first when it isn't playing already (SW_PREWARM), a NAM it has off warms afterwards. */
+            snapshot_old_audio_chain();
+            g_sw_set_roles = 1u;
+            g_sw_eng_of[0] = p.eng_of[0];
+            g_sw_eng_of[1] = p.eng_of[1];
+            g_sw_late[0]   = p.late[0];
+            g_sw_late[1]   = p.late[1];
+            g_sw_reload_n1 = (uint8_t)(p.late[0] && p.late_load[0]); /* loaded at the commit, no hold */
+            g_sw_reload_n2 = (uint8_t)(p.late[1] && p.late_load[1]);
+            if (p.path == NAM_PLAN_PREWARM) {
+                g_sw_warm_unit = p.eng_of[0] == p.warm_eng ? 0u : 1u;
+                nam_warm_begin(&g_sw_warm, p.warm_eng,
+                               g_sw_warm_unit ? s->nam2_cap_idx : s->nam1_cap_idx,
+                               g_sw_warm_unit ? h2 : h1, p.warm_load);
+                g_sw_state = SW_PREWARM;
+            } else if (g_sw_state != SW_FADEOUT) {
                 g_sw_state = SW_FADEOUT;
             }
         } else {
-            /* Different NAM capture -> background prewarm in spare DTCM engine while OLD preset plays smoothly,
-             * then 8 ms fade-out -> swap at 0.0 -> 10 ms fade-in! */
-            uint8_t bg = g_nam1_eng ^ 1u;
-            g_eng_valid[bg]  = 0u;
-            g_sw_bg_eng      = bg;
-            g_sw_cap_idx     = s->nam1_cap_idx;
-            g_sw_hash        = h1;
-            g_sw_bg_load     = 1u; /* the first prewarm slice loads the weights (~0.25 ms) */
-            g_sw_prewarm_rem = NAM_A2LITE_PREWARM_SAMPLES;
-            g_sw_swap_nam1   = 1u;
-            g_sw_reload_n1   = 0u;
-            g_sw_reload_n2   = 0u;
-            g_sw_state       = SW_PREWARM;
-        }
-    } else {
-        /* Dual-NAM transition (1xNAM <-> 2xNAM or 2xNAM <-> 2xNAM):
-         * ALWAYS run full 8 ms SW_FADEOUT FIRST while OLD preset finishes cleanly to exact 0.0,
-         * THEN reload the weights at 0.0 + 8 ms SW_HOLDZERO + 10 ms SW_FADEIN!
-         * Also a switch while the previous one is still being put in place (SW_COMMIT): the output
-         * is at 0.0 already, so the commit starts over for this preset (a pending engine swap is
-         * dropped: the NAMs reload straight away, the same way). */
-        if (g_sw_state != SW_COMMIT) snapshot_old_audio_chain();
-        g_sw_swap_nam1 = 0u;
-        g_sw_prewarm_rem = 0u;
-        g_sw_pending_nam1_ready = want_nam1 ? 1u : 0u;
-        g_sw_pending_nam2_ready = want_nam2 ? 1u : 0u;
-        g_sw_reload_n1 = (want_nam1 && !same_nam1) ? 1u : 0u;
-        g_sw_reload_n1_cap = s->nam1_cap_idx;
-        g_sw_reload_n1_h   = h1;
-        g_sw_reload_n2 = (want_nam2 && !same_nam2) ? 1u : 0u;
-        g_sw_reload_n2_cap = s->nam2_cap_idx;
-        g_sw_reload_n2_h   = h2;
-        if (g_sw_state == SW_COMMIT) {
-            g_cs_step = 0u;
-        } else if (g_sw_state != SW_FADEOUT) {
-            g_sw_state    = SW_FADEOUT;
+            /* Two NAMs playing in the new preset, or no engine free while the old one plays:
+             * fade out, reload at 0.0, 8 ms SW_HOLDZERO, fade in. Also a switch while the previous
+             * one is still being put in place (SW_COMMIT): the output is at 0.0 already, so the
+             * commit starts over for this preset (a pending engine swap is dropped: the NAMs reload
+             * straight away, the same way). */
+            if (g_sw_state != SW_COMMIT) snapshot_old_audio_chain();
+            g_sw_set_roles = 0u;
+            g_sw_reload_n1 = (want_nam1 && !same_nam1) ? 1u : 0u;
+            g_sw_reload_n2 = (want_nam2 && !same_nam2) ? 1u : 0u;
+            if (g_sw_state == SW_COMMIT) {
+                g_cs_step = 0u;
+            } else if (g_sw_state != SW_FADEOUT) {
+                g_sw_state = SW_FADEOUT;
+            }
         }
     }
 
@@ -2140,6 +2350,9 @@ void dsp_init(void) {
     g_dsp.ext_bank_colors[3] = 3u; /* Bank 4: Yellow */
     g_dsp.ext_step           = 0u;
     g_dsp.alt_layer          = 0u; /* Main knob layer */
+    g_dsp.out_usb_g          = OUT_AMP;
+    g_dsp.out_hp_g           = OUT_AMP;
+    g_dsp.hp_mix_usb         = 1u;
     g_dsp.trails_en          = 1u; /* Default ON: true Delay & Reverb spillover + gapless switching! */
     g_dsp.tuner_hold_en      = 1u; /* Default ON: hold Stomp 3.0s runs stomp_hold_action */
     g_dsp.tuner_mute         = 1u; /* Default ON: silent tuning (CC 32 = 0 to hear guitar while tuning) */
@@ -2149,11 +2362,17 @@ void dsp_init(void) {
     g_eng_valid[0] = g_eng_valid[1] = 0u;
     g_eng_cap[0] = g_eng_cap[1] = DSP_CAP_NONE;
     g_sw_state      = SW_IDLE;
-    g_sw_swap_nam1  = 0u;
+    g_sw_warm.eng   = NAM_PLAN_NO_ENG;
+    g_sw_set_roles  = 0u;
+    nam_dcb_seed(&g_nam_dcb[0], 0.0f);
+    nam_dcb_seed(&g_nam_dcb[1], 0.0f);
+    g_sw_late[0] = g_sw_late[1] = 0u;
+    late_cancel();
     g_sw_fade_pos   = 0u;
     g_sw_t          = 1.0f;
     g_out_gain_slew = 1.0f;
     g_bypass_slew   = 0.0f;
+    for (int k = 0; k < 6; k++) g_out_w[k] = 1.0f;
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
         g_last_dly_cfg[k] = (fx_block_t){ 0, 1, { 84, 46, 36, 72 } };
         g_last_rev_cfg[k] = (fx_block_t){ 0, 0, { 62, 54, 34, 96 } };
@@ -2205,6 +2424,7 @@ static void run_nam_block(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_S
     const float *in_ptrs[1] = { g_nam_in };
     float *out_ptrs[1] = { g_nam_out };
     nam_a2lite_process(&g_inst[unit], in_ptrs, out_ptrs, DSP_BLOCK_SIZE);
+    nam_dcb_run(&g_nam_dcb[unit & 1], g_nam_out, DSP_BLOCK_SIZE);
 
     float *dbuf = g_nam_dly[unit & 1];
     float target_d = 0.0f;
@@ -2357,7 +2577,7 @@ static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP
     if (blk == FX_NAM1) {
         if (fb->model >= 1u) {
             amp_sim_process(0, bl, br, fb);
-        } else if (nam1_ok) {
+        } else if (nam1_ok && nam_engine_playable(g_nam1_eng)) {
             run_nam_block((int)g_nam1_eng, bl, br, fb);
         }
         return;
@@ -2365,7 +2585,7 @@ static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP
     if (blk == FX_NAM2) {
         if (fb->model >= 1u) {
             amp_sim_process(1, bl, br, fb);
-        } else if (nam2_ok && g_sw_state != SW_PREWARM) {
+        } else if (nam2_ok && nam_engine_playable(g_nam2_eng)) {
             run_nam_block((int)g_nam2_eng, bl, br, fb);
         }
         return;
@@ -2405,6 +2625,18 @@ static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP
     }
 }
 
+/* Output modes (v1.3.51, out_route.h): amp share of USB L/R and Headphones L/R, and the
+ * Headphones level (0 = Off), for the live preset. Slewed per sample in process_48_frames. */
+COLD_TEXT static void out_targets(float t[6]) {
+    uint8_t b = g_dsp.route_mode;
+    uint8_t hp = out_route_effective(b, OUT_HP, g_dsp.out_hp_g);
+    uint8_t usb = out_route_effective(b, OUT_USB, g_dsp.out_usb_g);
+    out_mode_wet(usb, &t[0], &t[1]);
+    out_mode_wet(hp, &t[2], &t[3]);
+    t[4] = (hp == OUT_OFF) ? 0.0f : 1.0f;
+    t[5] = (usb == OUT_OFF) ? 0.0f : 1.0f;
+}
+
 static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float dry_mono[DSP_BLOCK_SIZE],
                               float *dac_l, float *dac_r) {
     uint32_t t0 = board_cycles();
@@ -2438,7 +2670,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
             g_sw_state = SW_IDLE;
         } else if (st == SW_HOLDZERO) {
             g_sw_fade_pos += DSP_BLOCK_SIZE;
-            if (g_sw_fade_pos >= SW_HOLDZERO_SAMPLES) g_sw_state = SW_FADEIN;
+            if (g_sw_fade_pos >= SW_HOLDZERO_SAMPLES && !late_holding()) g_sw_state = SW_FADEIN;
         }
     }
 
@@ -2473,8 +2705,11 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         if (ax > pk_in) pk_in = ax;
         float adry = fast_abs(dry_mono[i]);
         if (adry > blk_in_max) blk_in_max = adry;
-        g_buf_l[i] = x;
-        g_buf_r[i] = x;
+        /* The switch fade at the input too: no effect ever sees the signal stop or start
+         * mid-waveform, so none keeps a step in its memory to play one delay later. */
+        float xin = do_pre_fade ? x * fade_env[i] : x;
+        g_buf_l[i] = xin;
+        g_buf_r[i] = xin;
     }
     g_dsp.in_peak = pk_in;
     if (blk_in_max > g_meter_in_hold) g_meter_in_hold = blk_in_max;
@@ -2505,6 +2740,8 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
 
     /* Smooth clickless bypass slew (0.0 = active rig, 1.0 = clean bypass over ~5 ms) */
     float byp_tgt = g_dsp.bypass ? 1.0f : 0.0f;
+    float ow_t[6];
+    out_targets(ow_t);
     float byp_s   = g_bypass_slew;
     int run_rig   = (!g_dsp.bypass || byp_s < 0.999f);
     int pre_faded = 0;
@@ -2672,14 +2909,14 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         if (am > pk_out) pk_out = am;
         if (am > blk_out_max) blk_out_max = am;
 
-        float l_clamped = limit_clean(yl);
-        float r_clamped = (g_dsp.route_mode == 1) ? limit_clean(dry_mono[i]) : limit_clean(yr);
+        /* Output modes: each output mixes amp and dry per channel (~5 ms slews, no clicks). */
+        float d = dry_mono[i];
+        for (int k = 0; k < 6; k++) g_out_w[k] += 0.015f * (ow_t[k] - g_out_w[k]);
+        if (dac_l) dac_l[i] = limit_clean((d + g_out_w[2] * (yl - d)) * g_out_w[4]);
+        if (dac_r) dac_r[i] = limit_clean((d + g_out_w[3] * (yr - d)) * g_out_w[4]);
 
-        if (dac_l) dac_l[i] = l_clamped;
-        if (dac_r) dac_r[i] = r_clamped;
-
-        int16_t s_l = (int16_t)(l_clamped * 32760.0f);
-        int16_t s_r = (int16_t)(r_clamped * 32760.0f);
+        int16_t s_l = (int16_t)(limit_clean(d + g_out_w[0] * (yl - d)) * (32760.0f * g_out_w[5]));
+        int16_t s_r = (int16_t)(limit_clean(d + g_out_w[1] * (yr - d)) * (32760.0f * g_out_w[5]));
 
         if ((uint32_t)(g_ring_wr - g_ring_rd) < RING_FRAMES) {
             uint32_t idx = g_ring_wr & RING_MASK;
@@ -2754,7 +2991,7 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
         }
     }
 
-    if (g_dsp.route_mode == 2) {
+    if (g_dsp.test_riff) {
         /* Internal Karplus-Strong guitar riff -> NAM A2-Lite -> 1/4" DAC + USB Line IN! */
         ks_generate_48(in_blk);
     } else if (g_dsp.usb_reamp) {
@@ -2777,7 +3014,7 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
 
     /* In normal mode (usb_reamp == 0), mix Windows Speakers cleanly in TRUE STEREO directly
      * into the 1/4" stereo headphones post-amp using transparent top-5% limiting (0 dB loss below 0.95)! */
-    if (!g_dsp.usb_reamp) {
+    if (!g_dsp.usb_reamp && g_dsp.hp_mix_usb) {
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             out_l[i] = limit_clean(out_l[i] + usb_l_blk[i]);
             out_r[i] = limit_clean(out_r[i] + usb_r_blk[i]);
@@ -2843,12 +3080,12 @@ void dsp_on_usb_audio_rx(const int16_t *stereo_in, int num_frames) {
             tmp[i] = 0.5f * (g_usb_rx_l[idx] + g_usb_rx_r[idx]);
             g_usb_rx_rd++;
         }
-        if (g_dsp.route_mode != 2) process_48_frames(tmp, tmp, NULL, NULL);
+        if (!g_dsp.test_riff) process_48_frames(tmp, tmp, NULL, NULL);
     }
 }
 
 void dsp_on_usb_audio_tx(int16_t *stereo_out, int num_frames) {
-    if (!g_hw_clock_seen && g_dsp.route_mode == 2 && (uint32_t)(g_ring_wr - g_ring_rd) < (uint32_t)num_frames) {
+    if (!g_hw_clock_seen && g_dsp.test_riff && (uint32_t)(g_ring_wr - g_ring_rd) < (uint32_t)num_frames) {
         float test_in[DSP_BLOCK_SIZE];
         ks_generate_48(test_in);
         process_48_frames(test_in, test_in, NULL, NULL);
