@@ -6,6 +6,7 @@ use crate::intent::Intent;
 use crate::theme;
 use crate::tone3000::{credit_line, Request, Tone3000};
 use eframe::egui::{self, RichText};
+use pod_device::hub::ChainKind;
 use pod_tone3000::Format;
 
 /// What's typed in the window.
@@ -16,7 +17,8 @@ pub struct Draft {
     pub key: String,
     /// Target ToneX One preset slot (0..15).
     pub tonex_target_slot: Option<u8>,
-    /// Target NAM engine inside that slot: 0 = NAM 1 (Amp), 1 = NAM 2 (Pedal / 2nd Amp).
+    /// Target inside that slot: 0 = NAM 1 (Amp) for a capture, Cab 1 for an IR; 1 = NAM 2
+    /// (Pedal / 2nd Amp) or Cab 2.
     pub tonex_target_nam_unit: u8,
 }
 
@@ -51,8 +53,10 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
                         }
                     }
                 });
-            ui.selectable_value(&mut unit, 0, "NAM 1 (Amp)");
-            ui.selectable_value(&mut unit, 1, "NAM 2 (Pedal / Amp 2)");
+            // One choice for both kinds: a capture goes into NAM 1 / 2, an IR into Cab 1 / 2.
+            let tip = "A NAM capture goes into this NAM block, an IR into this cab";
+            ui.selectable_value(&mut unit, 0, "NAM 1 / Cab 1").on_hover_text(tip);
+            ui.selectable_value(&mut unit, 1, "NAM 2 / Cab 2").on_hover_text(tip);
         });
         draft.tonex_target_slot = Some(slot);
         draft.tonex_target_nam_unit = unit;
@@ -137,8 +141,13 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
                         ui.label(RichText::new(&m.name).strong());
                         ui.label(RichText::new(m.detail()).size(11.0).color(theme::MUTED));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let unit = (draft.tonex_target_nam_unit & 1) + 1;
                             let (btn_lbl, tip) = if let Some(slot) = draft.tonex_target_slot {
-                                (format!("Download -> Slot {}", slot + 1), "Saves it on this computer and uploads NAM A2-Lite weights straight to ToneX One")
+                                if pod_tone3000::api::is_ir(tone, m) {
+                                    (format!("Download -> S{} Cab{unit}", slot + 1), "Saves it on this computer and loads the IR into that cab on ToneX One")
+                                } else {
+                                    (format!("Download -> S{} NAM{unit}", slot + 1), "Saves it on this computer and uploads NAM A2-Lite weights straight to ToneX One")
+                                }
                             } else {
                                 ("Download & add".to_string(), "Saves it on this computer and adds it to the PC chain")
                             };
@@ -180,18 +189,15 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
                     ui.label(RichText::new(credit_line(&l.credit)).size(11.0).color(theme::MUTED)).on_hover_text(&l.credit.url);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let slot = draft.tonex_target_slot.unwrap_or(0);
-                        let nam_unit = draft.tonex_target_nam_unit & 1;
-                        let lbl = if nam_unit == 0 {
-                            format!("Load -> S{} NAM1", slot + 1)
-                        } else {
-                            format!("Load -> S{} NAM2", slot + 1)
+                        let unit = draft.tonex_target_nam_unit & 1;
+                        // An IR goes into a cab, a capture into a NAM block (#30).
+                        let (lbl, tip) = match l.kind {
+                            ChainKind::Ir => (format!("Load -> S{} Cab{}", slot + 1, unit + 1), "Loads this IR into that cab on ToneX One"),
+                            ChainKind::Nam => (format!("Load -> S{} NAM{}", slot + 1, unit + 1), "Extracts NAM A2-Lite weights and uploads live to ToneX One"),
                         };
-                        if ui.button(lbl).on_hover_text("Extracts NAM A2-Lite weights and uploads live to ToneX One").clicked() {
-                            out.push(Intent::Tonex(crate::tonex::TonexIntent::UploadCaptureFile {
-                                slot,
-                                nam_unit,
-                                path: l.path.to_string_lossy().into_owned(),
-                            }));
+                        if ui.button(lbl).on_hover_text(tip).clicked() {
+                            let path = l.path.to_string_lossy().into_owned();
+                            out.push(Intent::Tonex(crate::tone3000::load_intent(l.kind, slot, unit, path)));
                         }
                     });
                 });

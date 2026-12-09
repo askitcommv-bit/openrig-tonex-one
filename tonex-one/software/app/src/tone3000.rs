@@ -55,7 +55,6 @@ enum Event {
 /// A file from TONE3000 on this computer.
 pub struct Local {
     pub path: PathBuf,
-    #[allow(dead_code)]
     pub kind: ChainKind,
     pub credit: Provenance,
 }
@@ -318,6 +317,39 @@ fn run(key: String, jobs: Receiver<Job>, events: Sender<Event>, cancel: Arc<Atom
     }
 }
 
+/// What loading a TONE3000 file into a ToneX One preset does: a NAM capture goes into NAM block
+/// `unit` (0 = NAM 1, 1 = NAM 2), an IR into cab `unit` (Cab 1 / Cab 2). Used for a finished
+/// download and for the Load button of a file already on this computer (#30: an IR used to
+/// open a file dialog, or be sent to a NAM block as a capture).
+pub fn load_intent(kind: ChainKind, slot: u8, unit: u8, path: String) -> crate::tonex::TonexIntent {
+    let unit = unit & 1;
+    match kind {
+        ChainKind::Nam => crate::tonex::TonexIntent::UploadCaptureFile { slot, nam_unit: unit, path },
+        ChainKind::Ir => crate::tonex::TonexIntent::LoadIrFile { slot, cab_unit: unit, path },
+    }
+}
+
+/// Finished downloads waiting to load, in order. Loading an IR can ask a question (long IR,
+/// Cab 2 memory); the next load waits until it's answered, so a download finishing in the
+/// background never replaces a question that's on screen.
+#[derive(Default)]
+pub struct PendingLoads(std::collections::VecDeque<crate::tonex::TonexIntent>);
+
+impl PendingLoads {
+    pub fn push(&mut self, load: crate::tonex::TonexIntent) {
+        self.0.push_back(load);
+    }
+
+    /// The next load to apply, unless a cab-IR question is open.
+    pub fn next(&mut self, question_open: bool) -> Option<crate::tonex::TonexIntent> {
+        if question_open {
+            None
+        } else {
+            self.0.pop_front()
+        }
+    }
+}
+
 /// The file's credit line: "Title · by Creator · licence".
 pub fn credit_line(c: &Provenance) -> String {
     let mut s = c.title.clone();
@@ -334,4 +366,36 @@ pub fn credit_line(c: &Provenance) -> String {
 #[allow(dead_code)]
 pub fn credit_for(path: &Path) -> Option<Provenance> {
     pod_tone3000::api::provenance(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tonex::TonexIntent;
+
+    /// #30: a downloaded IR loads into the target cab (no file dialog, never a NAM block); a
+    /// capture still goes into the target NAM block.
+    #[test]
+    fn a_tone3000_file_loads_into_the_block_of_its_kind() {
+        let ir = load_intent(ChainKind::Ir, 4, 1, "a/4x12.wav".into());
+        assert!(matches!(ir, TonexIntent::LoadIrFile { slot: 4, cab_unit: 1, ref path } if path == "a/4x12.wav"));
+        let nam = load_intent(ChainKind::Nam, 4, 0, "a/crunch.nam".into());
+        assert!(matches!(nam, TonexIntent::UploadCaptureFile { slot: 4, nam_unit: 0, ref path } if path == "a/crunch.nam"));
+        // Only units 0 and 1 exist.
+        assert!(matches!(load_intent(ChainKind::Ir, 0, 3, String::new()), TonexIntent::LoadIrFile { cab_unit: 1, .. }));
+    }
+
+    /// #30: a download finishing while a cab-IR question is open waits for the answer, and
+    /// queued loads keep their order.
+    #[test]
+    fn downloads_wait_while_a_cab_question_is_open() {
+        let mut q = PendingLoads::default();
+        q.push(load_intent(ChainKind::Ir, 0, 0, "first.wav".into()));
+        q.push(load_intent(ChainKind::Nam, 1, 1, "second.nam".into()));
+        assert!(q.next(true).is_none());
+        assert!(matches!(q.next(false), Some(TonexIntent::LoadIrFile { ref path, .. }) if path == "first.wav"));
+        assert!(q.next(true).is_none());
+        assert!(matches!(q.next(false), Some(TonexIntent::UploadCaptureFile { ref path, .. }) if path == "second.nam"));
+        assert!(q.next(false).is_none());
+    }
 }

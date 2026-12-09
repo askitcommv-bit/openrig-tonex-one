@@ -25,6 +25,8 @@ pub struct TonexOneRig {
     /// "Send to controller displays": preset names, numbers and lights to MIDI outputs.
     displays: crate::controller_displays::Displays,
     tone3000: Tone3000,
+    /// TONE3000 downloads waiting to load into the pedal (they wait while a cab-IR question is open).
+    tone3000_loads: crate::tone3000::PendingLoads,
     tonex: crate::tonex::TonexManager,
     fw_boot: crate::sdp::FirmwareBootState,
     ui: UiState,
@@ -124,6 +126,7 @@ impl RigModule for TonexOneRig {
                 crate::controller_displays::Displays::load(Arc::new(move || ctx.request_repaint()))
             },
             tone3000: Tone3000::new(cc.egui_ctx.clone()),
+            tone3000_loads: Default::default(),
             tonex: crate::tonex::TonexManager::new(cc.egui_ctx.clone()),
             fw_boot: crate::sdp::FirmwareBootState::new(),
             ui: UiState::default(),
@@ -241,19 +244,11 @@ impl RigModule for TonexOneRig {
                 .tone3000
                 .tonex_target_slot
                 .unwrap_or(self.tonex.selected_slot);
-            let unit = self.ui.tone3000.tonex_target_nam_unit & 1;
-            match kind {
-                pod_device::hub::ChainKind::Nam => {
-                    self.tonex.upload_file_unit(slot, unit, &path);
-                    self.tonex.forget_undo(slot);
-                }
-                pod_device::hub::ChainKind::Ir => {
-                    self.tonex.apply(crate::tonex::TonexIntent::PickIrFile {
-                        slot,
-                        cab_unit: unit,
-                    });
-                }
-            }
+            let unit = self.ui.tone3000.tonex_target_nam_unit;
+            self.tone3000_loads.push(crate::tone3000::load_intent(kind, slot, unit, path));
+        }
+        if let Some(load) = self.tone3000_loads.next(self.tonex.ir_prompt.is_some()) {
+            self.tonex.apply(load);
         }
 
         let mut out = Vec::new();
@@ -658,6 +653,11 @@ impl TonexOneRig {
                 self.tonex.cancel_stock_backup();
                 self.fw_boot.backup_notice =
                     Some("Backup cancelled (read-only — nothing was written to flash).".into());
+            }
+            Intent::FirmwareShowBackupFile(path) => {
+                if let Err(e) = openrig_core::store::show_in_folder(&path) {
+                    self.fw_boot.backup_notice = Some(format!("Couldn't show the backup file: {e}"));
+                }
             }
             Intent::FirmwareExportBackupCopy => {
                 self.fw_boot.refresh_backup_status();

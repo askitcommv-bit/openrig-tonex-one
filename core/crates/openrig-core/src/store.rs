@@ -337,6 +337,42 @@ pub fn sha256_hex(d: &[u8; 32]) -> String {
     s
 }
 
+/// How the system file manager is asked to show `file` selected in its folder: Explorer's
+/// `/select,"<file>"` (one raw argument, quoted for paths with spaces), Finder's `open -R`, and
+/// on Linux, where no file manager option is standard, the folder through `xdg-open`.
+pub fn show_in_folder_command(file: &Path) -> (&'static str, String) {
+    if cfg!(target_os = "windows") {
+        ("explorer.exe", format!("/select,\"{}\"", file.display()))
+    } else if cfg!(target_os = "macos") {
+        ("open", format!("-R {}", file.display()))
+    } else {
+        ("xdg-open", file.parent().unwrap_or(file).display().to_string())
+    }
+}
+
+/// Opens the system file manager on the folder `file` is in, with the file selected where the
+/// platform can. Returns at once (the file manager is spawned, not waited for).
+pub fn show_in_folder(file: &Path) -> Result<(), String> {
+    if !file.exists() {
+        return Err(format!("{} isn't there any more", file.display()));
+    }
+    // The file manager resolves a relative path against its own folder, not ours.
+    let abs = std::path::absolute(file).map_err(|e| e.to_string())?;
+    let file = abs.as_path();
+    let (cmd, _) = show_in_folder_command(file);
+    let mut c = std::process::Command::new(cmd);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        c.raw_arg(show_in_folder_command(file).1);
+    }
+    #[cfg(target_os = "macos")]
+    c.arg("-R").arg(file);
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    c.arg(file.parent().unwrap_or(file));
+    c.spawn().map(|_| ()).map_err(|e| format!("couldn't open the folder: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -360,6 +396,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// The backup's file name opens its folder with the file selected; a path with spaces stays
+    /// one argument on Windows.
+    #[test]
+    fn show_in_folder_selects_the_file() {
+        let file = Path::new("C:/Users/A B/backups/stock.bin");
+        let (cmd, arg) = show_in_folder_command(file);
+        if cfg!(target_os = "windows") {
+            assert_eq!((cmd, arg.as_str()), ("explorer.exe", "/select,\"C:/Users/A B/backups/stock.bin\""));
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(cmd, "open");
+        } else {
+            assert_eq!((cmd, arg.as_str()), ("xdg-open", "C:/Users/A B/backups"));
+        }
+        assert!(show_in_folder(Path::new("no/such/dir/stock.bin")).is_err());
+    }
 
     #[test]
     fn sha256_matches_nist_vectors() {

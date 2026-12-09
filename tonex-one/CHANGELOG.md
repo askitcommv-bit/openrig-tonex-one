@@ -2,6 +2,20 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.83] - 2026-12-09 (Bundled Firmware v1.3.51)
+
+### Changed
+- **Backups count up in KB.** Stock Firmware Backup, Restore Stock and Install show how much is done, e.g. **8,612 / 16,384 KB · 101 KB/s · ~78s left**, so a slow stretch still visibly moves.
+- **Click the backup's file name to see it in its folder.** It opens Explorer (Finder on macOS, the folder on Linux) with the file selected.
+
+### Fixed
+- **Backup errors no longer point to a closed GitHub issue.** They ask you to open a new issue and paste the line shown.
+
+## [v1.4.82] - 2026-12-09 (Bundled Firmware v1.3.51)
+
+### Fixed
+- **A cab IR downloaded from TONE3000 loads into the cab.** Before, a file dialog opened instead and the download wasn't used. In the TONE3000 window's **On this computer** list, an IR's button now reads **Load -> S1 Cab1** and loads it into that cab, not into a NAM block as a capture. The target buttons read **NAM 1 / Cab 1** and **NAM 2 / Cab 2**: a capture goes into the NAM block, an IR into the cab. The **Download** button says which one it fills. Long IRs still ask how to load them, and a download finishing while that question is open waits for your answer. (robbah99, #30)
+
 ## [v1.4.81] - 2026-12-09 (Bundled Firmware v1.3.51)
 
 ### New

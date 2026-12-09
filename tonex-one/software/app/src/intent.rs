@@ -51,6 +51,8 @@ pub enum Intent {
     FirmwareBackupStock,
     FirmwareCancelBackup,
     FirmwareExportBackupCopy,
+    /// Opens the file manager on the stock backup's folder, the file selected.
+    FirmwareShowBackupFile(std::path::PathBuf),
     FirmwareImportBackup,
     FirmwareInstallOpenRig,
     FirmwareRestoreStock,

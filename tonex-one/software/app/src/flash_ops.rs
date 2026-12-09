@@ -523,14 +523,11 @@ fn stream_sectors(
         sectors_committed += 1;
         let done_bytes = (sectors_committed * SECTOR_SIZE).min(total_bytes);
         let pct = sectors_committed as f32 / total_sectors.max(1) as f32;
-        let elapsed = started.elapsed().as_secs_f32().max(0.05);
-        let kbps = (done_bytes as f32 / 1024.0) / elapsed;
-        let rem_kb = total_bytes.saturating_sub(done_bytes) as f32 / 1024.0;
-        let eta = if kbps > 1.0 { rem_kb / kbps } else { 0.0 };
+        let detail = crate::flash_backup::transfer_detail(done_bytes, total_bytes, started.elapsed().as_secs_f32());
         on_progress(
             frac_start + frac_span * pct,
             &format!("{label} · {:.0}%", pct * 100.0),
-            &format!("{kbps:.0} KB/s · ~{eta:.0}s left ({written_sectors} written, {skipped_sectors} identical)"),
+            &format!("{detail} ({written_sectors} written, {skipped_sectors} identical)"),
         );
     }
 

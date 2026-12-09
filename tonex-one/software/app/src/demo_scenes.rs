@@ -212,7 +212,7 @@ pub fn apply(
             tonex.backup_job = Some(StockBackupJob::demo_running(
                 0.62,
                 "Backing up QSPI Flash · 16 MB · 62%",
-                "9.9 / 16.0 MB · 310 KB/s · ~20s left",
+                "10,158 / 16,384 KB · 310 KB/s · ~20s left",
             ));
         }
         "fw-step3" => {
@@ -453,7 +453,7 @@ fn use_demo_audio_devices(tonex: &mut TonexManager) {
 fn demo_downloads() -> Vec<crate::tone3000::Local> {
     let local = |file: &str, id: u64, title: &str, creator: &str| crate::tone3000::Local {
         path: PathBuf::from("TONE3000").join(file),
-        kind: pod_device::hub::ChainKind::Nam,
+        kind: if file.ends_with(".wav") { pod_device::hub::ChainKind::Ir } else { pod_device::hub::ChainKind::Nam },
         credit: Provenance {
             tone_id: id,
             model_id: id * 10,
@@ -466,6 +466,7 @@ fn demo_downloads() -> Vec<crate::tone3000::Local> {
     vec![
         local("Plexi Lead 1968 - Bright Cranked.nam", 1004, "Plexi Lead 1968 - Bright Cranked (A2-Lite)", "StudioCaptures"),
         local("Boutique Clean - Edge of Breakup.nam", 1005, "Boutique Clean - Edge of Breakup (A2-Lite)", "VintageVault"),
+        local("4x12 Greenback - SM57 Cap Edge.wav", 1006, "4x12 Greenback - SM57 Cap Edge (IR)", "CabLab"),
     ]
 }
 

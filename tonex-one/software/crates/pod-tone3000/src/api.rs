@@ -244,12 +244,26 @@ fn safe_name(s: &str) -> String {
     }
 }
 
+/// The extension a model's name or URL gives it (`nam`, `wav` or `json`), if either names one.
+fn named_ext(model: &Model) -> Option<String> {
+    let ext_of = |s: &str| s.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| matches!(e.as_str(), "nam" | "wav" | "json"));
+    let url_file = model.model_url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("");
+    ext_of(&model.name).or_else(|| ext_of(url_file))
+}
+
+/// Whether downloading `model` gives an IR (a `.wav`) rather than a NAM capture, judged before
+/// downloading: from its name or URL, else from the tone's format. Matches `file_name`.
+pub fn is_ir(tone: &Tone, model: &Model) -> bool {
+    match named_ext(model) {
+        Some(ext) => ext == "wav",
+        None => tone.format.as_deref() == Some("ir"),
+    }
+}
+
 /// The model's own name with the right extension: from the name, the URL, or the contents
 /// (a `.nam` file is JSON; an IR is a RIFF/WAVE file).
 fn file_name(tone: &Tone, model: &Model, bytes: &[u8]) -> String {
-    let ext_of = |s: &str| s.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| matches!(e.as_str(), "nam" | "wav" | "json"));
-    let url_file = model.model_url.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("");
-    let ext = ext_of(&model.name).or_else(|| ext_of(url_file)).unwrap_or_else(|| {
+    let ext = named_ext(model).unwrap_or_else(|| {
         if bytes.starts_with(b"RIFF") || tone.format.as_deref() == Some("ir") {
             "wav".into()
         } else {
@@ -285,5 +299,20 @@ mod tests {
         assert_eq!(file_name(&Tone::default(), &m("Clean", "https://x/files/abc.nam?sig=1"), b"{"), "Clean.nam");
         assert_eq!(file_name(&tone, &m("4x12 / SM57", "https://x/abc"), b"RIFF"), "4x12 _ SM57.wav");
         assert_eq!(file_name(&Tone::default(), &m("", "https://x/abc"), b"{"), "model-3.nam");
+    }
+
+    /// The window labels a download "Cab" or "NAM" before it's fetched (#30): from the name or
+    /// URL, else the tone's format, the same way `file_name` names the file afterwards.
+    #[test]
+    fn is_ir_is_known_before_downloading() {
+        let ir_tone = Tone { format: Some("ir".into()), ..Tone::default() };
+        let nam_tone = Tone { format: Some("nam".into()), ..Tone::default() };
+        let m = |name: &str, url: &str| Model { id: 3, name: name.into(), model_url: url.into(), ..Model::default() };
+        assert!(is_ir(&nam_tone, &m("4x12 V30.wav", "https://x/a")));
+        assert!(is_ir(&Tone::default(), &m("4x12", "https://x/files/abc.WAV?sig=1#t")));
+        assert!(is_ir(&ir_tone, &m("4x12 / SM57", "https://x/abc")));
+        assert!(!is_ir(&ir_tone, &m("Crunch.nam", "https://x/abc")));
+        assert!(!is_ir(&nam_tone, &m("Crunch", "https://x/abc")));
+        assert!(!is_ir(&Tone::default(), &m("Crunch", "https://x/abc")));
     }
 }

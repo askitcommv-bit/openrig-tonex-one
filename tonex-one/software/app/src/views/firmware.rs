@@ -265,6 +265,7 @@ fn backup_file_strip(
     label_col: Color32,
     monospace: bool,
     hover_tip: Option<&str>,
+    file: Option<&std::path::Path>,
     out: &mut Vec<Intent>,
 ) {
     let strip_w = ui.available_width();
@@ -313,9 +314,25 @@ fn backup_file_strip(
                         if monospace {
                             rt = rt.monospace();
                         }
-                        let resp = ui.add(egui::Label::new(rt).truncate());
-                        if let Some(tip) = hover_tip {
-                            resp.on_hover_text(tip);
+                        // The backup's name opens its folder, the file selected.
+                        let sense = if file.is_some() { egui::Sense::click() } else { egui::Sense::hover() };
+                        let mut resp = ui.add(egui::Label::new(rt).truncate().sense(sense));
+                        if file.is_some() && resp.hovered() {
+                            ui.painter().hline(resp.rect.x_range(), resp.rect.bottom(), Stroke::new(1.0_f32, label_col));
+                            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                        let tip = match (hover_tip, file) {
+                            (Some(t), Some(_)) => Some(format!("{t}
+Click to show it in its folder")),
+                            (Some(t), None) => Some(t.to_string()),
+                            (None, _) => None,
+                        };
+                        let resp = match tip {
+                            Some(t) => resp.on_hover_text(t),
+                            None => resp,
+                        };
+                        if let Some(f) = file.filter(|_| resp.clicked()) {
+                            out.push(Intent::FirmwareShowBackupFile(f.to_path_buf()));
                         }
                     });
                 });
@@ -698,6 +715,7 @@ pub fn show(
                             theme::OK,
                             true,
                             Some(&tip),
+                            Some(path.as_path()),
                             out,
                         );
                     }
@@ -725,6 +743,7 @@ pub fn show(
                                 theme::TEXT,
                                 true,
                                 Some(&tip),
+                                Some(path.as_path()),
                                 out,
                             );
                         } else {
@@ -735,6 +754,7 @@ pub fn show(
                                 "No local backup yet — run Backup Now or load a saved one.",
                                 theme::MUTED,
                                 false,
+                                None,
                                 None,
                                 out,
                             );

@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "openrig-core"
-version = "1.25.1"
+version = "1.25.2"
 dependencies = [
  "anyhow",
  "eframe",
