@@ -55,7 +55,6 @@ enum Event {
 /// A file from TONE3000 on this computer.
 pub struct Local {
     pub path: PathBuf,
-    #[allow(dead_code)]
     pub kind: ChainKind,
     pub credit: Provenance,
 }

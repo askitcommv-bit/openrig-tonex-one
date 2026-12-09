@@ -25,6 +25,9 @@ pub struct TonexOneRig {
     /// "Send to controller displays": preset names, numbers and lights to MIDI outputs.
     displays: crate::controller_displays::Displays,
     tone3000: Tone3000,
+    /// TONE3000 IR downloads waiting to load (slot, cab, path) while a cab-IR question is open,
+    /// so a download finishing in the background never replaces the question on screen.
+    pending_ir_downloads: std::collections::VecDeque<(u8, u8, String)>,
     tonex: crate::tonex::TonexManager,
     fw_boot: crate::sdp::FirmwareBootState,
     ui: UiState,
@@ -124,6 +127,7 @@ impl RigModule for TonexOneRig {
                 crate::controller_displays::Displays::load(Arc::new(move || ctx.request_repaint()))
             },
             tone3000: Tone3000::new(cc.egui_ctx.clone()),
+            pending_ir_downloads: Default::default(),
             tonex: crate::tonex::TonexManager::new(cc.egui_ctx.clone()),
             fw_boot: crate::sdp::FirmwareBootState::new(),
             ui: UiState::default(),
@@ -247,11 +251,14 @@ impl RigModule for TonexOneRig {
                     self.tonex.upload_file_unit(slot, unit, &path);
                 }
                 pod_device::hub::ChainKind::Ir => {
-                    self.tonex.apply(crate::tonex::TonexIntent::PickIrFile {
-                        slot,
-                        cab_unit: unit,
-                    });
+                    // Load the IR just downloaded (not a file dialog): target 1 / 2 is Cab 1 / 2.
+                    self.pending_ir_downloads.push_back((slot, unit, path));
                 }
+            }
+        }
+        if self.tonex.ir_prompt.is_none() {
+            if let Some((slot, cab_unit, path)) = self.pending_ir_downloads.pop_front() {
+                self.tonex.apply(crate::tonex::TonexIntent::LoadIrFile { slot, cab_unit, path });
             }
         }
 
