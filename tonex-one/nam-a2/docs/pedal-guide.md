@@ -2,7 +2,7 @@
 
 Reference for the user guide (askit website, `website/includes/openrig_pedal_guide.php`) and support answers. Written from the firmware source (`fw/main.c`, `fw/pedal_ui.c`, `fw/looper.c`, `fw/freeze.c`, `fw/dsp.c`, `fw/fx.c`, `fw/usb_role.c`, `fw/usb_host.c`), so it describes what the pedal really does. Keep it in step with the firmware: when a behaviour changes, change this file in the same commit, and the website guide with it.
 
-Versions: this describes firmware **v1.3.51**, which OpenRig **v1.4.81** installs. A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
+Versions: this describes firmware **v1.3.51**, which OpenRig **v1.4.83** installs. A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
 
 ## Footswitch (stomp)
 
