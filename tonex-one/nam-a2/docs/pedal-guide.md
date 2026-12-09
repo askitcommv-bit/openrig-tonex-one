@@ -2,7 +2,7 @@
 
 Reference for the user guide (askit website, `website/includes/openrig_pedal_guide.php`) and support answers. Written from the firmware source (`fw/main.c`, `fw/pedal_ui.c`, `fw/looper.c`, `fw/freeze.c`, `fw/dsp.c`, `fw/fx.c`, `fw/usb_role.c`, `fw/usb_host.c`), so it describes what the pedal really does. Keep it in step with the firmware: when a behaviour changes, change this file in the same commit, and the website guide with it.
 
-Versions: this describes firmware **v1.3.50**, which OpenRig **v1.4.80** installs. A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
+Versions: this describes firmware **v1.3.51**, which OpenRig **v1.4.81** installs. A version in the text ("v1.3.6") marks the firmware that added a feature; an older firmware doesn't have it.
 
 ## Footswitch (stomp)
 
@@ -203,6 +203,22 @@ OpenRig says so when a preset is at a limit, and changes nothing. A third delay,
 - **v1.3.46: Feedbacker**: amp-style feedback that blooms out of a held note, at the fundamental, an octave, an octave and a fifth or two octaves, by itself (Auto) or while a mapped button is held (Hold), with level, onset, sensitivity and drift.
 - **Acoustic Sim v2** (v1.3.19, installed from v1.3.24): Dreadnought, Jumbo, Parlor, Nylon, 12-String Dread, 12-String Jumbo; Body, Tone, Piezo (blends the octave and unison strings on the 12-strings), Level ±12 dB.
 
+## Outputs: what the computer records and what you hear (v1.3.51)
+
+The pedal sends its sound two ways: over **USB to the computer** (what a DAW records; on Windows the "ToneX One Line Out" device) and to the **headphones / line out** jack. From v1.3.51 each one has its own setting, in OpenRig's OUTPUT card under **Pedal outputs**:
+- **Stereo amp:** your full rig, amp and effects, on both sides (the default for both).
+- **L amp · R dry:** left your rig, right the clean guitar (DI). On USB it records both at once, to re-amp or use plugins later.
+- **Stereo dry:** the clean guitar on both sides. On USB it feeds amp plugins in the DAW.
+- **None:** silence on that output.
+
+**Global or Per preset.** Each output is set per row to **Global** or **Per preset**. All presets on Global share one value: change it on any of them and every Global preset follows, at once, and the pedal keeps it through power-off. A preset on **Per preset** keeps its own choice, which starts from what was playing when you switched it; it's part of the preset, so save the preset to keep it. Switching a preset back to Global makes it play the shared value again. Preset changes from the footswitch, a MIDI controller or OpenRig all follow the setting, and a change fades over about 5 ms, so it doesn't click.
+
+**Hear the computer on the headphones.** **Mix in computer playback** (on by default, under the Headphones row) adds what the computer plays (the DAW, plugins, backing tracks) to the headphones / line out. It's one setting for the whole pedal. While USB re-amp is on, the computer's sound goes into the amp instead and isn't mixed in.
+
+**Direct monitoring off (monitor through your plugins):** set **Headphones / line out** to **None** and leave **Mix in computer playback** on. You then hear only what the computer plays back, your plugins included, while **USB to computer** still sends the guitar (Stereo dry for amp plugins). Listening through the computer adds its round trip: about 50 ms measured on Windows, nearly all of it in the computer's USB audio driver (at most about 8 ms is in the pedal).
+
+**Your presets sound as before.** Presets made before v1.3.51 load unchanged: stereo-wet presets start on Global (Stereo amp), and wet-left / dry-right presets keep that on both outputs as their own setting. The choices live in each preset's existing output byte, so the preset layout is unchanged. OpenRig greys the rows out with older firmware and says which version to install. For controller builders: SysEx SET_PARAM 37 (USB mode), 38 (Headphones mode), 39 / 40 (their Per preset flags) and 41 (playback mix); see `docs/sysex-protocol.md`.
+
 ## MIDI mappings on the pedal
 
 OpenRig maps MIDI notes, CCs and program changes to pedal functions (right-click an effect, knob or preset, then press the controller button). Up to **64 mappings are stored on the pedal** and work without the computer. What a mapping can do: select a preset, next / previous preset, bypass, tuner, trails, an effect on or off, an effect parameter or knob value (continuous, e.g. a fader or expression pedal), footswitch mode, A/B split on or off and its blend, save the preset, and **v1.3.26** Freeze (follows press and release, so it holds in Momentary mode), **v1.3.29** Kill Dry on/off, and **v1.3.40** the looper (each loop's record / play / mute, stop, clear and volume, **v1.3.41** its bass / mid / treble, and all loops' play / stop and clear; a mapped loop button lights while that loop records or plays) and auto-save on/off (right-click the Auto-save button; lit while on).
@@ -219,7 +235,7 @@ Mappings that only the app can do (tap tempo, A/B compare, the DI looper, showin
 
 **Controller displays (OpenRig v1.4.66).** OpenRig can send the preset name, its number, the setlist name and the on/off state of mapped buttons to any MIDI output, for controllers with a display or lights: MIDI pill → "Send to controller displays…". Each message is written the way the controller's manual describes it, so nothing is built in for one brand. This runs in OpenRig on the computer: the pedal doesn't send names to a controller plugged into it.
 
-**Controllers in the pedal's USB port (v1.3.46).** A controller that acts as a USB host, plugged into the pedal's USB-C port in place of the computer (for example an ESP32 touchscreen board from the TonexOneController project), speaks the pedal's public SysEx controller protocol: it picks presets and shows their names, sets the 23 parameters, switches effect blocks and sets their four settings, and can show the tuner, meters and looper. Its edits count as edits made on the pedal, so auto-save keeps them when it's on. The pedal refuses OpenRig's own commands (firmware install, backups, uploads) from anything that hasn't declared itself the editor. OpenRig writes preset names to the pedal on save and rename, which is what a controller shows. The protocol, for people building controllers: `docs/sysex-protocol.md` and `docs/sysex-catalog.json`.
+**Controllers in the pedal's USB port (v1.3.46).** A controller that acts as a USB host, plugged into the pedal's USB-C port in place of the computer (for example an ESP32 touchscreen board from the TonexOneController project), speaks the pedal's public SysEx controller protocol: it picks presets and shows their names, sets the 28 parameters, switches effect blocks and sets their four settings, and can show the tuner, meters and looper. Its edits count as edits made on the pedal, so auto-save keeps them when it's on. The pedal refuses OpenRig's own commands (firmware install, backups, uploads) from anything that hasn't declared itself the editor. OpenRig writes preset names to the pedal on save and rename, which is what a controller shows. The protocol, for people building controllers: `docs/sysex-protocol.md` and `docs/sysex-catalog.json`.
 
 Before v1.3.46 the pedal answered MIDI by itself, without a mapping: program change 0 to 15 = preset 1 to 16, and this chart on any channel. OpenRig's MIDI pill has two **Quick setup** rows that bring either back as ordinary mappings on the channel you pick ("Map presets to Program Change 0–15", "Restore the classic CC chart"), each with a "What it maps" list; a function you already mapped keeps its mapping. The pedal also used to send these CCs (and a program change on a preset switch) to the computer when something changed on it; from v1.3.46 it reports to OpenRig in SysEx only.
 
