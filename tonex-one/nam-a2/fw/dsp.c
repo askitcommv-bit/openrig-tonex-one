@@ -10,12 +10,17 @@
 #include "codec.h"
 #include "tuner.h"
 #include "sw_fade.h"
+#include "tempo.h"
+#include "ptype.h"
 #include "nam_plan.h"
 #include "nam_dcb.h"
 #include "sw_keep.h"
 #include "out_route.h"
+#include "usb_dev.h"
+#include "cold.h"
 #include "../deps/tone3000-embedded/engines/cortex-m7/a2lite/nam_a2lite.h"
 #include "nam_loader.h"
+#include "spectrum.h"
 #include "../deps/tone3000-embedded/namb/namb_reader.h"
 #include <stddef.h>
 
@@ -56,7 +61,10 @@ static void apply_output_hold(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK
  *   0x20271600: 20 shared 1024-sample Cab IRs (20 x 2080 B = 41,600 B -> 0x2027B880 < 0x2027D000!)
  *   0x2027B880: 16 per-slot 4-Tap per-tap settings (16 x 46 B = 736 B -> 0x2027BB60; v1.3.46). Flash
  *               saved by older firmware holds 0xFF / 0 here: no MTAP_MAGIC, so every delay plays the
- *               original taps. The persisted pool ends at 0x2027BFFF (QSPI_PERSIST_POOL_LEN). */
+ *               original taps.
+ *   0x2027BB60: 16 per-slot tempo sync (16 x 16 B = 256 B -> 0x2027BC60; v1.3.52). No TEMPO_CFG_MAGIC
+ *               (flash saved by older firmware) = every block Free.
+ *   The persisted pool ends at 0x2027BFFF (QSPI_PERSIST_POOL_LEN). */
 static preset_slot_t       * const SLOTS         = (preset_slot_t *)0x20248000u;
 static fx_tone_cfg_t       * const FX_TONE_SLOTS = (fx_tone_cfg_t *)0x20248C40u;
 static eq_cut_cfg_t        * const EQ_CUT_SLOTS  = (eq_cut_cfg_t *)0x20248CC0u;
@@ -65,6 +73,7 @@ static eq_ext_cfg_t        * const EQ_SLOTS      = (eq_ext_cfg_t *)0x20248E00u;
 static capture_pool_slot_t * const CAP_POOL      = (capture_pool_slot_t *)0x20249000u;
 static cab_ir_pool_slot_t  * const IR_POOL       = (cab_ir_pool_slot_t *)0x20271600u;
 static mtap_cfg_t          * const MTAP_SLOTS    = (mtap_cfg_t *)0x2027B880u;
+static tempo_cfg_t         * const TEMPO_SLOTS   = (tempo_cfg_t *)0x2027BB60u;
 
 typedef char slots_fx_tone_overlap_check[(DSP_NUM_SLOTS * sizeof(preset_slot_t) <= 0x0C40u) ? 1 : -1];
 typedef char fx_tone_size_check[(sizeof(fx_tone_cfg_t) == 8u) ? 1 : -1];
@@ -74,7 +83,10 @@ static void eq_cut_default(eq_cut_cfg_t *c);
 typedef char knob_map_size_check[(sizeof(knob_map_t) == 16u) ? 1 : -1];
 typedef char eq_ext_size_check[(sizeof(eq_ext_cfg_t) == 32u) ? 1 : -1];
 typedef char mtap_size_check[(sizeof(mtap_cfg_t) == 46u) ? 1 : -1];
-typedef char mtap_fits_check[(0x2027B880u + DSP_NUM_SLOTS * sizeof(mtap_cfg_t) <= 0x2027C000u) ? 1 : -1];
+typedef char mtap_fits_check[(0x2027B880u + DSP_NUM_SLOTS * sizeof(mtap_cfg_t) <= 0x2027BB60u) ? 1 : -1];
+typedef char tempo_size_check[(sizeof(tempo_cfg_t) == 16u) ? 1 : -1];
+typedef char tempo_fits_check[(0x2027BB60u + DSP_NUM_SLOTS * sizeof(tempo_cfg_t) <= 0x2027C000u) ? 1 : -1];
+
 
 /* TWO hot zero-wait DTCM NAM A2-Lite engines (e.g. NAM 2 = Pedal Capture -> NAM 1 = Amp Capture,
  * or in single-NAM rigs the spare engine runs zero-gap background prewarm for instant switching!) */
@@ -225,22 +237,59 @@ static void assign_time_fx_instances(const fx_block_t *fx, const mtap_cfg_t *mt)
 }
 
 static dsp_state_t g_dsp __attribute__((section(".dtcm")));
+
+/* ---- Tempo sync, per slot (v1.3.52). Cold: none of it runs at audio rate. ---- */
+COLD_TEXT static void tempo_cfg_default(tempo_cfg_t *t) {
+    memset(t, 0, sizeof(*t)); /* TEMPO_FREE everywhere */
+    t->magic = TEMPO_CFG_MAGIC;
+}
+
+/* Slot's tempo sync as dsp_select_slot puts it live (defaults for flash saved by older firmware). */
+COLD_TEXT static void tempo_slot_read(int slot, tempo_cfg_t *out) {
+    if (TEMPO_SLOTS[slot].magic == TEMPO_CFG_MAGIC) {
+        *out = TEMPO_SLOTS[slot];
+        for (int i = 0; i < FX_NUM_BLOCKS; i++) out->div[i] = tempo_div_valid(out->div[i]);
+        out->rsv = 0u;
+    } else {
+        tempo_cfg_default(out);
+    }
+}
+
+COLD_TEXT static void tempo_slot_load(int slot) {
+    tempo_slot_read(slot, &g_dsp.tempo);
+    TEMPO_SLOTS[slot] = g_dsp.tempo;
+}
+
+COLD_TEXT static void tempo_slot_save(int slot) { TEMPO_SLOTS[slot] = g_dsp.tempo; }
+COLD_TEXT static void tempo_slot_clear(int slot) { tempo_cfg_default(&TEMPO_SLOTS[slot]); }
+COLD_TEXT static void tempo_slot_copy(int src, int dst) { TEMPO_SLOTS[dst] = TEMPO_SLOTS[src]; }
+
+COLD_TEXT static void tempo_init_all(void) {
+    for (int i = 0; i < DSP_NUM_SLOTS; i++) tempo_cfg_default(&TEMPO_SLOTS[i]);
+    tempo_cfg_default(&g_dsp.tempo);
+    g_dsp.bpm_x10 = (uint16_t)TEMPO_X10_DEFAULT;
+}
 static float g_meter_in_hold  = 0.0f;
 static float g_meter_out_hold = 0.0f;
 
-/* Stereo int16 ring buffer from DSP -> USB Audio IN (512 stereo frames) */
-#define RING_FRAMES 512u
-#define RING_MASK   (RING_FRAMES - 1u)
-static int16_t  g_ring_l[RING_FRAMES] __attribute__((section(".dtcm")));
-static int16_t  g_ring_r[RING_FRAMES] __attribute__((section(".dtcm")));
-static uint32_t g_ring_wr = 0;
-static uint32_t g_ring_rd = 0;
+/* DSP -> USB Audio IN: 24-bit samples (right-justified in int32), 256 stereo frames (5.3 ms; UAC1
+ * keeps at most 192, UAC2 about 1 ms). Single producer (the DSP) and single consumer (the UAC1
+ * poll or the UAC2 interrupt), hence the volatile indices. */
+#define TX_RING_FRAMES 256u
+#define TX_RING_MASK   (TX_RING_FRAMES - 1u)
+static int32_t  g_ring_l[TX_RING_FRAMES] __attribute__((section(".dtcm")));
+static int32_t  g_ring_r[TX_RING_FRAMES] __attribute__((section(".dtcm")));
+static volatile uint32_t g_ring_wr = 0;
+static volatile uint32_t g_ring_rd = 0;
+#define TX_FULL_SCALE 8388352.0f /* 2^23 - 256: the same headroom the 16-bit path had (32760) */
 
 /* Stereo float ring buffer from USB Audio OUT (Windows Speakers) -> DSP/Headphones (512 frames) */
+#define RING_FRAMES 512u
+#define RING_MASK   (RING_FRAMES - 1u)
 static float    g_usb_rx_l[RING_FRAMES] __attribute__((section(".dtcm")));
 static float    g_usb_rx_r[RING_FRAMES] __attribute__((section(".dtcm")));
-static uint32_t g_usb_rx_wr = 0;
-static uint32_t g_usb_rx_rd = 0;
+static volatile uint32_t g_usb_rx_wr = 0;
+static volatile uint32_t g_usb_rx_rd = 0;
 static int      g_hw_clock_seen = 0;
 
 /* ============================================================================
@@ -1554,6 +1603,8 @@ int dsp_select_slot(int slot) {
         mtap_cfg_default(&g_dsp.mtap); /* flash saved by older firmware: original taps */
         MTAP_SLOTS[slot] = g_dsp.mtap;
     }
+    tempo_slot_load(slot);
+    if (cold_code_ready()) pt_slot_load(slot); /* the types its blocks played before (v1.3.55) */
     if (KNOB_SLOTS[slot].magic == KNOB_MAP_MAGIC) {
         knob_map_validate(&g_dsp.knobs, &KNOB_SLOTS[slot]); /* re-validates all 4 knobs x 2 layers */
     } else {
@@ -1576,6 +1627,7 @@ int dsp_select_slot(int slot) {
             g_dsp.fx[i].enabled = prev_en;
         }
     }
+    (void)dsp_tempo_apply(); /* synced blocks come in on the beat, not at their stored time */
     if (!g_hw_clock_seen) {
         cab_ir_set_mic_cfg(0, &g_dsp.cab_mic[0]);
         cab_ir_set_mic_cfg(1, &g_dsp.cab_mic[1]);
@@ -1611,6 +1663,8 @@ void dsp_save_params_to_slot(int slot) {
     EQ_CUT_SLOTS[slot] = g_dsp.eq_cut;
     FX_TONE_SLOTS[slot] = g_dsp.fx_tone;
     MTAP_SLOTS[slot] = g_dsp.mtap;
+    tempo_slot_save(slot);
+    if (cold_code_ready()) pt_slot_save(slot);
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
         s->chain_order[i] = g_dsp.chain_order[i];
         s->block_lane[i]  = g_dsp.block_lane[i];
@@ -1650,6 +1704,7 @@ int dsp_slot_view(int slot, dsp_state_t *out) {
     else fx_tone_default(&out->fx_tone);
     if (MTAP_SLOTS[slot].magic == MTAP_MAGIC)         out->mtap = MTAP_SLOTS[slot];
     else mtap_cfg_default(&out->mtap);
+    tempo_slot_read(slot, &out->tempo);
     if (KNOB_SLOTS[slot].magic == KNOB_MAP_MAGIC)     out->knobs  = KNOB_SLOTS[slot];
     else knob_map_default(&out->knobs);
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
@@ -1681,6 +1736,8 @@ int dsp_clear_slot(int slot) {
     eq_cut_default(&EQ_CUT_SLOTS[slot]);
     fx_tone_default(&FX_TONE_SLOTS[slot]);
     mtap_cfg_default(&MTAP_SLOTS[slot]);
+    tempo_slot_clear(slot);
+    if (cold_code_ready()) pt_slot_clear(slot);
     return 1;
 }
 
@@ -1710,6 +1767,8 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     EQ_CUT_SLOTS[dst_slot] = EQ_CUT_SLOTS[src_slot];
     FX_TONE_SLOTS[dst_slot] = FX_TONE_SLOTS[src_slot];
     MTAP_SLOTS[dst_slot] = MTAP_SLOTS[src_slot];
+    tempo_slot_copy(src_slot, dst_slot);
+    if (cold_code_ready()) pt_slot_copy(src_slot, dst_slot);
     dst->nam1_cap_idx = DSP_CAP_NONE;
     dst->nam2_cap_idx = prev_nam2_cap;
     dst->cab1_ir_idx  = CAB_IR_NONE;
@@ -1916,9 +1975,16 @@ int dsp_live_differs_from_slot(int slot) {
     if (bytes_differ(g_dsp.chain_order, s->chain_order, sizeof(s->chain_order)) ||
         bytes_differ(g_dsp.block_lane, s->block_lane, sizeof(s->block_lane)) ||
         bytes_differ(&g_dsp.split, &s->split, sizeof(s->split)) ||
-        bytes_differ(g_dsp.cab_mic, s->cab_mic, sizeof(s->cab_mic)) ||
-        bytes_differ(g_dsp.fx, s->fx, sizeof(s->fx)))
+        bytes_differ(g_dsp.cab_mic, s->cab_mic, sizeof(s->cab_mic)))
         return 1;
+    tempo_cfg_t t;
+    tempo_slot_read(slot, &t);
+    if (bytes_differ(&g_dsp.tempo, &t, sizeof(t))) return 1;
+    for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+        fx_block_t b = g_dsp.fx[i];
+        if (t.div[i] != TEMPO_FREE) b.p[0] = s->fx[i].p[0]; /* follows the tempo: not an edit (v1.3.52) */
+        if (bytes_differ(&b, &s->fx[i], sizeof(b))) return 1;
+    }
     knob_map_t k;
     if (KNOB_SLOTS[slot].magic == KNOB_MAP_MAGIC) knob_map_validate(&k, &KNOB_SLOTS[slot]);
     else knob_map_default(&k);
@@ -1999,6 +2065,61 @@ COLD_TEXT void dsp_get_mtap(int slot_or_live, mtap_cfg_t *out) {
     const mtap_cfg_t *src = (slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) ? &MTAP_SLOTS[slot_or_live] : &g_dsp.mtap;
     if (src->magic == MTAP_MAGIC) *out = *src;
     else mtap_cfg_default(out);
+}
+
+/* ---- Tempo (v1.3.52) ---- */
+COLD_TEXT void dsp_set_tempo_div(int slot_or_live, uint8_t block, uint8_t div) {
+    if (block >= FX_NUM_BLOCKS) return;
+    div = tempo_div_valid(div);
+    if (slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
+        tempo_cfg_t t;
+        tempo_slot_read(slot_or_live, &t);
+        t.div[block] = div;
+        TEMPO_SLOTS[slot_or_live] = t;
+        if ((uint8_t)slot_or_live == g_dsp.active_slot) g_dsp.tempo.div[block] = div;
+    } else {
+        g_dsp.tempo.div[block] = div;
+    }
+}
+
+COLD_TEXT void dsp_set_bpm(uint16_t bpm_x10) { g_dsp.bpm_x10 = tempo_clamp_x10(bpm_x10); }
+
+/* What a block of category cat follows: its Delay Time, Mod Rate or Mod 2 Rate. */
+COLD_TEXT static uint8_t tempo_kind(uint8_t cat) {
+    return (cat == FXCAT_DELAY) ? (uint8_t)TEMPO_KIND_DELAY : (cat == FXCAT_MOD) ? (uint8_t)TEMPO_KIND_MOD
+         : (cat == FXCAT_MOD2) ? (uint8_t)TEMPO_KIND_MOD2 : (uint8_t)TEMPO_KIND_NONE;
+}
+
+/* Recomputed from scratch each time, so a model change, the SDRAM delays or a BPM change are all
+ * followed without any of them having to remember tempo sync. */
+COLD_TEXT int dsp_tempo_apply(void) {
+    int changed = 0;
+    const int sdram = fx_delay_sdram_ready();
+    for (uint8_t b = 0; b < FX_NUM_BLOCKS; b++) {
+        uint8_t div = g_dsp.tempo.div[b];
+        if (div == TEMPO_FREE) continue;
+        uint8_t model = g_dsp.fx[b].model;
+        uint8_t kind = tempo_kind(fx_effective_cat(b, model));
+        if (kind == TEMPO_KIND_NONE) continue; /* the slot holds another effect now: nothing to follow */
+        uint8_t p0 = tempo_block_p0(kind, fx_sub_model(model), sdram, div, g_dsp.bpm_x10);
+        if (g_dsp.fx[b].p[0] != p0) { g_dsp.fx[b].p[0] = p0; changed = 1; }
+    }
+    return changed;
+}
+
+/* A tap sets each Delay on Free to one beat (a quarter note) of bpm_x10. Its Time stays the player's
+ * to turn afterwards; a Mod on Free keeps its own Rate (v1.3.52). 1 = a Time changed. */
+COLD_TEXT int dsp_tempo_tap_free(uint16_t bpm_x10) {
+    int changed = 0;
+    const int sdram = fx_delay_sdram_ready();
+    for (uint8_t b = 0; b < FX_NUM_BLOCKS; b++) {
+        if (g_dsp.tempo.div[b] != TEMPO_FREE) continue;
+        uint8_t model = g_dsp.fx[b].model;
+        if (tempo_kind(fx_effective_cat(b, model)) != TEMPO_KIND_DELAY) continue;
+        uint8_t p0 = tempo_block_p0(TEMPO_KIND_DELAY, fx_sub_model(model), sdram, TEMPO_QUARTER, bpm_x10);
+        if (g_dsp.fx[b].p[0] != p0) { g_dsp.fx[b].p[0] = p0; changed = 1; }
+    }
+    return changed;
 }
 
 static inline int knob_target_valid(uint8_t blk, uint8_t pid) {
@@ -2210,10 +2331,11 @@ void dsp_set_ext_stomp_cfg(uint8_t count, uint8_t led_mode, const uint8_t bank_c
     }
 }
 
-void dsp_set_fx_param(uint8_t block, uint8_t pidx, uint8_t val) {
+COLD_TEXT void dsp_set_fx_param(uint8_t block, uint8_t pidx, uint8_t val) {
     if (block >= FX_NUM_BLOCKS || pidx >= 4u) return;
     val &= 0x7Fu;
     g_dsp.fx[block].p[pidx] = val;
+    if (pidx == 0u) g_dsp.tempo.div[block] = TEMPO_FREE; /* Time / Rate set by hand: off the beat */
     /* Keep legacy CC 14..17 state mirrored when editing NAM1 gain or EQ bands */
     float fn = (float)val * (1.0f / 127.0f);
     if (block == FX_NAM1 && pidx == 0u) g_dsp.gain   = fn;
@@ -2310,6 +2432,8 @@ void dsp_init(void) {
     fx_tone_default(&g_dsp.fx_tone);
     fx_set_tone_cfg(&g_dsp.fx_tone);
     mtap_cfg_default(&g_dsp.mtap);
+    tempo_init_all();
+    if (cold_code_ready()) pt_init(); /* no per-type memory (v1.3.55) */
     fx_eq_ext_default(&g_dsp.eq_ext);
     knob_map_default(&g_dsp.knobs);
     for (int i = 0; i < DSP_CAP_POOL_SIZE; i++) CAP_POOL[i].valid = 0;
@@ -2540,9 +2664,9 @@ static inline void apply_env(float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
     }
 }
 
-static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
-                             const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
-                             const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
+static void run_block_dsp(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+                          const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
+                          const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
     uint8_t cat = fx_effective_cat(blk, fb->model);
 
     /* Pre-trails stage RIGHT BEFORE the first Delay / Reverb: the preset-switch fade (so no click
@@ -2570,6 +2694,10 @@ static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP
         /* A Feedbacker switched off mid-howl fades out instead of cutting off with a click */
         if (cat == FXCAT_FEEDBACK && feedback_ringing(fx_slot_index(blk))) {
             feedback_process(fx_slot_index(blk), bl, br, fb, 0);
+        }
+        /* A Pitch Glide switched off glides back to unison, then keeps its ring fresh */
+        if (cat == FXCAT_PITCH && fx_sub_model(fb->model) == 7u) {
+            fx_process_pitch(fx_slot_index(blk), inst, bl, br, fb);
         }
         return;
     }
@@ -2623,6 +2751,19 @@ static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP
         break;
     default: break;
     }
+}
+
+/* One block of the chain; the block OpenRig's EQ graph shows (spectrum.h) is captured around it. */
+static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+                             const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
+                             const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
+    if (blk != g_spec_block || !ext_itcm_ready()) {
+        run_block_dsp(blk, bl, br, fb, nam1_ok, nam2_ok, pre_env, pre_applied);
+        return;
+    }
+    spectrum_capture(0, bl, br, DSP_BLOCK_SIZE);
+    run_block_dsp(blk, bl, br, fb, nam1_ok, nam2_ok, pre_env, pre_applied);
+    spectrum_capture(1, bl, br, DSP_BLOCK_SIZE);
 }
 
 /* Output modes (v1.3.51, out_route.h): amp share of USB L/R and Headphones L/R, and the
@@ -2723,8 +2864,8 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
             for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
                 if (dac_l) dac_l[i] = 0.0f;
                 if (dac_r) dac_r[i] = 0.0f;
-                if ((uint32_t)(g_ring_wr - g_ring_rd) < RING_FRAMES) {
-                    uint32_t idx = g_ring_wr & RING_MASK;
+                if ((uint32_t)(g_ring_wr - g_ring_rd) < TX_RING_FRAMES) {
+                    uint32_t idx = g_ring_wr & TX_RING_MASK;
                     g_ring_l[idx] = 0;
                     g_ring_r[idx] = 0;
                     g_ring_wr++;
@@ -2915,11 +3056,11 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         if (dac_l) dac_l[i] = limit_clean((d + g_out_w[2] * (yl - d)) * g_out_w[4]);
         if (dac_r) dac_r[i] = limit_clean((d + g_out_w[3] * (yr - d)) * g_out_w[4]);
 
-        int16_t s_l = (int16_t)(limit_clean(d + g_out_w[0] * (yl - d)) * (32760.0f * g_out_w[5]));
-        int16_t s_r = (int16_t)(limit_clean(d + g_out_w[1] * (yr - d)) * (32760.0f * g_out_w[5]));
+        int32_t s_l = (int32_t)(limit_clean(d + g_out_w[0] * (yl - d)) * (TX_FULL_SCALE * g_out_w[5]));
+        int32_t s_r = (int32_t)(limit_clean(d + g_out_w[1] * (yr - d)) * (TX_FULL_SCALE * g_out_w[5]));
 
-        if ((uint32_t)(g_ring_wr - g_ring_rd) < RING_FRAMES) {
-            uint32_t idx = g_ring_wr & RING_MASK;
+        if ((uint32_t)(g_ring_wr - g_ring_rd) < TX_RING_FRAMES) {
+            uint32_t idx = g_ring_wr & TX_RING_MASK;
             g_ring_l[idx] = s_l;
             g_ring_r[idx] = s_r;
             g_ring_wr++;
@@ -2949,6 +3090,18 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     g_dsp.cpu_pct_x10 = cyc / 600u;
 }
 
+/* USB playback ring events since the last clear (usb_uac2_stats_t out_dry / out_drop). */
+static uint32_t g_usb_out_dry, g_usb_out_slips, g_usb_out_recentres;
+
+COLD_TEXT void dsp_usb_out_events(uint32_t *dry, uint32_t *drop) {
+    *dry = g_usb_out_dry;
+    *drop = (g_usb_out_slips & 0xFFFFu) | (g_usb_out_recentres << 16);
+}
+
+COLD_TEXT void dsp_usb_out_events_clear(void) {
+    g_usb_out_dry = g_usb_out_slips = g_usb_out_recentres = 0u;
+}
+
 void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP_BLOCK_SIZE],
                           float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
     g_hw_clock_seen = 1;
@@ -2968,11 +3121,14 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
     if (avail > 384u) {
         g_usb_rx_rd = g_usb_rx_wr - 144u;
         avail = 144u;
+        g_usb_out_recentres++;
     } else if (avail > 240u) {
         /* Drop 1 single sample gently to absorb clock drift without audible click */
         g_usb_rx_rd++;
         avail--;
+        g_usb_out_slips++;
     }
+    if (g_usb_primed && avail < DSP_BLOCK_SIZE) g_usb_out_dry++;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         if (avail > 0u) {
             uint32_t idx = g_usb_rx_rd & RING_MASK;
@@ -3100,9 +3256,9 @@ void dsp_on_usb_audio_tx(int16_t *stereo_out, int num_frames) {
 
     for (int i = 0; i < num_frames; i++) {
         if (avail > 0u) {
-            uint32_t idx = g_ring_rd & RING_MASK;
-            stereo_out[i * 2]     = g_ring_l[idx];
-            stereo_out[i * 2 + 1] = g_ring_r[idx];
+            uint32_t idx = g_ring_rd & TX_RING_MASK;
+            stereo_out[i * 2]     = (int16_t)(g_ring_l[idx] >> 8);
+            stereo_out[i * 2 + 1] = (int16_t)(g_ring_r[idx] >> 8);
             g_ring_rd++;
             avail--;
         } else {
@@ -3110,4 +3266,71 @@ void dsp_on_usb_audio_tx(int16_t *stereo_out, int num_frames) {
             stereo_out[i * 2 + 1] = 0;
         }
     }
+}
+
+/* ---- UAC2 stream hooks (usb_dev.h usb_uac2_dsp_t), v1.3.53 ----
+ * Called from the USB interrupt once per 125 us microframe, so they run from ITCM (cold blob):
+ * usb_dev.c offers UAC2 only when that part is loaded. Samples cross as signed 32-bit with the 24
+ * valid bits at the top, the USB subslot format, so the interrupt copies them straight into the
+ * packet. */
+EXT_ITCM static uint32_t usb2_in_fill(void) {
+    return g_ring_wr - g_ring_rd;
+}
+
+EXT_ITCM static void usb2_in_take(int32_t *lr, int frames) {
+    uint32_t rd = g_ring_rd;
+    uint32_t avail = g_ring_wr - rd;
+    for (int i = 0; i < frames; i++) {
+        if (avail > 0u) {
+            uint32_t idx = rd & TX_RING_MASK;
+            lr[i * 2]     = (int32_t)((uint32_t)g_ring_l[idx] << 8);
+            lr[i * 2 + 1] = (int32_t)((uint32_t)g_ring_r[idx] << 8);
+            rd++;
+            avail--;
+        } else {
+            lr[i * 2] = 0;
+            lr[i * 2 + 1] = 0;
+        }
+    }
+    g_ring_rd = rd;
+}
+
+EXT_ITCM static void usb2_in_align(uint32_t keep) {
+    uint32_t wr = g_ring_wr;
+    if (wr - g_ring_rd > keep) g_ring_rd = wr - keep;
+}
+
+EXT_ITCM static uint32_t usb2_out_fill(void) {
+    return g_usb_rx_wr - g_usb_rx_rd;
+}
+
+EXT_ITCM static void usb2_out_put(const int32_t *lr, int frames) {
+    const float S32_TO_F = 1.0f / 2147483648.0f; /* not static: a literal in ITCM, not OCRAM .rodata */
+    uint32_t wr = g_usb_rx_wr;
+    uint32_t pk = g_dsp.usb_rx_peak16;
+    for (int i = 0; i < frames; i++) {
+        int32_t il = lr[i * 2];
+        int32_t ir = lr[i * 2 + 1];
+        uint32_t al = (uint32_t)(il < 0 ? -(il >> 16) : (il >> 16));
+        uint32_t ar = (uint32_t)(ir < 0 ? -(ir >> 16) : (ir >> 16));
+        if (al > pk) pk = al;
+        if (ar > pk) pk = ar;
+        if ((uint32_t)(wr - g_usb_rx_rd) < RING_FRAMES) {
+            uint32_t idx = wr & RING_MASK;
+            g_usb_rx_l[idx] = (float)il * S32_TO_F;
+            g_usb_rx_r[idx] = (float)ir * S32_TO_F;
+            wr++;
+        }
+    }
+    g_dsp.usb_rx_peak16 = pk;
+    g_dsp.usb_rx_frames += (uint32_t)frames;
+    g_usb_rx_wr = wr;
+}
+
+static const usb_uac2_dsp_t g_usb2_hooks = {
+    usb2_in_fill, usb2_in_take, usb2_in_align, usb2_out_fill, usb2_out_put
+};
+
+const usb_uac2_dsp_t *dsp_usb2_hooks(void) {
+    return &g_usb2_hooks;
 }

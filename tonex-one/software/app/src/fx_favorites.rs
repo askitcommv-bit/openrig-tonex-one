@@ -53,6 +53,9 @@ pub fn factory_presets(block: usize) -> &'static [FactoryFxPreset] {
             FactoryFxPreset { name: "Drop C# (-3 Semi)",        model: 5, p: [32, 42, 104, 127] },
             FactoryFxPreset { name: "Drop C (-4 Semi)",         model: 5, p: [42, 48, 100, 127] },
             FactoryFxPreset { name: "5th Harmony (+7 Semi)",    model: 4, p: [101, 64, 92, 48] },
+            FactoryFxPreset { name: "Glide: Octave Rise",       model: 7, p: [95, 34, 49, 127] },
+            FactoryFxPreset { name: "Glide: Fifth Bend Up",     model: 7, p: [81, 52, 52, 127] },
+            FactoryFxPreset { name: "Glide: Octave Dive",       model: 7, p: [32, 70, 24, 127] },
         ],
         FX_FILTER => &[
             FactoryFxPreset { name: "70s Funk Auto-Wah",       model: 0, p: [74, 84, 68, 112] },
@@ -110,6 +113,8 @@ pub fn factory_presets(block: usize) -> &'static [FactoryFxPreset] {
             FactoryFxPreset { name: "Dark Analog BBD",        model: 3, p: [76, 52, 44, 34] },
             FactoryFxPreset { name: "Ambient Modulated Echo", model: 4, p: [108, 68, 52, 72] },
             FactoryFxPreset { name: "Rockabilly Slapback",    model: 5, p: [64, 18, 54, 62] },
+            FactoryFxPreset { name: "Backwards Swell",        model: 7, p: [74, 30, 70, 90] },
+            FactoryFxPreset { name: "Long Reverse Wash",      model: 7, p: [127, 55, 80, 70] },
         ],
         FX_REVERB => &[
             FactoryFxPreset { name: "Lush Concert Hall",        model: 0, p: [74, 48, 42, 98] },
@@ -117,6 +122,10 @@ pub fn factory_presets(block: usize) -> &'static [FactoryFxPreset] {
             FactoryFxPreset { name: "Surf Drip Spring",         model: 2, p: [70, 38, 52, 72] },
             FactoryFxPreset { name: "Intimate Studio Room",     model: 3, p: [46, 56, 32, 76] },
             FactoryFxPreset { name: "Angelic Ambient Shimmer",  model: 4, p: [98, 36, 58, 86] },
+            FactoryFxPreset { name: "Vocal Studio Plate",       model: 5, p: [64, 40, 44, 100] },
+            FactoryFxPreset { name: "Short Bright Plate",       model: 5, p: [36, 18, 40, 110] },
+            FactoryFxPreset { name: "Endless Cloud",            model: 6, p: [90, 50, 60, 127] },
+            FactoryFxPreset { name: "Frozen Cloud Pad",         model: 6, p: [127, 40, 74, 127] },
         ],
         FX_CAB1 | FX_CAB2 => &[
             FactoryFxPreset { name: "Mesa Boogie 4x12 (Celestion V30)",        model: 1,  p: [42, 92, 64, 0] },

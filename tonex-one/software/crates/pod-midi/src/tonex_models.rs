@@ -28,7 +28,7 @@ pub const FILTER_MODELS: [&str; 5] =
 pub const MOD_MODELS: [&str; 5] = ["Stereo Chorus", "Tri-Chorus", "Classic Flanger", "Jet Thru-Zero Flanger", "Pitch Vibrato"];
 pub const MOD2_MODELS: [&str; 6] =
     ["4-Stage Phaser", "8-Stage Phaser", "Uni-Vibe", "Optical Tremolo", "Harmonic Tremolo", "Rotary Speaker"];
-pub const PITCH_MODELS: [&str; 7] = [
+pub const PITCH_MODELS: [&str; 8] = [
     "Octave Down (-1)",
     "Octave Up (+1)",
     "Organ (-1 & +1)",
@@ -36,10 +36,12 @@ pub const PITCH_MODELS: [&str; 7] = [
     "Whammy Pitch",
     "Drop Tune (0..-12 st)",
     "Intelligent Harmonizer",
+    "Pitch Glide",
 ];
-pub const DELAY_MODELS: [&str; 7] =
-    ["Tape Stereo", "Ping-Pong", "Crisp Digital", "Analog BBD", "Modulated Delay", "Slapback", "4-Tap Modulated"];
-pub const REVERB_MODELS: [&str; 5] = ["Hall", "Plate", "Spring", "Studio Room", "Ambient Shimmer (+1 Oct)"];
+pub const DELAY_MODELS: [&str; 8] =
+    ["Tape Stereo", "Ping-Pong", "Crisp Digital", "Analog BBD", "Modulated Delay", "Slapback", "4-Tap Modulated", "Reverse"];
+pub const REVERB_MODELS: [&str; 7] =
+    ["Hall", "Plate", "Spring", "Studio Room", "Ambient Shimmer (+1 Oct)", "Studio Plate", "Cloud"];
 pub const ACOUSTIC_MODELS: [&str; 6] = ["Dreadnought", "Jumbo", "Parlor", "Nylon", "12-String Dread", "12-String Jumbo"];
 pub const FREEZE_MODELS: [&str; 2] = ["Latch (Tap to Hold)", "Momentary (Hold to Sustain)"];
 pub const DRIVE2_MODELS: [&str; 3] = ["RC Booster", "Fuzz Face (Germanium)", "Fuzz Face (Silicon)"];
@@ -229,6 +231,7 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_PITCH, 4, "pitch.whammy"),
     (FXCAT_PITCH, 5, "pitch.drop"),
     (FXCAT_PITCH, 6, "pitch.harmonizer"),
+    (FXCAT_PITCH, 7, "pitch.glide"),
     (FXCAT_DELAY, 0, "delay.tape"),
     (FXCAT_DELAY, 1, "delay.pingpong"),
     (FXCAT_DELAY, 2, "delay.digital"),
@@ -236,11 +239,14 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_DELAY, 4, "delay.mod"),
     (FXCAT_DELAY, 5, "delay.slapback"),
     (FXCAT_DELAY, 6, "delay.four_tap"),
+    (FXCAT_DELAY, 7, "delay.reverse"),
     (FXCAT_REVERB, 0, "reverb.hall"),
     (FXCAT_REVERB, 1, "reverb.plate"),
     (FXCAT_REVERB, 2, "reverb.spring"),
     (FXCAT_REVERB, 3, "reverb.room"),
     (FXCAT_REVERB, 4, "reverb.shimmer"),
+    (FXCAT_REVERB, 5, "reverb.studio_plate"),
+    (FXCAT_REVERB, 6, "reverb.cloud"),
     (FXCAT_ACOUSTIC, 0, "acoustic.dreadnought"),
     (FXCAT_ACOUSTIC, 1, "acoustic.jumbo"),
     (FXCAT_ACOUSTIC, 2, "acoustic.parlor"),
@@ -334,6 +340,27 @@ pub fn block_slot_name(blk: usize) -> Option<String> {
         FX_CAB2 => Some("Cab 2".into()),
         b if b < FX_NUM_BLOCKS => fx_slot_index(b).map(|i| format!("General {}", i + 1)),
         _ => None,
+    }
+}
+
+/// A type's name for labels: "Reverb: Plate", "Amp: Twin Reverb '65", "Cab: ..." (`block` the
+/// slot, `model` its model byte).
+pub fn type_name(block: usize, model: u8) -> String {
+    use crate::tonex::{fx_effective_block, fx_is_assignable};
+    let (category, sub) = if fx_is_assignable(block) {
+        (fx_block_to_cat(fx_effective_block(block, model)).unwrap_or(0), model & 0x07)
+    } else {
+        (block_default_category(block).unwrap_or(0), model & 0x7F)
+    };
+    let cat = category_name(category).unwrap_or("Type");
+    let name = match category {
+        CAT_AMP => amp_model(sub).map(|m| m.short.to_string()),
+        CAT_CAB => cab_model(sub).map(|m| m.short.to_string()),
+        _ => offered_models().into_iter().find(|m| m.category == category && m.model == sub).map(|m| m.name),
+    };
+    match name {
+        Some(n) => format!("{cat}: {n}"),
+        None => format!("{cat} {}", sub + 1),
     }
 }
 

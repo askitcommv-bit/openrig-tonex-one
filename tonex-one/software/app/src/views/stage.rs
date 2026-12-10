@@ -344,13 +344,11 @@ fn preset_card(ui: &mut egui::Ui, tonex: &TonexManager, slot: u8, led: Color32, 
         let cab = names([FX_CAB1, FX_CAB2]);
         // The app's tempo only means something for a Delay / Mod synced to it (Tap Tempo, or a
         // sync division other than Free in the editor).
-        let synced = blocks.iter().find_map(|&(_, e)| {
-            let sync = match e {
-                FX_DELAY => tonex.delay_sync,
-                FX_MOD => tonex.mod1_sync,
-                FX_MOD2 => tonex.mod2_sync,
-                _ => return None,
-            };
+        let synced = blocks.iter().find_map(|&(b, e)| {
+            if !matches!(e, FX_DELAY | FX_MOD | FX_MOD2) {
+                return None;
+            }
+            let sync = tonex.tempo.get(b);
             (sync != TempoSubdiv::Free).then(|| format!("{:.0} BPM  ·  {} {}", tonex.bpm, block_meta(e).1, sync.label()))
         });
         ui.horizontal_wrapped(|ui| {

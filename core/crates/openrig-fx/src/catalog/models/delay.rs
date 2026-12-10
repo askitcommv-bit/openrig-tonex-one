@@ -1,5 +1,5 @@
 //! Stereo Delay (`fx_process_delay_trails`). p0 = Time (follows the tempo; 20 .. 2000 ms on the
-//! long delay line, Slapback 35 .. 150 ms), p1 = Feedback, p2 = Mix (the echo's level; the dry
+//! long delay line, Slapback 35 .. 150 ms, Reverse 20 .. 1000 ms), p1 = Feedback, p2 = Mix (the echo's level; the dry
 //! guitar stays at full level unless Kill Dry is on), p3 = Tone or modulation depth.
 
 use super::*;
@@ -85,7 +85,24 @@ const MODELS: [ModelSpec; 8] = [
     )
     .extras(Extras { ui: &[UiExtra::FourTap], ..EXTRAS })
     .defaults([72, 40, 40, 64]),
-    delay(7, "delay.plain", "Plain Digital", "Plain Digital", "Straight digital delay with a Tone control, no modulation.", tone(0.22, 0.45)).defaults([76, 40, 36, 80]),
+    ModelSpec::new(
+        Family::Delay,
+        7,
+        "delay.reverse",
+        "Reverse",
+        "Reverse Delay",
+        "Each phrase comes back backwards, swelling in behind the guitar: the psychedelic reverse-tape echo.",
+        [
+            // the line holds a whole chunk to play backwards, twice the Time, so it reaches 1 s
+            p("Time", "Time", num(Curve::Poly { lo: 20.0, span: 980.0, a: 0.2, b: 0.8 }, Unit::Ms)).tempo(TempoSync::Time),
+            FEEDBACK,
+            MIX,
+            tone(0.22, 0.45),
+        ],
+    )
+    .extras(EXTRAS)
+    .defaults([74, 30, 70, 90])
+    .presets(&[preset("Backwards Swell", [74, 30, 70, 90])]),
 ];
 
 pub(super) const FAMILY: FamilySpec =

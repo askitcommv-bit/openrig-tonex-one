@@ -16,9 +16,6 @@ extern void *memset(void *dst, int c, size_t n);
 #define HW_RING_FRAMES 256u
 #define HW_RING_MASK   (HW_RING_FRAMES - 1u)
 
-/* Relocated Cortex-M7 vector table in DTCM (1024-byte aligned, 16 system + 160 IRQs) */
-static uint32_t g_vtor[176] __attribute__((section(".dtcm"), aligned(1024)));
-
 /* Lock-free SPSC hardware audio rings in DTCM */
 static int32_t  g_hw_rx_l[HW_RING_FRAMES] __attribute__((section(".dtcm")));
 static int32_t  g_hw_rx_r[HW_RING_FRAMES] __attribute__((section(".dtcm")));
@@ -116,10 +113,6 @@ static int i2c_read_reg(uint8_t addr7, uint8_t reg, uint8_t *val_out) {
     sda_lo(); bbd(); scl_hi(); bbd(); sda_hi(); bbd();
     if (val_out) *val_out = v;
     return 1;
-}
-
-static void default_isr(void) {
-    /* Safe catch-all handler */
 }
 
 /* Centered symmetric 440 Hz triangle wave in [-0x60000000, +0x60000000] (~0.75 FS) */
@@ -333,13 +326,7 @@ int codec_init(void) {
     g_hw_rx_wr = 0; g_hw_rx_rd = 0;
     g_hw_tx_rd = 0; g_hw_tx_wr = 0;
 
-    g_vtor[0] = 0x2003FF00u;
-    for (int i = 1; i < 16; i++) g_vtor[i] = (uint32_t)default_isr;     /* SVC/PendSV/SysTick: harmless return */
-    for (int i = 2; i <= 6; i++) g_vtor[i] = (uint32_t)board_fault_isr; /* NMI + HardFault/MemManage/Bus/Usage */
-    for (int i = 16; i < 176; i++) g_vtor[i] = (uint32_t)board_unexpected_isr;
-    g_vtor[16 + IRQ_SAI1] = (uint32_t)sai1_isr;
-    SCB_VTOR_REG = (uint32_t)g_vtor;
-    __asm__ volatile("dsb\nisb" ::: "memory");
+    board_irq_attach(IRQ_SAI1, sai1_isr, 0x20u); /* installs the DTCM vector table on first use */
 
     for (int i = 0; i < 16; i++) I2S1_TDR0 = 0u;
     I2S1_TCSR = I2S_TCSR_TE;

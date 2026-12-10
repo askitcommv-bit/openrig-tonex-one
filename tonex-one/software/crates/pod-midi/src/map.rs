@@ -155,6 +155,30 @@ pub enum Target {
     TonexLoopHalf { index: u8 },
     /// The pedal's auto-save of edits made on it, on/off.
     TonexAutosave,
+    /// Switch `block` to the type `model` (its model byte), with that type's own settings in the
+    /// preset; on/off stays as it was (firmware v1.3.55+, pedal MIDI map action 25).
+    TonexSetBlockType { block: usize, model: u8 },
+}
+
+/// A block slot's name in mapping labels (the block it holds in the default chain).
+fn block_name(block: usize) -> &'static str {
+    match block {
+        crate::tonex::FX_GATE => "Noise Gate",
+        crate::tonex::FX_COMP => "Compressor",
+        crate::tonex::FX_DRIVE => "Overdrive",
+        crate::tonex::FX_NAM1 => "Amp / NAM 1",
+        crate::tonex::FX_NAM2 => "Amp / NAM 2",
+        crate::tonex::FX_EQ => "Equalizer",
+        crate::tonex::FX_MOD => "Modulation 1",
+        crate::tonex::FX_DELAY => "Stereo Delay",
+        crate::tonex::FX_REVERB => "Stereo Reverb",
+        crate::tonex::FX_PITCH => "Pitch / Octave",
+        crate::tonex::FX_FILTER => "Filter / Wah",
+        crate::tonex::FX_MOD2 => "Modulation 2",
+        crate::tonex::FX_CAB1 => "Cabinet & Mics 1",
+        crate::tonex::FX_CAB2 => "Cabinet & Mics 2",
+        _ => "FX Block",
+    }
 }
 
 impl Target {
@@ -206,6 +230,7 @@ impl Target {
                 | Target::TonexLoopReverse { .. }
                 | Target::TonexLoopHalf { .. }
                 | Target::TonexAutosave
+                | Target::TonexSetBlockType { .. }
         )
     }
 
@@ -293,6 +318,9 @@ impl Target {
             Target::TonexLoopReverse { index } => format!("ToneX looper: loop {} reverse on/off", index + 1),
             Target::TonexLoopHalf { index } => format!("ToneX looper: loop {} half speed on/off", index + 1),
             Target::TonexAutosave => "ToneX auto-save on/off".into(),
+            Target::TonexSetBlockType { block, model } => {
+                format!("ToneX {} slot → {}", block_name(*block), crate::tonex_models::type_name(*block, *model))
+            }
             Target::TonexTogglePanel { panel } => {
                 let nm = match panel.as_str() {
                     "tonex_library" => "Setlists & Presets",
@@ -307,26 +335,7 @@ impl Target {
                 Some((nm, _)) => format!("ToneX {nm}"),
                 None => format!("ToneX param {cc}"),
             },
-            Target::TonexFxParam { block, pidx } => {
-                let nm = match *block {
-                    crate::tonex::FX_GATE => "Noise Gate",
-                    crate::tonex::FX_COMP => "Compressor",
-                    crate::tonex::FX_DRIVE => "Overdrive",
-                    crate::tonex::FX_NAM1 => "Amp / NAM 1",
-                    crate::tonex::FX_NAM2 => "Amp / NAM 2",
-                    crate::tonex::FX_EQ => "Equalizer",
-                    crate::tonex::FX_MOD => "Modulation 1",
-                    crate::tonex::FX_DELAY => "Stereo Delay",
-                    crate::tonex::FX_REVERB => "Stereo Reverb",
-                    crate::tonex::FX_PITCH => "Pitch / Octave",
-                    crate::tonex::FX_FILTER => "Filter / Wah",
-                    crate::tonex::FX_MOD2 => "Modulation 2",
-                    crate::tonex::FX_CAB1 => "Cabinet & Mics 1",
-                    crate::tonex::FX_CAB2 => "Cabinet & Mics 2",
-                    _ => "FX Block",
-                };
-                format!("ToneX {nm} · param {}", pidx + 1)
-            }
+            Target::TonexFxParam { block, pidx } => format!("ToneX {} · param {}", block_name(*block), pidx + 1),
             _ => "External target".into(),
         }
     }

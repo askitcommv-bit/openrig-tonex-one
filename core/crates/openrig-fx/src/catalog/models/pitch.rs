@@ -30,7 +30,12 @@ const KEYS: &[&str] = &["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "B
 const SCALES: &[&str] = &["Major", "Nat Minor", "Harm Min", "Dorian", "Mixolyd", "Pent Min"];
 const INTERVALS: &[&str] = &["-6th", "-5th", "-4th", "-3rd", "+3rd", "+4th", "+5th", "+6th"];
 
-const MODELS: [ModelSpec; 7] = [
+/// Pitch Glide's Rise / Fall: `5 + 1995 t²` ms.
+const fn glide_time(label: &'static str) -> ParamSpec {
+    p(label, label, num(Curve::Poly { lo: 5.0, span: 1995.0, a: 0.0, b: 1.0 }, Unit::Ms))
+}
+
+const MODELS: [ModelSpec; 8] = [
     pitch(
         0,
         "pitch.octave_down",
@@ -116,6 +121,22 @@ const MODELS: [ModelSpec; 7] = [
         [p("Key", "Key", steps(KEYS)), p("Scale", "Scale", steps(SCALES)), p("Interval", "Interval", steps(INTERVALS)), MIX],
     )
     .defaults([0, 0, 73, 64]),
+    pitch(
+        7,
+        "pitch.glide",
+        "Pitch Glide",
+        "Pitch Glide",
+        "A momentary whammy: switch it on and the pitch glides to the Interval, off and it glides back.",
+        [
+            p("Interval", "Interval", num(Curve::Index { mul: 96, add: 127, div: 254, max: 48, lo: -24 }, Unit::Semitones)),
+            glide_time("Rise"),
+            glide_time("Fall"),
+            p("Mix", "Mix", pct(0.0, 100.0)),
+        ],
+    )
+    .circuit(1)
+    .defaults([95, 34, 49, 127])
+    .presets(&[preset("Octave Rise", [95, 34, 49, 127])]),
 ];
 
 pub(super) const FAMILY: FamilySpec =

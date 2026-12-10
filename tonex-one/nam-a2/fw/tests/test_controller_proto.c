@@ -5,6 +5,7 @@
  * session start and end, stream subscriptions and their 5 s timeout, block records (category and
  * model resolved), block change reports, preset names (parse, store limits, PRESETS) and the ack. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../controller_proto.c"
@@ -25,9 +26,9 @@ static int bytes_are(const uint8_t *got, int n, const uint8_t *want, int wn) {
 
 static const uint8_t PUBLIC[] = { 0x01, 0x0B, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2C, 0x2D, 0x30, 0x31 };
 static const uint8_t PRIVATE[] = { 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x10, 0x11, 0x12,
-    0x13, 0x14, 0x15, 0x16, 0x17, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2B, 0x32, 0x33, 0x34, 0x35, 0x36,
+    0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2B, 0x32, 0x33, 0x34, 0x35, 0x36,
     0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
-    0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x7F };
+    0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4F, 0x51, 0x53, 0x7F };
 
 static int in_list(uint8_t c, const uint8_t *l, size_t n) {
     for (size_t i = 0; i < n; i++) if (l[i] == c) return 1;
@@ -49,6 +50,7 @@ static void a_controller_runs_the_public_profile_and_nothing_else(void) {
     }
     CHECK(proto_gate(0x2B, 2, PROTO_ROLE_CONTROLLER, 0) == PROTO_ERR_ROLE, "PRESET_SET_NAME is editor only");
     CHECK(proto_gate(0x4D, 1, PROTO_ROLE_CONTROLLER, 0) == PROTO_ERR_ROLE, "CLEAR_SLOT is editor only");
+    CHECK(proto_gate(0x51, 1, PROTO_ROLE_CONTROLLER, 0) == PROTO_ERR_ROLE, "USB_AUDIO (mode switch) is editor only");
 }
 
 static void unknown_commands_answer_error_1_in_every_role(void) {
@@ -67,12 +69,12 @@ static void unknown_commands_answer_error_1_in_every_role(void) {
 static const struct { uint8_t cmd; uint8_t min; } MIN_LEN[] = {
     { 0x01, 0 }, { 0x02, 0 }, { 0x03, 1 }, { 0x04, 3 }, { 0x05, 3 }, { 0x06, 1 }, { 0x07, 0 }, { 0x08, 0 },
     { 0x09, 0 }, { 0x0A, 0 }, { 0x0B, 0 }, { 0x10, 1 }, { 0x11, 4 }, { 0x12, 1 }, { 0x13, 2 }, { 0x14, 1 },
-    { 0x15, 2 }, { 0x16, 2 }, { 0x17, 2 }, { 0x20, 1 }, { 0x21, 2 }, { 0x22, 0 }, { 0x23, 1 }, { 0x24, 3 },
+    { 0x15, 2 }, { 0x16, 2 }, { 0x17, 2 }, { 0x18, 2 }, { 0x19, 1 }, { 0x1A, 3 }, { 0x20, 1 }, { 0x21, 2 }, { 0x22, 0 }, { 0x23, 1 }, { 0x24, 3 },
     { 0x25, 1 }, { 0x26, 2 }, { 0x27, 1 }, { 0x28, 5 }, { 0x29, 1 }, { 0x2A, 0 }, { 0x2B, 2 }, { 0x2C, 0 },
     { 0x2D, 0 }, { 0x30, 3 }, { 0x31, 2 }, { 0x32, 14 }, { 0x33, 0 }, { 0x34, 22 }, { 0x35, 106 }, { 0x36, 1 },
     { 0x37, 2 }, { 0x38, 9 }, { 0x39, 13 }, { 0x3A, 0 }, { 0x3B, 33 }, { 0x3C, 13 }, { 0x3D, 2 }, { 0x3E, 2 },
     { 0x3F, 6 }, { 0x40, 0 }, { 0x41, 0 }, { 0x42, 7 }, { 0x43, 6 }, { 0x44, 1 }, { 0x45, 0 }, { 0x46, 3 },
-    { 0x47, 0 }, { 0x48, 1 }, { 0x49, 0 }, { 0x4A, 0 }, { 0x4B, 24 }, { 0x4C, 1 }, { 0x4D, 1 }, { 0x7F, 3 },
+    { 0x47, 0 }, { 0x48, 1 }, { 0x49, 0 }, { 0x4A, 0 }, { 0x4B, 24 }, { 0x4C, 1 }, { 0x4D, 1 }, { 0x4F, 1 }, { 0x51, 0 }, { 0x53, 1 }, { 0x7F, 3 },
 };
 
 static void too_short_payloads_answer_error_3(void) {
@@ -349,7 +351,31 @@ static void preset_names_parse_and_ack(void) {
           "PRESET_NAME_ACK <slot> <status 3 = RAM test boot>");
 }
 
+/* Every command main.c's handle_sysex_cmd / handle_proto_cmd answers must be in the gate's table, or
+ * the gate refuses it as unknown before it gets there (tap tempo's 0x4F was, v1.3.52). Reads main.c. */
+static void every_command_main_handles_passes_the_gate(void) {
+    FILE *f = fopen("../main.c", "rb");
+    CHECK(f != NULL, "main.c opens");
+    if (!f) return;
+    static char src[400000];
+    size_t n = fread(src, 1, sizeof src - 1, f);
+    fclose(f);
+    src[n] = 0;
+    int seen = 0;
+    for (const char *q = src; (q = strstr(q, "cmd == 0x")) != NULL; q += 9) {
+        unsigned c = (unsigned)strtoul(q + 7, NULL, 16);
+        if (c >= 128u || c == PROTO_MSG_ERROR) continue;
+        seen++;
+        if (proto_gate((uint8_t)c, 400, PROTO_ROLE_EDITOR, 0) != 0u) {
+            printf("  command 0x%02X is handled in main.c but the gate refuses it\n", c);
+            CHECK(0, "a handled command passes the gate");
+        }
+    }
+    CHECK(seen > 40, "main.c's commands were found");
+}
+
 int main(void) {
+    every_command_main_handles_passes_the_gate();
     a_controller_runs_the_public_profile_and_nothing_else();
     unknown_commands_answer_error_1_in_every_role();
     too_short_payloads_answer_error_3();

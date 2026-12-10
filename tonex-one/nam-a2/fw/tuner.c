@@ -15,10 +15,14 @@
 #define TUNER_TAU_MAX  310u   /* 12000 / 310 = 38.7 Hz (below low Bass E1!) */
 #define TUNER_LAGS_PER_BLOCK 14u
 
-/* Place 8 KB sample buffers in OCRAM2 (.usbdma) so DTCM stack stays huge (>16 KB free)! */
-static float    g_ring[TUNER_N]    __attribute__((section(".usbdma")));
-static float    g_snap[TUNER_N]    __attribute__((section(".usbdma")));
-static float    g_diff[TUNER_TAU_MAX + 2u] __attribute__((section(".usbdma")));
+/* The sample buffers (9.4 KB) live in zero-wait ITCM, uninitialised (tuner_init clears the ring;
+ * the snapshot and the difference row are written before they're read). They used to sit in OCRAM
+ * next to the USB buffers, where every load goes over the bus uncached (the D-cache is off): the
+ * YIN search reads two of them per step, 7,168 steps per 1 ms block, so the tuner and the
+ * Feedbacker (which tracks the note with it) cost several times the ~5 % this was designed for. */
+static float    g_ring[TUNER_N]    __attribute__((section(".noinit_itcm")));
+static float    g_snap[TUNER_N]    __attribute__((section(".noinit_itcm")));
+static float    g_diff[TUNER_TAU_MAX + 2u] __attribute__((section(".noinit_itcm")));
 
 static tuner_state_t g_ts          __attribute__((section(".dtcm")));
 static uint32_t g_wr               __attribute__((section(".dtcm")));
@@ -37,13 +41,23 @@ static uint16_t g_hold_blocks      __attribute__((section(".dtcm")));
 static float    g_cents_smooth     __attribute__((section(".dtcm")));
 static uint8_t  g_track            __attribute__((section(".dtcm"))); /* blocks of tracking left */
 
-static inline float fast_log2f(float x) {
+/* log2 for the note / cents reading (v1.3.53). The mantissa is folded into [0.707, 1.414), then
+ * log2(m) = 2/ln2 * atanh(s), s = (m - 1) / (m + 1), |s| <= 0.172, summed to s^9: error < 1e-7
+ * (well under 0.001 cent). The degree-4 polynomial before it was off by up to 0.0062 (7.4 cents):
+ * G strings read 7 cents sharp, low and high E 3. openrig-fx dsp/tuner.rs `tuner_log2` matches
+ * it operation for operation (parity). */
+static inline float tuner_log2f(float x) {
     union { float f; uint32_t u; } v = { x };
     int e = (int)((v.u >> 23) & 0xFFu) - 127;
     v.u = (v.u & 0x007FFFFFu) | 0x3F800000u; /* mantissa m in [1, 2) */
-    float m = v.f - 1.0f; /* [0, 1) */
-    /* Minimax degree-4 polynomial for log2(1 + m) on [0, 1): max error < 0.0001 (< 0.12 cents!) */
-    float p = m * (1.4425449f + m * (-0.7181452f + m * (0.4575492f - m * 0.1819489f)));
+    float m = v.f;
+    if (m > 1.41421356f) {
+        m *= 0.5f;
+        e += 1;
+    }
+    float s = (m - 1.0f) / (m + 1.0f);
+    float s2 = s * s;
+    float p = s * (2.88539008f + s2 * (0.961796694f + s2 * (0.577078016f + s2 * (0.412198583f + s2 * 0.320598954f))));
     return (float)e + p;
 }
 
@@ -114,7 +128,7 @@ static void finish_yin_result(void) {
         float freq = 12000.0f / tau_f;
 
         if (freq >= 38.0f && freq <= 1350.0f) {
-            float midi_f = 69.0f + 12.0f * fast_log2f(freq * (1.0f / 440.0f));
+            float midi_f = 69.0f + 12.0f * tuner_log2f(freq * (1.0f / 440.0f));
             int note = (int)(midi_f + 0.5f);
             if (note < 24) note = 24;
             if (note > 108) note = 108;

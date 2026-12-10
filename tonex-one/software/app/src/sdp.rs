@@ -20,10 +20,11 @@ pub const SDP_PID: u16 = 0x0135;
 
 pub const FW_BASE_ADDR: u32 = 0x2022_0000;
 pub const NAMB_ADDR: u32 = 0x2027_D000;
-/// OCRAM image must stay inside this window. Past it is the USB DMA region.
-const OCRAM_IMAGE_MAX: usize = 0x2_1800;
-pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 3, 51);
-pub const BUNDLED_FW_VERSION: &str = "v1.3.51";
+/// OCRAM image must stay inside this window (fw link_fw.ld; v1.3.53+ uses its whole 136 KB flash
+/// slot). Past it is the USB DMA region.
+const OCRAM_IMAGE_MAX: usize = 0x2_2000;
+pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 3, 55);
+pub const BUNDLED_FW_VERSION: &str = "v1.3.55";
 
 /// Compiled ToneX One Open Firmware binary (`nam-a2/fw/build/tonex_nam_a2.bin`) bundled in RAM.
 pub const BUNDLED_FW_BIN: &[u8] = include_bytes!("../../assets/firmware/tonex_nam_a2.bin");
@@ -255,8 +256,9 @@ pub fn boot_ram_firmware_with_timeout(
         );
     }
     if !BUNDLED_COLD_BIN.is_empty() {
-        if BUNDLED_COLD_BIN.len() > 0x1_0000 {
-            bail!("Cold blob ({} B) exceeds the 64 KB SDRAM cold window.", BUNDLED_COLD_BIN.len());
+        // The RAM-boot staging area 0x2026_0000..0x2027_D000 (the firmware's COLD_STAGING_MAX).
+        if BUNDLED_COLD_BIN.len() > 0x1_D000 {
+            bail!("Cold blob ({} B) exceeds the 116 KB RAM-boot staging area.", BUNDLED_COLD_BIN.len());
         }
         if fw_bin.windows(BUNDLED_COLD_BIN.len()).any(|w| w == BUNDLED_COLD_BIN) {
             bail!("Refusing RAM boot: the cold-code bytes are still inside the OCRAM image.");

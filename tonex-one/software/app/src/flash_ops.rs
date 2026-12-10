@@ -23,14 +23,15 @@ const FW_SLOT_OFFSET: usize = 0x3000;
 const FW_SLOT_SIZE: usize = 0x2_2000; // 136 KB
 /// Largest firmware binary: the OCRAM code region in link_fw.ld (134 KB from 0x2022_0000) minus
 /// the 64-byte IVT gap before 0x2022_0040, where the binary starts.
-const FW_MAX_LEN: usize = 0x2_1800 - 0x40;
+const FW_MAX_LEN: usize = 0x2_2000 - 0x40; // the whole slot, less the IVT (fw v1.3.53+)
 const NAMB_OFFSET: usize = FW_SLOT_OFFSET + FW_SLOT_SIZE; // 0x2_5000
 const NAMB_MAX_LEN: usize = 12 * 1024;
-/// SDRAM cold-code blob in QSPI flash (64 KB window at 0x2_8000..0x3_8000, AHB 0x6002_8000).
+/// SDRAM cold-code blob in QSPI flash (128 KB slot at 0x2_8000..0x4_8000 since fw v1.3.53, was
+/// 64 KB; AHB 0x6002_8000). Must match COLD_FLASH_MAX in the firmware's cold.h.
 /// Loaded directly by `sdram_init()` on cold flash boot before `persist_load_from_flash()`.
 const COLD_OFFSET: usize = NAMB_OFFSET + NAMB_MAX_LEN; // 0x2_8000
-const COLD_MAX_LEN: usize = 64 * 1024;
-const OPENRIG_IMAGE_SIZE: usize = COLD_OFFSET + COLD_MAX_LEN; // 224 KB (56 x 4 KB sectors)
+const COLD_MAX_LEN: usize = 128 * 1024;
+const OPENRIG_IMAGE_SIZE: usize = COLD_OFFSET + COLD_MAX_LEN; // 288 KB (72 x 4 KB sectors)
 const MAX_SECTOR_RETRIES: u8 = 3;
 
 const FLASH_CANCEL_MSG: &str = "Cancelled — sectors already committed stay on flash. If the pedal no \
@@ -307,7 +308,7 @@ fn build_openrig_qspi_image(fcb: &[u8; 512]) -> Result<Vec<u8>, String> {
     }
     if BUNDLED_COLD_BIN.len() > COLD_MAX_LEN {
         return Err(format!(
-            "Bundled SDRAM cold blob too large ({} B > 64 KB).",
+            "Bundled SDRAM cold blob too large ({} B > 128 KB).",
             BUNDLED_COLD_BIN.len()
         ));
     }
@@ -787,7 +788,7 @@ mod tests {
     fn install_image_layout_matches_boot_meta() {
         let fcb = [0u8; 512];
         let img = build_openrig_qspi_image(&fcb).expect("bundled firmware fits");
-        assert_eq!(img.len(), 0x3_8000);
+        assert_eq!(img.len(), 0x4_8000);
         let u32_at = |o: usize| u32::from_le_bytes(img[o..o + 4].try_into().unwrap());
         assert_eq!(u32_at(0x2080), 0x4742_524F); // "ORBG"
         assert_eq!(u32_at(0x2084), 0x6000_3000); // firmware in flash

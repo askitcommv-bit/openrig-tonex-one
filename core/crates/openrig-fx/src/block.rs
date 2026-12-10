@@ -290,6 +290,13 @@ impl Family {
         matches!(self, Family::Feedback)
     }
 
+    /// Models that run whether on or off, with no crossfade: they read `FxBlock::enabled`
+    /// themselves (Pitch Glide glides back to unison when switched off, then keeps its ring
+    /// fresh; firmware `dsp.c` calls it while off).
+    pub const fn runs_while_off(self, sub: u8) -> bool {
+        matches!(self, Family::Pitch) && sub & 7 == 7
+    }
+
     /// Families whose sound doesn't depend on input level, so a gain can move across them
     /// (firmware `block_is_linear`).
     pub const fn is_linear(self) -> bool {

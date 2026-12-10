@@ -46,7 +46,10 @@ enum {
     MM_ACT_TOGGLE_AUTOSAVE = 20, /* auto-save edits made on the pedal ON/OFF */
     MM_ACT_LOOPER_TONE     = 21, /* arg0 = loop 0..2, arg1 = band 0..2 bass/mid/treble (continuous CC!, v1.3.41) */
     MM_ACT_LOOPER_REVERSE  = 22, /* arg0 = loop 0..2, 3 = all: reverse on / off (v1.3.46) */
-    MM_ACT_LOOPER_HALF     = 23  /* arg0 = loop 0..2, 3 = all: half speed on / off (v1.3.46) */
+    MM_ACT_LOOPER_HALF     = 23, /* arg0 = loop 0..2, 3 = all: half speed on / off (v1.3.46) */
+    MM_ACT_TAP_TEMPO       = 24, /* a tap: the pedal's BPM, which synced Delay / Mod blocks follow (tempo.h, v1.3.52) */
+    MM_ACT_SET_BLOCK_TYPE  = 25  /* arg0 = model, arg1 bits 3..6 = block: switches the block to that type, its on / off
+                                  * stays (ptype.h, v1.3.55); the low arg1 bits are BY_VALUE / press as for every action */
 };
 typedef struct {
     uint8_t msg_type; /* 1=Note, 2=CC, 3=PC, 4=MMC */
@@ -180,6 +183,9 @@ static inline int midi_map_next_match(const midi_map_entry_t *map, uint8_t count
 #define MM_ARG1_PRESS_SHIFT 1u
 #define MM_ARG1_PRESS_MASK  0x06u
 enum { MM_PRESS_ANY = 0, MM_PRESS_TAP = 1, MM_PRESS_HOLD = 2 };
+/* MM_ACT_SET_BLOCK_TYPE: the block, above the BY_VALUE and press bits. */
+#define MM_ARG1_BLOCK_SHIFT 3u
+#define MM_ARG1_BLOCK(a1)   ((uint8_t)(((a1) >> MM_ARG1_BLOCK_SHIFT) & 0x0Fu))
 #define MIDI_HOLD_TICKS 60u /* 10 ms UI ticks: 0.6 s */
 #define MIDI_PRESS_MAX  4u  /* buttons timed at once */
 
@@ -282,7 +288,8 @@ static inline int midi_map_put(midi_map_entry_t *map, uint8_t *count, uint8_t ma
     for (uint8_t i = 0; i < *count; i++) {
         midi_map_entry_t *o = &map[i];
         if (o->msg_type == e->msg_type && o->channel == e->channel && o->number == e->number
-            && o->action == e->action && o->arg0 == e->arg0) {
+            && o->action == e->action && o->arg0 == e->arg0
+            && (e->action != MM_ACT_SET_BLOCK_TYPE || MM_ARG1_BLOCK(o->arg1) == MM_ARG1_BLOCK(e->arg1))) {
             *o = *e;
             return (int)i;
         }

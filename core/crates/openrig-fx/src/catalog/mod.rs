@@ -371,8 +371,16 @@ pub fn models() -> impl Iterator<Item = &'static ModelSpec> {
     models::FAMILIES.iter().flat_map(|f| f.models.iter())
 }
 
-/// The model with this id.
+/// Ids that no longer name a model, and the model a saved block with one loads as. An id is
+/// never given to another model, so a retired one keeps meaning its successor.
+pub const RETIRED: &[(&str, &str)] = &[
+    // Stereo Delay sub 7 was the firmware's unnamed plain path; fw v1.3.53 made it Reverse.
+    ("delay.plain", "delay.digital"),
+];
+
+/// The model with this id (a retired id: its successor).
 pub fn model(id: &str) -> Option<&'static ModelSpec> {
+    let id = RETIRED.iter().find(|(old, _)| *old == id).map_or(id, |(_, new)| *new);
     models().find(|m| m.id == id)
 }
 

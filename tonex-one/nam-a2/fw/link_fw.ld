@@ -1,17 +1,20 @@
 MEMORY {
   ITCM  (rwx) : ORIGIN = 0x00000000, LENGTH = 0x20000   /* 128 KB ITCM (4 FlexRAM banks) */
   DTCM  (rwx) : ORIGIN = 0x20000000, LENGTH = 0x60000   /* 384 KB DTCM (12 FlexRAM banks!) */
-  OCRAM (rwx) : ORIGIN = 0x20220000, LENGTH = 0x21800   /* 134 KB code + rodata in OCRAM2 (safe above ROM stack); the
-                                                           flash slot holding this image is 136 KB (0x3000..0x25000) */
-  USBDMA(rwx) : ORIGIN = 0x20241800, LENGTH = 0x06800   /*  26 KB USB1 DMA buffers & dQH/dTD (~25.1 KB used; dQH 2 KB aligned) */
+  OCRAM (rwx) : ORIGIN = 0x20220000, LENGTH = 0x22000   /* 136 KB code + rodata in OCRAM2 (safe above ROM stack): all of
+                                                           the flash slot that holds this image (0x3000..0x25000) */
+  USBDMA(rwx) : ORIGIN = 0x20242000, LENGTH = 0x06000   /*  24 KB USB1 DMA buffers & dQH/dTD (~16 KB used since the tuner
+                                                           buffers moved to ITCM; dQH 2 KB aligned) */
   SLOTS (rwx) : ORIGIN = 0x20248000, LENGTH = 0x38000   /* 224 KB Preset / Capture / IR Pools */
-  /* External SDRAM CS0: cold code VMA. First 64 KB is reserved so the bump
-   * allocator starts after the window. */
-  SDRAM (rwx) : ORIGIN = 0x80000000, LENGTH = 0x10000   /* 64 KB cold window (exp); more later if needed */
+  /* External SDRAM CS0: cold code VMA. The first 128 KB are reserved so the bump
+   * allocator starts after the window (64 KB until v1.3.54; sdram.h SDRAM_COLD_RESERVE). */
+  SDRAM (rwx) : ORIGIN = 0x80000000, LENGTH = 0x20000   /* 128 KB cold window (v1.3.55) */
   /* Load address for .text.cold only. Not in the OCRAM boot image: objcopy
    * removes the section. Keeping the LMA out of OCRAM is what lets this window
    * grow — the 134 KB OCRAM region is already full. */
-  COLDLMA (r) : ORIGIN = 0x90000000, LENGTH = 0x10000
+  COLDLMA (r) : ORIGIN = 0x90000000, LENGTH = 0x1D000   /* the whole blob (SDRAM + ITCM parts): the
+                                                           RAM-boot staging area (116 KB) is the limit,
+                                                           inside the 128 KB flash slot (cold.h) */
 }
 
 ENTRY(_start)
@@ -84,4 +87,18 @@ SECTIONS {
     __cold_end = .;
   } > SDRAM AT > COLDLMA
   __cold_lma = LOADADDR(.text.cold);
+
+  /* Hot code that rides in the cold blob, right after the SDRAM part, and runs from ITCM. The
+   * boot image (OCRAM) is full, but ITCM past .noinit_itcm is free: sdram_init copies these bytes
+   * there from the same source as the cold code, so they cost neither OCRAM nor the 64 KB SDRAM
+   * window. Code marked EXT_ITCM (cold.h) runs only once ext_itcm_ready() says it was copied.
+   * The input name must not start with .itcm, or .itcm above takes it into the boot image. */
+  .ext_itcm : ALIGN(4) {
+    __ext_itcm_start = .;
+    LONG(0x58544349);                 /* EXT_ITCM_MAGIC "ICTX" */
+    *(.extitcm*)
+    . = ALIGN(4);
+    __ext_itcm_end = .;
+  } > ITCM AT > COLDLMA
+  __ext_itcm_lma = LOADADDR(.ext_itcm);
 }

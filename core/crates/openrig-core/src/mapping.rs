@@ -302,6 +302,21 @@ pub enum PillAction {
     ControllerDisplays,
 }
 
+impl PillAction {
+    /// Removing one mapping keeps its list open, so several can go in a row; the list closes on a
+    /// click outside it or Esc.
+    fn keeps_list_open(&self) -> bool {
+        matches!(self, PillAction::ForgetKey(_) | PillAction::ForgetMidi(_))
+    }
+}
+
+/// Closes the open pill list on Esc (egui closes it on a click outside).
+fn close_on_escape(ui: &mut egui::Ui) {
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ui.close_menu();
+    }
+}
+
 /// `app_only(i)`: a note shown after row `i` when it doesn't run on the hardware by itself.
 /// `extra`: per-row light values (edited in place) and the pressed control (see [`MidiRows`]).
 /// `switches`: per row, "On/Off by value" for mappings to something that is on or off (`None` for
@@ -548,9 +563,10 @@ pub fn mapping_pills_full(
         if ui.button("Look for a controller again").clicked() {
             picked = Some(PillAction::ReconnectMidi);
         }
-        if picked.is_some() || quick.as_ref().is_some_and(|q| q.picked.is_some()) {
+        if picked.as_ref().is_some_and(|p| !p.keeps_list_open()) || quick.as_ref().is_some_and(|q| q.picked.is_some()) {
             ui.close_menu();
         }
+        close_on_escape(ui);
     })
     .response
     .on_hover_text("MIDI controller and its mappings · right-click any control to map it");
@@ -568,9 +584,10 @@ pub fn mapping_pills_full(
                 picked = Some(PillAction::ClearKeys);
             }
         }
-        if picked.is_some() {
+        if picked.as_ref().is_some_and(|p| !p.keeps_list_open()) {
             ui.close_menu();
         }
+        close_on_escape(ui);
     })
     .response
     .on_hover_text("Keyboard key mappings · right-click any control to bind a key");
@@ -957,7 +974,16 @@ pub fn manual_midi_dialog(ctx: &egui::Context, d: &mut ManualMidiDialog, notes: 
 mod tests {
     use super::*;
 
-    #[test]
+        #[test]
+    fn removing_one_mapping_keeps_its_list_open_for_the_next() {
+        assert!(PillAction::ForgetMidi(0).keeps_list_open());
+        assert!(PillAction::ForgetKey(3).keeps_list_open());
+        for closes in [PillAction::ClearMidi, PillAction::ClearKeys, PillAction::ImportMidi, PillAction::ReconnectMidi] {
+            assert!(!closes.keeps_list_open(), "{closes:?}");
+        }
+    }
+
+#[test]
     fn the_dialog_says_every_function_a_message_also_runs() {
         assert_eq!(also_runs_text(&[]), None);
         assert_eq!(also_runs_text(&["Tuner".into()]).as_deref(), Some("Also runs Tuner: both will run."));

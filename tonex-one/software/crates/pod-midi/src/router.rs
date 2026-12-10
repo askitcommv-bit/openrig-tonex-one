@@ -34,6 +34,8 @@ pub enum TonexAction {
     ToggleLooperReverse(u8),
     ToggleLooperHalf(u8),
     ToggleAutosave,
+    /// Switch a block to a type with its own settings (on/off stays).
+    SetBlockType { block: usize, model: u8 },
     /// An on/off function set to on or off (a mapping with "On/Off by value").
     SetSwitch(Switch, bool),
 }
@@ -94,6 +96,7 @@ pub fn press_action(target: &Target) -> Option<TonexAction> {
         Target::TonexAutosave => TonexAction::ToggleAutosave,
         Target::TonexLoopReverse { index } => TonexAction::ToggleLooperReverse(*index),
         Target::TonexLoopHalf { index } => TonexAction::ToggleLooperHalf(*index),
+        Target::TonexSetBlockType { block, model } => TonexAction::SetBlockType { block: *block, model: *model },
         _ => return None,
     })
 }

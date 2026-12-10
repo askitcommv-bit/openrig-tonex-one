@@ -8,6 +8,7 @@ pub mod router;
 pub mod tonex;
 pub mod tonex_models;
 pub mod tonex_out;
+pub mod tonex_tempo;
 pub mod tonex_proto;
 pub mod tonex_cpu;
 pub mod tonex_comp;

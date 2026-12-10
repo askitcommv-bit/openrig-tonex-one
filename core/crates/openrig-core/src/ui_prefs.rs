@@ -27,11 +27,19 @@ pub struct UiPrefs {
     pub folded_panels: BTreeMap<String, bool>,
     /// Signal flows that show only the blocks that are on ("Active Only"), by screen id.
     pub flow_active_only: BTreeMap<String, bool>,
+    /// What the EQ panel shows live behind its curve and faders.
+    pub eq_spectrum: crate::views::eq_spectrum::SpectrumShow,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        Self { zoom: 1.0, flow_split: BTreeMap::new(), folded_panels: BTreeMap::new(), flow_active_only: BTreeMap::new() }
+        Self {
+            zoom: 1.0,
+            flow_split: BTreeMap::new(),
+            folded_panels: BTreeMap::new(),
+            flow_active_only: BTreeMap::new(),
+            eq_spectrum: Default::default(),
+        }
     }
 }
 

@@ -1,7 +1,9 @@
 //! Stereo Reverb (`fx_process_reverb_trails`): parallel damped combs into all-passes.
 //! p0 = Decay (comb feedback, shown as the RT60 it gives), p1 = Damping (the combs' low-pass,
 //! shown as its cut-off), p2 = Mix (the reverb's level; the dry guitar stays at full level),
-//! p3 = Stereo Width (Shimmer: the octave-up amount).
+//! p3 = Stereo Width (Shimmer: the octave-up amount). Studio Plate and Cloud are another circuit,
+//! a figure-of-eight tank (`rev_plate_block`, `fx_plate.c`): Decay and Damping are the tank's
+//! own, shown as plain amounts.
 
 use super::*;
 use crate::catalog::{Extras, Fallback, Family, ModelSpec};
@@ -27,7 +29,12 @@ const fn reverb(sub: u8, id: &'static str, name: &'static str, short: &'static s
     ModelSpec::new(Family::Reverb, sub, id, name, short, blurb, params).extras(EXTRAS)
 }
 
-const MODELS: [ModelSpec; 5] = [
+/// Studio Plate / Cloud: the tank's decay `lo + p0 * span / 127` and damping
+/// `lo + p1 * 0.62 / 127`, shown as plain amounts.
+const TANK_DECAY: ParamSpec = knob("Decay", "Decay");
+const TANK_DAMPING: ParamSpec = knob("Damping", "Damp");
+
+const MODELS: [ModelSpec; 7] = [
     reverb(0, "reverb.hall", "Hall", "Hall Reverb", "Big, wide concert hall with a long smooth tail.", [decay(1343.5, 0.55, 0.39), damping(0.12), MIX, WIDTH])
         .defaults([62, 54, 34, 96])
         .presets(&[preset("Lush Concert Hall", [74, 48, 42, 98])]),
@@ -50,6 +57,28 @@ const MODELS: [ModelSpec; 5] = [
     )
     .defaults([98, 36, 58, 86])
     .presets(&[preset("Angelic Ambient Shimmer", [98, 36, 58, 86])]),
+    reverb(
+        5,
+        "reverb.studio_plate",
+        "Studio Plate",
+        "Studio Plate",
+        "A studio plate built from the classic figure-of-eight design: smooth, dense and even, no flutter.",
+        [TANK_DECAY, TANK_DAMPING, MIX, WIDTH],
+    )
+    .circuit(1)
+    .defaults([64, 40, 44, 100])
+    .presets(&[preset("Vocal Plate", [64, 40, 44, 100])]),
+    reverb(
+        6,
+        "reverb.cloud",
+        "Cloud",
+        "Cloud",
+        "A huge, slowly swirling wash with no early echoes: pads and endless ambient tails.",
+        [TANK_DECAY, TANK_DAMPING, MIX, WIDTH],
+    )
+    .circuit(1)
+    .defaults([90, 50, 60, 127])
+    .presets(&[preset("Endless Cloud", [90, 50, 60, 127])]),
 ];
 
 pub(super) const FAMILY: FamilySpec =

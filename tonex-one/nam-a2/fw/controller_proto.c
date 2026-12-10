@@ -17,6 +17,9 @@ COLD_RODATA static const uint8_t k_gate[128] = {
     [0x0B] = PUB(0),   /* LOOPER (no op = state request) */
     [0x10] = PRIV(1),  [0x11] = PRIV(4),  [0x12] = PRIV(1),  [0x13] = PRIV(2),  [0x14] = PRIV(1),
     [0x15] = PRIV(2),  [0x16] = PRIV(2),  [0x17] = PRIV(2),
+    [0x18] = PRIV(2),  /* SET_BLOCK_TYPE (v1.3.55): <block> <model> [flags] */
+    [0x19] = PRIV(1),  /* TYPE_MEM_GET (v1.3.55): <slot|0x7F> */
+    [0x1A] = PRIV(3),  /* TYPE_MEM_PUT (v1.3.55): <slot|0x7F> <part> <more> <records> */
     [0x20] = PRIV(1),  [0x21] = PRIV(2),  [0x22] = PRIV(0),  [0x23] = PRIV(1),  [0x24] = PRIV(3),
     [0x25] = PRIV(1),
     [0x26] = PUB(2),   /* SET_PARAM */
@@ -44,6 +47,9 @@ COLD_RODATA static const uint8_t k_gate[128] = {
     [0x4B] = PRIV(4u + MTAP_TAPS * 5u),
     [0x4C] = PRIV(1),
     [0x4D] = PRIV(1),  /* CLEAR_SLOT (v1.3.49) */
+    [0x4F] = PRIV(1),  /* TEMPO (v1.3.52): BPM, tap, tempo sync */
+    [0x51] = PRIV(0),  /* USB_AUDIO (v1.3.53): mode get / set, stream stats */
+    [0x53] = PRIV(1),  /* SPECTRUM (v1.3.54): live spectrum of one block for the EQ graph */
     [0x7F] = PRIV(3),  /* "SDP" / "RUN" */
 };
 

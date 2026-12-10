@@ -1690,6 +1690,38 @@
               "used": true
             }
           ]
+        },
+        {
+          "model": 7,
+          "id": "pitch.glide",
+          "name": "Pitch Glide",
+          "short": "Pitch Glide",
+          "params": [
+            {
+              "label": "Interval",
+              "short": "Interval",
+              "default": 95,
+              "used": true
+            },
+            {
+              "label": "Rise",
+              "short": "Rise",
+              "default": 34,
+              "used": true
+            },
+            {
+              "label": "Fall",
+              "short": "Fall",
+              "default": 49,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 127,
+              "used": true
+            }
+          ]
         }
       ]
     },
@@ -1920,6 +1952,38 @@
               "used": true
             }
           ]
+        },
+        {
+          "model": 7,
+          "id": "delay.reverse",
+          "name": "Reverse",
+          "short": "Reverse Delay",
+          "params": [
+            {
+              "label": "Time",
+              "short": "Time",
+              "default": 74,
+              "used": true
+            },
+            {
+              "label": "Feedback",
+              "short": "Fdbk",
+              "default": 30,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 70,
+              "used": true
+            },
+            {
+              "label": "Tone",
+              "short": "Tone",
+              "default": 90,
+              "used": true
+            }
+          ]
         }
       ]
     },
@@ -2083,6 +2147,70 @@
               "label": "Shimmer Amount",
               "short": "Shimmer",
               "default": 86,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 5,
+          "id": "reverb.studio_plate",
+          "name": "Studio Plate",
+          "short": "Studio Plate",
+          "params": [
+            {
+              "label": "Decay",
+              "short": "Decay",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Damping",
+              "short": "Damp",
+              "default": 40,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 44,
+              "used": true
+            },
+            {
+              "label": "Stereo Width",
+              "short": "Width",
+              "default": 100,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 6,
+          "id": "reverb.cloud",
+          "name": "Cloud",
+          "short": "Cloud",
+          "params": [
+            {
+              "label": "Decay",
+              "short": "Decay",
+              "default": 90,
+              "used": true
+            },
+            {
+              "label": "Damping",
+              "short": "Damp",
+              "default": 50,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 60,
+              "used": true
+            },
+            {
+              "label": "Stereo Width",
+              "short": "Width",
+              "default": 127,
               "used": true
             }
           ]

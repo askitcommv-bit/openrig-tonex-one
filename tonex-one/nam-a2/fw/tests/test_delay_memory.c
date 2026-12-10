@@ -10,6 +10,9 @@
 #include <string.h>
 
 #include "../fx.c"
+#include "../fx_plate.c" /* fx.c's ITCM section reaches the Studio Plate / Cloud tank */
+
+int g_ext_itcm = 0;     /* cold.h: the cold blob's ITCM part (no Studio Plate / Cloud here) */
 
 /* ---- stubs (only reached through functions the linker drops) --------------------------- */
 int sdram_ok(void) { return 1; }

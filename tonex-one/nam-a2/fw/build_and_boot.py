@@ -42,6 +42,7 @@ SOURCES = [
     ("cold_stub.c", os.path.join(SCRIPT_DIR, "cold_stub.c"), ["-Os"]),
     ("codec.c",   os.path.join(SCRIPT_DIR, "codec.c"),   ["-Os"]),
     ("usb_dev.c", os.path.join(SCRIPT_DIR, "usb_dev.c"), ["-Os"]),
+    ("usb_uac2.c", os.path.join(SCRIPT_DIR, "usb_uac2.c"), ["-O2"]),  # UAC2: SDRAM control + ITCM interrupt
     ("usb_host.c", os.path.join(SCRIPT_DIR, "usb_host.c"), ["-Os"]),
     ("usb_role.c", os.path.join(SCRIPT_DIR, "usb_role.c"), ["-Os"]),
     ("qspi_ro.c", os.path.join(SCRIPT_DIR, "qspi_ro.c"), ["-Os", "-mlong-calls"]),
@@ -49,6 +50,7 @@ SOURCES = [
     ("pedal_ui.c", os.path.join(SCRIPT_DIR, "pedal_ui.c"), ["-Os"]),
     ("controller_proto.c", os.path.join(SCRIPT_DIR, "controller_proto.c"), ["-Os", "-fno-tree-switch-conversion"]),  # all SDRAM: no switch tables in OCRAM .rodata
     ("fx.c",      os.path.join(SCRIPT_DIR, "fx.c"),      ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # half-float delay / reverb storage
+    ("fx_plate.c", os.path.join(SCRIPT_DIR, "fx_plate.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # Studio Plate / Cloud tank (ITCM via the cold blob)
     ("comp.c",    os.path.join(SCRIPT_DIR, "comp.c"),    ["-O2", "-ffast-math"]),  # -O3 unrolls it to 4.5 KB for no gain
     ("amp_sim.c", os.path.join(SCRIPT_DIR, "amp_sim.c"), ["-O3", "-ffast-math"]),
     ("acoustic.c", os.path.join(SCRIPT_DIR, "acoustic.c"), ["-O3", "-ffast-math"]),
@@ -57,7 +59,9 @@ SOURCES = [
     ("feedback.c", os.path.join(SCRIPT_DIR, "feedback.c"), ["-O2", "-ffast-math"]),
     ("cab_ir.c",  os.path.join(SCRIPT_DIR, "cab_ir.c"),  ["-O3", "-ffast-math"]),
     ("tuner.c",   os.path.join(SCRIPT_DIR, "tuner.c"),   ["-O3", "-ffast-math"]),
+    ("spectrum.c", os.path.join(SCRIPT_DIR, "spectrum.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # EQ graph spectrum (ITCM via the cold blob)
     ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-O3", "-ffast-math"]),
+    ("ptype.c",   os.path.join(SCRIPT_DIR, "ptype.c"),   ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"]),  # per-type settings (v1.3.55), all SDRAM
     ("nam_loader.c", os.path.join(SCRIPT_DIR, "nam_loader.c"), ["-Os", "-mlong-calls"]),
     ("namb_reader.c", os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "namb", "namb_reader.c"), ["-Os", "-mlong-calls"]),
     ("nam_a2lite.c",  os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "engines", "cortex-m7", "a2lite", "nam_a2lite.c"),
@@ -79,6 +83,8 @@ USBH_TEST_SOURCES = [
     ("board.c",     os.path.join(SCRIPT_DIR, "board.c"),     ["-Os"]),
     ("codec.c",     os.path.join(SCRIPT_DIR, "codec.c"),     ["-Os"]),
     ("usb_dev.c",   os.path.join(SCRIPT_DIR, "usb_dev.c"),   ["-Os"]),
+    ("usb_uac2.c",  os.path.join(SCRIPT_DIR, "usb_uac2.c"),  ["-O2"]),  # linked, never offered (no SDRAM)
+    ("sdram.c",     os.path.join(SCRIPT_DIR, "sdram.c"),     ["-Os"]),
     ("qspi_ro.c",   os.path.join(SCRIPT_DIR, "qspi_ro.c"),   ["-Os"]),
 ]
 
@@ -146,8 +152,8 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
     # Drop .text.cold from the OCRAM image. Its VMA is SDRAM and its LMA is a
     # dummy region, so a whole-ELF objcopy would be huge. The boot path parks
     # tonex_nam_a2.cold.bin in OCRAM; the firmware copies it after SEMC init.
-    run([OBJCOPY, "-O", "binary", "--remove-section=.text.cold", elf, bin_path])
-    run([OBJCOPY, "-O", "binary", "--only-section=.text.cold", elf, cold_path])
+    run([OBJCOPY, "-O", "binary", "--remove-section=.text.cold", "--remove-section=.ext_itcm", elf, bin_path])
+    run([OBJCOPY, "-O", "binary", "--only-section=.text.cold", "--only-section=.ext_itcm", elf, cold_path])
     run([SIZE, "-A", elf])
     print(f"OCRAM bin {os.path.getsize(bin_path)} bytes, cold {os.path.getsize(cold_path)} bytes")
     return bin_path
@@ -180,7 +186,7 @@ def maybe_reboot_running_fw_to_sdp():
 
 
 # OCRAM window the RAM image is allowed to occupy (link_fw.ld). Past this is USB DMA.
-OCRAM_IMAGE_MAX = 0x21800
+OCRAM_IMAGE_MAX = 0x22000
 # Must match COLD_STAGING_ADDR / COLD_PRELOAD_FLAG_ADDR / COLD_MAGIC in fw/cold.h.
 # Staging sits in the capture pool, which dsp_init fills only after sdram_init copies it out.
 # Do not run the stock DCD here: it rewrites PLL_USB1, PFD_480 and CBCDR's AHB divider.

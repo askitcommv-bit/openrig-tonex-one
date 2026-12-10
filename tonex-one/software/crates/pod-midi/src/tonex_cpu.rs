@@ -38,13 +38,15 @@ fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
         FX_FILTER => [2.0; 8],
         FX_MOD => [2.0; 8],
         FX_MOD2 => [2.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0, 2.0],
-        FX_PITCH => [3.0, 3.0, 6.0, 6.0, 3.0, 3.0, 3.5, 3.0],
-        FX_DELAY => [6.0, 3.0, 3.0, 4.0, 5.5, 3.0, 17.0, 3.0], // 6 = 4-Tap Modulated
-        FX_REVERB => [4.0, 4.0, 4.0, 4.0, 6.0, 4.0, 4.0, 4.0],
+        // 6 = Harmonizer with guitar playing (its pitch tracker; silent it reads 3.5), 7 = Pitch Glide
+        FX_PITCH => [3.0, 3.0, 6.0, 6.0, 3.0, 3.0, 5.5, 3.0],
+        FX_DELAY => [6.0, 3.0, 3.0, 4.0, 5.5, 3.0, 17.0, 5.0], // 6 = 4-Tap Modulated, 7 = Reverse (measured)
+        FX_REVERB => [4.0, 4.0, 4.0, 4.0, 6.0, 3.0, 3.0, 4.0], // 5, 6 = Studio Plate, Cloud (measured)
         FX_ACOUSTIC => [4.0, 4.0, 4.0, 4.0, 7.0, 7.0, 4.0, 4.0], // 4, 5 = 12-string
         FX_FREEZE => [5.0; 8],
         FX_DRIVE2 => [1.0; 8],
-        FX_FEEDBACK => [1.2; 8], // with its pitch tracking
+        // with guitar playing (fw v1.3.53; silent it costs ~0): its pitch tracking, peaks ~+13 %
+        FX_FEEDBACK => [5.0, 6.0, 7.0, 6.5, 5.5, 4.0, 6.0, 5.5],
         _ => [0.0; 8],
     };
     row[s]

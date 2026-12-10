@@ -98,6 +98,15 @@ typedef struct {
     fx_block_t    fx[FX_NUM_BLOCKS];
 } preset_slot_t;
 
+/* Tempo sync of one preset (v1.3.52, tempo.h): per block, the beat division its Delay Time or Mod
+ * Rate follows (TEMPO_FREE = its own p0). The BPM itself is one value for the whole pedal. */
+#define TEMPO_CFG_MAGIC 0x54u /* 'T' */
+typedef struct {
+    uint8_t magic;
+    uint8_t div[FX_NUM_BLOCKS];
+    uint8_t rsv;
+} tempo_cfg_t; /* 16 B */
+
 typedef struct {
     float      gain;
     float      bass;
@@ -146,6 +155,8 @@ typedef struct {
     eq_cut_cfg_t  eq_cut;           /* active preset's EQ Low Cut / High Cut */
     fx_tone_cfg_t fx_tone;          /* active preset's Delay/Reverb cuts + Kill Dry + Gate Sidechain */
     mtap_cfg_t    mtap;             /* active preset's 4-Tap per-tap settings (v1.3.46) */
+    tempo_cfg_t   tempo;            /* active preset's tempo sync (v1.3.52) */
+    uint16_t      bpm_x10;          /* the pedal's tempo, BPM x 10 (Global, kept in flash; v1.3.52) */
     fx_block_t    fx[FX_NUM_BLOCKS];
     uint32_t   last_block_cycles;
     uint32_t   cpu_pct_x10;     /* e.g. 310 = 31.0% */
@@ -156,6 +167,8 @@ typedef struct {
 } dsp_state_t;
 
 void dsp_init(void);
+void dsp_usb_out_events(uint32_t *dry, uint32_t *drop);
+void dsp_usb_out_events_clear(void);
 
 /* Load a .namb buffer into a slot's NAM unit (nam_unit: 0=NAM1, 1=NAM2) */
 COLD_TEXT int  dsp_load_namb_to_slot(int slot, const void *namb_data, uint32_t namb_len, const char *name);
@@ -243,6 +256,12 @@ void dsp_set_eq_cut(int slot_or_live, uint8_t lo_cc, uint8_t hi_cc);
 void dsp_set_fx_tone(int slot_or_live, const fx_tone_cfg_t *cfg);
 COLD_TEXT void dsp_set_mtap(int slot_or_live, uint8_t unit, const mtap_unit_t *u);
 COLD_TEXT void dsp_get_mtap(int slot_or_live, mtap_cfg_t *out);
+/* Tempo (v1.3.52). Division of `block` in slot 0..15 or the live preset (any other value). */
+COLD_TEXT void dsp_set_tempo_div(int slot_or_live, uint8_t block, uint8_t div);
+COLD_TEXT void dsp_set_bpm(uint16_t bpm_x10);
+/* Puts every synced block of the live preset on the beat (its p0). Returns 1 when a p0 changed. */
+COLD_TEXT int  dsp_tempo_apply(void);
+COLD_TEXT int  dsp_tempo_tap_free(uint16_t bpm_x10); /* a tap: Delays on Free go to a quarter note */
 
 /* Knob assignments: all built-in; validate (bad entries -> built-in); wire format (12 + 4 bytes, 7-bit). */
 void knob_map_default(knob_map_t *m);
@@ -266,7 +285,8 @@ void dsp_set_eq_ext(int slot_or_live, const eq_ext_cfg_t *cfg);
 COLD_TEXT void dsp_set_ext_stomp_cfg(uint8_t count, uint8_t led_mode, const uint8_t bank_colors[4], const uint8_t slots[16]);
 
 /* Live FX chain editing */
-void dsp_set_fx_param(uint8_t block, uint8_t pidx, uint8_t val);
+/* A Time / Rate (p0) set by hand frees that block from the tempo (v1.3.52). */
+COLD_TEXT void dsp_set_fx_param(uint8_t block, uint8_t pidx, uint8_t val);
 void dsp_set_fx_enable(uint8_t block, uint8_t en);
 void dsp_set_fx_model(uint8_t block, uint8_t model);
 int  dsp_set_chain_order(const uint8_t order[FX_NUM_BLOCKS]);
@@ -290,6 +310,11 @@ void dsp_take_peaks(float *in_pk_out, float *out_pk_out);
 /* USB Audio callbacks */
 void dsp_on_usb_audio_rx(const int16_t *stereo_in, int num_frames);
 void dsp_on_usb_audio_tx(int16_t *stereo_out, int num_frames);
+
+/* UAC2 stream hooks for usb_dev_set_uac2_dsp (v1.3.53): the IN / OUT rings at 24 bits, run from
+ * the USB interrupt (ITCM). */
+#include "usb_dev.h"
+const usb_uac2_dsp_t *dsp_usb2_hooks(void);
 
 /* Main hardware audio block (48 frames @ 48 kHz = 1 ms) */
 /* Preset-switch work that must stay out of the audio block (spare-engine warm-up, putting the new

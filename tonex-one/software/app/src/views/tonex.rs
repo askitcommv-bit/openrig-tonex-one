@@ -15,8 +15,10 @@ use crate::tonex::{
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
 use pod_midi::tonex_models as tm;
 use pod_midi::tonex_out::{self, OutMode, Output};
+use pod_midi::tonex_tempo as tempo;
 use openrig_core::views::audio_panel::{show_dual_rig_panel, AudioPanelLabels};
-use openrig_core::views::eq_panel::{cut_sliders, show_multiband_eq_panel, CutSlope, EqPanelMode};
+use openrig_core::views::eq_panel::{cut_sliders, show_multiband_eq_panel_live, CutSlope, EqPanelMode};
+use openrig_core::views::eq_spectrum::{self, SpectrumShow};
 use openrig_core::views::looper_panel::{
     show_looper_card_with, LoopModes, LoopTone, LooperCommand, LooperHelp, LooperLoop, LooperSnapshot, LooperWidget,
 };
@@ -130,7 +132,8 @@ pub(super) fn model_picker(
     });
 }
 
-/// One row of model chips; a click sets the block's sub-model.
+/// One row of model chips; a click sets the block's sub-model. Right-click: a key or MIDI button
+/// for that type (v1.4.87; on the pedal from FW v1.3.55).
 fn model_chips<'a>(
     ui: &mut egui::Ui,
     blk: usize,
@@ -141,11 +144,40 @@ fn model_chips<'a>(
 ) {
     let mut m = current_sub;
     for (sub, nm) in models {
-        ui.selectable_value(&mut m, sub, nm);
+        let model = fx_encode_model(blk, eff_blk, sub);
+        let resp = ui.selectable_value(&mut m, sub, type_label(ui.ctx(), blk, model, nm, sub == current_sub));
+        let resp = if unsaved::type_unsaved(ui.ctx(), blk, model) { resp.on_hover_text(TYPE_UNSAVED_HOVER) } else { resp };
+        type_mapping_menu(ui, &resp, blk, model, out);
     }
     if m != current_sub {
         out.push(Intent::Tonex(TonexIntent::SetFxModel { block: blk, model: fx_encode_model(blk, eff_blk, m) }));
     }
+}
+
+const TYPE_UNSAVED_HOVER: &str = "Unsaved changes in this type";
+
+/// A type's name with a red `*` when its settings differ from the saved preset (it may not be the
+/// type playing: each type keeps its own settings). Not selected, the whole name is red, like a
+/// changed setting; selected, the name keeps the highlight's colour so it stays readable.
+fn type_label(ctx: &egui::Context, blk: usize, model: u8, name: &str, selected: bool) -> egui::WidgetText {
+    if !unsaved::type_unsaved(ctx, blk, model) {
+        return name.into();
+    }
+    if !selected {
+        return RichText::new(format!("{name} *")).color(rig::unsaved::UNSAVED).into();
+    }
+    let font = egui::TextStyle::Button.resolve(&ctx.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(name, 0.0, egui::TextFormat::simple(font.clone(), Color32::PLACEHOLDER));
+    job.append(" *", 0.0, egui::TextFormat::simple(font, Color32::from_rgb(255, 160, 160)));
+    job.into()
+}
+
+/// Keys / MIDI for one type of `blk` (its model byte `model`) on `resp`, and its badge when mapped.
+fn type_mapping_menu(ui: &mut egui::Ui, resp: &egui::Response, blk: usize, model: u8, out: &mut Vec<Intent>) {
+    let target = Target::TonexSetBlockType { block: blk, model };
+    midi_menu::attach_with_published(resp, target.clone(), out, |_, _| {});
+    midi_menu::badge_published(ui, &target);
 }
 
 /// A model picker in labelled groups, one row each (sub-model numbers stay as the firmware has them).
@@ -1227,7 +1259,11 @@ pub fn show_workspace(
                 // Tap Tempo + editable BPM
                 let tap_btn = ui
                     .add(egui::Button::new(RichText::new("Tap").strong().size(11.5).color(theme::TEXT)))
-                    .on_hover_text("Tap rhythmically to set BPM for synced Delay / Mod 1 / Mod 2 · right-click: Map Key / MIDI");
+                    .on_hover_text(if tonex.pedal_fw().tempo() {
+                        "Tap rhythmically to set BPM for synced Delay / Mod 1 / Mod 2. The pedal keeps the tempo, and a MIDI button mapped to Tap works on the pedal alone · right-click: Map Key / MIDI"
+                    } else {
+                        "Tap rhythmically to set BPM for synced Delay / Mod 1 / Mod 2. Works only while OpenRig runs: update the pedal's firmware (v1.3.52) so the pedal keeps the tempo by itself · right-click: Map Key / MIDI"
+                    });
                 if tap_btn.clicked() {
                     out.push(Intent::Tonex(TonexIntent::TapTempo));
                 }
@@ -3047,9 +3083,9 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
         (Output::Headphones, "Headphones / line out", "What you hear from the pedal's 1/4\" output",
          tonex_out::PARAM_OUT_HP, tonex_out::PARAM_OUT_HP_OWN),
     ];
+    // A form: names in one column, every row's choices starting at one x, all on one centre line.
+    let label_w = openrig_core::widgets::form_label_width(ui, &[rows[0].1, rows[1].1, USB_AUDIO_LABEL]) + 12.0;
     ui.add_enabled_ui(supported, |ui| {
-        // A form: names in one column, every row's choices starting at one x, all on one centre line.
-        let label_w = openrig_core::widgets::form_label_width(ui, &[rows[0].1, rows[1].1]) + 12.0;
         for (o, name, hint, p_mode, p_own) in rows {
             let cur = tonex.out_mode(o);
             let own = tonex_out::is_own(tonex.route_mode, o);
@@ -3086,6 +3122,55 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
     if !supported {
         ui.label(RichText::new("Needs pedal firmware v1.3.51: update the firmware to choose these.").size(11.0).color(theme::WARN));
     }
+    ui.add_space(6.0);
+    show_usb_audio_format(ui, tonex, label_w, out);
+}
+
+const USB_AUDIO_LABEL: &str = "USB audio format";
+
+/// The USB audio device the pedal offers the computer (firmware v1.3.53): 24-bit UAC2 over
+/// High-Speed USB, or the original 16-bit UAC1. A pedal setting; changing it reconnects the pedal.
+fn show_usb_audio_format(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, out: &mut Vec<Intent>) {
+    use pod_midi::tonex::{UsbAudioMode, UsbLink};
+    let supported = tonex.pedal_fw().usb_audio_modes();
+    let report = tonex.usb_audio;
+    let cur = report.map(|r| r.mode);
+    ui.add_enabled_ui(supported && report.is_some(), |ui| {
+        openrig_core::widgets::form_row(ui, label_w, USB_AUDIO_LABEL, |ui| {
+            let choices = [
+                (UsbAudioMode::Uac2, "24-bit · High-Speed",
+                 "USB Audio Class 2: 24-bit / 48 kHz over High-Speed USB. More headroom and a lower noise floor for recording and re-amping. No driver needed on Windows 10 / 11, macOS and Linux"),
+                (UsbAudioMode::Uac1, "16-bit · Compatibility",
+                 "USB Audio Class 1: 16-bit / 48 kHz over Full-Speed USB, the pedal's audio before firmware v1.3.53. For an older computer, host or hub that doesn't take USB Audio Class 2"),
+            ];
+            for (m, label, hint) in choices {
+                let tip = format!("{hint}. Switching reconnects the pedal (about 2 s); the computer sees it as a new audio device");
+                if ui.selectable_label(cur == Some(m), label).on_hover_text(tip).clicked() && cur != Some(m) {
+                    out.push(Intent::Tonex(TonexIntent::SetUsbAudioMode(m)));
+                }
+            }
+        });
+    });
+    let (text, color) = match report {
+        _ if !supported => ("Needs pedal firmware v1.3.53: update the firmware for 24-bit USB audio.".to_string(), theme::WARN),
+        None => ("Reading the pedal's USB audio setting…".to_string(), theme::MUTED),
+        Some(r) => match (r.link, r.mode) {
+            (UsbLink::Uac2, _) => ("Now: 24-bit / 48 kHz over High-Speed USB".to_string(), theme::OK),
+            (UsbLink::Uac1, UsbAudioMode::Uac1) => ("Now: 16-bit / 48 kHz over Full-Speed USB".to_string(), theme::MUTED),
+            (UsbLink::Uac1, UsbAudioMode::Uac2) if r.uac2_possible => (
+                "Now: 16-bit. This USB port or hub runs at Full-Speed only: plug the pedal into a USB 2.0 (or newer) port for 24-bit".to_string(),
+                theme::WARN,
+            ),
+            (UsbLink::Uac1, UsbAudioMode::Uac2) => (
+                "Now: 16-bit. The pedal's 24-bit USB code didn't load: power the pedal off and on, and reinstall the firmware if it stays".to_string(),
+                theme::WARN,
+            ),
+            (UsbLink::None, _) => ("The computer hasn't started the pedal's USB audio yet".to_string(), theme::MUTED),
+        },
+    };
+    openrig_core::widgets::form_row(ui, label_w, "", |ui| {
+        ui.label(RichText::new(text).size(11.0).color(color));
+    });
 }
 
 /// The model / capture name a block tile shows.
@@ -3119,6 +3204,10 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
                 let k = ((fb.p[0] as usize * 11 + 63) / 127).min(11);
                 let iv = ((fb.p[2] as usize * 7 + 63) / 127).min(7);
                 format!("Harmonizer ({} {})", KEYS[k], IVS[iv])
+            }
+            pod_midi::tonex::PITCH_GLIDE => {
+                let st = (((fb.p[0] as f32 * 48.0 + 63.5) / 127.0) as i32 - 24).clamp(-24, 24);
+                format!("Glide ({st:+} st)")
             }
             _ => "Octave Down (-1)".into(),
         },
@@ -3207,6 +3296,7 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             4 => "Mod Delay".into(),
             5 => "Slapback Dly".into(),
             6 => "4-Tap Mod Dly".into(),
+            pod_midi::tonex::DELAY_REVERSE => "Reverse Delay".into(),
             _ => "Tape Delay".into(),
         },
         FX_REVERB => match sub_m {
@@ -3214,6 +3304,8 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             2 => "Spring Reverb".into(),
             3 => "Studio Room".into(),
             4 => "Shimmer (+1)".into(),
+            5 => "Studio Plate".into(),
+            6 => "Cloud".into(),
             _ => "Hall Reverb".into(),
         },
         FX_ACOUSTIC => match sub_m {
@@ -3249,9 +3341,8 @@ fn block_inspector_card(
     let slot = tonex.selected_slot;
     let preset = tonex.current_preset().clone();
     let bpm = tonex.bpm;
-    let mod1_sync = tonex.mod1_sync;
-    let mod2_sync = tonex.mod2_sync;
-    let delay_sync = tonex.delay_sync;
+    let sync = tonex.tempo.get(blk);
+    let on_pedal = tonex.pedal_fw().tempo();
     let user_favs: Vec<(String, u8, [u8; 4])> = tonex
         .fx_favorites
         .items
@@ -3474,8 +3565,17 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         out,
                     );
                     ui.horizontal(|ui| {
-                        inline_label(ui, RichText::new("Key Source:").size(11.5).color(theme::MUTED));
                         let mut tone = tonex.fx_tone;
+                        match unsaved::saved_fx_tone(ui.ctx()).filter(|t| t.gate_sidechain() != tone.gate_sidechain()) {
+                            Some(saved) => {
+                                let was = if saved.gate_sidechain() { "Guitar In (Sidechain)" } else { "Block In" };
+                                inline_label(ui, RichText::new("Key Source:").size(11.5).color(rig::unsaved::UNSAVED))
+                                    .on_hover_text(format!("Saved: {was}"));
+                            }
+                            None => {
+                                inline_label(ui, RichText::new("Key Source:").size(11.5).color(theme::MUTED));
+                            }
+                        }
                         let mut sc = tone.gate_sidechain();
                         ui.selectable_value(&mut sc, false, "Block In")
                             .on_hover_text("Detect gate level right where this block sits in the chain");
@@ -3600,6 +3700,36 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                                 let pct = (v as u32 * 100 + 63) / 127;
                                 if pct == 50 { "50% (Dual)".into() } else { format!("{pct}%") }
                             }, out);
+                        }
+                        pod_midi::tonex::PITCH_GLIDE => {
+                            // the firmware's curves (fx.c pitch_glide_block)
+                            let glide_ms = |v: u8| {
+                                let t = v as f32 / 127.0;
+                                let ms = 5.0 + 1995.0 * t * t;
+                                if ms < 1000.0 { format!("{ms:.0} ms") } else { format!("{:.2} s", ms / 1000.0) }
+                            };
+                            fx_slider(ui, blk, 0, "Interval", fb.p[0], |v| {
+                                let st = (((v as f32 * 48.0 + 63.5) / 127.0) as i32 - 24).clamp(-24, 24);
+                                match st {
+                                    0 => "0 st".into(),
+                                    12 => "+1 Oct".into(),
+                                    -12 => "-1 Oct".into(),
+                                    24 => "+2 Oct".into(),
+                                    -24 => "-2 Oct".into(),
+                                    n => format!("{n:+} st"),
+                                }
+                            }, out);
+                            fx_slider(ui, blk, 1, "Rise", fb.p[1], glide_ms, out);
+                            fx_slider(ui, blk, 2, "Fall", fb.p[2], glide_ms, out);
+                            fx_slider(ui, blk, 3, "Mix", fb.p[3], pct_fmt, out);
+                            ui.horizontal(|ui| {
+                                ui.add_space(132.0);
+                                ui.label(
+                                    RichText::new("Switch the block on to glide up, off to glide back down (a stomp or a MIDI switch).")
+                                        .size(11.0)
+                                        .color(theme::MUTED),
+                                );
+                            });
                         }
                         _ => {
                             fx_slider(ui, blk, 0, if sub_m == 0 { "Sub Level" } else { "Oct Up Level" }, fb.p[0], pct_fmt, out);
@@ -3798,7 +3928,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         inline_label(ui, RichText::new("Engine / Amp Model:").size(12.0).color(theme::MUTED));
                         let mut cur_m = fb.model;
                         let prev_m = cur_m;
-                        egui::ComboBox::from_id_salt(("tonex_amp_model", blk))
+                        let amp_combo = egui::ComboBox::from_id_salt(("tonex_amp_model", blk))
                             .selected_text(amp_full_name(cur_m))
                             .width(340.0)
                             .show_ui(ui, |ui| {
@@ -3816,9 +3946,12 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                                         ui.label(RichText::new(cat).size(10.5).strong().color(hdr_col));
                                         last_cat = cat;
                                     }
-                                    ui.selectable_value(&mut cur_m, id, full);
+                                    ui.selectable_value(&mut cur_m, id, type_label(ui.ctx(), blk, id, full, id == prev_m));
                                 }
                             });
+                        if unsaved::type_unsaved(ui.ctx(), blk, prev_m) {
+                            amp_combo.response.on_hover_text(TYPE_UNSAVED_HOVER);
+                        }
                         if cur_m != prev_m {
                             out.push(Intent::Tonex(TonexIntent::SetFxModel { block: blk, model: cur_m }));
                         }
@@ -3924,7 +4057,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         let mut cur_m = fb.model;
                         let prev_m = cur_m;
                         let sel_txt = if cur_m == 0 { custom_lbl.as_str() } else { cab_full_name(cur_m) };
-                        egui::ComboBox::from_id_salt(("tonex_cab_model", blk))
+                        let cab_combo = egui::ComboBox::from_id_salt(("tonex_cab_model", blk))
                             .selected_text(sel_txt)
                             .width(360.0)
                             .show_ui(ui, |ui| {
@@ -3943,9 +4076,10 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                                         last_cat = cat;
                                     }
                                     let lbl = if id == 0 { custom_lbl.as_str() } else { full };
-                                    ui.selectable_value(&mut cur_m, id, lbl);
+                                    ui.selectable_value(&mut cur_m, id, type_label(ui.ctx(), blk, id, lbl, id == prev_m));
                                 }
                             });
+                        type_mapping_menu(ui, &cab_combo.response, blk, prev_m, out);
                         if cur_m != prev_m {
                             out.push(Intent::Tonex(TonexIntent::SetFxModel { block: blk, model: cur_m }));
                         }
@@ -4138,7 +4272,13 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                                 _ => EqPanelMode::Parametric10,
                             };
                             ui.add_space(4.0);
-                            if show_multiband_eq_panel(ui, ("tonex_eq_ext", blk), eq_mode, &mut eq_cfg, color) {
+                            // Live signal from the pedal (fw v1.3.54+): asked for while this panel
+                            // shows it, drawn behind the curve / faders.
+                            let live = tonex.pedal_fw().spectrum().then(|| tonex.spectrum_feed(blk as u8));
+                            if live.is_some() && eq_spectrum::show(ui.ctx()) != SpectrumShow::Off {
+                                tonex.want_spectrum(blk as u8);
+                            }
+                            if show_multiband_eq_panel_live(ui, ("tonex_eq_ext", blk), eq_mode, &mut eq_cfg, color, None, live) {
                                 let lo_sl = eq_cfg.low_cut_slope;
                                 let hi_sl = eq_cfg.high_cut_slope;
                                 if lo_sl != tonex.fx_tone.eq_lo_slope() || hi_sl != tonex.fx_tone.eq_hi_slope() {
@@ -4197,8 +4337,8 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         &tm::MOD_MODELS,
                         out,
                     );
-                    tempo_sync_row(ui, blk, mod1_sync, bpm, None, out);
-                    fx_slider(ui, blk, 0, "Rate",     fb.p[0], |v| format!("{:.2} Hz", 0.12 + v as f32 * (5.5 / 127.0)), out);
+                    tempo_sync_row(ui, blk, sync, bpm, None, on_pedal, out);
+                    fx_slider(ui, blk, 0, "Rate",     fb.p[0], move |v| format!("{:.2} Hz", tempo::mod_rate_hz(sub_m, v)), out);
                     fx_slider(ui, blk, 1, "Depth",    fb.p[1], pct_fmt, out);
                     fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
                     fx_slider(ui, blk, 3, "Feedback", fb.p[3], pct_fmt, out);
@@ -4213,9 +4353,8 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         &tm::MOD2_MODELS,
                         out,
                     );
-                    tempo_sync_row(ui, blk, mod2_sync, bpm, None, out);
-                    let max_hz = if sub_m == 3 || sub_m == 4 { 10.5 } else { 6.5 };
-                    fx_slider(ui, blk, 0, if sub_m == 5 { "Rotor Speed" } else { "Rate" }, fb.p[0], |v| format!("{:.2} Hz", 0.15 + v as f32 * (max_hz / 127.0)), out);
+                    tempo_sync_row(ui, blk, sync, bpm, None, on_pedal, out);
+                    fx_slider(ui, blk, 0, if sub_m == 5 { "Rotor Speed" } else { "Rate" }, fb.p[0], move |v| format!("{:.2} Hz", tempo::mod2_rate_hz(sub_m, v)), out);
                     fx_slider(ui, blk, 1, "Depth",    fb.p[1], pct_fmt, out);
                     fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
                     let p3_lbl = if sub_m <= 2 { "Feedback" } else { "Stereo Spread" };
@@ -4231,9 +4370,14 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         &tm::DELAY_MODELS,
                         out,
                     );
-                    let max_sync_ms = (sub_m == 5).then_some(150.0);
-                    tempo_sync_row(ui, blk, delay_sync, bpm, max_sync_ms, out);
                     let sdram_dly = tonex.sdram_delay_supported();
+                    // the longest Time a synced note may need: Slapback 150 ms, Reverse 1 s
+                    let max_sync_ms = match sub_m {
+                        5 => Some(150.0),
+                        pod_midi::tonex::DELAY_REVERSE if sdram_dly => Some(1000.0),
+                        _ => None,
+                    };
+                    tempo_sync_row(ui, blk, sync, bpm, max_sync_ms, on_pedal, out);
                     let ms = move |v: u8| {
                         if sdram_dly {
                             pod_midi::tonex::delay_time_ms_sdram(sub_m, v)
@@ -4277,15 +4421,23 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                     ui.horizontal(|ui| {
                         ui.add_space(132.0);
                         let mut kd = tone.dly_kill_dry();
-                        let kd_resp = ui
-                            .checkbox(&mut kd, "Kill Dry (100% Wet)")
-                            .on_hover_text("Mute dry signal through Delay for parallel wet/dry routing (CC 36) · right-click: Map Key / MIDI");
+                        let saved_kd = unsaved::saved_fx_tone(ui.ctx()).map(|t| t.dly_kill_dry()).filter(|&k| k != kd);
+                        let kd_text = match saved_kd {
+                            Some(_) => RichText::new("Kill Dry (100% Wet)").color(rig::unsaved::UNSAVED),
+                            None => RichText::new("Kill Dry (100% Wet)"),
+                        };
+                        let kd_hover = "Mute dry signal through Delay for parallel wet/dry routing (CC 36) · right-click: Map Key / MIDI";
+                        let kd_resp = ui.checkbox(&mut kd, kd_text).on_hover_text(match saved_kd {
+                            Some(k) => format!("{kd_hover}\n\nSaved: {}", if k { "on" } else { "off" }),
+                            None => kd_hover.to_string(),
+                        });
                         if kd_resp.changed() {
                             tone.set_dly_kill_dry(kd);
                         }
                         midi_menu::attach(&kd_resp, Target::TonexDelayKillDry, midi, out);
                     });
-                    wet_cuts_row(ui, ("dly_cuts", blk), &mut tone.dly_lo_cc, &mut tone.dly_hi_cc);
+                    let saved = unsaved::saved_fx_tone(ui.ctx()).map(|t| [t.dly_lo_cc, t.dly_hi_cc]);
+                    wet_cuts_row(ui, ("dly_cuts", blk), &mut tone.dly_lo_cc, &mut tone.dly_hi_cc, saved);
                     if tone != prev_tone {
                         out.push(Intent::Tonex(TonexIntent::SetFxTone(tone)));
                     }
@@ -4306,7 +4458,8 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                     fx_slider(ui, blk, 3, if sub_m == 4 { "Shimmer Amount" } else { "Stereo Width" }, fb.p[3], pct_fmt, out);
                     let mut tone = tonex.fx_tone;
                     let prev_tone = tone;
-                    wet_cuts_row(ui, ("rev_cuts", blk), &mut tone.rev_lo_cc, &mut tone.rev_hi_cc);
+                    let saved = unsaved::saved_fx_tone(ui.ctx()).map(|t| [t.rev_lo_cc, t.rev_hi_cc]);
+                    wet_cuts_row(ui, ("rev_cuts", blk), &mut tone.rev_lo_cc, &mut tone.rev_hi_cc, saved);
                     if tone != prev_tone {
                         out.push(Intent::Tonex(TonexIntent::SetFxTone(tone)));
                     }
@@ -4621,7 +4774,9 @@ fn recent_asset_menu(
     });
 }
 
-fn wet_cuts_row(ui: &mut egui::Ui, id: impl std::hash::Hash, lo_cc: &mut u8, hi_cc: &mut u8) {
+/// A Delay's or Reverb's wet cuts; `saved` (Low, High) marks a cut that differs from the saved
+/// preset red, like every other setting.
+fn wet_cuts_row(ui: &mut egui::Ui, id: impl std::hash::Hash, lo_cc: &mut u8, hi_cc: &mut u8, saved: Option<[u8; 2]>) {
     let lo_fmt = |v: u8| {
         if v == 0 {
             "Off".into()
@@ -4638,13 +4793,22 @@ fn wet_cuts_row(ui: &mut egui::Ui, id: impl std::hash::Hash, lo_cc: &mut u8, hi_
         }
     };
     ui.push_id(id, |ui| {
-        for (lbl, val, def, fmt) in [
-            ("Wet Low Cut", lo_cc, 0u8, &lo_fmt as &dyn Fn(u8) -> String),
-            ("Wet High Cut", hi_cc, 127u8, &hi_fmt as &dyn Fn(u8) -> String),
+        let [saved_lo, saved_hi] = saved.map_or([None, None], |[l, h]| [Some(l), Some(h)]);
+        for (lbl, val, def, fmt, saved) in [
+            ("Wet Low Cut", lo_cc, 0u8, &lo_fmt as &dyn Fn(u8) -> String, saved_lo),
+            ("Wet High Cut", hi_cc, 127u8, &hi_fmt as &dyn Fn(u8) -> String, saved_hi),
         ] {
             ui.horizontal(|ui| {
-                left_label(ui, 128.0, RichText::new(lbl).size(12.0).color(theme::MUTED));
+                let saved = saved.filter(|&s| s != *val);
+                if saved.is_some() {
+                    rig::unsaved::setting_label(ui, 128.0, lbl, 12.0, saved.map(fmt).as_deref());
+                } else {
+                    left_label(ui, 128.0, RichText::new(lbl).size(12.0).color(theme::MUTED));
+                }
                 let mut r = ui.add(rig::primary_slider(ui, val, 0..=127).show_value(false));
+                if let Some(sv) = saved {
+                    rig::unsaved::saved_tick(ui, &r, sv as f32 / 127.0);
+                }
                 rig::reset_on_double_click(ui, &mut r, val, def);
                 apply_wheel_u8_distinct(ui, &mut r, val, 0..=127, fmt);
                 rig::typable_u8(ui, lbl, 64.0, val, 0..=127, fmt, |t: String| {
@@ -4661,21 +4825,25 @@ fn tempo_sync_row(
     current: TempoSubdiv,
     bpm: f32,
     max_ms: Option<f32>,
+    on_pedal: bool,
     out: &mut Vec<Intent>,
 ) {
     ui.horizontal_wrapped(|ui| {
-        inline_label(ui, RichText::new(format!("Tempo Sync ({bpm:.0} BPM):")).size(11.5).color(theme::MUTED));
+        let title = format!("Tempo Sync ({bpm:.0} BPM):");
+        match unsaved::saved_tempo(ui.ctx(), blk) {
+            // Changed since the save: red, the saved division on hover (as every other setting).
+            Some(saved) => {
+                inline_label(ui, RichText::new(title).size(11.5).color(rig::unsaved::UNSAVED))
+                    .on_hover_text(format!("Saved: {}", saved.label()));
+            }
+            None => {
+                inline_label(ui, RichText::new(title).size(11.5).color(theme::MUTED));
+            }
+        }
         let mut s = current;
         let prev = s;
         let mut shown = 0usize;
-        for opt in [
-            TempoSubdiv::Free,
-            TempoSubdiv::Quarter,
-            TempoSubdiv::Dotted8th,
-            TempoSubdiv::Eighth,
-            TempoSubdiv::Triplet8th,
-            TempoSubdiv::Half,
-        ] {
+        for opt in TempoSubdiv::ALL {
             if let Some(cap) = max_ms {
                 if opt != TempoSubdiv::Free && opt.delay_ms(bpm) > cap {
                     continue;
@@ -4686,13 +4854,21 @@ fn tempo_sync_row(
                 shown += 1;
             }
         }
-        if max_ms.is_some() && shown == 0 {
-            ui.label(RichText::new("(BPM too slow for ≤150 ms Slapback)").size(10.5).color(theme::MUTED));
+        if let Some(cap) = max_ms.filter(|_| shown == 0) {
+            ui.label(RichText::new(format!("(BPM too slow: this delay plays up to {cap:.0} ms)")).size(10.5).color(theme::MUTED));
         }
         if s != prev {
             out.push(Intent::Tonex(TonexIntent::SetTempoSync { block: blk, subdiv: s }));
         }
     });
+    if !on_pedal && current != TempoSubdiv::Free {
+        // The rule: what the app shows, the pedal does alone; an exception says so.
+        ui.label(
+            RichText::new("Follows the tempo only while OpenRig runs: update the pedal's firmware (v1.3.52) to keep it on the pedal.")
+                .size(10.5)
+                .color(theme::WARN),
+        );
+    }
 }
 
 /// A card's big title: red with a `*` (and what changed on hover) when it has unsaved changes.
@@ -5076,6 +5252,59 @@ mod tests {
         }
         assert_eq!(all("Global")[0].x, all("Global")[1].x, "Global lines up in both rows");
         assert_eq!(all("Stereo amp")[0].x, all("Stereo amp")[1].x, "choices start at one x");
+    }
+
+    /// USB audio format (fw v1.3.53): both choices on the row's centre line, the active one
+    /// selected, a click on the other sends the switch, and a Full-Speed link with UAC2 saved says why.
+    #[test]
+    fn usb_audio_format_row_shows_the_link_and_switches() {
+        use pod_midi::tonex::{UsbAudioMode, UsbAudioReport, UsbAudioStats, UsbLink};
+        let ctx = egui::Context::default();
+        openrig_core::theme::apply(&ctx);
+        let mut tonex = crate::tonex::TonexManager::new(ctx.clone());
+        tonex.fw_ver = Some((1, 3, 53));
+        tonex.usb_audio = Some(UsbAudioReport {
+            mode: UsbAudioMode::Uac2,
+            link: UsbLink::Uac1,
+            uac2_possible: true,
+            stats: UsbAudioStats::default(),
+        });
+        let run = |click: Option<egui::Pos2>| {
+            let mut out = Vec::new();
+            let mut shapes = Vec::new();
+            for frame in 0..3 {
+                let mut input = egui::RawInput::default();
+                if let (Some(p), 1) = (click, frame) {
+                    input.events.push(egui::Event::PointerMoved(p));
+                    input.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                    input.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+                }
+                shapes = ctx
+                    .run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| show_output_modes(ui, &tonex, &mut out));
+                    })
+                    .shapes;
+            }
+            let texts: Vec<(String, egui::Pos2)> = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos + t.galley.rect.center().to_vec2())),
+                    _ => None,
+                })
+                .collect();
+            (texts, out)
+        };
+        let (texts, out) = run(None);
+        let at = |n: &str| texts.iter().find(|(t, _)| t == n).map(|(_, p)| *p).unwrap_or_else(|| panic!("{n:?} not drawn"));
+        let (name, hs, fs) = (at(USB_AUDIO_LABEL), at("24-bit · High-Speed"), at("16-bit · Compatibility"));
+        assert!((hs.y - name.y).abs() <= 0.5 && (fs.y - name.y).abs() <= 0.5, "one centre line");
+        assert!(texts.iter().any(|(t, _)| t.contains("Full-Speed only")), "says why it runs 16-bit");
+        assert!(out.is_empty());
+        let (_, out) = run(Some(fs));
+        assert!(
+            matches!(out.as_slice(), [Intent::Tonex(TonexIntent::SetUsbAudioMode(UsbAudioMode::Uac1))]),
+            "a click on the other format switches"
+        );
     }
 
     /// laxu (Gear Forum #43): EQ voicings grouped. Every firmware sub-model 0..7 appears exactly once.

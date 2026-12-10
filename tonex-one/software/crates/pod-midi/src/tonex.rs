@@ -133,13 +133,23 @@ pub fn delay_time_ms(sub_model: u8, p0: u8) -> f32 {
     }
 }
 
-/// SDRAM Long Delay Time curve (Firmware v1.3.28+: Slapback 35..150 ms; others 20..2000 ms).
+/// The span of the SDRAM Time curve above its 20 ms start: Reverse needs twice its Time in the
+/// line, so it reaches 1000 ms; the other delays 2000 ms.
+const fn sdram_time_span(sub_model: u8) -> f32 {
+    if sub_model == DELAY_REVERSE { 980.0 } else { 1980.0 }
+}
+
+/// Delay sub-model 7: each chunk of Time played backwards (firmware v1.3.53+).
+pub const DELAY_REVERSE: u8 = 7;
+
+/// SDRAM Long Delay Time curve (Firmware v1.3.28+: Slapback 35..150 ms; Reverse 20..1000 ms
+/// (v1.3.53+); others 20..2000 ms).
 pub fn delay_time_ms_sdram(sub_model: u8, p0: u8) -> f32 {
     if sub_model == 5 {
         35.0 + p0 as f32 * (115.0 / 127.0)
     } else {
         let t = (p0 & 0x7F) as f32 / 127.0;
-        20.0 + 1980.0 * (0.20 * t + 0.80 * t * t)
+        20.0 + sdram_time_span(sub_model) * (0.20 * t + 0.80 * t * t)
     }
 }
 
@@ -149,15 +159,17 @@ pub fn delay_p0_for_ms_sdram(sub_model: u8, ms: f32) -> u8 {
         return (((ms - 35.0) / 115.0).clamp(0.0, 1.0) * 127.0).round() as u8;
     }
     // Invert y = 0.20*t + 0.80*t^2  =>  t = (-0.20 + sqrt(0.04 + 3.20*y)) / 1.60
-    let y = ((ms - 20.0) / 1980.0).clamp(0.0, 1.0);
+    let y = ((ms - 20.0) / sdram_time_span(sub_model)).clamp(0.0, 1.0);
     let t = ((-0.20 + (0.04 + 3.20 * y).sqrt()) / 1.60).clamp(0.0, 1.0);
     (t * 127.0).round() as u8
 }
 
 /// Delay line samples a delay with this model and Time needs, counted like the firmware
-/// (`fx_delay_need`: its time + a margin for modulation and interpolation).
+/// (`fx_delay_need`: its time + a margin for modulation and interpolation; Reverse plays a whole
+/// chunk backwards, so twice its time).
 pub fn delay_need_samples(sub_model: u8, p0: u8) -> u32 {
-    (delay_time_ms(sub_model, p0) * 48.0) as u32 + DELAY_MARGIN
+    let t = (delay_time_ms(sub_model, p0) * 48.0) as u32;
+    (if sub_model == DELAY_REVERSE { 2 * t } else { t }) + DELAY_MARGIN
 }
 
 /// The largest Time (`p0`) that fits in `avail` samples, or `None` when not even the shortest does.
@@ -292,6 +304,25 @@ pub const fn drive2_circuit_defaults(sub: u8) -> [u8; 4] {
     }
 }
 
+/// Pitch sub-model 7: glides to its Interval while on, back to unison when switched off (v1.3.53+).
+pub const PITCH_GLIDE: u8 = 7;
+
+/// Pitch Glide's knobs: +12 st, 150 ms rise, 300 ms fall, 100 % glide (no dry).
+pub const PITCH_GLIDE_DEFAULTS: [u8; 4] = [95, 34, 49, 127];
+
+/// The knobs a model switch loads when the old and the new model's knobs mean different things
+/// (another circuit); `None` keeps them. Boost / Fuzz: the RC Booster vs the Fuzz Faces. Pitch:
+/// Pitch Glide (Interval, Rise, Fall, Mix) vs the other pitch models.
+pub const fn circuit_switch_defaults(eff_blk: usize, prev_sub: u8, sub: u8) -> Option<[u8; 4]> {
+    match eff_blk {
+        FX_DRIVE2 if (prev_sub == 0) != (sub == 0) => Some(drive2_circuit_defaults(sub)),
+        FX_PITCH if (prev_sub == PITCH_GLIDE) != (sub == PITCH_GLIDE) => {
+            Some(if sub == PITCH_GLIDE { PITCH_GLIDE_DEFAULTS } else { default_fx_params_for_category(FX_PITCH).1 })
+        }
+        _ => None,
+    }
+}
+
 /// Musical out-of-the-box default `(sub_model, params)` when switching an FX slot to `eff_blk`.
 pub const fn default_fx_params_for_category(eff_blk: usize) -> (u8, [u8; 4]) {
     match eff_blk {
@@ -407,6 +438,172 @@ pub const MMC_MAP_FW: (u8, u8, u8) = (1, 3, 47);
 /// First firmware that empties a preset slot on request (SysEx 0x4D CLEAR_SLOT, GitHub #26). Older
 /// firmware ignores the command: the slot stays filled on the pedal until it is overwritten.
 pub const CLEAR_SLOT_FW: (u8, u8, u8) = (1, 3, 49);
+/// First firmware with 24-bit High-Speed USB audio (UAC2) and the USB audio setting (SysEx 0x51 /
+/// 0x58). Older firmware streams 16-bit Full-Speed (UAC1) only and ignores the setting.
+pub const USB_AUDIO_FW: (u8, u8, u8) = (1, 3, 53);
+/// First firmware that analyses a block's input and output for the EQ graph (SysEx 0x53 /
+/// 0x7A, fw spectrum.h). Older firmware answers ERROR 1 and the graph shows no live signal.
+pub const SPECTRUM_FW: (u8, u8, u8) = (1, 3, 54);
+/// Bands in a spectrum frame: 20 Hz .. 20 kHz on a log axis (`openrig_core` eq_spectrum::BANDS).
+pub const SPECTRUM_BANDS: usize = 64;
+/// First firmware that owns the type switch and remembers each type's settings per preset (SysEx
+/// 0x18 / 0x19 / 0x1A, answers 0x1C / 0x1B / 0x1D; MIDI map action 25; fw ptype.c). Older firmware
+/// takes the raw model (0x37) and the app applies the type rules itself.
+pub const TYPE_FW: (u8, u8, u8) = (1, 3, 55);
+/// The live preset in the type-memory messages (a slot is 0..15).
+pub const TYPE_MEM_LIVE: u8 = 0x7F;
+/// Record bytes in one TYPE_MEM_PUT part: the pedal's SysEx buffer is 320 bytes.
+pub const TYPE_MEM_PART_MAX: usize = 288;
+
+/// What a block remembers about one type it played in a preset (fw ptype.c). The payload is the
+/// pedal's own (`<sections><p0..p3><tempo div>` and the sections the type owns): the app keeps
+/// it as it is, so it goes with the preset through undo, A/B, copy-paste, backups and exports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeMemRecord {
+    pub block: u8,
+    /// The type in the memory: `category << 3 | sub-model` in an effect slot, the model for amps
+    /// and cabs.
+    pub key: u8,
+    pub payload: Vec<u8>,
+}
+
+/// The pedal's answer to a type switch ([`TonexEvent::TypeSwitched`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeSwitchStatus {
+    /// Switched: the block plays the new type with its own settings.
+    Switched,
+    /// It already played that type (a mode such as the Feedbacker's Hold may have changed).
+    Same,
+    /// The preset already holds two of that category (delay, reverb, pitch, Mod 1).
+    CategoryLimit,
+    /// The preset already holds two Rotary Speakers.
+    RotaryLimit,
+    /// No such block or type.
+    Refused,
+}
+
+impl TypeSwitchStatus {
+    fn from_byte(b: u8) -> Self {
+        match b {
+            0 => Self::Switched,
+            1 => Self::Same,
+            2 => Self::CategoryLimit,
+            3 => Self::RotaryLimit,
+            _ => Self::Refused,
+        }
+    }
+}
+
+/// Splits `bytes` (`<block> <key> <len> <payload>` records) into records; `None` if one runs
+/// past the end or holds an 8-bit byte.
+pub fn parse_type_records(bytes: &[u8]) -> Option<Vec<TypeMemRecord>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let (block, key, n) = (*bytes.get(i)?, *bytes.get(i + 1)?, *bytes.get(i + 2)? as usize);
+        let payload = bytes.get(i + 3..i + 3 + n)?;
+        if block > 0x7F || key > 0x7F || payload.iter().any(|b| *b > 0x7F) {
+            return None;
+        }
+        out.push(TypeMemRecord { block, key, payload: payload.to_vec() });
+        i += 3 + n;
+    }
+    Some(out)
+}
+
+/// TYPE_MEM_PUT (0x1A) messages for `slot` (`None`: the live preset): part 0 replaces what the
+/// pedal holds there, so an empty memory is one empty part.
+pub fn type_mem_put_msgs(slot: Option<u8>, records: &[TypeMemRecord]) -> Vec<Vec<u8>> {
+    let wire = slot.map_or(TYPE_MEM_LIVE, |s| s & 0x0F);
+    let mut parts: Vec<Vec<u8>> = vec![Vec::new()];
+    for r in records {
+        let mut rec = vec![r.block & 0x7F, r.key & 0x7F, r.payload.len().min(0x7F) as u8];
+        rec.extend(r.payload.iter().take(0x7F).map(|b| b & 0x7F));
+        if !parts.last().unwrap().is_empty() && parts.last().unwrap().len() + rec.len() > TYPE_MEM_PART_MAX {
+            parts.push(Vec::new());
+        }
+        parts.last_mut().unwrap().extend(rec);
+    }
+    let last = parts.len() - 1;
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(k, body)| {
+            let mut m = vec![0xF0, 0x7D, 0x4E, 0x32, 0x1A, wire, (k as u8) & 0x7F, u8::from(k < last)];
+            m.extend(body);
+            m.push(0xF7);
+            m
+        })
+        .collect()
+}
+
+/// SET_BLOCK_TYPE (0x18): `by_category` picks the type of that category the block played last in
+/// the preset (the effect type menu), else exactly `model`.
+pub fn set_block_type_msg(block: u8, model: u8, by_category: bool) -> Vec<u8> {
+    vec![0xF0, 0x7D, 0x4E, 0x32, 0x18, block & 0x0F, model & 0x7F, u8::from(by_category), 0xF7]
+}
+
+/// TYPE_MEM_GET (0x19): the memory of `slot`, or of the live preset.
+pub fn type_mem_get_msg(slot: Option<u8>) -> Vec<u8> {
+    vec![0xF0, 0x7D, 0x4E, 0x32, 0x19, slot.map_or(TYPE_MEM_LIVE, |s| s & 0x0F), 0xF7]
+}
+
+/// A spectrum byte in dBFS: 0 = -96 dBFS or less, 127 = 0 dBFS (fw spectrum_byte_to_db).
+pub fn spectrum_byte_to_db(b: u8) -> f32 {
+    (b & 0x7F) as f32 * (96.0 / 127.0) - 96.0
+}
+
+/// The USB audio device the pedal offers the computer (saved on the pedal; UAC2 by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbAudioMode {
+    /// 24-bit / 48 kHz over High-Speed USB (USB Audio Class 2).
+    Uac2 = 0,
+    /// 16-bit / 48 kHz over Full-Speed USB (USB Audio Class 1): driverless everywhere, the
+    /// pedal's audio before v1.3.53.
+    Uac1 = 1,
+}
+
+/// The USB audio link the pedal runs right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbLink {
+    /// Not configured by the computer (yet), or the pedal is the USB host.
+    None,
+    /// 16-bit, Full-Speed.
+    Uac1,
+    /// 24-bit, High-Speed.
+    Uac2,
+}
+
+/// The pedal's answer to [`TonexMidi::request_usb_audio`] / [`TonexMidi::set_usb_audio_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsbAudioReport {
+    /// The saved setting.
+    pub mode: UsbAudioMode,
+    /// What runs now. UAC1 with `mode` UAC2 means the port or hub is Full-Speed only, or
+    /// `uac2_possible` is false.
+    pub link: UsbLink,
+    /// The firmware can offer UAC2 (its SDRAM / ITCM code loaded).
+    pub uac2_possible: bool,
+    /// UAC2 stream counters (`usb_uac2_stats_t` in fw/usb_uac2.h; zeros on a UAC1 link).
+    pub stats: UsbAudioStats,
+}
+
+/// UAC2 stream counters, for diagnostics (fw/usb_uac2.h).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsbAudioStats {
+    pub sofs: u32,
+    pub in_pkts: u32,
+    /// Packets sent while the DSP had fewer frames ready than the packet needed (a dropout).
+    pub in_short: u32,
+    pub in_trims: u32,
+    pub out_pkts: u32,
+    pub errs: u32,
+    /// Explicit feedback the pedal sends, Q16.16 frames per microframe (6.0 nominal).
+    pub feedback_q16: u32,
+    pub in_target: u32,
+    pub sof_missed: u32,
+    pub in_q_empty: u32,
+}
 
 /// The connected pedal's firmware version, as far as its MIDI map goes: what the pedal can run by
 /// itself ([`pedal_can_store`]) and how the app talks to it. `None` = not known yet, taken to be
@@ -434,9 +631,30 @@ impl PedalFw {
         self.0.is_none_or(|v| v >= crate::tonex_out::OUT_MODES_FW)
     }
 
+    /// Keeps the tempo and counts taps itself; a tap mapping runs on the pedal
+    /// ([`crate::tonex_tempo::TEMPO_FW`]).
+    pub fn tempo(self) -> bool {
+        self.0.is_none_or(|v| v >= crate::tonex_tempo::TEMPO_FW)
+    }
+
     /// Empties a preset slot when asked ([`CLEAR_SLOT_FW`]).
     pub fn clears_slots(self) -> bool {
         self.0.is_none_or(|v| v >= CLEAR_SLOT_FW)
+    }
+
+    /// Has the USB audio setting: 24-bit UAC2 or 16-bit UAC1 ([`USB_AUDIO_FW`]).
+    pub fn usb_audio_modes(self) -> bool {
+        self.0.is_none_or(|v| v >= USB_AUDIO_FW)
+    }
+
+    /// Sends the live spectrum of a block for the EQ graph ([`SPECTRUM_FW`]).
+    pub fn spectrum(self) -> bool {
+        self.0.is_some_and(|v| v >= SPECTRUM_FW)
+    }
+
+    /// Switches types itself and remembers each type's settings per preset ([`TYPE_FW`]).
+    pub fn type_switch(self) -> bool {
+        self.0.is_none_or(|v| v >= TYPE_FW)
     }
 }
 const SYSEX_SET_PARAM: u8 = 0x26;
@@ -1071,6 +1289,8 @@ pub struct TonexFxState {
     pub fx_tone: Option<TonexFxToneCfg>,
     /// 4-Tap per-tap settings (Firmware v1.3.46+; `None` from older firmware).
     pub mtap: Option<TonexMtapCfg>,
+    /// Tempo sync and the pedal's BPM (Firmware v1.3.52+).
+    pub tempo: Option<crate::tonex_tempo::TonexTempoState>,
     pub blocks: [TonexFxBlock; FX_NUM_BLOCKS],
 }
 
@@ -1234,6 +1454,19 @@ pub enum TonexEvent {
     InstalledFirmware(InstalledFirmware),
     /// Answer to [`TonexMidi::request_sdram_status`] (Firmware v1.3.19+).
     SdramStatus { ok: bool, free_bytes: u32, march_errs: u32 },
+    /// The pedal's USB audio setting and link ([`USB_AUDIO_FW`]).
+    UsbAudio(UsbAudioReport),
+    /// One live spectrum frame of `block`'s input and output ([`SPECTRUM_FW`]), about 25 a second
+    /// while [`TonexMidi::request_spectrum`] keeps it going. Bytes: [`spectrum_byte_to_db`].
+    Spectrum { block: u8, input: [u8; SPECTRUM_BANDS], output: [u8; SPECTRUM_BANDS] },
+    /// Answer to [`TonexMidi::set_block_type`] ([`TYPE_FW`]): `model` is what the block plays now.
+    /// A switch is followed by the preset's state (0x73) and the live type memory.
+    TypeSwitched { block: u8, model: u8, status: TypeSwitchStatus },
+    /// One part of a preset's type memory ([`TYPE_FW`]): `slot` `None` is the live preset. Part 0
+    /// starts it; `more` says another part follows.
+    TypeMem { slot: Option<u8>, part: u8, more: bool, records: Vec<TypeMemRecord> },
+    /// Answer to one [`TonexMidi::put_type_mem`] part: `ok` false if a record was refused.
+    TypeMemAck { slot: Option<u8>, part: u8, ok: bool },
     /// Answer to [`TonexMidi::request_cold_ping`] (Firmware v1.3.19+).
     ColdPing { result: u8, token: u32 },
     /// Three-loop SDRAM looper state (Firmware v1.3.20+).
@@ -1997,6 +2230,22 @@ impl TonexMidi {
         Ok(())
     }
 
+    /// Every block's beat division of a slot (`0..=15`) or the live preset (`0x7F`) (`0x4F` 03,
+    /// Firmware v1.3.52+; the pedal answers with the `0x73` dump).
+    pub fn set_tempo_sync(&mut self, slot_or_live: u8, c: &crate::tonex_tempo::TonexTempoCfg) -> Result<()> {
+        self.output.send(&crate::tonex_tempo::msg_set_all(slot_or_live, c)).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// The pedal's BPM (`0x4F` 00, Firmware v1.3.52+).
+    pub fn set_bpm(&mut self, bpm: f32) -> Result<()> {
+        self.output.send(&crate::tonex_tempo::msg_set_bpm(bpm)).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// One tap: the pedal counts it (`0x4F` 01, Firmware v1.3.52+).
+    pub fn tap_tempo(&mut self) -> Result<()> {
+        self.output.send(&crate::tonex_tempo::msg_tap()).map_err(|e| anyhow!("{e}"))
+    }
+
     /// Sends the 32-byte 7-bit clean 10-band Graphic / 3- & 10-band Parametric EQ config (`0x3B`).
     /// `slot_or_live`: `0..=15` for per-slot write, or `0x7F` for live active slot update.
     /// Sets a slot's (0..15) or the live preset's (0x7F) multi-band EQ block plus its
@@ -2023,6 +2272,44 @@ impl TonexMidi {
     /// SDRAM status & march check (Firmware v1.3.19+).
     pub fn request_sdram_status(&mut self) -> Result<()> {
         self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x09, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Asks for the USB audio setting and link ([`USB_AUDIO_FW`]). Answer: [`TonexEvent::UsbAudio`].
+    pub fn request_usb_audio(&mut self) -> Result<()> {
+        self.output.send(&usb_audio_msg(None)).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Saves the USB audio setting on the pedal ([`USB_AUDIO_FW`]). When it changes, the pedal
+    /// answers ([`TonexEvent::UsbAudio`]), then leaves the USB bus for about half a second and
+    /// comes back as the other device: this MIDI connection ends and a new one starts.
+    pub fn set_usb_audio_mode(&mut self, mode: UsbAudioMode) -> Result<()> {
+        self.output.send(&usb_audio_msg(Some(mode as u8))).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Starts, or keeps going for 3 s, the live spectrum of `block`'s input and output; `None`
+    /// stops it ([`SPECTRUM_FW`], answers [`TonexEvent::Spectrum`]).
+    pub fn request_spectrum(&mut self, block: Option<u8>) -> Result<()> {
+        self.output.send(&spectrum_msg(block)).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Switches `block` to `model` with the pedal's rules and per-type memory ([`TYPE_FW`]);
+    /// `by_category` brings back the type of that category the block played last in the preset.
+    /// Answers [`TonexEvent::TypeSwitched`].
+    pub fn set_block_type(&mut self, block: u8, model: u8, by_category: bool) -> Result<()> {
+        self.output.send(&set_block_type_msg(block, model, by_category)).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Asks for the type memory of `slot`, or of the live preset ([`TonexEvent::TypeMem`]).
+    pub fn request_type_mem(&mut self, slot: Option<u8>) -> Result<()> {
+        self.output.send(&type_mem_get_msg(slot)).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Replaces the type memory of `slot`, or of the live preset, with `records` ([`TYPE_FW`]).
+    pub fn put_type_mem(&mut self, slot: Option<u8>, records: &[TypeMemRecord]) -> Result<()> {
+        for m in type_mem_put_msgs(slot, records) {
+            self.output.send(&m).map_err(|e| anyhow!("{e}"))?;
+        }
+        Ok(())
     }
 
     /// Call SDRAM cold-code ping stub (Firmware v1.3.19+).
@@ -2719,6 +3006,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
         let mut cuts_parsed = None;
         let mut fx_tone_parsed = None;
         let mut mtap_parsed = None;
+        let mut tempo_parsed = None;
         if bytes.len() >= mo + 24 + 1 {
             for u in 0..2 {
                 let b = mo + u * 12;
@@ -2767,6 +3055,11 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
                     if bytes.len() >= ko + 24 + 45 + 1 {
                         mtap_parsed = TonexMtapCfg::from_dump(&bytes[ko + 24..ko + 69]);
                     }
+                    // Firmware v1.3.52+: tempo sync per block, then the pedal's BPM (ko + 69..85).
+                    let tl = crate::tonex_tempo::TEMPO_DUMP_LEN;
+                    if bytes.len() >= ko + 69 + tl + 1 {
+                        tempo_parsed = crate::tonex_tempo::TonexTempoState::from_dump(&bytes[ko + 69..ko + 69 + tl]);
+                    }
                     knobs_parsed = Some(k);
                 }
             }
@@ -2786,6 +3079,7 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
             eq_cuts: cuts_parsed,
             fx_tone: fx_tone_parsed,
             mtap: mtap_parsed,
+            tempo: tempo_parsed,
             blocks,
         });
     }
@@ -2804,8 +3098,45 @@ fn parse_fx_state(bytes: &[u8]) -> Option<TonexFxState> {
         eq_cuts: None,
         fx_tone: None,
         mtap: None,
+        tempo: None,
         blocks,
     });
+}
+
+/// USB_AUDIO (0x51): no payload asks; 0 / 1 saves UAC2 / UAC1; 2 clears the stream counters.
+fn spectrum_msg(block: Option<u8>) -> Vec<u8> {
+    vec![0xF0, 0x7D, 0x4E, 0x32, 0x53, block.map_or(0x7F, |b| b & 0x0F), 0xF7]
+}
+
+fn usb_audio_msg(arg: Option<u8>) -> Vec<u8> {
+    let mut m = vec![0xF0, 0x7D, 0x4E, 0x32, 0x51];
+    m.extend(arg.map(|a| a & 0x7F));
+    m.push(0xF7);
+    m
+}
+
+/// 0x58 <mode> <link> <uac2 possible> [<14 x u32, 5 x 7 bits LE>] F7 (fw main.c send_usb_audio_report).
+fn parse_usb_audio(bytes: &[u8]) -> Option<UsbAudioReport> {
+    let mode = if bytes[5] & 0x7F == 1 { UsbAudioMode::Uac1 } else { UsbAudioMode::Uac2 };
+    let link = match bytes[6] & 0x7F {
+        1 => UsbLink::Uac1,
+        2 => UsbLink::Uac2,
+        _ => UsbLink::None,
+    };
+    let word = |i: usize| bytes.get(8 + i * 5..8 + i * 5 + 5).map(unpack_u32_7).unwrap_or(0);
+    let stats = UsbAudioStats {
+        sofs: word(0),
+        in_pkts: word(1),
+        in_short: word(2),
+        in_trims: word(3),
+        out_pkts: word(4),
+        errs: word(5),
+        feedback_q16: word(6),
+        in_target: word(7),
+        sof_missed: word(12),
+        in_q_empty: word(13),
+    };
+    Some(UsbAudioReport { mode, link, uac2_possible: bytes[7] & 1 == 1, stats })
 }
 
 fn unpack_u32_7(bytes: &[u8]) -> u32 {
@@ -2906,6 +3237,39 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     looper,
                 });
             }
+            0x1C if bytes.len() >= 9 => {
+                return Some(TonexEvent::TypeSwitched {
+                    block: bytes[5] & 0x0F,
+                    model: bytes[6] & 0x7F,
+                    status: TypeSwitchStatus::from_byte(bytes[7]),
+                });
+            }
+            0x1B if bytes.len() >= 9 => {
+                let slot = (bytes[5] != TYPE_MEM_LIVE).then_some(bytes[5] & 0x0F);
+                let body = &bytes[8..bytes.len() - usize::from(bytes.last() == Some(&0xF7))];
+                return Some(TonexEvent::TypeMem {
+                    slot,
+                    part: bytes[6] & 0x7F,
+                    more: bytes[7] != 0,
+                    records: parse_type_records(body)?,
+                });
+            }
+            0x1D if bytes.len() >= 9 => {
+                return Some(TonexEvent::TypeMemAck {
+                    slot: (bytes[5] != TYPE_MEM_LIVE).then_some(bytes[5] & 0x0F),
+                    part: bytes[6] & 0x7F,
+                    ok: bytes[7] == 0,
+                });
+            }
+            0x7A if bytes.len() >= 6 + 2 * SPECTRUM_BANDS + 1 => {
+                let mut input = [0u8; SPECTRUM_BANDS];
+                let mut output = [0u8; SPECTRUM_BANDS];
+                for k in 0..SPECTRUM_BANDS {
+                    input[k] = bytes[6 + k] & 0x7F;
+                    output[k] = bytes[6 + SPECTRUM_BANDS + k] & 0x7F;
+                }
+                return Some(TonexEvent::Spectrum { block: bytes[5] & 0x7F, input, output });
+            }
             0x49 if bytes.len() >= 10 => {
                 let cents = ((bytes[7] & 0x7F) as i16 - 64).clamp(-50, 50) as i8;
                 return Some(TonexEvent::Tuner {
@@ -3000,6 +3364,7 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     march_errs: unpack_u32_7(&bytes[11..16]),
                 });
             }
+            0x58 if bytes.len() >= 9 => return parse_usb_audio(bytes).map(TonexEvent::UsbAudio),
             0x5A if bytes.len() >= 12 => {
                 return Some(TonexEvent::ColdPing {
                     result: bytes[5] & 0x7F,
@@ -3171,6 +3536,10 @@ pub const PEDAL_MAP_BY_VALUE: u8 = 0x01;
 /// `fw/midi_map.h` MM_ARG1_PRESS_*). Knob entries use arg1 for a parameter index instead.
 pub const PEDAL_MAP_PRESS_SHIFT: u8 = 1;
 pub const PEDAL_MAP_PRESS_MASK: u8 = 0x06;
+/// Set Block Type (fw midi_map.h MM_ACT_SET_BLOCK_TYPE, [`TYPE_FW`]): `arg0` the model byte,
+/// `arg1` the block in bits 3..6 above the press bits.
+pub const PEDAL_ACT_SET_BLOCK_TYPE: u8 = 25;
+pub const PEDAL_MAP_BLOCK_SHIFT: u8 = 3;
 
 /// The arg1 the pedal stores for `m`: its entry's own arg1 plus "by value" and tap / hold.
 pub fn pedal_map_arg1(m: &crate::map::Mapping, base: u8) -> u8 {
@@ -3219,6 +3588,10 @@ pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
         Target::TonexLoopTone { index, band } => Some((21, (*index).min(ALL_LOOPS), (*band).min(2))),
         Target::TonexLoopReverse { index } => Some((22, (*index).min(ALL_LOOPS), 0)),
         Target::TonexLoopHalf { index } => Some((23, (*index).min(ALL_LOOPS), 0)),
+        Target::TonexTapTempo => Some((crate::tonex_tempo::PEDAL_ACT_TAP_TEMPO, 0, 0)),
+        Target::TonexSetBlockType { block, model } if *block < FX_NUM_BLOCKS => {
+            Some((PEDAL_ACT_SET_BLOCK_TYPE, model & 0x7F, ((*block as u8) & 0x0F) << PEDAL_MAP_BLOCK_SHIFT))
+        }
         _ => None,
     }
 }
@@ -3272,6 +3645,10 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         21 => Target::TonexLoopTone { index: e.arg0.min(ALL_LOOPS), band: e.arg1.min(2) },
         22 => Target::TonexLoopReverse { index: e.arg0.min(ALL_LOOPS) },
         23 => Target::TonexLoopHalf { index: e.arg0.min(ALL_LOOPS) },
+        crate::tonex_tempo::PEDAL_ACT_TAP_TEMPO => Target::TonexTapTempo,
+        PEDAL_ACT_SET_BLOCK_TYPE if ((e.arg1 >> PEDAL_MAP_BLOCK_SHIFT) as usize) < FX_NUM_BLOCKS => {
+            Target::TonexSetBlockType { block: (e.arg1 >> PEDAL_MAP_BLOCK_SHIFT) as usize, model: e.arg0 & 0x7F }
+        }
         _ => return None,
     };
     let light = (e.flags & 1 != 0).then_some(Light { on: e.on & 0x7F, off: e.off & 0x7F });
@@ -3304,6 +3681,24 @@ pub struct TonexLedState {
     /// Per looper loop: its mode byte ([`LOOP_MODE_REVERSE`] | [`LOOP_MODE_HALF`]).
     pub loop_modes: [u8; 3],
     pub autosave: bool,
+    /// Each block's model byte: a Set Block Type light is lit while its block plays that type.
+    pub fx_models: [u8; FX_NUM_BLOCKS],
+}
+
+/// What a type is called in the pedal's per-type memory (fw ptype.c `pt_key`): category and
+/// sub-model in an effect slot (the Feedbacker's Hold is a mode, not a type), the model for amps
+/// and cabs.
+pub fn type_key(block: usize, model: u8) -> u8 {
+    if !fx_is_assignable(block) {
+        return model & 0x7F;
+    }
+    let eff = fx_effective_block(block, model);
+    let cat = fx_block_to_cat(eff).unwrap_or(0);
+    let mut sub = model & 0x07;
+    if cat == FXCAT_FEEDBACK {
+        sub &= 3;
+    }
+    (cat << 3) | sub
 }
 
 /// Is the function of `target` on? `None` when it has no on/off state (continuous values,
@@ -3326,6 +3721,7 @@ pub fn target_is_on(target: &crate::map::Target, s: &TonexLedState) -> Option<bo
         Target::TonexLoopReverse { index } => loop_mode_on(s, *index, LOOP_MODE_REVERSE)?,
         Target::TonexLoopHalf { index } => loop_mode_on(s, *index, LOOP_MODE_HALF)?,
         Target::TonexAutosave => s.autosave,
+        Target::TonexSetBlockType { block, model } => type_key(*block, *s.fx_models.get(*block)?) == type_key(*block, *model),
         _ => return None,
     })
 }
@@ -3364,9 +3760,12 @@ pub fn pedal_reserved(control: crate::map::Control, fw: PedalFw) -> bool {
 
 /// Can the pedal run `m` by itself (memory aside)? See [`pedal_reserved`]. A tap or hold mapping
 /// needs firmware v1.3.46 (older firmware would run it on every press), the same firmware that
-/// dropped `legacy_cc`; an MMC command needs [`MMC_MAP_FW`].
+/// dropped `legacy_cc`; an MMC command needs [`MMC_MAP_FW`]; Tap Tempo needs
+/// [`crate::tonex_tempo::TEMPO_FW`] (older firmware stores it and does nothing).
 pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
     pedal_map_entry(&m.target).is_some()
+        && (fw.tempo() || m.target != crate::map::Target::TonexTapTempo)
+        && (fw.type_switch() || !matches!(m.target, crate::map::Target::TonexSetBlockType { .. }))
         && !pedal_reserved(m.control, fw)
         && !(fw.legacy_cc() && !m.press.is_any())
         && (fw.runs_mmc() || !matches!(m.control, crate::map::Control::Mmc { .. }))
@@ -3761,6 +4160,30 @@ pub fn nam_level_cc_for_db(db: f32) -> (u8, f32) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn usb_audio_setting_messages_and_report() {
+        use super::*;
+        assert_eq!(usb_audio_msg(None), [0xF0, 0x7D, 0x4E, 0x32, 0x51, 0xF7]);
+        assert_eq!(usb_audio_msg(Some(UsbAudioMode::Uac1 as u8)), [0xF0, 0x7D, 0x4E, 0x32, 0x51, 0x01, 0xF7]);
+        // UAC2 saved, UAC1 running (a Full-Speed port), counters: in_short = 3, feedback 6.0.
+        let mut m = vec![0xF0, 0x7D, 0x4E, 0x32, 0x58, 0x00, 0x01, 0x01];
+        for i in 0..14u32 {
+            let v: u32 = match i { 2 => 3, 6 => 6 << 16, 13 => 9, _ => 0 };
+            m.extend((0..5).map(|n| ((v >> (7 * n)) & 0x7F) as u8));
+        }
+        m.push(0xF7);
+        let Some(TonexEvent::UsbAudio(r)) = parse_incoming(&m) else { panic!("not a USB audio report") };
+        assert_eq!((r.mode, r.link, r.uac2_possible), (UsbAudioMode::Uac2, UsbLink::Uac1, true));
+        assert_eq!((r.stats.in_short, r.stats.feedback_q16, r.stats.in_q_empty), (3, 6 << 16, 9));
+        // Short form (no counters) still reads.
+        let Some(TonexEvent::UsbAudio(r)) = parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x58, 0x01, 0x02, 0x00, 0xF7]) else {
+            panic!("short report")
+        };
+        assert_eq!((r.mode, r.link, r.uac2_possible), (UsbAudioMode::Uac1, UsbLink::Uac2, false));
+        assert!(PedalFw(Some((1, 3, 53))).usb_audio_modes());
+        assert!(!PedalFw(Some((1, 3, 52))).usb_audio_modes(), "v1.3.52 has UAC1 only");
+    }
+
+    #[test]
     fn a_clear_slot_answer_reads_slot_and_status_and_old_firmware_cant_clear() {
         let ev = parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x5B, 0x05, 0x02, 0xF7]);
         assert!(matches!(ev, Some(TonexEvent::ClearAck { slot: 5, status: 2 })), "{ev:?}");
@@ -4030,20 +4453,136 @@ mod tests {
         assert_eq!(r, Some(TonexEvent::AutosaveState(AutosaveState { enabled: true, saved_mask: 0x8101, writable: true })));
     }
 
+    /// Tracker y1: tap tempo runs on the pedal from firmware v1.3.52 (its own action, both ways);
+    /// older firmware keeps it in the app, labelled "app only".
+    #[test]
+    fn the_eq_spectrum_is_asked_for_and_read_back_from_v1_3_54() {
+        assert_eq!(spectrum_msg(Some(5)), vec![0xF0, 0x7D, 0x4E, 0x32, 0x53, 5, 0xF7], "fw main.c 0x53 <block>");
+        assert_eq!(spectrum_msg(None), vec![0xF0, 0x7D, 0x4E, 0x32, 0x53, 0x7F, 0xF7], "0x7F stops it");
+        let mut frame = vec![0xF0, 0x7D, 0x4E, 0x32, 0x7A, 5];
+        frame.extend((0..SPECTRUM_BANDS as u8).map(|k| k * 2));
+        frame.extend((0..SPECTRUM_BANDS as u8).map(|k| 127 - k));
+        frame.push(0xF7);
+        match parse_incoming(&frame) {
+            Some(TonexEvent::Spectrum { block, input, output }) => {
+                assert_eq!(block, 5);
+                assert_eq!((input[0], input[63], output[0], output[63]), (0, 126, 127, 64));
+            }
+            other => panic!("not a spectrum frame: {other:?}"),
+        }
+        assert!(parse_incoming(&frame[..frame.len() - 10]).is_none_or(|e| !matches!(e, TonexEvent::Spectrum { .. })), "a short frame is not one");
+        assert_eq!(spectrum_byte_to_db(127), 0.0);
+        assert_eq!(spectrum_byte_to_db(0), -96.0);
+        assert!(!PedalFw(Some((1, 3, 53))).spectrum() && PedalFw(Some((1, 3, 54))).spectrum() && !PedalFw(None).spectrum());
+    }
+
+    /// v1.4.87: the pedal owns the type switch and each preset's per-type memory (fw v1.3.55).
+    #[test]
+    fn the_type_switch_and_its_memory_go_over_sysex_from_v1_3_55() {
+        assert_eq!(set_block_type_msg(8, 0x31, false), vec![0xF0, 0x7D, 0x4E, 0x32, 0x18, 8, 0x31, 0, 0xF7], "fw main.c 0x18");
+        assert_eq!(set_block_type_msg(7, 0x40, true)[7], 1, "by category");
+        assert_eq!(type_mem_get_msg(None), vec![0xF0, 0x7D, 0x4E, 0x32, 0x19, 0x7F, 0xF7]);
+        assert_eq!(type_mem_get_msg(Some(3))[5], 3);
+        assert!(!PedalFw(Some((1, 3, 54))).type_switch() && PedalFw(Some((1, 3, 55))).type_switch() && PedalFw(None).type_switch(), "unknown: as the bundled firmware");
+
+        match parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x1C, 8, 0x31, 2, 0xF7]) {
+            Some(TonexEvent::TypeSwitched { block: 8, model: 0x31, status: TypeSwitchStatus::CategoryLimit }) => {}
+            other => panic!("{other:?}"),
+        }
+        let rec = |block: u8, key: u8, n: usize| TypeMemRecord { block, key, payload: (0..n as u8).collect() };
+        let recs = vec![rec(8, 9, 8), rec(3, 0x21, 6)];
+        let mut frame = vec![0xF0, 0x7D, 0x4E, 0x32, 0x1B, 0x7F, 0, 1];
+        for r in &recs {
+            frame.extend([r.block, r.key, r.payload.len() as u8]);
+            frame.extend(&r.payload);
+        }
+        frame.push(0xF7);
+        match parse_incoming(&frame) {
+            Some(TonexEvent::TypeMem { slot: None, part: 0, more: true, records }) => assert_eq!(records, recs),
+            other => panic!("{other:?}"),
+        }
+        let mut cut = frame.clone();
+        cut.remove(cut.len() - 2);
+        assert!(parse_incoming(&cut).is_none(), "a record cut short is no memory");
+        match parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x1B, 5, 0, 0, 0xF7]) {
+            Some(TonexEvent::TypeMem { slot: Some(5), records, more: false, .. }) => assert!(records.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        match parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x1D, 0x7F, 2, 1, 0xF7]) {
+            Some(TonexEvent::TypeMemAck { slot: None, part: 2, ok: false }) => {}
+            other => panic!("{other:?}"),
+        }
+
+        let empty = type_mem_put_msgs(Some(4), &[]);
+        assert_eq!(empty, vec![vec![0xF0, 0x7D, 0x4E, 0x32, 0x1A, 4, 0, 0, 0xF7]], "an empty memory clears the slot");
+        let many: Vec<_> = (0..40).map(|i| rec((i % 14) as u8, i as u8, 20)).collect();
+        let msgs = type_mem_put_msgs(None, &many);
+        assert!(msgs.len() > 1 && msgs.iter().all(|m| m.len() <= 9 + TYPE_MEM_PART_MAX), "parts fit the pedal's buffer");
+        let mut back = Vec::new();
+        for (k, m) in msgs.iter().enumerate() {
+            assert_eq!((m[5], m[6] as usize, m[7] == 1), (0x7F, k, k + 1 < msgs.len()));
+            back.extend(parse_type_records(&m[8..m.len() - 1]).unwrap());
+        }
+        assert_eq!(back, many, "the parts put every record back as it was");
+    }
+
+    #[test]
+    fn tap_tempo_is_stored_on_the_pedal_from_v1_3_52() {
+        use crate::map::{Control, Mapping, MidiMap, Target};
+        let mut map = MidiMap::default();
+        map.assign(Control::Cc { channel: 0, cc: 64 }, Target::TonexTapTempo);
+        assert_eq!(pedal_stored(&map, PedalFw::CURRENT), vec![true]);
+        assert_eq!(pedal_stored(&map, PedalFw(Some((1, 3, 52)))), vec![true]);
+        assert_eq!(pedal_stored(&map, PedalFw(Some((1, 3, 51)))), vec![false], "older firmware would store it and do nothing");
+        let (action, arg0, arg1) = pedal_map_entry(&Target::TonexTapTempo).unwrap();
+        assert_eq!((action, arg0, arg1), (24, 0, 0), "fw midi_map.h MM_ACT_TAP_TEMPO");
+        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 64, action, arg0, arg1, flags: 0, on: 0, off: 0 };
+        assert_eq!(pedal_entry_mapping(&e), Some(Mapping::new(Control::Cc { channel: 0, cc: 64 }, Target::TonexTapTempo)));
+    }
+
+    /// v1.4.87: a button for a type is stored on the pedal as action 25 (fw v1.3.55).
+    #[test]
+    fn a_type_button_is_stored_on_the_pedal_from_v1_3_55() {
+        use crate::map::{Control, Mapping, MidiMap, Press, Target};
+        let plate = Target::TonexSetBlockType { block: FX_REVERB, model: 1 };
+        let mut map = MidiMap::default();
+        map.assign(Control::Cc { channel: 0, cc: 30 }, plate.clone());
+        assert_eq!(pedal_stored(&map, PedalFw(Some((1, 3, 55)))), vec![true]);
+        assert_eq!(pedal_stored(&map, PedalFw(Some((1, 3, 54)))), vec![false], "older firmware has no such action");
+        assert_eq!(pedal_map_entry(&plate), Some((25, 1, (FX_REVERB as u8) << 3)), "fw midi_map.h MM_ACT_SET_BLOCK_TYPE");
+        let mut e = PedalMapEntry { msg_type: 2, channel: 0, number: 30, action: 25, arg0: 1, arg1: (FX_REVERB as u8) << 3, flags: 0, on: 0, off: 0 };
+        assert_eq!(pedal_entry_mapping(&e), Some(Mapping::new(Control::Cc { channel: 0, cc: 30 }, plate.clone())));
+        e.arg1 |= 2 << PEDAL_MAP_PRESS_SHIFT;
+        assert_eq!(pedal_entry_mapping(&e).unwrap().press, Press::Hold, "the block sits above the tap/hold bits");
+        assert!(plate.takes_press() && plate.is_key_mappable() && !plate.is_switch() && plate.is_tonex());
+        assert_eq!(plate.label(), "ToneX Stereo Reverb slot → Reverb: Plate".replace("Plate", &crate::tonex_models::REVERB_MODELS[1]));
+
+        let mut s = TonexLedState::default();
+        s.fx_models[FX_REVERB] = 0;
+        assert_eq!(target_is_on(&plate, &s), Some(false));
+        s.fx_models[FX_REVERB] = 1;
+        assert_eq!(target_is_on(&plate, &s), Some(true), "lit while the reverb plays Plate");
+        let fb = Target::TonexSetBlockType { block: FX_MOD2, model: (FXCAT_FEEDBACK << 3) | 1 };
+        s.fx_models[FX_MOD2] = (FXCAT_FEEDBACK << 3) | 1 | FEEDBACK_HOLD;
+        assert_eq!(target_is_on(&fb, &s), Some(true), "the Feedbacker's Hold is a mode of the same type");
+        assert_eq!(type_key(FX_DELAY, 3), (FXCAT_DELAY << 3) | 3, "a category-0 byte is its block's own category");
+        assert_eq!(type_key(FX_CAB1, 5), 5);
+    }
+
     #[test]
     fn pedal_midi_map_holds_the_first_64_pedal_mappings() {
         use crate::map::{Control, MidiMap, Target};
         let mut map = MidiMap::default();
-        map.assign(Control::Cc { channel: 0, cc: 1 }, Target::TonexTapTempo); // app only
+        map.assign(Control::Cc { channel: 0, cc: 1 }, Target::TonexAbCompare); // app only
         for i in 0..70u8 {
             map.assign(Control::Cc { channel: 1, cc: i }, Target::TonexParam { cc: i });
         }
         let stored = pedal_stored(&map, PedalFw::CURRENT);
-        assert!(!stored[0], "tap tempo is not something the pedal does");
+        assert!(!stored[0], "A/B compare is not something the pedal does");
         assert_eq!(stored.iter().filter(|&&b| b).count(), PEDAL_MIDI_MAP_MAX);
         assert!(stored[1..65].iter().all(|&b| b) && stored[65..].iter().all(|&b| !b));
         assert!(pedal_map_full_for(&map, &Target::TonexBypass, PedalFw::CURRENT));
-        assert!(!pedal_map_full_for(&map, &Target::TonexTapTempo, PedalFw::CURRENT), "app-only targets never fill it");
+        assert!(!pedal_map_full_for(&map, &Target::TonexAbCompare, PedalFw::CURRENT), "app-only targets never fill it");
         assert!(pedal_map_full_for(&map, &Target::TonexParam { cc: 69 }, PedalFw::CURRENT), "#70 was already past the limit");
         // Re-learning a stored target replaces it.
         let mut small = MidiMap::default();

@@ -3,13 +3,15 @@
 //!
 //! Sub-models (`FxBlock::sub`):
 //! 0 Hall, 1 Plate, 2 Spring, 3 Studio Room, 4 Ambient Shimmer (+1 octave fed back into the tank),
-//! 5..7 unnamed (the firmware runs them with the Hall settings).
-//! Knobs: p0 Decay (comb feedback), p1 Damping, p2 Mix (0..78 %), p3 Stereo Width
-//! (Shimmer: shimmer amount; its width is fixed at 0.90).
+//! 5 Studio Plate, 6 Cloud (fw v1.3.53: the figure-of-eight tank of [`crate::dsp::plate`]),
+//! 7 unnamed (the firmware runs it with the Hall settings).
+//! Knobs: p0 Decay (comb feedback; Studio Plate / Cloud: the tank's decay), p1 Damping, p2 Mix
+//! (0..78 %), p3 Stereo Width (Shimmer: shimmer amount; its width is fixed at 0.90).
 
 use crate::block::{BlockCtx, FxBlock, ToneCfg};
 use crate::dsp::delay::{wet_hi_cut_coef, wet_lo_cut_coef};
 use crate::dsp::pitch::PitchVoice;
+use crate::dsp::plate::{Plate, PlateMode};
 use crate::math::{f_abs, f_to_q15, fast_tanh, fxs_ld, fxs_st, Buf, Fxs};
 
 // Freeverb comb / allpass lengths tuned at 48 kHz (+ stereo spread 23).
@@ -121,6 +123,9 @@ struct RevState {
 /// One reverb instance with its own tank.
 pub struct Reverb {
     t: Tank,
+    /// Studio Plate / Cloud's tank (the firmware shares the Freeverb tank's memory; here it has
+    /// its own, and behaves the same: either tank starts silent when the other was in use).
+    pl: Plate,
     s: RevState,
     cut_cc: (u8, u8),
     lo_c: f32,
@@ -136,12 +141,13 @@ impl Default for Reverb {
 impl Reverb {
     /// Allocates the tank (~30 KB), silent.
     pub fn new() -> Self {
-        Self { t: Tank::new(), s: RevState::default(), cut_cc: (0, 127), lo_c: 0.0, hi_c: 1.0 }
+        Self { t: Tank::new(), pl: Plate::new(), s: RevState::default(), cut_cc: (0, 127), lo_c: 0.0, hi_c: 1.0 }
     }
 
     /// What `fx_reset_state` does for this instance: silent tank, zeroed state.
     pub fn reset(&mut self) {
         self.t.clear();
+        self.pl.reset();
         self.s = RevState::default();
     }
 
@@ -181,6 +187,14 @@ impl Reverb {
         let (tl, tl_inv) = (ctx.time_lvl, ctx.time_lvl_inv);
 
         let mode = b.sub & 7;
+        match mode {
+            5 => return self.process_plate(l, r, b, input_en, tl, PlateMode::Plate),
+            6 => return self.process_plate(l, r, b, input_en, tl, PlateMode::Cloud),
+            _ => {}
+        }
+        if self.pl.mode() != PlateMode::None {
+            self.reset(); // back from the plate / cloud tank: start the combs clean
+        }
         // Comb lengths & diffusion per architecture
         let mut cl: [u16; 8] = [
             RC_L[0],
@@ -326,7 +340,69 @@ impl Reverb {
         s.hp_r = rhp_r;
         s.hc_l = rhc_l;
         s.hc_r = rhc_r;
+        s.track_tail(in_pk, wet_pk, input_en, tl);
+    }
 
+    /// Reverb models 5 Studio Plate and 6 Cloud (`rev_plate_block`): the figure-of-eight tank,
+    /// then mix, width and what every type does ([`Reverb::finish`]).
+    fn process_plate(&mut self, l: &mut Buf, r: &mut Buf, b: &FxBlock, input_en: bool, tl: f32, mode: PlateMode) {
+        let mut input = [0.0f32; 48];
+        let mut in_pk = 0.0f32;
+        for i in 0..48 {
+            let x = if input_en { 0.25 * (l[i] + r[i]) } else { 0.0 };
+            input[i] = x;
+            in_pk = in_pk.max(f_abs(x));
+        }
+        let (mut wl, mut wr) = ([0.0f32; 48], [0.0f32; 48]);
+        self.pl.block(mode, &input, &mut wl, &mut wr, b.p[0] as f32 * (1.0 / 127.0), b.p[1] as f32 * (1.0 / 127.0));
+
+        let mix_tgt = b.p[2] as f32 * (0.78 / 127.0);
+        let width = 0.5 + b.p[3] as f32 * (0.5 / 127.0);
+        let mut mix = self.s.mix_slew;
+        for i in 0..48 {
+            mix += 0.008 * (mix_tgt - mix);
+            let (w1, w2) = (mix * (0.5 * width + 0.5), mix * (0.5 * (1.0 - width)));
+            let (yl, yr) = (wl[i], wr[i]);
+            wl[i] = yl * w1 + yr * w2;
+            wr[i] = yr * w1 + yl * w2;
+        }
+        self.s.mix_slew = mix;
+        self.finish(l, r, &wl, &wr, in_pk, input_en, tl);
+    }
+
+    /// The wet signal's Low / High Cuts, added to the dry signal, and the tail tracking
+    /// (`rev_finish`).
+    #[allow(clippy::too_many_arguments)]
+    fn finish(&mut self, l: &mut Buf, r: &mut Buf, wbl: &[f32; 48], wbr: &[f32; 48], in_pk: f32, input_en: bool, tl: f32) {
+        let s = &mut self.s;
+        let (rlo_c, rhi_c) = (self.lo_c, self.hi_c);
+        let mut wet_pk = 0.0f32;
+        for i in 0..48 {
+            let (mut wl, mut wr) = (wbl[i], wbr[i]);
+            if rlo_c > 0.0 {
+                s.hp_l += rlo_c * (wl - s.hp_l);
+                wl -= s.hp_l;
+                s.hp_r += rlo_c * (wr - s.hp_r);
+                wr -= s.hp_r;
+            }
+            if rhi_c < 0.999 {
+                s.hc_l += rhi_c * (wl - s.hc_l);
+                wl = s.hc_l;
+                s.hc_r += rhi_c * (wr - s.hc_r);
+                wr = s.hc_r;
+            }
+            wet_pk = wet_pk.max(f_abs(wl)).max(f_abs(wr));
+            l[i] += wl;
+            r[i] += wr;
+        }
+        s.track_tail(in_pk, wet_pk, input_en, tl);
+    }
+}
+
+impl RevState {
+    /// Whether a tail still rings (the end of `rev_finish`).
+    fn track_tail(&mut self, in_pk: f32, wet_pk: f32, input_en: bool, tl: f32) {
+        let s = self;
         if input_en {
             s.trails_age = 0;
             if in_pk > 0.0003 * tl || wet_pk > 0.0003 * tl {

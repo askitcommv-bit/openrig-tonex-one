@@ -16,8 +16,8 @@ enum {
     FX_NAM2   = 4,  /* NAM A2-Lite Capture #2 (Pedal / 2nd Amp — fixed Amp/NAM slot) */
     FX_EQ     = 5,  /* Default: EQ (0=3-Band, 1=Mid-Scoop, 2=Warm British, 3=Studio Tilt, 4=3-Band Param, 5=10-Band GEQ, 6=10-Band Param) */
     FX_MOD    = 6,  /* Default: Mod 1 (0=Stereo Chorus, 1=Tri-Chorus, 2=Classic Flanger, 3=Jet Flanger, 4=Pitch Vibrato) */
-    FX_DELAY  = 7,  /* Default: Delay (0=Tape Stereo, 1=Ping-Pong, 2=Crisp Digital, 3=Analog BBD, 4=Mod Delay, 5=Slapback) */
-    FX_REVERB = 8,  /* Default: Reverb (0=Hall, 1=Plate, 2=Spring, 3=Studio Room, 4=Ambient Shimmer +1 Oct) */
+    FX_DELAY  = 7,  /* Default: Delay (0=Tape Stereo, 1=Ping-Pong, 2=Crisp Digital, 3=Analog BBD, 4=Mod Delay, 5=Slapback, 6=4-Tap, 7=Reverse) */
+    FX_REVERB = 8,  /* Default: Reverb (0=Hall, 1=Plate, 2=Spring, 3=Studio Room, 4=Ambient Shimmer +1 Oct, 5=Studio Plate, 6=Cloud) */
     FX_PITCH  = 9,  /* Default: Pitch (0=Octave Down, 1=Octave Up, 2=Organ -1/+1, 3=Detune Doubler, 4=Whammy -12..+12) */
     FX_FILTER = 10, /* Default: Filter (0=Auto-Wah Up, 1=Funk Wah Down, 2=CryBaby Manual, 3=Q-Tron Bandpass, 4=LFO Filter) */
     FX_MOD2   = 11, /* Default: Mod 2 (0=4-Stage Phaser, 1=8-Stage Phaser, 2=Uni-Vibe, 3=Optical Trem, 4=Harmonic Trem, 5=Rotary) */
@@ -257,6 +257,9 @@ void fx_process_comp(int slot_idx, float l[48], float r[48], const fx_block_t *b
  * in_pk / out_pk: peaks going in and coming out (0 when not a compressor). */
 void fx_take_comp_meters(uint8_t gain[FX_ASSIGNABLE_SLOTS], float in_pk[FX_ASSIGNABLE_SLOTS],
                          float out_pk[FX_ASSIGNABLE_SLOTS]);
+/* Pitch model 7 (Pitch Glide) glides to its interval while the block is on and back to unison
+ * after it is switched off: call it for an Off Pitch Glide block too (at rest it only keeps its
+ * ring fresh, so switching on starts at once). */
 void fx_process_pitch(int slot_idx, int inst, float l[48], float r[48], const fx_block_t *b);
 void fx_process_filter(int slot_idx, float l[48], float r[48], const fx_block_t *b);
 void fx_process_drive(int slot_idx, float l[48], float r[48], const fx_block_t *b);
@@ -268,6 +271,8 @@ void fx_process_delay(int inst, float l[48], float r[48], const fx_block_t *b);
 void fx_process_reverb(int inst, float l[48], float r[48], const fx_block_t *b);
 /* Delay line memory a delay with these settings needs (its time + margin), in samples. */
 uint32_t fx_delay_need(const fx_block_t *b, int inst);
+/* Delay Time in ms that p0 would give delay block b now (sub-model, SDRAM or not; v1.3.52). */
+float fx_delay_ms_at(const fx_block_t *b, uint8_t p0);
 /* What each delay instance needs now (0 = not playing): they share the delay line, A from the
  * start and B from the end, so together they get up to 435 ms. */
 void fx_set_delay_needs(uint32_t n0, uint32_t n1);

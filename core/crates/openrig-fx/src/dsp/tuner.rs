@@ -143,13 +143,21 @@ impl Default for Tuner {
     }
 }
 
-/// log2 with the tuner's own degree-4 polynomial on the mantissa (`fast_log2f` in tuner.c).
+/// log2 for the note / cents reading, operation for operation as `tuner_log2f` in tuner.c (fw
+/// v1.3.53): the mantissa folded into [0.707, 1.414), then 2/ln2 * atanh(s), s = (m - 1) / (m + 1),
+/// summed to s^9 (error < 1e-7). The degree-4 polynomial before it read up to 7.4 cents sharp.
 #[inline(always)]
 fn tuner_log2(x: f32) -> f32 {
     let u = x.to_bits();
-    let e = ((u >> 23) & 0xFF) as i32 - 127;
-    let m = f32::from_bits((u & 0x007F_FFFF) | 0x3F80_0000) - 1.0;
-    let p = m * (1.4425449 + m * (-0.7181452 + m * (0.4575492 - m * 0.1819489)));
+    let mut e = ((u >> 23) & 0xFF) as i32 - 127;
+    let mut m = f32::from_bits((u & 0x007F_FFFF) | 0x3F80_0000);
+    if m > 1.41421356 {
+        m *= 0.5;
+        e += 1;
+    }
+    let s = (m - 1.0) / (m + 1.0);
+    let s2 = s * s;
+    let p = s * (2.88539008 + s2 * (0.961796694 + s2 * (0.577078016 + s2 * (0.412198583 + s2 * 0.320598954))));
     e as f32 + p
 }
 
@@ -454,23 +462,21 @@ mod tests {
             assert!(s.active && s.locked, "{hz}");
             assert_eq!(s.midi_note, note, "{hz}");
             assert!((s.freq_hz / hz - 1.0).abs() < 3e-4, "{hz}: {} Hz", s.freq_hz);
-            // The cents carry the firmware's log2 bias (up to +7.4 cents, see
-            // `firmware_log2_bias`): G3 reads +8.
-            assert!(s.cents.abs() <= 8, "{hz}: {} cents", s.cents);
+            assert!(s.cents.abs() <= 1, "{hz}: {} cents", s.cents);
         }
     }
 
-    /// Firmware bug kept for parity: `fast_log2f`'s polynomial claims < 0.0001 error but is off
-    /// by up to 0.0062 (7.4 cents) mid-octave, so notes near G / G# read up to 7 cents sharp.
+    /// The old polynomial was off by up to 0.0062 (7.4 cents): G strings read 7 cents sharp.
+    /// Across the tuner's whole range (38 Hz .. 1350 Hz over 440) the error stays under 0.001 cent.
     #[test]
-    fn firmware_log2_bias() {
-        let worst = (0..=1000)
+    fn log2_is_exact_to_a_thousandth_of_a_cent() {
+        let worst = (0..=20000)
             .map(|i| {
-                let x = 1.0 + i as f32 / 1000.0;
-                (tuner_log2(x) - x.log2()).abs()
+                let x = (38.0 / 440.0) * (1350.0f64 / 38.0).powf(i as f64 / 20000.0);
+                (tuner_log2(x as f32) as f64 - x.log2()).abs()
             })
-            .fold(0.0f32, f32::max);
-        assert!(worst > 0.006 && worst < 0.0063, "{worst}");
+            .fold(0.0f64, f64::max);
+        assert!(worst * 1200.0 < 0.001, "{} cents", worst * 1200.0);
     }
 
     #[test]

@@ -1090,6 +1090,11 @@ fn run_node(
         }
         return false;
     }
+    if n.family.runs_while_off(n.b.sub) {
+        n.fx.process(l, r, &n.b, &n.s, ctx);
+        n.mix = if n.b.enabled { 1.0 } else { 0.0 };
+        return false;
+    }
     if n.family.fades_itself() {
         // Feedbacker (firmware): on, it runs; off, it runs with on = 0 while it still rings, so
         // the howl fades out on its own; silent and off, it is skipped with its state kept.

@@ -34,6 +34,11 @@ void board_reboot_to_flash(void); /* run the installed firmware (leaves a RAM bo
 void board_fault_isr(void);
 void board_unexpected_isr(void);
 
+/* Vector table in DTCM (installed on first use). board_irq_attach sets an IRQ's handler and NVIC
+ * priority (0x00 highest .. 0xF0); enabling it stays with the driver. */
+void board_vectors_install(void);
+void board_irq_attach(unsigned irq, void (*isr)(void), uint8_t prio);
+
 static inline uint32_t board_cycles(void) {
     return *(volatile uint32_t *)0xE0001004u; /* ARM_DWT_CYCCNT */
 }

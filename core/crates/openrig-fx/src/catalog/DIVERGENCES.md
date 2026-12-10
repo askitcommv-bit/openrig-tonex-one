@@ -76,7 +76,10 @@ catalogue"), each of these readouts changes in the app.
 ## Defaults chosen (no firmware or app default existed)
 
 drive.sd1 [48,64,72,0]; eq.param3 / graphic10 / param10 / mesa5 [64,64,64,64] (knobs unused);
-pitch.harmonizer [0,0,73,64]; delay.four_tap [72,40,40,64]; delay.plain [76,40,36,80];
+pitch.harmonizer [0,0,73,64]; delay.four_tap [72,40,40,64]; delay.reverse [74,30,70,90];
+reverb.studio_plate [64,40,44,100], cloud [90,50,60,127]; pitch.glide [95,34,49,127] (the app's
+PITCH_GLIDE_DEFAULTS: +12 st, 150 ms rise, 300 ms fall, all glide); delay.plain is retired (catalog
+`RETIRED`: it loads as delay.digital);
 Jumbo, Parlor, Nylon, both 12-strings [110,64,28,64]; amp.jc120 [40,48,72,64], dumble
 [70,64,64,64], rockerverb [72,70,62,64], mark [80,60,68,64], be100 [78,66,68,64], vh4
 [80,58,70,64], b7k [64,64,70,64]; cab.custom [0,127,64,0]; cabs 4, 6, 7, 10–14, 16 the firmware

@@ -24,12 +24,12 @@ fn firmware_switch(f: Family) -> Vec<Option<u8>> {
         Family::Mod => assignable(5, |_| 0),
         // fx_process_mod2: <= 2 phasers / vibe, 3, 4, else rotary.
         Family::Mod2 => assignable(6, |_| 5),
-        // fx_process_pitch: 2, 3, 5, 6 explicit, 4 whammy, else ratio (m == 0 ? 0.5 : 2.0).
-        Family::Pitch => assignable(7, |_| 1),
-        // fx_process_delay_trails: 7 runs the plain path.
+        // fx_process_pitch: 2, 3, 5, 6, 7 explicit, 4 whammy, else ratio (m == 0 ? 0.5 : 2.0).
+        Family::Pitch => assignable(8, |_| 1),
+        // fx_process_delay_trails: 7 = Reverse (v1.3.53; before it ran the plain path).
         Family::Delay => assignable(8, |s| s),
-        // fx_process_reverb_trails: 1..4 explicit, else hall.
-        Family::Reverb => assignable(5, |_| 0),
+        // fx_process_reverb_trails: 1..6 explicit, else hall.
+        Family::Reverb => assignable(7, |_| 0),
         // acoustic_process: voice >= 6 -> 0.
         Family::Acoustic => assignable(6, |_| 0),
         // freeze_process: `sub & 1`.
@@ -97,8 +97,10 @@ const IDS: &[&str] = &[
     "mod.chorus", "mod.tri_chorus", "mod.flanger", "mod.jet_flanger", "mod.vibrato",
     "mod2.phaser4", "mod2.phaser8", "mod2.univibe", "mod2.opto_trem", "mod2.harmonic_trem", "mod2.rotary",
     "pitch.octave_down", "pitch.octave_up", "pitch.organ", "pitch.detune", "pitch.whammy", "pitch.drop", "pitch.harmonizer",
-    "delay.tape", "delay.pingpong", "delay.digital", "delay.bbd", "delay.mod", "delay.slapback", "delay.four_tap", "delay.plain",
-    "reverb.hall", "reverb.plate", "reverb.spring", "reverb.room", "reverb.shimmer",
+    "pitch.glide",
+    "delay.tape", "delay.pingpong", "delay.digital", "delay.bbd", "delay.mod", "delay.slapback", "delay.four_tap",
+    "delay.reverse",
+    "reverb.hall", "reverb.plate", "reverb.spring", "reverb.room", "reverb.shimmer", "reverb.studio_plate", "reverb.cloud",
     "acoustic.dreadnought", "acoustic.jumbo", "acoustic.parlor", "acoustic.nylon", "acoustic.dread12", "acoustic.jumbo12",
     "freeze.latch", "freeze.momentary",
     "amp.twin", "amp.bassman", "amp.jc120", "amp.dumble", "amp.ac30", "amp.plexi", "amp.jcm800", "amp.rockerverb",
@@ -125,6 +127,11 @@ fn ids_are_unique_stable_and_prefixed() {
     for id in ["drive.sd1", "drive.ts808", "delay.tape", "eq.three_band", "comp.opto"] {
         assert!(model(id).is_some(), "{id}");
     }
+    // retired ids are never used again, and still load (as their successor)
+    for (old, new) in RETIRED {
+        assert!(!ids.contains(old), "{old} is retired");
+        assert_eq!(model(old).map(|m| m.id), Some(*new), "{old}");
+    }
     let mic_ids: HashSet<&str> = MICS.iter().map(|m| m.id).collect();
     assert_eq!(mic_ids.len(), MICS.len());
     assert!(MICS.iter().all(|m| m.id.starts_with("mic.")));
@@ -135,9 +142,9 @@ fn model_counts() {
     let counts: Vec<(Family, usize)> = families().iter().map(|f| (f.family, f.models.len())).collect();
     use Family::*;
     #[rustfmt::skip]
-    let want = vec![(Gate, 3), (Comp, 8), (Drive, 7), (Drive2, 3), (Feedback, 8), (Eq, 8), (Filter, 5), (Mod, 5), (Mod2, 6), (Pitch, 7), (Delay, 8), (Reverb, 5), (Acoustic, 6), (Freeze, 2), (Amp, 16), (Cab, 17), (Nam, 1)];
+    let want = vec![(Gate, 3), (Comp, 8), (Drive, 7), (Drive2, 3), (Feedback, 8), (Eq, 8), (Filter, 5), (Mod, 5), (Mod2, 6), (Pitch, 8), (Delay, 8), (Reverb, 7), (Acoustic, 6), (Freeze, 2), (Amp, 16), (Cab, 17), (Nam, 1)];
     assert_eq!(counts, want);
-    assert_eq!(models().count(), 115);
+    assert_eq!(models().count(), 118);
 }
 
 /// Every knob of every model and every setting outside the knobs.

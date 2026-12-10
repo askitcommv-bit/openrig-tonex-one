@@ -244,6 +244,33 @@ static void board_halt_with_color(uint8_t r, uint8_t g, uint8_t b) {
 void board_fault_isr(void)      { board_halt_with_color(0u, 0u, 63u); }  /* HardFault/MemManage/Bus/Usage: blue */
 void board_unexpected_isr(void) { board_halt_with_color(63u, 0u, 63u); } /* IRQ with no handler: magenta */
 
+/* The vector table, relocated to DTCM (1024-byte aligned, 16 system + 160 IRQs). Installed once,
+ * by the first driver that attaches a handler (codec_init for SAI1, the UAC2 USB interrupt). */
+#define SCB_VTOR_REG  (*(volatile uint32_t *)0xE000ED08u)
+#define NVIC_IPR_BASE ((volatile uint8_t *)0xE000E400u)
+static uint32_t g_vtor[176] __attribute__((section(".dtcm"), aligned(1024)));
+
+static void board_default_isr(void) {
+    /* SVC / PendSV / SysTick: nothing uses them, return */
+}
+
+void board_vectors_install(void) {
+    if (SCB_VTOR_REG == (uint32_t)g_vtor) return;
+    g_vtor[0] = 0x2003FF00u;
+    for (int i = 1; i < 16; i++) g_vtor[i] = (uint32_t)board_default_isr;
+    for (int i = 2; i <= 6; i++) g_vtor[i] = (uint32_t)board_fault_isr;   /* NMI + HardFault/MemManage/Bus/Usage */
+    for (int i = 16; i < 176; i++) g_vtor[i] = (uint32_t)board_unexpected_isr;
+    SCB_VTOR_REG = (uint32_t)g_vtor;
+    __asm__ volatile("dsb\nisb" ::: "memory");
+}
+
+void board_irq_attach(unsigned irq, void (*isr)(void), uint8_t prio) {
+    board_vectors_install();
+    g_vtor[16u + irq] = (uint32_t)isr;
+    NVIC_IPR_BASE[irq] = prio;
+    __asm__ volatile("dsb\nisb" ::: "memory");
+}
+
 /* Hands the chip to the boot ROM with `arg` (ROM API runBootloader: tag 0xEB, boot mode in
  * bits 23..20, serial interface in bits 19..16). In this file, not in the SDRAM cold image: a
  * failed cold start must still be able to hand the chip back to the ROM. */

@@ -134,8 +134,17 @@ fn generate() -> String {
     json
 }
 
+/// The firmware tree paired with this app tree: `OPENRIG_FW_DIR` if set, else the sibling named like
+/// the app folder with `software` -> `nam-a2` (`software-fx` -> `nam-a2-fx`) when it exists, else
+/// `nam-a2`. A worktree pair then never writes another branch's catalog.
 fn catalog_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../nam-a2/docs/sysex-catalog.json")
+    let app = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fw = std::env::var_os("OPENRIG_FW_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        let name = app.canonicalize().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let paired = name.map(|n| app.join("..").join(n.replacen("software", "nam-a2", 1)));
+        paired.filter(|p| p.join("docs").is_dir()).unwrap_or_else(|| app.join("../nam-a2"))
+    });
+    fw.join("docs/sysex-catalog.json")
 }
 
 #[test]

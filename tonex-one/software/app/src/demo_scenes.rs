@@ -237,6 +237,8 @@ pub fn apply(
         "fx-limit" => fx_limit(tonex),
         "looper" => looper(tonex),
         "looper-old-fw" => looper_old_fw(tonex),
+        "tempo-sync" => tempo_sync(tonex, None),
+        "tempo-sync-old-fw" => tempo_sync(tonex, Some((1, 3, 51))),
         "tuner" => {
             tonex.tuner_active = true;
             tonex.tuner_locked = true;
@@ -342,6 +344,17 @@ pub fn apply(
             ui.demo_midi = Some(Router::new(map));
             crate::views::midi_menu::show_menu_open_for(ctx, Target::TonexFxParam { block: FX_DRIVE, pidx: 1 });
         }
+        "type-midi" => {
+            // v1.4.87: right-click a type for its own key / MIDI button (Plate on CC 30, Spring on F5).
+            tonex.fx[FX_REVERB].enabled = true;
+            tonex.selected_node = TonexSelection::Block(FX_REVERB);
+            tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+            let mut map = MidiMap::default();
+            map.assign(Control::Cc { channel: 0, cc: 30 }, Target::TonexSetBlockType { block: FX_REVERB, model: 1 });
+            map.assign(Control::Cc { channel: 0, cc: 31 }, Target::TonexSetBlockType { block: FX_REVERB, model: 0 });
+            ui.demo_midi = Some(Router::new(map));
+            crate::views::midi_menu::show_menu_open_for(ctx, Target::TonexSetBlockType { block: FX_REVERB, model: 1 });
+        }
         "midi-manual" => {
             tonex.fx[FX_DELAY].enabled = true;
             tonex.selected_node = TonexSelection::Block(FX_DELAY);
@@ -428,6 +441,21 @@ pub fn apply(
     use_demo_audio_devices(tonex);
     // A scene shows a preset as saved: its own settings carry no unsaved marks.
     tonex.demo_mark_saved();
+    if scene == "type-unsaved" {
+        unsaved_type_edits(tonex);
+    }
+}
+
+/// v1.4.87: edits that aren't saved yet, by type. Plate's Wet Low Cut turned, then the reverb
+/// switched to Hall and Hall's Low Cut turned too: Plate (left with an edit) and Hall (new, edited)
+/// show red, and so does Hall's Low Cut with the saved value marked.
+fn unsaved_type_edits(tonex: &mut TonexManager) {
+    tonex.fx[FX_REVERB].enabled = true;
+    tonex.fx_tone.rev_lo_cc = 70;
+    tonex.demo_switch_type(FX_REVERB, fx_encode_model(FX_REVERB, FX_REVERB, 0));
+    tonex.fx_tone.rev_lo_cc = 45;
+    tonex.selected_node = TonexSelection::Block(FX_REVERB);
+    tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
 }
 
 /// The PC audio lists show made-up devices, never this PC's (a headset's model name is
@@ -498,6 +526,21 @@ fn feature_scene(tonex: &mut TonexManager, scene: &str) -> Option<usize> {
             tonex.fx[FX_PITCH].model = fx_encode_model(FX_PITCH, FX_PITCH, 6); // Intelligent Harmonizer
             tonex.fx[FX_PITCH].p = [104, 127, 73, 64]; // A, Pent Minor, +3rd, 50% (Dual)
             FX_PITCH
+        }
+        "fx-glide" => {
+            tonex.fx[FX_PITCH].model = fx_encode_model(FX_PITCH, FX_PITCH, pod_midi::tonex::PITCH_GLIDE);
+            tonex.fx[FX_PITCH].p = pod_midi::tonex::PITCH_GLIDE_DEFAULTS; // +1 Oct, 150 ms up, 300 ms down
+            FX_PITCH
+        }
+        "fx-reverse" => {
+            tonex.fx[FX_DELAY].model = pod_midi::tonex::DELAY_REVERSE;
+            tonex.fx[FX_DELAY].p = [74, 30, 70, 90]; // ~400 ms, a little feedback
+            FX_DELAY
+        }
+        "fx-cloud" => {
+            tonex.fx[FX_REVERB].model = 6; // Cloud
+            tonex.fx[FX_REVERB].p = [90, 50, 60, 127];
+            FX_REVERB
         }
         "fx-4tap" => {
             tonex.fx[FX_DELAY].model = 6; // 4-Tap Modulated
@@ -606,6 +649,20 @@ fn looper(tonex: &mut TonexManager) {
     tonex.looper_peaks = [0.55, 0.8, 0.0];
 }
 
+/// "tempo-sync": the Delay synced to a dotted eighth at 120 BPM. With `old_fw`, the pedal's
+/// firmware predates tempo on the pedal, so the sync row says it needs OpenRig running.
+fn tempo_sync(tonex: &mut TonexManager, old_fw: Option<(u8, u8, u8)>) {
+    use pod_midi::tonex_tempo::TempoSubdiv;
+    if old_fw.is_some() {
+        tonex.fw_ver = old_fw;
+    }
+    tonex.fx[FX_DELAY].enabled = true;
+    tonex.tempo.set(FX_DELAY, TempoSubdiv::Dotted8th);
+    tonex.apply_tempo(false);
+    tonex.selected_node = TonexSelection::Block(FX_DELAY);
+    tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+}
+
 /// "looper-old-fw": the Looper drawer on firmware without per-loop tone (v1.3.40), all loops
 /// stopped together: a note stands in for Bass / Mid / Treble and the header offers "Start all".
 fn looper_old_fw(tonex: &mut TonexManager) {
@@ -637,6 +694,15 @@ pub fn maintain(tonex: &mut TonexManager) {
             tonex.cpu_pct = 94;
             tonex.cpu_warn_popup = true;
         }
+        // The OUT card's USB audio row: a live pedal's own report wins; without one, 24-bit.
+        "fx-output" if tonex.usb_audio.is_none() && tonex.demo_connected => {
+            tonex.usb_audio = Some(pod_midi::tonex::UsbAudioReport {
+                mode: pod_midi::tonex::UsbAudioMode::Uac2,
+                link: pod_midi::tonex::UsbLink::Uac2,
+                uac2_possible: true,
+                stats: Default::default(),
+            });
+        }
         "tuner" => {
             tonex.tuner_active = true;
             tonex.tuner_locked = true;
@@ -649,6 +715,7 @@ pub fn maintain(tonex: &mut TonexManager) {
         "fx-limit" => fx_limit(tonex),
         "looper" => looper(tonex),
         "looper-old-fw" => looper_old_fw(tonex),
+        "tempo-sync-old-fw" => tonex.fw_ver = Some((1, 3, 51)),
         "fw-ram" => fw_ram(tonex),
         "fx-favorites" => {
             tonex.fx[FX_DELAY].enabled = true;
@@ -761,6 +828,9 @@ mod tests {
         for (scene, slot, effect, sub) in [
             ("fx-harmonizer", FX_PITCH, FX_PITCH, 6),
             ("fx-4tap", FX_DELAY, FX_DELAY, 6),
+            ("fx-glide", FX_PITCH, FX_PITCH, 7),
+            ("fx-reverse", FX_DELAY, FX_DELAY, 7),
+            ("fx-cloud", FX_REVERB, FX_REVERB, 6),
             ("fx-acoustic", FX_FILTER, FX_ACOUSTIC, 4),
             ("fx-freeze", FX_MOD2, FX_FREEZE, 0),
             ("fx-fuzz", FX_DRIVE, FX_DRIVE2, 1),
@@ -782,6 +852,18 @@ mod tests {
         assert!(feature_scene(&mut t, "fx-cab-dual-ir").is_some());
         assert!(t.cab_mics[0].dual_ir_mix() && !t.cab1_long(0), "the Dual Custom IR Mix row shows");
         assert!(t.live_cab_ir.iter().flatten().all(|p| p.starts_with("IRs/")));
+    }
+
+    #[test]
+    fn the_unsaved_types_scene_marks_the_type_left_and_the_type_playing() {
+        use pod_midi::tonex::{fx_encode_model, type_key, FX_REVERB};
+        let mut t = showcase();
+        t.demo_mark_saved();
+        unsaved_type_edits(&mut t);
+        let c = t.unsaved_changes().expect("the edits are unsaved");
+        let key = |sub| (FX_REVERB as u8, type_key(FX_REVERB, fx_encode_model(FX_REVERB, FX_REVERB, sub)));
+        assert!(c.types.contains(&key(0)) && c.types.contains(&key(1)), "{:?}", c.types);
+        assert_eq!(c.fx_tone.map(|t| t.rev_lo_cc), Some(0), "the saved Low Cut, for its mark");
     }
 
     #[test]

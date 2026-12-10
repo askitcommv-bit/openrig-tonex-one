@@ -8,7 +8,7 @@
  *     faults instead of silently aliasing the mirror
  *
  * D-cache stays off (board policy). The default map marks 0x80000000 execute-never.
- * After the controller is up, one MPU region covers the first 64 KB: executable,
+ * After the controller is up, one MPU region covers the first 128 KB: executable,
  * normal, non-cacheable. Privileged accesses elsewhere keep the default map. */
 
 #include "sdram.h"
@@ -28,6 +28,7 @@
 
 static int g_ok;
 static int g_cold;
+int g_ext_itcm;
 static uint8_t *g_bump;
 static uint8_t *g_bump_end;
 
@@ -118,13 +119,13 @@ static int sdram_ip_init(void) {
     return 1;
 }
 
-/* 64 KB, normal, non-cacheable, privileged RW, executable.
- * SIZE=15 → 2^(15+1) = 64 KB. TEX=001 C=0 B=0 → inner/outer non-cacheable,
+/* 128 KB (SDRAM_COLD_RESERVE, v1.3.55; 64 KB before), normal, non-cacheable, privileged RW,
+ * executable. SIZE=16 → 2^(16+1) = 128 KB. TEX=001 C=0 B=0 → inner/outer non-cacheable,
  * so the I-cache (which is on) cannot hold a stale line of this window. */
 /* TEX=001, C=0, B=0: normal, non-cacheable, executable. A cacheable window faulted
  * on the first fetch (the chip reset to the installed firmware). D-cache is off
  * anyway. XN stays clear. */
-#define COLD_RASR (SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | SCB_MPU_RASR_SIZE(15) | SCB_MPU_RASR_ENABLE)
+#define COLD_RASR (SCB_MPU_RASR_AP(3) | SCB_MPU_RASR_TEX(1) | SCB_MPU_RASR_SIZE(16) | SCB_MPU_RASR_ENABLE)
 
 static void cold_arm_mpu(void) {
     __asm__ volatile("dmb" ::: "memory");
@@ -148,6 +149,24 @@ static void cold_copy_words(volatile uint32_t *dst, const volatile uint32_t *src
     for (uint32_t i = 0; i < words; i++) dst[i] = src[i];
 }
 
+/* Copies the ITCM part of the cold blob (.ext_itcm, right after the SDRAM part in the same
+ * source) into ITCM and checks it. Runs from SDRAM itself, once the cold copy is in place, so it
+ * costs no space in the full boot image. src_words bounds the source (staging area or flash slot). */
+COLD_TEXT static int ext_itcm_load(const volatile uint32_t *src, uint32_t src_words) {
+    uint32_t words = (uint32_t)(&__ext_itcm_end - &__ext_itcm_start);
+    uint32_t off   = (uint32_t)(&__ext_itcm_lma - &__cold_lma);
+    if (words == 0u || off + words > src_words) return 0;
+    const volatile uint32_t *from = src + off;
+    if (from[0] != EXT_ITCM_MAGIC) return 0; /* a cold blob from a build without it */
+    volatile uint32_t *dst = &__ext_itcm_start;
+    for (uint32_t i = 0; i < words; i++) dst[i] = from[i];
+    __asm__ volatile("dsb\nisb" ::: "memory");
+    for (uint32_t i = 0; i < words; i++) {
+        if (dst[i] != from[i]) return 0;
+    }
+    return 1;
+}
+
 static int take_preload_flag(void) {
     volatile uint32_t *flag = (volatile uint32_t *)COLD_PRELOAD_FLAG_ADDR;
     if (*flag != COLD_MAGIC) return 0;
@@ -157,7 +176,7 @@ static int take_preload_flag(void) {
 
 static int sdram_selftest(void) {
     volatile uint32_t *base = (volatile uint32_t *)SDRAM_BASE;
-    /* Stay above the 64 KB cold window. The stub is copied in after this test. */
+    /* Stay above the cold window (SDRAM_COLD_RESERVE). The stub is copied in after this test. */
     static const uint32_t offs[] = {
         0x100000u, 0x200000u, 0x400000u, 0x800000u, 0xFFFFFCu
     };
@@ -185,6 +204,7 @@ static int sdram_selftest(void) {
 int sdram_init(void) {
     g_ok = 0;
     g_cold = 0;
+    g_ext_itcm = 0;
     g_bump = 0;
     g_bump_end = 0;
 
@@ -201,10 +221,12 @@ int sdram_init(void) {
     {
         const volatile uint32_t *src = 0;
         uint32_t max_words = SDRAM_COLD_RESERVE / 4u;
+        uint32_t src_words = COLD_FLASH_MAX / 4u; /* the whole blob, ITCM part included */
         if (take_preload_flag()) {
             /* RAM boot (Step 1 SDP): host parked .cold.bin in OCRAM staging. */
             src = (const volatile uint32_t *)COLD_STAGING_ADDR;
             if ((COLD_STAGING_MAX / 4u) < max_words) max_words = COLD_STAGING_MAX / 4u;
+            src_words = COLD_STAGING_MAX / 4u;
         } else if (*(const volatile uint32_t *)COLD_FLASH_BOOT_FLAG == COLD_FLASH_BOOT_MAGIC) {
             /* Cold QSPI boot (Step 3 installed): read .cold.bin directly via live FlexSPI AHB. */
             const volatile uint32_t *ahb = (const volatile uint32_t *)COLD_FLASH_AHB_ADDR;
@@ -219,6 +241,7 @@ int sdram_init(void) {
                 if (dst[0] == COLD_MAGIC && dst[words - 1u] == src[words - 1u]) {
                     cold_arm_mpu();
                     g_cold = 1;
+                    g_ext_itcm = ext_itcm_load(src, src_words);
                 }
             }
         }
@@ -269,7 +292,7 @@ uint32_t sdram_march(uint32_t offset, uint32_t nbytes) {
     offset &= ~3u;
     nbytes &= ~3u;
     if (nbytes == 0u || offset >= SDRAM_SIZE || nbytes > (SDRAM_SIZE - offset)) return 0xFFFFFFFFu;
-    /* The first 64 KB holds .text.cold. A march there would wipe executable code. */
+    /* The first SDRAM_COLD_RESERVE bytes hold .text.cold. A march there would wipe executable code. */
     if (offset < SDRAM_COLD_RESERVE) return 0xFFFFFFFFu;
     /* Cap so a MIDI round-trip stays responsive (~a few MB max). */
     if (nbytes > 0x200000u) nbytes = 0x200000u;

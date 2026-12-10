@@ -40,6 +40,9 @@ pub fn cc_setting(cc: u8) -> Option<(usize, usize)> {
 /// Saved value of block `block` setting `pidx`, when it differs from `live`.
 pub fn saved_param(ctx: &egui::Context, block: usize, pidx: usize, live: u8) -> Option<u8> {
     let c = current(ctx)?;
+    if pidx == 0 && c.synced.get(block).copied().unwrap_or(false) {
+        return None; // follows the tempo in both copies: the BPM moved it, not an edit
+    }
     let saved = c.fx.get(block).copied().flatten()?.p.get(pidx).copied()?;
     (saved != live).then_some(saved)
 }
@@ -53,10 +56,27 @@ pub fn saved_cc(ctx: &egui::Context, cc: u8, live: u8) -> Option<u8> {
     saved_param(ctx, block, pidx, live)
 }
 
+/// Saved beat division of block `block`, when the live one differs.
+pub fn saved_tempo(ctx: &egui::Context, block: usize) -> Option<pod_midi::tonex_tempo::TempoSubdiv> {
+    current(ctx)?.tempo.get(block).copied().flatten()
+}
+
 /// Saved on/off of block `block`, when it differs from `live`.
 pub fn saved_enabled(ctx: &egui::Context, block: usize, live: bool) -> Option<bool> {
     let saved = current(ctx)?.fx.get(block).copied().flatten()?.enabled;
     (saved != live).then_some(saved)
+}
+
+/// Saved delay / reverb wet cuts, Kill Dry, gate key source and EQ cut slopes, when any differs.
+pub fn saved_fx_tone(ctx: &egui::Context) -> Option<pod_midi::tonex::TonexFxToneCfg> {
+    current(ctx)?.fx_tone
+}
+
+/// Type `model` of block `block` has settings that differ from the saved preset (whether it plays
+/// now or not).
+pub fn type_unsaved(ctx: &egui::Context, block: usize, model: u8) -> bool {
+    let key = pod_midi::tonex::type_key(block, model);
+    current(ctx).is_some_and(|c| c.types.contains(&(block as u8, key)))
 }
 
 /// "Bass (CC 15)" -> "Bass": slider labels without their technical suffix.
@@ -81,8 +101,10 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
                 if saved.model != live.model {
                     out.push("Type".to_string());
                 }
+                // A Time / Rate that follows the tempo in both copies moves with the BPM: not an edit.
+                let synced = c.synced[b];
                 for i in 0..4 {
-                    if saved.p[i] != live.p[i] {
+                    if saved.p[i] != live.p[i] && !(synced && i == 0) {
                         let name = knob_menu::setting_name(ctx, b, i).map(|l| plain(&l)).unwrap_or_else(|| format!("Setting {}", i + 1));
                         out.push(name);
                     }
@@ -94,11 +116,18 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
             if (b == FX_CAB1 && c.cab_mics[0]) || (b == FX_CAB2 && c.cab_mics[1]) {
                 out.push("Mic setup".to_string());
             }
-            if c.eq_ext && fx_effective_block(b, tonex.fx[b].model) == FX_EQ {
+            let eff = fx_effective_block(b, tonex.fx[b].model);
+            if c.eq_ext && eff == FX_EQ {
                 out.push("EQ bands".to_string());
+            }
+            if let Some(saved) = &c.fx_tone {
+                out.extend(crate::tonex::fx_tone_changes(eff, saved, &tonex.fx_tone).into_iter().map(String::from));
             }
             if c.mtap[b] {
                 out.push("Taps".to_string());
+            }
+            if c.tempo[b].is_some() {
+                out.push("Tempo Sync".to_string());
             }
         }
         NodeId::Output => {

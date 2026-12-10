@@ -2,6 +2,68 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.87] - 2026-12-10 (Bundled Firmware v1.3.55)
+
+### New
+- **Every effect type keeps its own settings, in each preset.** Switch a reverb from Hall to Plate and Plate starts from its own settings, not Hall's knobs; switch back and Hall is exactly as you left it. It works for every block with types: the effect slots (a Delay slot you turned into a Reverb and back is your delay again), the types within an effect, the amps and the cabs. A type keeps its knobs, its Tempo Sync division and its own extras (delay and reverb wet cuts, Kill Dry, the gate's sidechain, the EQ's cuts and bands, a cab's mics). A type you never used in that preset starts from its own defaults. The settings are saved with the preset and go with it into backups, exports, copy and paste, undo and A/B. A type with changes you haven't saved shows a red * next to its name, even while another type plays, so you can see where an unsaved change is.
+- **A button or key for any type.** Right-click a type (or the Cab picker) and learn a MIDI button or a computer key for it: a press switches that block to that type, with its own settings, and leaves it on or off as it was. With a controller plugged into the pedal, it works without the computer.
+- The pedal now does the type switching itself, so OpenRig, your keys and a MIDI controller always give the same result. Needs firmware v1.3.55 (install it from the Firmware page); with older firmware OpenRig switches types as before.
+
+### Fixed
+- A delay's or reverb's Wet Low Cut and Wet High Cut, Kill Dry and the gate's Key Source turn red when changed and not saved, like every other setting, with the saved value shown.
+- Removing mappings from the MIDI or Keys list in the top bar keeps the list open, so you can remove several in a row. A click outside it or Esc closes it.
+
+### Firmware v1.3.55
+- Each preset keeps a memory of what each of its blocks' types was set to, in its own 4 KB of flash next to the presets; the preset format is unchanged, so presets and backups made before keep working.
+- SysEx `0x18` switches a block's type with the type rules (2 delays, reverbs, pitches and Mod 1 effects, 2 rotary speakers, Freeze Momentary lets go, Cab 1's long IR turns Cab 2 off); `0x19` / `0x1A` read and write a preset's memory (answers `0x1C`, `0x1B`, `0x1D`). Editor only.
+- MIDI map action 25 Set Block Type: `arg0` the type, bits 3 to 6 of `arg1` the block. Its light is lit while the block plays that type.
+- The SDRAM code window grows from 64 to 128 KB.
+
+## [v1.4.86] - 2026-12-10 (Bundled Firmware v1.3.54)
+
+### New
+- **See your signal live on the EQ.** While you play, the EQ block shows what goes into it and what comes out. On the parametric EQs, the input is a grey area and the output a light line behind the EQ curve, so you can see each band at work. On the 10-band graphic and the 5-band Mesa EQ, each fader has two level columns behind it, in on the left and out on the right. A **Live signal** choice above the graph picks Off, In, Out or In + Out, and OpenRig remembers it. The pedal analyses the EQ block itself, only while the EQ is on screen. Needs firmware v1.3.54 (install it from the Firmware page); with older firmware the EQ shows as before.
+
+### Firmware v1.3.54
+- SysEx `0x53 <block>` starts the live spectrum of that block's input and output (or keeps it going for 3 s; `0x7F` stops it). The pedal answers `0x7A <block> <64 in> <64 out>` about 25 times a second, only while USB MIDI is idle: 64 log bands from 20 Hz to 20 kHz, energy per band, one byte each (0 = -96 dBFS, 127 = 0 dBFS).
+- A 2048-point real FFT (Hann window) of the block's input and output, run from ITCM in the main loop; the audio path only copies samples into two rings, and only for the block being shown.
+
+## [v1.4.85] - 2026-12-10 (Bundled Firmware v1.3.53)
+
+### New
+- **Four new effects.** **Reverse Delay** plays each echo backwards (Time 20 ms to 1 s). **Studio Plate** is a bright, smooth plate, and **Cloud** a deep, slowly moving reverb that rings almost forever at full Decay. **Pitch Glide** is a momentary whammy: switched on, it glides to its Interval (up to 24 semitones up or down) over Rise; switched off, it glides back over Fall. Each has factory presets and shows on its block's tile.
+- **24-bit USB audio.** The pedal now streams 24-bit over High-Speed USB (UAC2), with no driver to install on Windows 10/11, macOS and Linux. The OUT card has a **USB audio format** setting, saved on the pedal: *24-bit · High-Speed* (the default) or *16-bit · Compatibility* (the old mode). Its "Now:" line says what the link really runs, and why it is 16-bit on a USB port that only does Full-Speed. Switching makes the pedal reconnect for about a second.
+
+### Fixed
+- **The tuner reads true pitch.** G strings read 7 cents sharp, and low and high E 3 cents sharp, so tuning to the pedal left them flat.
+- The CPU readout for Feedbacker and Harmonizer matches what they cost while you play (their pitch tracking runs only on signal).
+
+### Firmware v1.3.53
+- Delay model 7 Reverse: each chunk of Time played backwards by two raised-cosine read heads half a chunk apart; the line holds twice the Time, so the knob spans 20 ms to 1 s.
+- Reverb models 5 Studio Plate and 6 Cloud: a figure-of-eight tank after Dattorro (1997) at 24 kHz. Reverb sub 7 runs the Hall settings, as before.
+- Pitch model 7 Pitch Glide: it keeps running while switched off, so it can glide back.
+- USB audio: UAC2 over High-Speed with 24-bit in and out (feedback served from the SOF interrupt), UAC1 kept as a saved setting; SysEx `0x51` sets it, `0x58` reports the setting and the link. The cold code slot grows from 64 to 128 KB.
+- Hot code is carried in the cold blob and copied into free ITCM at boot; the tuner's and Feedbacker's YIN buffers moved to zero-wait ITCM.
+- Tuner: exact log2 (worst error 0.0003 cents from 38 to 1350 Hz).
+- Built on v1.3.52: tap tempo and tempo sync per preset are included.
+
+## [v1.4.84] - 2026-12-10 (Bundled Firmware v1.3.52)
+
+### New
+- **Tap tempo works on the pedal alone.** Map a controller button to Tap (right-click Tap next to the BPM) and it sets the tempo with the controller plugged straight into the pedal, no computer needed. Every tap flashes the pedal's lights, and the pedal keeps the BPM after a power cycle. Install firmware v1.3.52 from the Firmware page to get it. (MIDI Captain user, YouTube)
+- **Tempo Sync is saved with each preset, per block.** A preset can sync its delay to 1/8 dotted and leave its chorus free, and the next preset brings its own. Before, one setting covered every preset and was lost when the app closed.
+- A delay or modulation that follows the tempo no longer marks the preset as edited when the BPM changes.
+- On older firmware, OpenRig says next to Tempo Sync and on the Tap button that they work only while OpenRig runs.
+
+### Fixed
+- **Pitch Vibrato and Rotary show their real speed, and sync to the right one.** Pitch Vibrato's Rate reaches 8.62 Hz and the Rotary's horn 0.8 to 8 Hz; the readouts and Tempo Sync used other models' ranges.
+
+### Firmware v1.3.52
+- Tap tempo (`tempo.h`): MIDI map action 24 counts taps on the press (last 5, gaps over 2 s restart, 0.15 to 2 s count, whole BPM 40 to 240) with a 1 ms clock from the cycle counter, and flashes the LEDs on each tap. The BPM is kept in flash ("TMP1", after the output modes) 2 s after it last changed.
+- Tempo sync per preset and block: 16 x 16 B after the 4-Tap settings in the persisted pool (no magic = all Free). Each tick re-derives the p0 of synced Delay / Mod / Mod 2 blocks from the BPM, so model changes and the SDRAM delays are followed; a preset change applies it at once. A p0 set by hand frees the block; a synced p0 is not an unsaved edit.
+- SysEx `0x4F` TEMPO: 00 set BPM (x10, 14 bit), 01 tap, 02 one block's division, 03 every block's, for a slot or the live preset. The `0x73` / `0x63` dumps carry the 14 divisions and the BPM after the 4-Tap settings.
+- The Delay Time and Mod / Mod 2 / Rotary Rate curves moved to `fx_curves.h`, shared by the DSP and tempo sync (same values).
+
 ## [v1.4.83] - 2026-12-09 (Bundled Firmware v1.3.51)
 
 ### Changed

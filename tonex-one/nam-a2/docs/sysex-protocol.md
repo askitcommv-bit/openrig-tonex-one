@@ -405,3 +405,8 @@ host  F0 7D 4E 32 29 05 F7                                                SUBSCR
   presets with names, effect blocks, tuner / meter / looper streams on subscription, errors.
 - firmware v1.3.49 (still 1.0): the editor can empty a preset slot; `PRESETS` is sent then too, with
   that slot empty. Nothing new for controllers to send.
+- firmware v1.3.55 (still 1.0): each block remembers, per preset, the settings of every type it
+  played, and the pedal's own MIDI mappings can switch a block's type (MIDI map action 25). A
+  controller sees such a switch as a `BLOCK` record (`0x71`) with the new model and its settings.
+  The type switch and the memory itself (`0x18`–`0x1A`, answers `0x1B`–`0x1D`) are editor only
+  (`ERROR` 2 from other roles). Nothing new for controllers to send.

@@ -4,6 +4,7 @@
 //! All parameters are 7-bit clean (`0..=127`) so the 32-byte payload transfers directly over
 //! standard MIDI SysEx with zero 7-bit bit-packing overhead.
 
+use super::eq_spectrum::{self, Smoothed, SpectrumFeed, SpectrumShow};
 use crate::theme;
 use crate::widgets::{apply_wheel_u8, apply_wheel_u8_distinct, wheel_steps};
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke};
@@ -575,16 +576,38 @@ pub fn show_multiband_eq_panel_saved(
     accent: Color32,
     saved: Option<&MultiBandEqCfg>,
 ) -> bool {
+    show_multiband_eq_panel_live(ui, id_salt, mode, cfg, accent, saved, None)
+}
+
+/// [`show_multiband_eq_panel_saved`] with the live signal (`crate::views::eq_spectrum`): `live`
+/// `Some` = the app can feed frames (the "Live signal" choice shows; `Some(None)` = none yet), its
+/// newest frame behind the parametric curve and as level columns behind the graphic faders.
+/// The app asks its device for frames while [`eq_spectrum::show`] is not `Off` and this panel is
+/// on screen.
+pub fn show_multiband_eq_panel_live(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    mode: EqPanelMode,
+    cfg: &mut MultiBandEqCfg,
+    accent: Color32,
+    saved: Option<&MultiBandEqCfg>,
+    live: Option<Option<SpectrumFeed>>,
+) -> bool {
     let prev = *cfg;
     let base_id = ui.make_persistent_id(id_salt);
     let saved = saved.filter(|s| **s != *cfg);
+    let spectrum = live.map(|feed| {
+        let shown = eq_spectrum::show_picker(ui, feed.is_some());
+        (eq_spectrum::smoothed(ui.ctx(), base_id, feed.filter(|_| shown != SpectrumShow::Off)), shown)
+    });
+    let spectrum = spectrum.filter(|(_, shown)| *shown != SpectrumShow::Off);
 
     match mode {
         EqPanelMode::Graphic10 | EqPanelMode::Graphic5Mesa => {
-            show_graphic_ui(ui, base_id, mode, cfg, accent, saved);
+            show_graphic_ui(ui, base_id, mode, cfg, accent, saved, spectrum);
         }
         EqPanelMode::Parametric3 | EqPanelMode::Parametric5 | EqPanelMode::Parametric10 => {
-            show_parametric_ui(ui, base_id, mode, cfg, accent, saved);
+            show_parametric_ui(ui, base_id, mode, cfg, accent, saved, spectrum);
         }
     }
 
@@ -616,6 +639,9 @@ fn y_to_db(rect: Rect, y: f32) -> f32 {
     (15.0 - norm * 30.0).clamp(-12.0, 12.0)
 }
 
+/// The live signal the panel draws, after ballistics, and which of it to draw (never `Off`).
+type LiveSpectrum = Option<(Smoothed, SpectrumShow)>;
+
 #[allow(clippy::too_many_arguments)]
 fn paint_response_canvas(
     ui: &egui::Ui,
@@ -626,6 +652,7 @@ fn paint_response_canvas(
     accent: Color32,
     show_labels: bool,
     saved: Option<&MultiBandEqCfg>,
+    spectrum: LiveSpectrum,
 ) {
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(16, 18, 24));
@@ -676,6 +703,11 @@ fn paint_response_canvas(
                 Color32::from_rgb(95, 102, 118),
             );
         }
+    }
+
+    // The live signal, on its own scale, behind the curves
+    if let Some((s, shown)) = spectrum {
+        eq_spectrum::paint_curves(&p, rect, &s, shown, |hz| hz_to_x(rect, hz));
     }
 
     // One point per 2 px: the response is exact at every point, and narrow (high-Q) bands need
@@ -782,15 +814,17 @@ fn show_graphic_ui(
     cfg: &mut MultiBandEqCfg,
     accent: Color32,
     saved: Option<&MultiBandEqCfg>,
+    spectrum: LiveSpectrum,
 ) {
     let n_bands = mode.active_bands();
     let is_mesa = mode == EqPanelMode::Graphic5Mesa;
+    let centers: Vec<f32> = (0..n_bands).map(|i| band_params(cfg, mode, i).1).collect();
     let labels: &[&str] = if is_mesa { &MESA_5_LABELS } else { &ISO_10_LABELS };
 
     // 1. Live frequency-response preview strip
     let graph_w = ui.available_width().max(320.0);
     let (graph_rect, _) = ui.allocate_exact_size(vec2(graph_w, 66.0), Sense::hover());
-    paint_response_canvas(ui, graph_rect, cfg, mode, None, accent, true, saved);
+    paint_response_canvas(ui, graph_rect, cfg, mode, None, accent, true, saved, None);
 
     if is_mesa {
         ui.add_space(4.0);
@@ -892,6 +926,12 @@ fn show_graphic_ui(
                 p.line_segment([pos2(cx - 11.0, sy), pos2(cx + 11.0, sy)], Stroke::new(2.0_f32, crate::rig::unsaved::UNSAVED.gamma_multiply(0.8)));
             }
 
+            // The live level of this band, behind the groove
+            if let Some((s, shown)) = spectrum {
+                let (lo, hi) = eq_spectrum::graphic_band_range(&centers, i);
+                eq_spectrum::paint_columns(p, track_rect, &s, shown, lo, hi);
+            }
+
             // Track groove + center tick
             let groove = Rect::from_center_size(pos2(cx, mid_y), vec2(6.0, track_rect.height()));
             p.rect_filled(groove, CornerRadius::same(3), Color32::from_rgb(20, 23, 30));
@@ -974,6 +1014,7 @@ fn show_parametric_ui(
     cfg: &mut MultiBandEqCfg,
     accent: Color32,
     saved: Option<&MultiBandEqCfg>,
+    spectrum: LiveSpectrum,
 ) {
     let n_bands = mode.active_bands();
     let sel_id = base_id.with("sel_band");
@@ -985,7 +1026,7 @@ fn show_parametric_ui(
     // 1. Large interactive 20 Hz .. 20 kHz curve canvas with draggable band nodes
     let graph_w = ui.available_width().max(340.0);
     let (graph_rect, _) = ui.allocate_exact_size(vec2(graph_w, 168.0), Sense::hover());
-    paint_response_canvas(ui, graph_rect, cfg, mode, Some(sel), accent, true, saved);
+    paint_response_canvas(ui, graph_rect, cfg, mode, Some(sel), accent, true, saved, spectrum);
 
     // Draggable numbered band nodes
     let p = ui.painter().with_clip_rect(graph_rect);

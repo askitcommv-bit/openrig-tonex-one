@@ -211,6 +211,27 @@ static void tap_and_hold_on_one_button(void) {
     CHECK(l.n == 0, "the same CC on another channel isn't this button");
 }
 
+/* v1.3.52: tap tempo runs on the pedal. A MIDI Captain-style switch sends 127 then 0 on each step:
+ * every step is one tap, on the press (the release counts nothing), and it's a button, not a fader. */
+static void tap_tempo_is_a_button_on_the_press(void) {
+    const midi_map_entry_t map[] = { { MM_TYPE_CC, 0u, 64u, MM_ACT_TAP_TEMPO, 0u, 0u } };
+    CHECK(!midi_map_is_continuous(MM_ACT_TAP_TEMPO), "tap tempo takes presses, not values");
+    midi_press_t pr[MIDI_PRESS_MAX];
+    memset(pr, 0, sizeof(pr));
+    runlog_t l = { 0 };
+    midi_map_msg_t down = cc(0u, 64u, 127u), up = cc(0u, 64u, 0u);
+    int taps = 0;
+    for (uint32_t i = 0; i < 4u; i++) {
+        int before = l.n;
+        midi_map_dispatch(map, 1u, pr, &down, 1000u + i * 50u, 1u, log_run, &l);
+        CHECK(l.n == before + 1 && l.action[l.n - 1] == MM_ACT_TAP_TEMPO && l.pressed[l.n - 1] == 1, "the press taps at once");
+        taps++;
+        midi_map_dispatch(map, 1u, pr, &up, 1000u + i * 50u + 10u, 1u, log_run, &l);
+        for (int k = before + 1; k < l.n; k++) CHECK(l.pressed[k] == 0, "the release is no tap");
+    }
+    CHECK(taps == 4, "four steps, four taps");
+}
+
 static void press_mappings_still_run_at_once(void) {
     const midi_map_entry_t map[] = {
         { MM_TYPE_NOTE, MM_CHANNEL_ANY, 36u, MM_ACT_TOGGLE_BYPASS, 0u, 0u },        /* on press */
@@ -370,10 +391,29 @@ static void only_openrigs_sdp_reboot_reboots(void) {
     CHECK(!sysex_is_sdp_reboot(run, 9), "RUN isn't SDP");
 }
 
+/* v1.3.55: a button that sets a block's type. The same model on two blocks is two mappings. */
+static void a_type_button_names_its_block(void) {
+    midi_map_entry_t map[4];
+    uint8_t n = 0;
+    const midi_map_entry_t rev_hall = { MM_TYPE_CC, 0u, 30u, MM_ACT_SET_BLOCK_TYPE, 0u, (uint8_t)(8u << MM_ARG1_BLOCK_SHIFT) };
+    const midi_map_entry_t dly_tape = { MM_TYPE_CC, 0u, 30u, MM_ACT_SET_BLOCK_TYPE, 0u, (uint8_t)(7u << MM_ARG1_BLOCK_SHIFT) };
+    midi_map_entry_t rev_hall_hold = rev_hall;
+    rev_hall_hold.arg1 |= (uint8_t)(MM_PRESS_HOLD << MM_ARG1_PRESS_SHIFT);
+    CHECK(midi_map_put(map, &n, 4u, &rev_hall) == 0 && midi_map_put(map, &n, 4u, &dly_tape) == 1 && n == 2u,
+          "model 0 on the reverb and model 0 on the delay are two mappings");
+    CHECK(MM_ARG1_BLOCK(map[0].arg1) == 8u && MM_ARG1_BLOCK(map[1].arg1) == 7u, "each keeps its block");
+    CHECK(midi_map_put(map, &n, 4u, &rev_hall_hold) == 0 && n == 2u && midi_map_press_mode(&map[0]) == MM_PRESS_HOLD,
+          "the same block again updates it (here: on hold)");
+    CHECK(!midi_map_is_continuous(MM_ACT_SET_BLOCK_TYPE) && midi_map_press_mode(&dly_tape) == MM_PRESS_ANY,
+          "a type button takes presses");
+}
+
 int main(void) {
     mmc_transport_buttons_reach_the_map();
     only_openrigs_sdp_reboot_reboots();
     tap_and_hold_on_one_button();
+    tap_tempo_is_a_button_on_the_press();
+    a_type_button_names_its_block();
     press_mappings_still_run_at_once();
     several_buttons_are_timed_apart();
     alt_learn_keeps_tap_or_hold();

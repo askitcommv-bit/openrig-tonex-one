@@ -8,12 +8,15 @@ use crate::tonex_audio::{
 };
 use eframe::egui;
 use openrig_core::views::eq_panel::MultiBandEqCfg;
+use openrig_core::views::eq_spectrum::{SpectrumFeed, SpectrumFrame};
 use crate::pedal_session::PedalSession;
 use pod_midi::router::TonexAction;
 use pod_midi::tonex_out::{self, OutMode, Output};
+use pod_midi::tonex_tempo::{self as tempo, TapCounter};
+pub use pod_midi::tonex_tempo::{TempoSubdiv, TonexTempoCfg};
 use pod_midi::tonex::{
     self, default_block_lanes, default_cab_mics, default_fx_blocks, default_fx_params_for_category,
-    delay_p0_for_ms_sdram, fx_effective_block, fx_encode_model, fx_is_assignable, fx_slot_can_run, fx_sub_model,
+    fx_effective_block, fx_encode_model, fx_is_assignable, fx_slot_can_run, fx_sub_model,
     TonexCabMicCfg, TonexEvent, TonexFxBlock, TonexFxState, TonexFxToneCfg, TonexKnobMap, TonexMtapCfg,
     TonexKnobTarget, TonexMidi, TonexSplitCfg, TonexTelemetry, CC_AB_SLOT_A, CC_AB_SLOT_B, CC_BASS,
     CC_BYPASS, CC_COLOR, CC_FREEZE, CC_GAIN, CC_HP_BOOST, CC_INPUT_TRIM, CC_MID, CC_PB_FOCUS,
@@ -24,6 +27,9 @@ use pod_midi::tonex::{
     LOOPER_CLEAR_SELECTED, LOOPER_LEVEL, LOOPER_PRESS, LOOPER_SELECT, LOOPER_STATE, LOOPER_STOP_ALL, LOOPER_STOP_ONE, LOOPER_TAP,
     LOOPER_TONE_BASS, LOOP_TONE_FLAT, NUM_SLOTS,
 };
+use pod_midi::tonex::TypeMemRecord;
+
+mod type_mem;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -231,8 +237,16 @@ pub struct TonexPreset {
     /// 4-Tap delays with their own taps (FW v1.3.46+). Empty: the original taps.
     #[serde(default, skip_serializing_if = "TonexMtapCfg::is_empty")]
     pub mtap: TonexMtapCfg,
+    /// Per block: the beat division its Delay Time / Mod Rate follows (v1.4.84; on the pedal from
+    /// FW v1.3.52). All Free: nothing synced, nothing written.
+    #[serde(default, skip_serializing_if = "TonexTempoCfg::is_free")]
+    pub tempo: TonexTempoCfg,
     #[serde(default = "default_fx_blocks_vec", deserialize_with = "deserialize_fx_blocks")]
     pub fx: [TonexFxBlock; FX_NUM_BLOCKS],
+    /// What each block's other types were set to in this preset (v1.4.87, on the pedal from FW
+    /// v1.3.55): the pedal's own records, kept as they are ([`type_mem`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_mem: Vec<TypeMemRecord>,
 }
 
 /// A question asked before loading a cab IR or switching Cab 2 on when a long (2048-sample) IR is
@@ -334,7 +348,9 @@ impl Default for TonexPreset {
             nam2_loudness_db: None,
             fx_tone: TonexFxToneCfg::default(),
             mtap: TonexMtapCfg::default(),
+            tempo: TonexTempoCfg::default(),
             fx: default_fx_blocks(),
+            type_mem: Vec::new(),
         }
     }
 }
@@ -477,12 +493,50 @@ pub struct UnsavedChanges {
     pub cab_mics: [bool; 2],
     /// The multi-band EQ's bands or cuts differ.
     pub eq_ext: bool,
-    /// Delay/Reverb cuts, Kill Dry, or Gate Sidechain differ.
-    pub fx_tone: bool,
+    /// Saved delay / reverb wet cuts, Kill Dry, gate sidechain and EQ cut slopes, when any differs.
+    pub fx_tone: Option<TonexFxToneCfg>,
     /// Per block: its 4-Tap per-tap settings differ.
     pub mtap: [bool; FX_NUM_BLOCKS],
+    /// Per block: the saved beat division, when the live one differs.
+    pub tempo: [Option<TempoSubdiv>; FX_NUM_BLOCKS],
+    /// Per block: its Time / Rate follows the tempo in both copies, so a different p0 is the BPM's
+    /// doing, not an edit.
+    pub synced: [bool; FX_NUM_BLOCKS],
     /// The pedal-knob assignments (or their Factory / Global / Custom mode) differ.
     pub knobs: bool,
+    /// Types (block, [`pod_midi::tonex::type_key`]) whose settings differ from the saved preset,
+    /// the ones not playing included (FW v1.3.55+, [`type_mem`]).
+    pub types: Vec<(u8, u8)>,
+}
+
+/// What of the shared tone settings (`TonexFxToneCfg`) differs for a block playing effect
+/// `eff_block`, by setting name: a delay's wet cuts and Kill Dry, a reverb's wet cuts, the gate's
+/// key source, the EQ's cut slopes.
+pub fn fx_tone_changes(eff_block: usize, saved: &TonexFxToneCfg, live: &TonexFxToneCfg) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let mut check = |changed: bool, name: &'static str| {
+        if changed {
+            out.push(name);
+        }
+    };
+    match eff_block {
+        FX_DELAY => {
+            check(saved.dly_lo_cc != live.dly_lo_cc, "Wet Low Cut");
+            check(saved.dly_hi_cc != live.dly_hi_cc, "Wet High Cut");
+            check(saved.dly_kill_dry() != live.dly_kill_dry(), "Kill Dry");
+        }
+        FX_REVERB => {
+            check(saved.rev_lo_cc != live.rev_lo_cc, "Wet Low Cut");
+            check(saved.rev_hi_cc != live.rev_hi_cc, "Wet High Cut");
+        }
+        FX_GATE => check(saved.gate_sidechain() != live.gate_sidechain(), "Key Source"),
+        FX_EQ => check(
+            saved.eq_lo_slope() != live.eq_lo_slope() || saved.eq_hi_slope() != live.eq_hi_slope(),
+            "Cut slopes",
+        ),
+        _ => {}
+    }
+    out
 }
 
 /// Undo steps kept per preset; the oldest go first.
@@ -492,6 +546,22 @@ const UNDO_MAX_STEPS: usize = 100;
 const UNDO_MERGE_WINDOW: Duration = Duration::from_millis(1000);
 /// Tap Tempo taps can be up to 2 s apart (30 BPM): a tap sequence is one step.
 const UNDO_TEMPO_MERGE_WINDOW: Duration = Duration::from_millis(2500);
+
+/// Is `b` synced to the tempo in both presets? Then its Time / Rate follows the BPM: not an edit.
+fn synced_in_both(a: &TonexTempoCfg, b: &TonexTempoCfg, block: usize) -> bool {
+    a.get(block) != TempoSubdiv::Free && a.get(block) == b.get(block)
+}
+
+/// Same block settings, apart from a Time / Rate (p0) that follows the tempo (as the pedal compares,
+/// `dsp_live_differs_from_slot`).
+fn same_block(a: &TonexFxBlock, b: &TonexFxBlock, synced: bool) -> bool {
+    if !synced {
+        return a == b;
+    }
+    let mut a = *a;
+    a.p[0] = b.p[0];
+    a == *b
+}
 
 /// `cur` with every field that differs between `from` and `to` set to `to`'s value (per FX block
 /// setting; the chain order as a whole). The custom IRs are never part of a step.
@@ -504,7 +574,7 @@ fn patch_snapshot(cur: &SavedSnapshot, from: &SavedSnapshot, to: &SavedSnapshot)
             }
         )*};
     }
-    take!(gain, bass, mid, treble, volume, color_idx, route_mode, chain_order, block_lane, split, eq_ext, fx_tone, mtap, knobs, knob_mode);
+    take!(gain, bass, mid, treble, volume, color_idx, route_mode, chain_order, block_lane, split, eq_ext, fx_tone, mtap, tempo, knobs, knob_mode, type_mem);
     for u in 0..2 {
         if from.cab_mics[u] != to.cab_mics[u] {
             out.cab_mics[u] = to.cab_mics[u];
@@ -537,7 +607,7 @@ fn patch_globals(cur: UndoGlobals, from: UndoGlobals, to: UndoGlobals) -> UndoGl
             }
         )*};
     }
-    take!(volume, vol_follow_knob, hp_boost_cc, input_trim_cc, bpm, delay_sync, mod1_sync, mod2_sync, global_knobs);
+    take!(volume, vol_follow_knob, hp_boost_cc, input_trim_cc, bpm, global_knobs);
     out
 }
 
@@ -548,11 +618,8 @@ struct UndoGlobals {
     vol_follow_knob: bool,
     hp_boost_cc: u8,
     input_trim_cc: u8,
-    /// Tempo and the Delay / Mod sync divisions (the preset holds the times they produced).
+    /// The pedal's tempo (each preset holds the divisions that follow it).
     bpm: f32,
-    delay_sync: TempoSubdiv,
-    mod1_sync: TempoSubdiv,
-    mod2_sync: TempoSubdiv,
     /// The knob map shared by presets set to Global (edited as a Global preset's knobs).
     global_knobs: TonexKnobMap,
 }
@@ -618,9 +685,12 @@ struct SavedSnapshot {
     eq_ext: MultiBandEqCfg,
     fx_tone: TonexFxToneCfg,
     mtap: TonexMtapCfg,
+    tempo: TonexTempoCfg,
     knobs: TonexKnobMap,
     knob_mode: KnobMode,
     fx: [TonexFxBlock; FX_NUM_BLOCKS],
+    /// The per-type memory (FW v1.3.55+; [`type_mem`]).
+    type_mem: Vec<TypeMemRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -744,6 +814,9 @@ impl PresetBank {
     }
 }
 
+/// How the status line starts while the pedal switches its USB audio device (and reconnects).
+const USB_SWITCH_STATUS: &str = "Switching the pedal to";
+
 pub enum TonexIntent {
     Reconnect,
     SelectSlot(u8),
@@ -764,6 +837,9 @@ pub enum TonexIntent {
     PushSlotToPedal(u8),
     /// Auto-save of edits made on the pedal on / off (Firmware v1.3.6+).
     SetAutosave(bool),
+    /// The USB audio device the pedal offers (Firmware v1.3.53+): saved on the pedal, which then
+    /// leaves the USB bus and comes back as that device.
+    SetUsbAudioMode(tonex::UsbAudioMode),
     OpenDuplicateModal(u8),
     /// "Clear Preset…" (GitHub #26): asks first, in [`TonexManager::clear_prompt`].
     AskClearSlot(u8),
@@ -919,6 +995,8 @@ pub struct CopiedFxBlock {
     pub ir_path: Option<String>,
     pub ir_name: String,
     pub tempo_sync: Option<TempoSubdiv>,
+    /// The block's other types as they were set (FW v1.3.55+): they come with it.
+    pub type_mem: Vec<TypeMemRecord>,
 }
 
 impl CopiedFxBlock {
@@ -941,56 +1019,6 @@ impl CopiedFxBlock {
 pub use openrig_core::rig::NodeId as TonexSelection;
 /// Which inspector cards are listed (shared with every OpenRig app).
 pub use openrig_core::rig::InspectorFilter;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TempoSubdiv {
-    #[default]
-    Free,
-    Quarter,    // 1/4
-    Dotted8th,  // 1/8d
-    Eighth,     // 1/8
-    Triplet8th, // 1/8t
-    Half,       // 1/2
-}
-
-impl TempoSubdiv {
-    pub fn label(self) -> &'static str {
-        match self {
-            TempoSubdiv::Free => "Free",
-            TempoSubdiv::Quarter => "1/4",
-            TempoSubdiv::Dotted8th => "1/8d",
-            TempoSubdiv::Eighth => "1/8",
-            TempoSubdiv::Triplet8th => "1/8t",
-            TempoSubdiv::Half => "1/2",
-        }
-    }
-
-    /// Delay period in milliseconds at `bpm`.
-    pub fn delay_ms(self, bpm: f32) -> f32 {
-        let q = 60_000.0 / bpm.clamp(40.0, 240.0);
-        match self {
-            TempoSubdiv::Free => q,
-            TempoSubdiv::Quarter => q,
-            TempoSubdiv::Dotted8th => q * 0.75,
-            TempoSubdiv::Eighth => q * 0.5,
-            TempoSubdiv::Triplet8th => q / 3.0,
-            TempoSubdiv::Half => q * 2.0,
-        }
-    }
-
-    /// LFO frequency in Hz at `bpm`.
-    pub fn lfo_hz(self, bpm: f32) -> f32 {
-        let bps = bpm.clamp(40.0, 240.0) / 60.0;
-        match self {
-            TempoSubdiv::Free => bps,
-            TempoSubdiv::Half => bps * 0.5,
-            TempoSubdiv::Quarter => bps,
-            TempoSubdiv::Dotted8th => bps * (4.0 / 3.0),
-            TempoSubdiv::Eighth => bps * 2.0,
-            TempoSubdiv::Triplet8th => bps * 3.0,
-        }
-    }
-}
 
 pub struct AbCompareState {
     /// Other side's snapshot (when viewing A, holds B; when viewing B, holds A).
@@ -1056,6 +1084,23 @@ pub struct TonexManager {
     /// The installed (flash) firmware compared with the running one: known when the running one
     /// started from flash, else asked once per connection (firmware v1.2.14+).
     pub fw_installed: Option<tonex::InstalledFirmware>,
+    /// The pedal's USB audio setting and link (firmware v1.3.53+), asked once per connection.
+    pub usb_audio: Option<tonex::UsbAudioReport>,
+    /// A USB audio switch sent to the pedal and not answered yet (see `set_usb_audio_mode`).
+    usb_switch: Option<(tonex::UsbAudioMode, Instant)>,
+    /// The pedal took the switch: close MIDI on the next pump, while it is still on the bus.
+    usb_switch_close: bool,
+    /// Live spectrum for the EQ graph (firmware v1.3.54+): the newest frame, which block it is
+    /// of, and a count that moves with every frame.
+    spectrum: SpectrumFrame,
+    spectrum_of: Option<u8>,
+    spectrum_seq: u64,
+    /// The block an EQ panel on screen showed live this frame (set while drawing, see
+    /// `want_spectrum`), and what the pedal was last asked for.
+    spectrum_wanted: std::cell::Cell<Option<(u8, Instant)>>,
+    spectrum_asked: Option<(u8, Instant)>,
+    /// The pedal's per-type memory and the type switch waiting for its answer ([`type_mem`]).
+    types: type_mem::TypeMemState,
     fw_installed_asked: bool,
     pub looper_sel: u8,
     pub looper_mem: u8,
@@ -1162,11 +1207,13 @@ pub struct TonexManager {
     pub fav_name_draft: String,
     pub copied_fx: Option<CopiedFxBlock>,
     pub ab_compare: Option<AbCompareState>,
+    /// The pedal's tempo (from the pedal on FW v1.3.52+; kept by the app before).
     pub bpm: f32,
-    tap_times: Vec<Instant>,
-    pub delay_sync: TempoSubdiv,
-    pub mod1_sync: TempoSubdiv,
-    pub mod2_sync: TempoSubdiv,
+    /// Taps counted in the app: the BPM shows at once (the pedal counts too, from FW v1.3.52).
+    tap: TapCounter,
+    tap_epoch: Instant,
+    /// The live preset's tempo sync: per block, the division it follows.
+    pub tempo: TonexTempoCfg,
     pub cpu_warn_popup: bool,
     /// "Can't add another …": shown as a modal (title, explanation) instead of changing anything.
     pub limit_prompt: Option<(String, String)>,
@@ -1363,6 +1410,15 @@ impl TonexManager {
             fw_ver: None,
             fw_from_flash: None,
             fw_installed: None,
+            usb_audio: None,
+            usb_switch: None,
+            usb_switch_close: false,
+            spectrum: SpectrumFrame::default(),
+            spectrum_of: None,
+            spectrum_seq: 0,
+            spectrum_wanted: std::cell::Cell::new(None),
+            spectrum_asked: None,
+            types: Default::default(),
             fw_installed_asked: false,
             looper_sel: 0,
             looper_mem: 0,
@@ -1449,10 +1505,9 @@ impl TonexManager {
             copied_fx: None,
             ab_compare: None,
             bpm: 120.0,
-            tap_times: Vec::new(),
-            delay_sync: TempoSubdiv::Free,
-            mod1_sync: TempoSubdiv::Free,
-            mod2_sync: TempoSubdiv::Free,
+            tap: TapCounter::default(),
+            tap_epoch: Instant::now(),
+            tempo: TonexTempoCfg::default(),
             cpu_warn_popup: false,
             limit_prompt: None,
             delay_cap_prompt: None,
@@ -1616,9 +1671,11 @@ impl TonexManager {
             eq_ext: self.eq_ext,
             fx_tone: self.fx_tone,
             mtap: self.mtap,
+            tempo: self.tempo,
             knobs: self.knobs,
             knob_mode: self.knob_mode,
             fx: self.fx,
+            type_mem: self.types.live.clone(),
         }
     }
 
@@ -1639,9 +1696,11 @@ impl TonexManager {
             && a.eq_ext == b.eq_ext
             && a.fx_tone == b.fx_tone
             && a.mtap == b.mtap
+            && a.tempo == b.tempo
             && a.knobs == b.knobs
             && a.knob_mode == b.knob_mode
-            && a.fx == b.fx
+            && a.type_mem == b.type_mem
+            && (0..FX_NUM_BLOCKS).all(|i| same_block(&a.fx[i], &b.fx[i], synced_in_both(&a.tempo, &b.tempo, i)))
     }
 
     /// Best known stored baseline for `slot` (active baseline -> pedal `0x63` -> PC saved preset).
@@ -1727,7 +1786,7 @@ impl TonexManager {
         let mut c = UnsavedChanges::default();
         let pos = |order: &[u8; FX_NUM_BLOCKS], b: usize| order.iter().position(|&x| x as usize == b);
         for b in 0..FX_NUM_BLOCKS {
-            if base.fx[b] != cur.fx[b] {
+            if !same_block(&base.fx[b], &cur.fx[b], synced_in_both(&base.tempo, &cur.tempo, b)) {
                 c.fx[b] = Some(base.fx[b]);
             }
             c.moved[b] = pos(&base.chain_order, b) != pos(&cur.chain_order, b)
@@ -1742,10 +1801,27 @@ impl TonexManager {
             base.cab_mics[1] != cur.cab_mics[1] || base.cab_ir[1] != cur.cab_ir[1],
         ];
         c.eq_ext = base.eq_ext != cur.eq_ext;
-        c.fx_tone = base.fx_tone != cur.fx_tone;
+        c.fx_tone = (base.fx_tone != cur.fx_tone).then_some(base.fx_tone);
         c.mtap = std::array::from_fn(|b| base.mtap.for_block(b as u8) != cur.mtap.for_block(b as u8));
+        c.tempo = std::array::from_fn(|b| (base.tempo.get(b) != cur.tempo.get(b)).then_some(base.tempo.get(b)));
+        c.synced = std::array::from_fn(|b| synced_in_both(&base.tempo, &cur.tempo, b));
         c.knobs = base.knobs != cur.knobs || base.knob_mode != cur.knob_mode;
+        c.types = type_mem::unsaved_types(base, &cur, |b| Self::block_settings_changed(base, &cur, &c, b));
         Some(c)
+    }
+
+    /// Block `b`'s own settings differ from the saved preset (its knobs, tempo division, taps and
+    /// the shared settings its effect uses), on / off, place and type left out.
+    fn block_settings_changed(base: &SavedSnapshot, cur: &SavedSnapshot, c: &UnsavedChanges, b: usize) -> bool {
+        let knobs = (0..4).any(|i| base.fx[b].p[i] != cur.fx[b].p[i] && !(c.synced[b] && i == 0));
+        let eff = fx_effective_block(b, cur.fx[b].model);
+        knobs
+            || c.tempo[b].is_some()
+            || c.mtap[b]
+            || (b == FX_CAB1 && c.cab_mics[0])
+            || (b == FX_CAB2 && c.cab_mics[1])
+            || (eff == FX_EQ && c.eq_ext)
+            || !fx_tone_changes(eff, &base.fx_tone, &cur.fx_tone).is_empty()
     }
 
     pub fn is_slot_dirty(&self, slot: u8) -> bool {
@@ -1813,9 +1889,14 @@ impl TonexManager {
             eq_ext,
             fx_tone: sp.fx.fx_tone.unwrap_or(p.fx_tone),
             mtap: sp.fx.mtap.unwrap_or(p.mtap),
+            tempo: sp.fx.tempo.map(|t| t.cfg).unwrap_or(p.tempo),
             knobs,
             knob_mode,
             fx: sp.fx.blocks,
+            // The pedal's copy comes with SysEx 0x1B (asked for with the stored preset).
+            type_mem: self.pedal_stored[(slot as usize).min(NUM_SLOTS - 1)]
+                .as_ref()
+                .map_or_else(|| p.type_mem.clone(), |s| s.type_mem.clone()),
         }
     }
 
@@ -1841,9 +1922,11 @@ impl TonexManager {
             eq_ext: p.eq_ext,
             fx_tone: p.fx_tone,
             mtap: p.mtap,
+            tempo: p.tempo,
             knobs: p.knobs,
             knob_mode: p.knob_mode(),
             fx: p.fx,
+            type_mem: p.type_mem.clone(),
         }
     }
 
@@ -1851,6 +1934,7 @@ impl TonexManager {
     fn write_snapshot_to_slot(&mut self, slot: u8, snap: &SavedSnapshot) {
         let knobs = snap.knob_mode.resolve(snap.knobs, self.global_knobs).to_wire();
         let out_modes = self.pedal_fw().out_modes();
+        let tempo_fw = self.pedal_fw().tempo();
         if let Some(dev) = self.device.as_mut() {
             let _ = dev.write_slot_state(
                 slot,
@@ -1870,9 +1954,13 @@ impl TonexManager {
             let _ = dev.set_eq_ext(slot, &snap.eq_ext.to_bytes(), [snap.eq_ext.low_cut_cc, snap.eq_ext.high_cut_cc]);
             let _ = dev.set_fx_tone(slot, &snap.fx_tone);
             let _ = dev.set_mtap(slot, &snap.mtap);
+            if tempo_fw {
+                let _ = dev.set_tempo_sync(slot, &snap.tempo);
+            }
             let _ = dev.set_knob_map(slot, &knobs);
             let _ = dev.set_slot_draft(slot, false);
         }
+        self.put_slot_type_mem(slot, &snap.type_mem);
         self.pedal_stored[(slot as usize).min(NUM_SLOTS - 1)] = Some(snap.clone());
     }
 
@@ -1902,9 +1990,11 @@ impl TonexManager {
         self.eq_ext = snap.eq_ext;
         self.fx_tone = snap.fx_tone;
         self.mtap = snap.mtap;
+        self.tempo = snap.tempo;
         self.knobs = snap.knobs;
         self.knob_mode = snap.knob_mode;
         self.fx = snap.fx;
+        self.types.live = snap.type_mem.clone();
         self.live_cab_ir = snap.cab_ir.clone();
         self.live_cab_ir_name = snap.cab_ir_name.clone();
         self.live_cab1_ir_long = snap.cab1_ir_long;
@@ -1953,6 +2043,17 @@ impl TonexManager {
             }
         }
         self.push_fx_chain_diff_to_device(snap.chain_order, snap.fx, hw);
+        // Last: a Time / Rate the chain sent frees that block on the pedal, the divisions put it back.
+        if self.pedal_fw().tempo() {
+            if hw.is_none_or(|h| h.tempo.map(|t| t.cfg) != Some(snap.tempo)) {
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.set_tempo_sync(0x7F, &snap.tempo);
+                }
+            }
+        } else {
+            self.apply_tempo(false);
+        }
+        self.put_live_type_mem(&snap.type_mem);
     }
 
     /// Toggles visibility of a workspace panel (`openrig_core::ui_prefs`), used by keyboard/MIDI bindings.
@@ -2396,6 +2497,7 @@ impl TonexManager {
                 p.eq_ext = self.eq_ext;
                 p.fx_tone = self.fx_tone;
                 p.mtap = self.mtap;
+                p.tempo = self.tempo;
                 p.knobs = self.knobs;
                 p.knob_mode = Some(self.knob_mode);
                 p.fx = self.fx;
@@ -2575,6 +2677,16 @@ impl TonexManager {
             self.handle_disconnect();
             return;
         }
+        if std::mem::take(&mut self.usb_switch_close) {
+            // The pedal leaves the bus 1.5 s after it answered and is back ~1.5 s later: close
+            // now while it is there, and try again once it is back (then every 2 s as usual).
+            self.handle_disconnect();
+            self.last_probe = Instant::now() + Duration::from_millis(1500);
+            return;
+        }
+        if self.usb_switch.is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(3)) {
+            self.usb_switch = None; // no answer: the pedal didn't take it
+        }
         if self.last_ping.elapsed() >= Duration::from_millis(1500) {
             self.last_ping = Instant::now();
             if let Some(dev) = self.device.as_mut() {
@@ -2584,6 +2696,8 @@ impl TonexManager {
                 }
             }
         }
+        self.pump_spectrum(Instant::now());
+        self.poll_type_switch(Instant::now());
         let mut events = Vec::new();
         if let Some(dev) = self.device.as_ref() {
             while let Some(ev) = dev.poll() {
@@ -2713,6 +2827,30 @@ impl TonexManager {
                     }
                 }
                 TonexEvent::Presets { slots, .. } => self.pedal_session.on_presets(&slots),
+                TonexEvent::Spectrum { block, input, output } => {
+                    if self.spectrum_asked.is_some_and(|(b, _)| b == block) {
+                        for k in 0..tonex::SPECTRUM_BANDS {
+                            self.spectrum.input[k] = tonex::spectrum_byte_to_db(input[k]);
+                            self.spectrum.output[k] = tonex::spectrum_byte_to_db(output[k]);
+                        }
+                        self.spectrum_of = Some(block);
+                        self.spectrum_seq += 1;
+                        self.ctx.request_repaint();
+                    }
+                }
+                TonexEvent::TypeSwitched { block, model, status } => self.on_type_switched(block, model, status),
+                TonexEvent::TypeMem { slot, part, more, records } => self.on_type_mem(slot, part, more, records),
+                TonexEvent::TypeMemAck { ok: false, .. } => {
+                    self.error = Some("The pedal refused part of a preset's per-type settings (firmware too old?)".into());
+                }
+                TonexEvent::TypeMemAck { .. } => {}
+                TonexEvent::UsbAudio(r) => {
+                    if self.usb_switch.is_some_and(|(m, _)| m == r.mode) {
+                        self.usb_switch = None;
+                        self.usb_switch_close = true;
+                    }
+                    self.usb_audio = Some(r);
+                }
                 TonexEvent::PresetNameAck { slot, status } => {
                     if let Some(e) = self.pedal_session.on_name_ack(slot, status) {
                         self.error = Some(e);
@@ -2743,6 +2881,7 @@ impl TonexManager {
         self.fw_from_flash = None;
         self.fw_installed = None;
         self.fw_installed_asked = false;
+        self.usb_audio = None;
     }
 
     fn apply_telemetry(&mut self, t: TonexTelemetry) {
@@ -2754,6 +2893,9 @@ impl TonexManager {
             dev.set_firmware(next_ver); // SysEx parameters from v1.3.46, CC before
             if boot_changed && tonex::PedalFw(next_ver).out_modes() {
                 let _ = dev.request_params(); // the Global output values live on the pedal
+            }
+            if boot_changed && tonex::PedalFw(next_ver).usb_audio_modes() {
+                let _ = dev.request_usb_audio();
             }
         }
         if boot_changed {
@@ -2870,6 +3012,10 @@ impl TonexManager {
         let idx = slot as usize;
         let snap = stored.map(|sp| self.snapshot_from_stored(slot, sp));
         self.pedal_stored[idx] = snap.clone();
+        if stored.is_some() {
+            // Its per-type memory: the app's copy takes it too when this read takes the preset in.
+            self.request_slot_type_mem(slot, self.autosave_reading & bit != 0);
+        }
         if slot == self.active_slot {
             if let Some(s) = snap {
                 self.baseline = Some(s);
@@ -2930,9 +3076,11 @@ impl TonexManager {
             p.eq_ext = snap.eq_ext;
             p.fx_tone = snap.fx_tone;
             p.mtap = snap.mtap;
+            p.tempo = snap.tempo;
             p.knobs = snap.knobs;
             p.knob_mode = Some(snap.knob_mode);
             p.fx = snap.fx;
+            p.type_mem = snap.type_mem.clone();
         }
     }
 
@@ -2978,12 +3126,14 @@ impl TonexManager {
                 self.arm_readback_suppression(500);
             } else {
                 self.apply_fx_state_fields(slot, &st, true);
+                self.request_live_type_mem(slot);
                 self.draft_replayed_slot = Some(slot);
                 // No draft replay in flight on this slot: allow its incoming `ping()` scalars immediately.
                 self.suppress_hw_readback_until = None;
             }
-        } else if !self.suppress_hw_readback() {
-            // Already settled on this slot & outside replay suppression: accept real hardware edits
+        } else if !self.suppress_hw_readback() || self.type_switch_waiting() {
+            // Already settled on this slot & outside replay suppression (or the pedal's answer to a
+            // type switch): accept real hardware edits
             // (e.g. physical pedal knob turns or external MIDI controller changes) and keep them stashed.
             self.apply_fx_state_fields(slot, &st, false);
             self.stash_active_if_dirty();
@@ -2996,6 +3146,30 @@ impl TonexManager {
             } else if self.fw_ver.is_some_and(|v| v < (1, 3, 6)) {
                 self.baseline = Some(self.preset_snapshot(slot));
             }
+        }
+        self.on_fx_state_for_type_switch();
+    }
+
+    #[cfg(test)]
+    fn known_state_for_test(&self) -> TonexFxState {
+        let cur = self.live_snapshot();
+        TonexFxState {
+            slot: cur.slot,
+            nam1_ready: false,
+            nam2_ready: false,
+            cab1_ir_ready: false,
+            cab2_ir_ready: false,
+            order: cur.chain_order,
+            lanes: cur.block_lane,
+            split: cur.split,
+            cab_mics: cur.cab_mics,
+            eq_ext: Some(cur.eq_ext.to_bytes()),
+            knobs: None,
+            eq_cuts: Some([cur.eq_ext.low_cut_cc, cur.eq_ext.high_cut_cc]),
+            fx_tone: Some(cur.fx_tone),
+            mtap: Some(cur.mtap),
+            tempo: None,
+            blocks: cur.fx,
         }
     }
 
@@ -3010,6 +3184,7 @@ impl TonexManager {
         let preset_eq = self.presets()[slot as usize].eq_ext;
         let preset_tone = self.presets()[slot as usize].fx_tone;
         let preset_mtap = self.presets()[slot as usize].mtap;
+        let preset_tempo = self.presets()[slot as usize].tempo;
         if let Some(raw_eq) = st.eq_ext {
             self.eq_ext = MultiBandEqCfg::from_bytes(&raw_eq);
             let [lo, hi] = st.eq_cuts.unwrap_or([preset_eq.low_cut_cc, preset_eq.high_cut_cc]);
@@ -3020,6 +3195,13 @@ impl TonexManager {
         }
         self.fx_tone = st.fx_tone.unwrap_or(preset_tone);
         self.mtap = st.mtap.unwrap_or(preset_mtap);
+        match st.tempo {
+            Some(t) => {
+                self.tempo = t.cfg;
+                self.bpm = t.bpm(); // the pedal keeps the tempo (FW v1.3.52+)
+            }
+            None => self.tempo = preset_tempo,
+        }
         if entering_slot || self.baseline.as_ref().is_none_or(|b| b.slot != slot) {
             let (mode, knobs) = {
                 let p = &self.presets()[slot as usize];
@@ -3193,6 +3375,7 @@ impl TonexManager {
             loops_audio: self.looper_loops.map(|(state, ..)| state != 0),
             loop_modes: self.looper_modes.unwrap_or_default(),
             autosave: self.autosave.is_some_and(|a| a.enabled),
+            fx_models: std::array::from_fn(|i| self.fx[i].model),
         }
     }
 
@@ -3345,6 +3528,8 @@ impl TonexManager {
             }
             TonexAction::AbCompare => self.apply(TonexIntent::ToggleAbCompare),
             TonexAction::TapTempo => self.apply(TonexIntent::TapTempo),
+            // On/off stays; an edit like any type switch (the pedal's own mapping does the same).
+            TonexAction::SetBlockType { block, model } => self.apply(TonexIntent::SetFxModel { block, model }),
             TonexAction::ToggleSplit => {
                 let mut sp = self.split;
                 sp.enabled = !sp.enabled;
@@ -3426,30 +3611,51 @@ impl TonexManager {
         self.fw_ver.is_none_or(|v| v >= (1, 3, 46))
     }
 
-    fn apply_tempo_sync_all(&mut self) {
-        let bpm = self.bpm;
-        let sdram_dly = self.sdram_delay_supported();
+    /// A tap sets each Delay left on Free to one beat (`tonex_tempo::tap_free_p0`). From FW v1.3.52
+    /// the pedal does it on its own tap; older firmware gets the Time from here.
+    fn tap_free_delays(&mut self) {
+        let fw_tempo = self.pedal_fw().tempo();
+        let sdram = self.sdram_delay_supported();
         for blk in 0..FX_NUM_BLOCKS {
-            let eff = fx_effective_block(blk, self.fx[blk].model);
-            let sub = fx_sub_model(blk, self.fx[blk].model);
-            if eff == FX_DELAY && self.delay_sync != TempoSubdiv::Free {
-                let ms = self.delay_sync.delay_ms(bpm);
-                let v = if sdram_dly {
-                    delay_p0_for_ms_sdram(sub, ms)
-                } else {
-                    let (min_ms, span) = if sub == 5 { (35.0, 115.0) } else { (40.0, 395.0) };
-                    (((ms - min_ms) / span).clamp(0.0, 1.0) * 127.0).round() as u8
-                };
-                self.apply(TonexIntent::SetFxParam { block: blk, pidx: 0, value: v });
-            } else if eff == FX_MOD && self.mod1_sync != TempoSubdiv::Free {
-                let hz = self.mod1_sync.lfo_hz(bpm);
-                let v = (((hz - 0.12) / 5.5).clamp(0.0, 1.0) * 127.0).round() as u8;
-                self.apply(TonexIntent::SetFxParam { block: blk, pidx: 0, value: v });
-            } else if eff == FX_MOD2 && self.mod2_sync != TempoSubdiv::Free {
-                let hz = self.mod2_sync.lfo_hz(bpm);
-                let max_hz = if sub == 3 || sub == 4 { 10.5 } else { 6.5 };
-                let v = (((hz - 0.15) / max_hz).clamp(0.0, 1.0) * 127.0).round() as u8;
-                self.apply(TonexIntent::SetFxParam { block: blk, pidx: 0, value: v });
+            let Some(p0) = tempo::tap_free_p0(blk, self.fx[blk].model, self.tempo.get(blk), self.bpm, sdram) else {
+                continue;
+            };
+            if self.fx[blk].p[0] == p0 {
+                continue;
+            }
+            self.fx[blk].p[0] = p0;
+            if !fw_tempo {
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.set_fx_param(blk as u8, 0, p0);
+                }
+            }
+        }
+    }
+
+    /// Puts the synced blocks on the beat in the editor at once. From FW v1.3.52 the pedal does the
+    /// same from its own tempo (`push_cfg` sends it the live divisions); older firmware gets each
+    /// block's Time / Rate from the app, as before.
+    pub(crate) fn apply_tempo(&mut self, push_cfg: bool) {
+        let fw_tempo = self.pedal_fw().tempo();
+        let sdram = self.sdram_delay_supported();
+        let mut moved = Vec::new();
+        for blk in 0..FX_NUM_BLOCKS {
+            if let Some(p0) = tempo::block_p0(blk, self.fx[blk].model, self.tempo.get(blk), self.bpm, sdram) {
+                if self.fx[blk].p[0] != p0 {
+                    self.fx[blk].p[0] = p0;
+                    moved.push((blk as u8, p0));
+                }
+            }
+        }
+        if let Some(dev) = self.device.as_mut() {
+            if fw_tempo {
+                if push_cfg {
+                    let _ = dev.set_tempo_sync(0x7F, &self.tempo);
+                }
+            } else {
+                for (b, p0) in moved {
+                    let _ = dev.set_fx_param(b, 0, p0);
+                }
             }
         }
     }
@@ -3569,6 +3775,7 @@ impl TonexManager {
             std::thread::sleep(Duration::from_millis(2));
         }
         let out_modes = self.pedal_fw().out_modes();
+        let tempo_fw = self.pedal_fw().tempo();
         if let Some(dev) = self.device.as_mut() {
             let _ = dev.write_slot_state(
                 slot,
@@ -3588,9 +3795,15 @@ impl TonexManager {
             let _ = dev.set_eq_ext(slot, &p.eq_ext.to_bytes(), [p.eq_ext.low_cut_cc, p.eq_ext.high_cut_cc]);
             let _ = dev.set_fx_tone(slot, &p.fx_tone);
             let _ = dev.set_mtap(slot, &p.mtap);
+            if tempo_fw {
+                let _ = dev.set_tempo_sync(slot, &p.tempo);
+            }
             let _ = dev.set_knob_map(slot, &p.knob_mode().resolve(p.knobs, global_knobs).to_wire());
             let _ = dev.set_slot_draft(slot, false); // the saved preset
 
+        }
+        self.put_slot_type_mem(slot, &p.type_mem);
+        if let Some(dev) = self.device.as_mut() {
             // A setlist push writes up to 16 slots back to back: let the pedal take this one in first.
             let _ = dev.flow_barrier();
         }
@@ -3798,6 +4011,8 @@ impl TonexManager {
             TonexIntent::SetFxEnable { block, enabled } => {
                 record(format!("{} {}", block_title(*block), if *enabled { "on" } else { "off" }), None)
             }
+            // The pedal switches (FW v1.3.55+): the step is recorded once it answers ([`type_mem`]).
+            TonexIntent::SetFxModel { .. } | TonexIntent::SetBlockCategory { .. } if self.pedal_types() => UndoKind::Keep,
             TonexIntent::SetFxModel { block, .. } => record(format!("{} type", block_title(*block)), None),
             TonexIntent::SetFxParam { block, pidx, .. } => {
                 record(format!("{} setting", block_title(*block)), Some(format!("p{block}.{pidx}")))
@@ -3904,9 +4119,6 @@ impl TonexManager {
             hp_boost_cc: self.hp_boost_cc,
             input_trim_cc: self.input_trim_cc,
             bpm: self.bpm,
-            delay_sync: self.delay_sync,
-            mod1_sync: self.mod1_sync,
-            mod2_sync: self.mod2_sync,
             global_knobs: self.global_knobs,
         }
     }
@@ -3979,6 +4191,7 @@ impl TonexManager {
             eq_cuts: Some([cur.eq_ext.low_cut_cc, cur.eq_ext.high_cut_cc]),
             fx_tone: Some(cur.fx_tone),
             mtap: Some(cur.mtap),
+            tempo: Some(tempo::TonexTempoState { cfg: cur.tempo, bpm_x10: tempo::bpm_x10(self.bpm) }),
             blocks: cur.fx,
         });
         self.set_from_snapshot(&target);
@@ -3997,10 +4210,14 @@ impl TonexManager {
             self.apply_intent(TonexIntent::SetCc { cc: CC_INPUT_TRIM, value: g.input_trim_cc });
         }
         // The Delay / Mod times came back with the preset; the tempo they were set from comes with them.
-        self.bpm = g.bpm;
-        self.delay_sync = g.delay_sync;
-        self.mod1_sync = g.mod1_sync;
-        self.mod2_sync = g.mod2_sync;
+        if g.bpm != self.bpm {
+            self.bpm = g.bpm;
+            if self.pedal_fw().tempo() {
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.set_bpm(g.bpm);
+                }
+            }
+        }
         if g.global_knobs != globals.global_knobs {
             self.global_knobs = g.global_knobs;
             self.push_global_knobs();
@@ -4232,6 +4449,7 @@ impl TonexManager {
                     self.status = Some(format!("Loaded PC preset onto ToneX One slot {}", slot + 1));
                 }
             }
+            TonexIntent::SetUsbAudioMode(mode) => self.set_usb_audio_mode(mode),
             TonexIntent::SetAutosave(on) => {
                 if let Some(dev) = self.device.as_mut() {
                     let _ = dev.set_autosave(on); // the pedal answers with its new state
@@ -4325,6 +4543,7 @@ impl TonexManager {
                     cloned.knobs = self.knobs;
                     cloned.knob_mode = Some(self.knob_mode);
                     cloned.fx = self.fx;
+                    cloned.type_mem = self.types.live.clone();
                 }
                 let trimmed = name.trim();
                 if !trimmed.is_empty() {
@@ -4917,6 +5136,10 @@ impl TonexManager {
                     }
                 }
             }
+            TonexIntent::SetFxModel { block, model } if block < FX_NUM_BLOCKS && self.pedal_types() => {
+                let label = format!("{} type", block_category_title(fx_effective_block(block, self.fx[block].model)));
+                self.switch_type_on_pedal(block, model, false, label);
+            }
             TonexIntent::SetFxModel { block, model } => {
                 if block < FX_NUM_BLOCKS {
                     let m = model & 0x7F;
@@ -4938,14 +5161,13 @@ impl TonexManager {
                             let _ = dev.set_param(CC_FREEZE, 0);
                         }
                     }
-                    // Boost / Fuzz between the RC Booster and a Fuzz Face: the knobs mean other things, so
-                    // that circuit's defaults come in (Germanium <-> Silicon keeps them).
-                    if fx_is_assignable(block)
-                        && fx_effective_block(block, prev_m) == FX_DRIVE2
-                        && fx_effective_block(block, m) == FX_DRIVE2
-                        && (fx_sub_model(block, prev_m) == 0) != (fx_sub_model(block, m) == 0)
-                    {
-                        let d = pod_midi::tonex::drive2_circuit_defaults(fx_sub_model(block, m));
+                    // Another circuit of the same type (Boost / Fuzz: RC Booster vs Fuzz Face; Pitch: Pitch
+                    // Glide vs the rest): its knobs mean other things, so its defaults come in.
+                    let eff = fx_effective_block(block, m);
+                    let switch_defaults = (fx_is_assignable(block) && fx_effective_block(block, prev_m) == eff)
+                        .then(|| pod_midi::tonex::circuit_switch_defaults(eff, fx_sub_model(block, prev_m), fx_sub_model(block, m)))
+                        .flatten();
+                    if let Some(d) = switch_defaults {
                         self.fx[block].p = d;
                         if let Some(dev) = self.device.as_mut() {
                             let _ = dev.set_fx_model(block as u8, m);
@@ -5025,6 +5247,9 @@ impl TonexManager {
                 if block < FX_NUM_BLOCKS && pidx < 4 {
                     let v = value.min(127);
                     self.fx[block].p[pidx] = v;
+                    if pidx == 0 {
+                        self.tempo.set(block, TempoSubdiv::Free); // Time / Rate set by hand: off the beat (as the pedal does)
+                    }
                     if block == FX_NAM1 && pidx == 0 { self.gain = v; }
                     if block == FX_EQ && pidx == 0 { self.bass = v; }
                     if block == FX_EQ && pidx == 1 { self.mid = v; }
@@ -5116,46 +5341,34 @@ impl TonexManager {
                 self.status = Some("Exited A/B compare (kept current tone)".into());
             }
             TonexIntent::TapTempo => {
-                let now = Instant::now();
-                if self.tap_times.last().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(2)) {
-                    self.tap_times.clear();
-                }
-                self.tap_times.push(now);
-                if self.tap_times.len() > 5 {
-                    self.tap_times.remove(0);
-                }
-                if self.tap_times.len() >= 2 {
-                    let intervals: Vec<f32> = self
-                        .tap_times
-                        .windows(2)
-                        .map(|w| w[1].duration_since(w[0]).as_secs_f32())
-                        .filter(|&dt| dt > 0.15 && dt < 2.0)
-                        .collect();
-                    if !intervals.is_empty() {
-                        let avg = intervals.iter().sum::<f32>() / intervals.len() as f32;
-                        self.bpm = (60.0 / avg).clamp(40.0, 240.0).round();
-                        self.apply_tempo_sync_all();
-                        self.status = Some(format!("Tap Tempo: {:.0} BPM", self.bpm));
+                // From FW v1.3.52 the pedal counts the tap (and a controller on the pedal taps it
+                // without the app); the app counts too, so the BPM shows at once.
+                if self.pedal_fw().tempo() {
+                    if let Some(dev) = self.device.as_mut() {
+                        let _ = dev.tap_tempo();
                     }
+                }
+                if let Some(bpm) = self.tap.tap(self.tap_epoch.elapsed().as_millis() as u64) {
+                    self.bpm = bpm;
+                    self.apply_tempo(false);
+                    self.tap_free_delays();
+                    self.status = Some(format!("Tap Tempo: {:.0} BPM", self.bpm));
                 }
             }
             TonexIntent::SetBpm(bpm) => {
-                self.bpm = bpm.clamp(40.0, 240.0);
-                self.apply_tempo_sync_all();
+                self.bpm = tempo::clamp_bpm(bpm);
+                if self.pedal_fw().tempo() {
+                    if let Some(dev) = self.device.as_mut() {
+                        let _ = dev.set_bpm(self.bpm);
+                    }
+                }
+                self.apply_tempo(false);
             }
             TonexIntent::SetTempoSync { block, subdiv } => {
-                let eff = if block < FX_NUM_BLOCKS {
-                    fx_effective_block(block, self.fx[block].model)
-                } else {
-                    block
-                };
-                match eff {
-                    FX_DELAY => self.delay_sync = subdiv,
-                    FX_MOD => self.mod1_sync = subdiv,
-                    FX_MOD2 => self.mod2_sync = subdiv,
-                    _ => {}
+                if block < FX_NUM_BLOCKS {
+                    self.tempo.set(block, subdiv);
+                    self.apply_tempo(true);
                 }
-                self.apply_tempo_sync_all();
             }
             TonexIntent::PushAllSaved => {
                 let presets = self.presets().to_vec();
@@ -5623,9 +5836,7 @@ impl TonexManager {
                         _ => (None, None, String::new()),
                     };
                     let tempo_sync = match eff_block {
-                        FX_DELAY => Some(self.delay_sync),
-                        FX_MOD => Some(self.mod1_sync),
-                        FX_MOD2 => Some(self.mod2_sync),
+                        FX_DELAY | FX_MOD | FX_MOD2 => Some(self.tempo.get(block)),
                         _ => None,
                     };
                     let label = block_category_title(eff_block).to_string();
@@ -5642,6 +5853,7 @@ impl TonexManager {
                         ir_path,
                         ir_name,
                         tempo_sync,
+                        type_mem: self.block_type_mem(block),
                     });
                     self.status = Some(format!(
                         "Copied {label} — right-click any block on another preset to paste"
@@ -5694,6 +5906,7 @@ impl TonexManager {
                                 let _ = dev.set_fx_param(dst_block as u8, pidx as u8, val & 0x7F);
                             }
                         }
+                        self.paste_block_type_mem(dst_block, &copied.type_mem);
                         self.status = Some(format!("Pasted {} settings", copied.label));
                     }
                     FX_CAB1 | FX_CAB2 => {
@@ -5730,6 +5943,7 @@ impl TonexManager {
                                 let _ = dev.set_fx_param(dst_block as u8, pidx as u8, val & 0x7F);
                             }
                         }
+                        self.paste_block_type_mem(dst_block, &copied.type_mem);
                         self.status = Some(format!("Pasted {} settings", copied.label));
                     }
                     _ => {
@@ -5749,13 +5963,10 @@ impl TonexManager {
                                     }
                                 }
                                 if let Some(sync) = copied.tempo_sync {
-                                    match copied.eff_block {
-                                        FX_DELAY => self.delay_sync = sync,
-                                        FX_MOD => self.mod1_sync = sync,
-                                        FX_MOD2 => self.mod2_sync = sync,
-                                        _ => {}
-                                    }
+                                    self.tempo.set(dst_block, sync);
+                                    self.apply_tempo(true);
                                 }
+                                self.paste_block_type_mem(dst_block, &copied.type_mem);
                                 self.status = Some(format!("Pasted {} ({note})", copied.label));
                             }
                             Err(why) => self.limit_prompt = Some(why),
@@ -5835,6 +6046,13 @@ impl TonexManager {
             return;
         }
         let (def_sub, mut def_p) = default_fx_params_for_category(target_cat_block);
+        if self.pedal_types() {
+            // The pedal brings back the type of this category the slot played last in this preset,
+            // with its settings, or starts this one from its defaults.
+            let label = format!("{} effect type", block_category_title(cur_eff));
+            self.switch_type_on_pedal(block, fx_encode_model(block, target_cat_block, def_sub), true, label);
+            return;
+        }
         let keep_enabled = self.fx[block].enabled;
         if target_cat_block == FX_DELAY {
             if let Some(why) = self.fx_limit_reason(block, target_cat_block, def_sub) {
@@ -5861,6 +6079,11 @@ impl TonexManager {
             Ok(note) => {
                 self.error = None;
                 self.status = Some(note);
+                if self.tempo.get(block) != TempoSubdiv::Free {
+                    // Another effect type: its division doesn't carry over (nor come back later).
+                    self.tempo.set(block, TempoSubdiv::Free);
+                    self.apply_tempo(true);
+                }
             }
             Err(why) => self.limit_prompt = Some(why),
         }
@@ -6305,11 +6528,78 @@ impl TonexManager {
         }
     }
 
+    /// Saves the USB audio setting on the pedal. The pedal answers, stays on the bus for 1.5 s,
+    /// then leaves it and comes back as the other device (fw main.c `usb_reattach_tick`). The app
+    /// closes its MIDI ports as soon as the answer arrives, while the pedal is still there: WinMM
+    /// MIDI that is open (or closing) when the pedal vanishes and reappears under the same name
+    /// wedges this process's MIDI until restart. It reconnects once the pedal is back, and the
+    /// audio router reopens its streams on the new device the way it does after a replug.
+    fn set_usb_audio_mode(&mut self, mode: tonex::UsbAudioMode) {
+        let same = self.usb_audio.is_some_and(|r| r.mode == mode);
+        if same || !self.pedal_fw().usb_audio_modes() {
+            return;
+        }
+        let Some(dev) = self.device.as_mut() else { return };
+        if let Err(e) = dev.set_usb_audio_mode(mode) {
+            self.error = Some(format!("Couldn't change the USB audio setting: {e}"));
+            return;
+        }
+        self.usb_switch = Some((mode, Instant::now()));
+        self.status = Some(match mode {
+            tonex::UsbAudioMode::Uac2 => format!(
+                "{USB_SWITCH_STATUS} 24-bit USB audio: it reconnects in a few seconds. If your DAW goes silent, pick ToneX One again in its audio settings"
+            ),
+            tonex::UsbAudioMode::Uac1 => format!(
+                "{USB_SWITCH_STATUS} 16-bit compatibility USB audio: it reconnects in a few seconds. If your DAW goes silent, pick ToneX One again in its audio settings"
+            ),
+        });
+    }
+
+    /// An EQ panel showing `block` live is on screen: the pedal is asked for its spectrum while
+    /// this keeps being called (every frame it draws).
+    pub fn want_spectrum(&self, block: u8) {
+        self.spectrum_wanted.set(Some((block, Instant::now())));
+    }
+
+    /// The newest spectrum frame of `block`, for the EQ panel; `None` until one came.
+    pub fn spectrum_feed(&self, block: u8) -> Option<SpectrumFeed<'_>> {
+        (self.spectrum_of == Some(block) && self.spectrum_seq > 0).then_some(SpectrumFeed { frame: &self.spectrum, seq: self.spectrum_seq })
+    }
+
+    /// Keeps the pedal's spectrum going while a panel wants it (renewed every second: the pedal
+    /// stops by itself 3 s after the last request), and stops it when none does.
+    fn pump_spectrum(&mut self, now: Instant) {
+        let want = self
+            .spectrum_wanted
+            .get()
+            .filter(|(_, t)| now.saturating_duration_since(*t) < Duration::from_millis(400))
+            .map(|(b, _)| b)
+            .filter(|_| self.pedal_fw().spectrum());
+        let renew = match (want, self.spectrum_asked) {
+            (Some(b), Some((asked, t))) => b != asked || now.saturating_duration_since(t) >= Duration::from_secs(1),
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        if !renew {
+            return;
+        }
+        if let Some(dev) = self.device.as_mut() {
+            let _ = dev.request_spectrum(want);
+        }
+        if want != self.spectrum_asked.map(|(b, _)| b) {
+            self.spectrum_of = None; // a new block (or none): the old frame is not its
+        }
+        self.spectrum_asked = want.map(|b| (b, now));
+    }
+
     fn handle_disconnect(&mut self) {
         // Preserve the active slot's unsaved tweaks before dropping the connection so they survive
         // unplugging & replugging the pedal for as long as the app remains open.
         self.stash_active_if_dirty();
+        self.reset_type_mem_link();
         self.device = None;
+        self.spectrum_asked = None;
+        self.spectrum_of = None;
         self.clear_fw_status();
         self.draft_replayed_slot = None;
         self.suppress_hw_readback_until = None;
@@ -6333,7 +6623,10 @@ impl TonexManager {
         if let Some(job) = self.flash_op_job.as_ref() {
             job.cancel();
         }
-        self.status = Some("ToneX One disconnected — waiting to reconnect…".into());
+        // A USB audio switch (`set_usb_audio_mode`) already says the pedal is reconnecting.
+        if !self.status.as_deref().is_some_and(|s| s.starts_with(USB_SWITCH_STATUS)) {
+            self.status = Some("ToneX One disconnected — waiting to reconnect…".into());
+        }
     }
 
     fn save_bank(&self) {
@@ -6726,6 +7019,7 @@ mod preset_data_tests {
             eq_cuts: None,
             fx_tone: Some(TonexFxToneCfg::default()),
             mtap: Some(TonexMtapCfg::default()),
+            tempo: None,
             knobs: None,
             blocks: mgr2.presets()[0].fx,
         };
@@ -6821,6 +7115,7 @@ mod preset_data_tests {
             eq_cuts: Some([base0.eq_ext.low_cut_cc, base0.eq_ext.high_cut_cc]),
             fx_tone: Some(base0.fx_tone),
             mtap: Some(base0.mtap),
+            tempo: None,
             knobs: None,
             blocks: base0.fx,
         };
@@ -7071,6 +7366,91 @@ mod preset_data_tests {
         assert!(!mgr.mtap_supported());
         mgr.fw_ver = Some((1, 3, 46));
         assert!(mgr.mtap_supported());
+    }
+
+    /// Tracker y1 (v1.4.84): tempo sync is the preset's, per block; the pedal plays it from FW
+    /// v1.3.52. A Delay synced to the tempo follows a new BPM without the preset counting as edited.
+    fn delay_preset(mgr: &mut TonexManager) -> SavedSnapshot {
+        mgr.valid_mask = 0xFFFF;
+        mgr.fx[FX_DELAY] = TonexFxBlock { enabled: true, model: fx_encode_model(FX_DELAY, FX_DELAY, 1), p: [40, 40, 40, 64] };
+        let base = mgr.live_snapshot();
+        mgr.baseline = Some(base.clone());
+        base
+    }
+
+    #[test]
+    fn a_synced_delay_lands_on_the_beat_and_saves_with_the_preset() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        delay_preset(&mut mgr);
+        mgr.apply_intent(TonexIntent::SetBpm(120.0));
+        mgr.apply_intent(TonexIntent::SetTempoSync { block: FX_DELAY, subdiv: TempoSubdiv::Quarter });
+        let p0 = mgr.fx[FX_DELAY].p[0];
+        assert_eq!(Some(p0), tempo::block_p0(FX_DELAY, mgr.fx[FX_DELAY].model, TempoSubdiv::Quarter, 120.0, true));
+        assert!((pod_midi::tonex::delay_time_ms_sdram(1, p0) - 500.0).abs() < 15.0, "1/4 at 120 BPM = 500 ms");
+        assert_eq!(mgr.tempo.get(FX_MOD), TempoSubdiv::Free, "only that block is synced");
+        assert!(mgr.unsaved_changes().is_some_and(|c| c.tempo[FX_DELAY] == Some(TempoSubdiv::Free) && c.tempo[FX_MOD].is_none()));
+        let snap = mgr.live_snapshot();
+        let mut preset = TonexPreset::default();
+        preset.tempo = snap.tempo;
+        let json = serde_json::to_string(&preset).unwrap();
+        let back: TonexPreset = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.tempo.get(FX_DELAY), TempoSubdiv::Quarter);
+        assert!(!serde_json::to_string(&TonexPreset::default()).unwrap().contains("tempo"), "nothing synced, nothing written");
+    }
+
+    #[test]
+    fn a_new_tempo_moves_synced_times_without_marking_the_preset_edited() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        delay_preset(&mut mgr);
+        mgr.apply_intent(TonexIntent::SetTempoSync { block: FX_DELAY, subdiv: TempoSubdiv::Eighth });
+        mgr.baseline = Some(mgr.live_snapshot()); // saved with 1/8
+        assert!(!mgr.is_dirty());
+        let before = mgr.fx[FX_DELAY].p[0];
+        mgr.apply_intent(TonexIntent::SetBpm(90.0));
+        assert!(mgr.fx[FX_DELAY].p[0] > before, "slower tempo, longer delay");
+        assert!(!mgr.is_dirty(), "the Time follows the tempo: not an edit");
+        mgr.apply_intent(TonexIntent::SetFxParam { block: FX_DELAY, pidx: 2, value: 99 });
+        let c = mgr.unsaved_changes().unwrap();
+        assert!(c.fx[FX_DELAY].is_some() && c.tempo[FX_DELAY].is_none(), "a real edit still shows");
+        assert!(c.synced[FX_DELAY], "and the Time that moved with the BPM isn't one of the changes");
+    }
+
+    #[test]
+    fn setting_the_time_by_hand_or_changing_the_type_frees_the_block() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        delay_preset(&mut mgr);
+        mgr.apply_intent(TonexIntent::SetTempoSync { block: FX_DELAY, subdiv: TempoSubdiv::Quarter });
+        mgr.apply_intent(TonexIntent::SetFxParam { block: FX_DELAY, pidx: 0, value: 10 });
+        assert_eq!(mgr.tempo.get(FX_DELAY), TempoSubdiv::Free, "the knob wins, as on the pedal");
+        assert_eq!(mgr.fx[FX_DELAY].p[0], 10);
+        mgr.apply_intent(TonexIntent::SetBpm(150.0));
+        assert_eq!(mgr.fx[FX_DELAY].p[0], 10, "a free delay keeps its time");
+        mgr.apply_intent(TonexIntent::SetTempoSync { block: FX_DELAY, subdiv: TempoSubdiv::Quarter });
+        mgr.set_block_category(FX_DELAY, FX_REVERB, true);
+        assert_eq!(mgr.tempo.get(FX_DELAY), TempoSubdiv::Free, "a Reverb there doesn't inherit the division");
+    }
+
+    #[test]
+    fn the_pedal_reports_its_tempo_and_divisions() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        delay_preset(&mut mgr);
+        let mut st = mgr.known_state_for_test();
+        let mut cfg = TonexTempoCfg::default();
+        cfg.set(FX_DELAY, TempoSubdiv::Dotted8th);
+        st.tempo = Some(tempo::TonexTempoState { cfg, bpm_x10: 1325 });
+        mgr.apply_fx_state_fields(0, &st, false);
+        assert_eq!(mgr.tempo.get(FX_DELAY), TempoSubdiv::Dotted8th);
+        assert_eq!(mgr.bpm, 132.5, "the pedal keeps the tempo");
+        st.tempo = None; // older firmware: the preset's own divisions
+        mgr.apply_fx_state_fields(0, &st, false);
+        assert_eq!(mgr.tempo, mgr.presets()[0].tempo);
+    }
+
+    #[test]
+    fn taps_go_to_the_pedal_from_v1_3_52() {
+        assert!(tonex::PedalFw(Some((1, 3, 52))).tempo());
+        assert!(!tonex::PedalFw(Some((1, 3, 51))).tempo());
+        assert!(tonex::PedalFw::CURRENT.tempo(), "the bundled firmware has it");
     }
 
     /// v1.3.41: per-loop tone and "back to the installed firmware" only with firmware that has them.

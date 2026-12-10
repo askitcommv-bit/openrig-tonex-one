@@ -3,7 +3,7 @@
 //!
 //! Sub-models and knobs (`p0..p3`, 0..127):
 //! - 0 Octave Down (0.5x) / 1 Octave Up (2.0x, "12-String"): Level (0..135 %), Dry (0..115 %),
-//!   Tone (wet one-pole LP), Window ("Tracking", 896..2176-sample SOLA window). Sub 7 behaves as 1.
+//!   Tone (wet one-pole LP), Window ("Tracking", 896..2176-sample SOLA window).
 //! - 2 Organ (-1 and +1 octave at once): Sub level, Up level, Dry level, Tone.
 //! - 3 Detune Doubler (stereo, down left / up right): Detune (±5..±35 cents), Mix, Window
 //!   ("Smoothness", 768..1792 samples), Tone.
@@ -13,6 +13,10 @@
 //! - 6 Diatonic Harmonizer: Key (C..B), Scale (Major, Natural Minor, Harmonic Minor, Dorian,
 //!   Mixolydian, Pentatonic Minor), Interval (-6th, -5th, -4th, -3rd, +3rd, +4th, +5th, +6th),
 //!   Mix (64 = dry and harmony both at full level).
+//! - 7 Pitch Glide (fw v1.3.53), a momentary whammy: switched on it glides to its Interval
+//!   (-24..+24 st) over Rise (5 ms..2 s), switched off back to unison over Fall, then Mix
+//!   (127 = only the glide). It runs while off too ([`Pitch::process`] reads `b.enabled`; the
+//!   engine calls it either way, see [`crate::block::Family::runs_while_off`]).
 //!
 //! The firmware has two instances (A's ring in OCRAM, B's in ITCM); here every [`Pitch`] owns its
 //! ring, so any number of pitch blocks work.
@@ -247,6 +251,10 @@ pub struct Pitch {
     harm_last_cfg: u16,
     harm_win: [f32; HARM_N_WIN],
     harm_d: [f32; HARM_MAX_LAG + 2],
+    /// Pitch Glide: where the glide is (semitones), the wet fade, and whether it is under way.
+    glide_semi: f32,
+    glide_env: f32,
+    glide_active: bool,
 }
 
 impl Default for Pitch {
@@ -272,6 +280,9 @@ impl Pitch {
             harm_last_cfg: 0xFFFF,
             harm_win: [0.0; HARM_N_WIN],
             harm_d: [0.0; HARM_MAX_LAG + 2],
+            glide_semi: 0.0,
+            glide_env: 0.0,
+            glide_active: false,
         };
         p.reset();
         p
@@ -301,6 +312,104 @@ impl Pitch {
         self.harm_cand_cnt = 0;
         self.harm_tick = 0;
         self.harm_last_cfg = 0xFFFF;
+        self.glide_semi = 0.0;
+        self.glide_env = 0.0;
+        self.glide_active = false;
+    }
+
+    /// Pitch Glide (firmware `pitch_glide_block`). The glide is linear in semitones, interpolated
+    /// per sample, and stays on one side of unison (the shifter re-locks, with a jump, when the
+    /// ratio crosses it); the wet signal fades in and out over ~5 ms at unison.
+    fn glide(&mut self, l: &mut Buf, r: &mut Buf, b: &FxBlock) {
+        let mask = PITCH_BUF_MASK;
+        if !self.glide_active {
+            if !b.enabled {
+                // at rest: keep the ring fresh, leave the signal dry
+                for i in 0..48 {
+                    self.buf[(self.wr.wrapping_add(i as u32) & mask) as usize] = f_to_q15(0.5 * (l[i] + r[i]));
+                }
+                self.wr = self.wr.wrapping_add(48);
+                return;
+            }
+            self.glide_active = true;
+            self.glide_semi = 0.0;
+            self.glide_env = 0.0;
+            self.lp_l = 0.0;
+            self.lp_r = 0.0;
+            self.v1.inited = false;
+        }
+        let mut semi_i = ((b.p[0] as f32 * 48.0 + 63.5) / 127.0) as i32 - 24;
+        if semi_i < -24 {
+            semi_i = -24;
+        }
+        if semi_i > 24 {
+            semi_i = 24;
+        }
+        let rise = b.p[1] as f32 * (1.0 / 127.0);
+        let fall = b.p[2] as f32 * (1.0 / 127.0);
+        let t_ms = if b.enabled { 5.0 + 1995.0 * rise * rise } else { 5.0 + 1995.0 * fall * fall };
+        let target = if b.enabled { semi_i as f32 } else { 0.0 };
+        let mix = b.p[3] as f32 * (1.0 / 127.0);
+
+        // one block's step: the whole interval over the Rise / Fall time
+        let mut span = semi_i.abs() as f32;
+        if span < 1.0 {
+            span = 1.0;
+        }
+        let step = span / t_ms;
+        let s0 = self.glide_semi;
+        let mut s1 = s0;
+        if s1 < target {
+            s1 += step;
+            if s1 > target {
+                s1 = target;
+            }
+        } else if s1 > target {
+            s1 -= step;
+            if s1 < target {
+                s1 = target;
+            }
+        }
+        let mut r0 = fast_exp2(s0 * (1.0 / 12.0));
+        let mut r1 = fast_exp2(s1 * (1.0 / 12.0));
+        if semi_i < 0 {
+            // a glide down stays below unison
+            if r0 > 0.99999 {
+                r0 = 0.99999;
+            }
+            if r1 > 0.99999 {
+                r1 = 0.99999;
+            }
+        }
+        let dr = (r1 - r0) * (1.0 / 48.0);
+
+        // the wet fade: up while on or away from unison, down only once back at rest
+        let env_tgt = if b.enabled || s1 != 0.0 { 1.0 } else { 0.0 };
+        let mut env = self.glide_env;
+        let mut lpl = self.lp_l;
+        let mut ratio = r0;
+        let mut wr = self.wr;
+        for i in 0..48 {
+            let x = 0.5 * (l[i] + r[i]);
+            self.buf[(wr & mask) as usize] = f_to_q15(x);
+            ratio += dr;
+            let w = self.v1.step(&self.buf, mask, wr, 1024.0, ratio);
+            lpl += 0.80 * (w - lpl);
+            env += 0.0042 * (env_tgt - env);
+            let wg = env * mix;
+            l[i] = l[i] * (1.0 - wg) + lpl * wg;
+            r[i] = r[i] * (1.0 - wg) + lpl * wg;
+            wr = wr.wrapping_add(1);
+        }
+        if env_tgt == 0.0 && env < 0.001 {
+            env = 0.0;
+        }
+        self.wr = wr;
+        self.lp_l = lpl;
+        self.lp_r = lpl;
+        self.glide_semi = s1;
+        self.glide_env = env;
+        self.glide_active = b.enabled || s1 != 0.0 || env > 0.0;
     }
 
     /// Diatonic harmonizer tracker (firmware `harm_track_update`): 4x decimated YIN on the last
@@ -442,6 +551,9 @@ impl Pitch {
 
     pub fn process(&mut self, l: &mut Buf, r: &mut Buf, b: &FxBlock, _ctx: &BlockCtx) {
         let m = b.sub & 7;
+        if m == 7 {
+            return self.glide(l, r, b);
+        }
         let mut wr = self.wr;
         let mut lpl = self.lp_l;
         let mut lpr = self.lp_r;

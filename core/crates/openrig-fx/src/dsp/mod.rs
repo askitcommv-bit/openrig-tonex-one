@@ -14,6 +14,7 @@ pub mod filter;
 pub mod modulation;
 pub mod mod2;
 pub mod pitch;
+pub mod plate;
 pub mod delay;
 pub mod reverb;
 pub mod acoustic;

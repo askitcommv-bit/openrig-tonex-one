@@ -4,8 +4,10 @@
 //! Sub-models (`FxBlock::sub`):
 //! 0 Tape Stereo, 1 Ping-Pong, 2 Crisp Digital, 3 Analog BBD, 4 Modulated, 5 Slapback,
 //! 6 4-Tap Modulated (the original taps at 25/50/75/100 % of Time, or the preset's own per-tap
-//! settings, [`MtapUnit`]), 7 unnamed (the firmware's generic voicing).
-//! Knobs: p0 Time (20..2000 ms on a 0.2 t + 0.8 t² curve; Slapback 35..150 ms linear),
+//! settings, [`MtapUnit`]), 7 Reverse (fw v1.3.53: each chunk of Time played backwards by two
+//! read heads half a chunk apart, raised-cosine windows summing to one; the line holds twice the
+//! Time).
+//! Knobs: p0 Time (20..2000 ms on a 0.2 t + 0.8 t² curve, Reverse 20..1000 ms; Slapback 35..150 ms linear),
 //! p1 Feedback (0..85 %, Slapback 0..35 %), p2 Mix (0..85 %), p3 Tone / Mod Depth.
 //!
 //! Memory follows the firmware's SDRAM bookkeeping exactly: the ring length is the current time
@@ -30,12 +32,21 @@ pub fn time_ms(b: &FxBlock) -> f32 {
         return 35.0 + (b.p[0] as f32 * (115.0 / 127.0)); // Slapback: 35..150 ms
     }
     let t = b.p[0] as f32 * (1.0 / 127.0);
-    20.0 + 1980.0 * (0.20 * t + 0.80 * t * t)
+    // Reverse needs twice its Time in the line, so its knob spans 20..1000 ms
+    20.0 + (if b.sub & 7 == REVERSE { 980.0 } else { 1980.0 }) * (0.20 * t + 0.80 * t * t)
 }
+
+/// Sub-model 7: Reverse.
+pub const REVERSE: u8 = 7;
 
 /// Ring samples a delay of `ms` needs (firmware `fx_delay_need`).
 pub fn need_for_ms(ms: f32) -> u32 {
     (ms * 48.0) as u32 + DLY_MARGIN
+}
+
+/// Ring samples Reverse needs for `ms`: a whole chunk to play backwards, so twice the time.
+pub fn reverse_need_for_ms(ms: f32) -> u32 {
+    ((ms * 48.0) as u32) * 2 + DLY_MARGIN
 }
 
 /// Taps of the 4-Tap Modulated delay (`MTAP_TAPS`).
@@ -493,6 +504,9 @@ impl Delay {
         if b.sub & 7 == 6 && self.mtap.custom {
             return self.mtap.longest(ms) as u32 + DLY_MARGIN;
         }
+        if b.sub & 7 == REVERSE {
+            return reverse_need_for_ms(ms);
+        }
         need_for_ms(ms)
     }
 
@@ -538,7 +552,14 @@ impl Delay {
             dly = len - 64;
         }
         // how long the line may sound silent between echoes: the longest tap for own taps
-        let dly_blocks = ((if mt_custom { mt.longest(ms) as u32 } else { dly }) / 48) + 32;
+        let dly_blocks = ((if mt_custom {
+            mt.longest(ms) as u32
+        } else if mode == REVERSE {
+            2 * dly
+        } else {
+            dly
+        }) / 48)
+            + 32;
 
         let mut fb_tgt = b.p[1] as f32 * ((if mode == 5 { 0.35 } else { 0.85 }) / 127.0);
         let mix_tgt = b.p[2] as f32 * (0.85 / 127.0);
@@ -566,6 +587,24 @@ impl Delay {
         let dr = &mut self.buf_r[..];
         let mut wr = self.wr;
         let mut mph = self.mod_ph;
+        // Reverse: the chunk length (Time, as long as half the line allows) and where in it this
+        // block starts (kept in mod_ph, which Reverse doesn't use for modulation)
+        let (mut rev_t, mut rev_half, mut rev_inc) = (0u32, 0u32, 0.0f32);
+        if mode == REVERSE {
+            let cap = (len - DLY_MARGIN) / 2;
+            rev_t = if dly < 96 { 96 } else { dly };
+            if rev_t > cap {
+                rev_t = cap;
+            }
+            if rev_t < 2 {
+                rev_t = 2;
+            }
+            rev_half = rev_t / 2;
+            rev_inc = 4_294_967_296.0 / rev_t as f32;
+            if mph >= rev_t {
+                mph %= rev_t;
+            }
+        }
         let (mut lp_l, mut lp_r) = (self.lp_l, self.lp_r);
         let (mut hp_l, mut hp_r) = (self.hp_l, self.hp_r);
         let (mut hc_l, mut hc_r) = (self.hc_l, self.hc_r);
@@ -633,6 +672,25 @@ impl Delay {
                 tap_l = sum_l;
                 tap_r = sum_r;
                 mph = mph.wrapping_add(58_000); // ~0.65 Hz
+            } else if mode == REVERSE {
+                // two read heads play the last chunk backwards, half a chunk apart; each jumps back
+                // to the newest audio where its raised-cosine window is silent
+                let mut kb = mph + rev_half;
+                if kb >= rev_t {
+                    kb -= rev_t;
+                }
+                let (da, db) = (1 + 2 * mph, 1 + 2 * kb);
+                let ra = if wr >= da { wr - da } else { wr + len - da };
+                let rb = if wr >= db { wr - db } else { wr + len - db };
+                let c = lfo_sin_approx(((mph as f32 * rev_inc) as u32).wrapping_add(0x4000_0000));
+                let wa = 0.5 - 0.5 * c;
+                let wb = 1.0 - wa;
+                tap_l = fxs_ld(dl[at(ra)]) * wa + fxs_ld(dl[at(rb)]) * wb;
+                tap_r = fxs_ld(dr[at(ra)]) * wa + fxs_ld(dr[at(rb)]) * wb;
+                mph += 1;
+                if mph >= rev_t {
+                    mph = 0;
+                }
             } else if mod_span > 0.5 {
                 let mut dm = dly as f32 + lfo_sin_approx(mph) * mod_span;
                 if dm < 4.0 {

@@ -18,8 +18,8 @@
  * dsp_init fills that pool. Must stay below the NAM blob at 0x2027D000. */
 #define COLD_STAGING_ADDR      0x20260000u
 #define COLD_STAGING_MAX       (0x2027D000u - COLD_STAGING_ADDR)
-/* QSPI Flash offset where Step 3 installs tonex_nam_a2.cold.bin (64 KB slot right after
- * the 12 KB default NAMB at 0x25000..0x27FFF, well below persisted presets at 0x100000).
+/* QSPI Flash offset where Step 3 installs tonex_nam_a2.cold.bin (128 KB slot since v1.3.53, right
+ * after the 12 KB default NAMB at 0x25000..0x27FFF, well below persisted presets at 0x100000).
  * On cold QSPI boot ("FLSH" at 0x2027FFE0), FlexSPI AHB is live at 0x60000000. */
 #define COLD_FLASH_OFFSET      0x00028000u
 #define COLD_FLASH_AHB_ADDR    (0x60000000u + COLD_FLASH_OFFSET)
@@ -43,6 +43,25 @@ extern uint32_t __cold_lma;
 
 /* 1 after the cold blob was copied and the MPU window is executable. */
 int cold_code_ready(void);
+
+/* Hot code carried in the cold blob after its SDRAM part and copied into free ITCM at boot (see
+ * .ext_itcm in link_fw.ld): zero-wait like .itcm, but it costs no space in the full OCRAM boot
+ * image. noinline keeps it from being inlined into an OCRAM caller. Before calling any of it,
+ * check ext_itcm_ready(): without SDRAM, or with an old cold blob, the bytes are not there. */
+#define EXT_ITCM       __attribute__((section(".extitcm"), noinline))
+#define EXT_ITCM_RO    __attribute__((section(".extitcm.ro"))) /* its constant tables */
+#define EXT_ITCM_MAGIC 0x58544349u /* "ICTX" little-endian, the first word of .ext_itcm */
+/* The cold blob's flash slot (COLD_FLASH_OFFSET, 128 KB since v1.3.53, was 64 KB): the SDRAM part
+ * (at most the 64 KB SDRAM window) and the ITCM part together must fit. Must match COLD_MAX_LEN in
+ * the app's flash_ops.rs. A RAM boot parks the blob in COLD_STAGING_MAX (116 KB). */
+#define COLD_FLASH_MAX 0x20000u
+extern uint32_t __ext_itcm_start;
+extern uint32_t __ext_itcm_end;
+extern uint32_t __ext_itcm_lma;
+/* 1 after the ITCM part was copied and checked (set once in sdram_init; read per audio block,
+ * so a plain flag rather than a call). */
+extern int g_ext_itcm;
+static inline int ext_itcm_ready(void) { return g_ext_itcm; }
 
 /* Returns the PC inside the cold window. Proves the fetch came from SDRAM. */
 uint32_t cold_ping_token(void);
