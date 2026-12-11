@@ -507,7 +507,11 @@ pub fn mapping_pills_with_section(
     };
     ui.menu_button(RichText::new(midi_text).size(12.0).color(midi_color), |ui| {
         if s.midi_device.is_some() {
-            ui.label(RichText::new("Right-click any preset, block, knob or button → Learn MIDI… or Assign MIDI manually…").size(11.5).color(theme::MUTED));
+            let how = crate::layout::get(ui.ctx()).hint(
+                "Right-click any preset, block, knob or button → Learn MIDI… or Assign MIDI manually…",
+                "Long-press any preset, block, knob or button → Learn MIDI… or Assign MIDI manually…",
+            );
+            ui.label(RichText::new(how).size(11.5).color(theme::MUTED));
             if let Some(m) = mem {
                 let text = format!(
                     "{} of {} mappings stored on the {}: these work without the computer.",
@@ -599,10 +603,18 @@ pub fn mapping_pills_with_section(
     .on_hover_text("MIDI controller and its mappings · right-click any control to map it");
 
     let n = s.keys.len();
+    // A touch screen shows Keys only once keys are mapped (a keyboard or page turner is in use).
+    if n == 0 && crate::layout::get(ui.ctx()).touch {
+        return picked;
+    }
     let key_text = if n > 0 { format!("Keys ({n})") } else { "Keys".to_string() };
     let key_color = if n > 0 { theme::CYAN } else { theme::MUTED };
     ui.menu_button(RichText::new(key_text).size(12.0).color(key_color), |ui| {
-        ui.label(RichText::new("Right-click any preset, block or button → Map Keyboard Key…").size(11.5).color(theme::MUTED));
+        let how = crate::layout::get(ui.ctx()).hint(
+            "Right-click any preset, block or button → Map Keyboard Key…",
+            "Long-press any preset, block or button → Map Keyboard Key…",
+        );
+        ui.label(RichText::new(how).size(11.5).color(theme::MUTED));
         if n > 0 {
             ui.separator();
             rows(ui, &s.keys, theme::OK, PillAction::ForgetKey, |_| None, None, None, &mut picked);
@@ -627,7 +639,7 @@ pub fn mapping_pills_with_section(
 pub fn device_memory_full_prompt(ctx: &egui::Context, mem: &DeviceMidiMemory) -> Option<bool> {
     let mut answer = None;
     let modal = egui::Modal::new(egui::Id::new("openrig-midi-memory-full")).show(ctx, |ui| {
-        ui.set_width(440.0);
+        ui.set_width(crate::adaptive::dialog_width(ui.ctx(), 440.0));
         ui.heading(format!("The {}'s MIDI memory is full", mem.device));
         ui.add_space(6.0);
         ui.label(format!(
@@ -699,7 +711,7 @@ pub fn shared_control_prompt(ctx: &egui::Context, p: &SharedControlPrompt) -> Op
     let mut answer = None;
     let others = and_list(&p.others);
     let modal = egui::Modal::new(egui::Id::new("openrig-midi-shared-control")).show(ctx, |ui| {
-        ui.set_width(440.0);
+        ui.set_width(crate::adaptive::dialog_width(ui.ctx(), 440.0));
         ui.heading(format!("{} is already assigned", p.control));
         ui.add_space(6.0);
         ui.label(format!("It runs {others}. What should it run now?"));
@@ -844,7 +856,7 @@ pub fn manual_midi_recipe(v: &ManualMidi, role: MidiRole) -> (String, String) {
 pub fn manual_midi_dialog(ctx: &egui::Context, d: &mut ManualMidiDialog, notes: &ManualMidiNotes) -> Option<ManualMidiOutcome> {
     let mut outcome = None;
     let modal = egui::Modal::new(egui::Id::new("openrig-manual-midi")).show(ctx, |ui| {
-        ui.set_width(480.0);
+        ui.set_width(crate::adaptive::dialog_width(ui.ctx(), 480.0));
         ui.heading("Assign MIDI");
         ui.label(RichText::new(&d.function).strong().color(theme::CYAN));
         ui.add_space(8.0);
@@ -854,14 +866,26 @@ pub fn manual_midi_dialog(ctx: &egui::Context, d: &mut ManualMidiDialog, notes: 
         if d.value.kind == MidiKind::Mmc && !openrig_midi::mmc::COMMANDS.contains(&d.value.number) {
             d.value.number = openrig_midi::mmc::COMMANDS[0];
         }
-        egui::Grid::new("openrig-manual-midi-grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+        let kinds = |ui: &mut egui::Ui, d: &mut ManualMidiDialog| {
+            for &k in &d.kinds {
+                ui.selectable_value(&mut d.value.kind, k, k.name());
+            }
+        };
+        let compact = crate::layout::get(ui.ctx()).compact();
+        let mut grid = egui::Grid::new("openrig-manual-midi-grid").num_columns(2).spacing([14.0, 8.0]);
+        if compact {
+            // A phone: the message kinds over the grid, wrapping; the grid stops at the sheet's edge.
             ui.label("Message");
-            ui.horizontal(|ui| {
-                for &k in &d.kinds {
-                    ui.selectable_value(&mut d.value.kind, k, k.name());
-                }
-            });
-            ui.end_row();
+            ui.horizontal_wrapped(|ui| kinds(ui, d));
+            ui.add_space(4.0);
+            grid = grid.max_col_width(ui.available_width() - 110.0);
+        }
+        grid.show(ui, |ui| {
+            if !compact {
+                ui.label("Message");
+                ui.horizontal(|ui| kinds(ui, d));
+                ui.end_row();
+            }
 
             if d.value.kind == MidiKind::Mmc {
                 ui.label("Device");

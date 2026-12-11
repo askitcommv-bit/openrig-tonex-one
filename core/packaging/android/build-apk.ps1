@@ -34,13 +34,16 @@ param(
     [switch]$Install,
     [string]$Device = "",
     # Skip the Rust build and reuse the last libraries (Java / resource-only changes while developing).
-    [switch]$JavaOnly
+    [switch]$JavaOnly,
+    # Build without a TONE3000 publishable key on purpose (only for apps with Tone3000Key = $true).
+    [switch]$AllowNoKey
 )
 
 $ErrorActionPreference = "Stop"
 $here = $PSScriptRoot
 $core = (Resolve-Path (Join-Path $here "..\..")).Path
 . (Join-Path $core "packaging\release-hygiene.ps1")
+. (Join-Path $core "packaging\tone3000-key.ps1")
 $appDir = (Resolve-Path $App).Path
 $cfgPath = Join-Path $appDir "android\app.psd1"
 if (-not (Test-Path $cfgPath)) { throw "No android\app.psd1 in $appDir" }
@@ -160,6 +163,11 @@ if ($JavaOnly) {
 } else {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force $stage | Out-Null
+    $t3kBaked = $false
+    if ($cfg.Tone3000Key) {
+        $keyRoot = if (Test-Path (Join-Path $workspace "tone3000.key")) { $workspace } else { Split-Path -Parent (Get-ReleaseDistDir -Root $workspace) }
+        $t3kBaked = Import-Tone3000Key -Root $keyRoot -AllowNoKey:$AllowNoKey
+    }
     Set-ReleasePathRemap -Workspace $remapRoot
     # 16 KB pages: Android 15+ devices may use them; 4 KB devices load such libraries too.
     $pageFlag = "-Clink-arg=-Wl,-z,max-page-size=16384"
@@ -183,7 +191,13 @@ foreach ($a in $abis) {
     $so = Join-Path $libDir "$a\lib$($cfg.LibName).so"
     if (-not (Test-Path $so)) { throw "Expected $so" }
     Assert-NoLocalPaths -Binary $so -Workspace $remapRoot
+    if ($cfg.Tone3000Key -and -not $JavaOnly -and $t3kBaked) {
+        Assert-Tone3000KeyBaked -Binary $so
+    }
     $libs += , @($so, "lib/$a/lib$($cfg.LibName).so")
+}
+if ($cfg.Tone3000Key) {
+    Remove-Item Env:TONE3000_PUBLISHABLE_KEY -ErrorAction SilentlyContinue
 }
 
 # --- Java ---------------------------------------------------------------------------------------

@@ -161,6 +161,25 @@ fn unpack_path(opt: &mut Option<String>, files: &BTreeMap<String, EmbeddedFile>,
     *opt = Some(dst.to_string_lossy().into_owned());
 }
 
+/// Keeps a copy of `src`, a NAM capture or IR the user picked, in the import folder, laid out as
+/// bundle imports lay theirs out (one folder per file content, the file under its own name), and
+/// returns where it is. Android: a picked file is a cache copy the system may delete.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn keep_imported_copy(src: &Path) -> std::io::Result<PathBuf> {
+    keep_copy_in(&imported_dir(), src)
+}
+
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn keep_copy_in(out_dir: &Path, src: &Path) -> std::io::Result<PathBuf> {
+    let bytes = std::fs::read(src)?;
+    let name = src.file_name().and_then(|s| s.to_str()).unwrap_or("asset.bin");
+    let dst = out_dir.join(format!("{:016x}", fnv1a_64(&bytes))).join(disk_file_name(name));
+    if !dst.exists() {
+        pod_store::write_atomic(&dst, &bytes)?;
+    }
+    Ok(dst)
+}
+
 fn unpack_preset_assets(preset: &mut TonexPreset, files: &BTreeMap<String, EmbeddedFile>, out_dir: &Path) {
     unpack_path(&mut preset.capture_path, files, out_dir);
     unpack_path(&mut preset.nam2_capture_path, files, out_dir);
@@ -350,6 +369,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_kept_copy_sits_in_its_content_folder_under_its_own_name() {
+        let d = scratch("keep");
+        let src = d.join("My Cab.wav");
+        std::fs::write(&src, b"RIFF cab").unwrap();
+        let out = d.join("imported");
+        let kept = keep_copy_in(&out, &src).unwrap();
+        assert_eq!(kept, out.join(format!("{:016x}", fnv1a_64(b"RIFF cab"))).join("My Cab.wav"));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"RIFF cab");
+        // The same file again: the same copy. Another file of that name: its own folder.
+        assert_eq!(keep_copy_in(&out, &src).unwrap(), kept);
+        std::fs::write(&src, b"RIFF other").unwrap();
+        let other = keep_copy_in(&out, &src).unwrap();
+        assert_ne!(other, kept);
+        assert_eq!(std::fs::read(&kept).unwrap(), b"RIFF cab");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn stem(p: &Option<String>) -> String {

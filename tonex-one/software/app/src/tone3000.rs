@@ -1,18 +1,27 @@
-//! TONE3000 in the editor: a worker thread does the blocking calls (browser sign-in, search,
-//! downloads); this side keeps what the window shows. Downloaded files land in
-//! `<data>/tone3000/<tone>/` with a note of their creator and licence.
+//! TONE3000 in the editor, on core's `pod-tone3000`: a worker thread does the blocking calls
+//! (browser sign-in, search, downloads); this side keeps what the window shows. Downloaded files
+//! land in `<data>/tone3000/<tone>/` with a note of their creator and licence. On Android the
+//! same code runs on core's platform calls (HTTP, Keystore vault, browser), and the browser's page
+//! after signing in leads back into the app (the manifest's link filter).
 
 use eframe::egui;
+use openrig_core::AppMeta;
 use pod_device::hub::ChainKind;
-use pod_tone3000::{Client, Error, Filter, Format, Model, Provenance, TokenStore, Tone};
+use pod_tone3000::{key, AppInfo, Client, Error, Filter, Format, Model, Provenance, TokenStore, Tone};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-/// Built-in publishable key, if this build has one (`TONE3000_PUBLISHABLE_KEY` at build time).
-/// Publishable keys are meant to ship in apps; the secret one never is.
-const BUILT_IN_KEY: Option<&str> = option_env!("TONE3000_PUBLISHABLE_KEY");
+/// The path of the link that brings the app back after signing in (`<package>://tone3000`).
+pub const RETURN_LINK_PATH: &str = "tone3000";
+
+/// Who calls TONE3000: the app's name ("Back to …" page) and user agent. The vault stays the
+/// generic one (`fun.askit.openrig.tone3000`), where this app kept its sign-in before it moved to
+/// core's crate, so nobody has to sign in again.
+pub fn app_info(meta: &AppMeta) -> AppInfo {
+    AppInfo::new(meta.product_name.clone(), meta.user_agent.clone(), AppInfo::GENERIC_VAULT_ID).with_return_link(openrig_core::platform::app_link(RETURN_LINK_PATH))
+}
 
 /// What the window asks for.
 pub enum Request {
@@ -77,40 +86,35 @@ pub struct Tone3000 {
     events: Option<Receiver<Event>>,
     cancel: Arc<AtomicBool>,
     ctx: egui::Context,
+    app: AppInfo,
 }
 
 fn key_path() -> PathBuf {
     pod_store::data_dir().join("tone3000-key.txt")
 }
 
-fn store() -> TokenStore {
-    TokenStore::new(pod_store::data_dir().join("tone3000-session.bin"))
+fn store(app: &AppInfo) -> TokenStore {
+    TokenStore::for_app(pod_store::data_dir().join("tone3000-session.bin"), app)
 }
 
 pub fn downloads_dir() -> PathBuf {
     pod_store::data_dir().join("tone3000")
 }
 
-/// Checks a pasted key: only publishable keys belong in an app.
-pub fn check_key(key: &str) -> Result<String, String> {
-    let key = key.trim();
-    if key.starts_with("t3k_cs_") || key.contains("_secret") {
-        Err("That's a secret key: don't paste it into apps. Use the publishable key (t3k_pub_…).".into())
-    } else if !key.starts_with("t3k_pub_") {
-        Err("A publishable key starts with t3k_pub_.".into())
-    } else {
-        Ok(key.to_string())
-    }
+/// Checks a pasted key: only publishable keys belong in an app (core's `key::check`).
+pub fn check_key(k: &str) -> Result<String, String> {
+    key::check(k).map(str::to_string).map_err(|e| e.to_string())
 }
 
 impl Tone3000 {
-    pub fn new(ctx: egui::Context) -> Tone3000 {
-        let key = BUILT_IN_KEY.map(str::to_string).or_else(|| pod_store::read_text(&key_path()).and_then(|k| check_key(&k).ok()));
+    pub fn new(ctx: egui::Context, app: AppInfo) -> Tone3000 {
+        let key = key::built_in().map(str::to_string).or_else(|| pod_store::read_text(&key_path()).and_then(|k| check_key(&k).ok()));
         let mut t = Tone3000 {
             key,
             // Checked without unlocking the saved sign-in: on macOS that can bring up a Keychain
-            // prompt, which must never hold up the window. The worker loads it for real.
-            signed_in: store().is_saved(),
+            // prompt, on Android it's a Keystore call; neither may hold up the window. The
+            // worker loads it for real.
+            signed_in: store(&app).is_saved(),
             filter: Filter { format: Format::Nam, a2: true },
             busy: None,
             waiting: None,
@@ -123,6 +127,7 @@ impl Tone3000 {
             events: None,
             cancel: Arc::new(AtomicBool::new(false)),
             ctx,
+            app,
         };
         t.rescan();
         t
@@ -155,9 +160,10 @@ impl Tone3000 {
             let (tx, events) = channel();
             let cancel = self.cancel.clone();
             let ctx = self.ctx.clone();
+            let app = self.app.clone();
             std::thread::Builder::new()
                 .name("tone3000".into())
-                .spawn(move || run(key, rx, tx, cancel, ctx))
+                .spawn(move || run(app, key, rx, tx, cancel, ctx))
                 .expect("spawn tone3000 worker");
             self.jobs = Some(jobs);
             self.events = Some(events);
@@ -209,7 +215,7 @@ impl Tone3000 {
             }
             Request::Cancel => self.cancel.store(true, Ordering::Relaxed),
             Request::SignOut => {
-                store().clear();
+                store(&self.app).clear();
                 self.signed_in = false;
                 self.results = None;
                 self.opened = None;
@@ -253,8 +259,8 @@ impl Tone3000 {
 }
 
 /// The worker: one job at a time, each followed by `Done`.
-fn run(key: String, jobs: Receiver<Job>, events: Sender<Event>, cancel: Arc<AtomicBool>, ctx: egui::Context) {
-    let mut client = store().load().map(|t| Client::new(key.clone(), t, store()));
+fn run(app: AppInfo, key: String, jobs: Receiver<Job>, events: Sender<Event>, cancel: Arc<AtomicBool>, ctx: egui::Context) {
+    let mut client = store(&app).load().map(|t| Client::with_app(app.clone(), key.clone(), t, store(&app)));
     let send = |e: Event| {
         let _ = events.send(e);
         ctx.request_repaint();
@@ -263,12 +269,13 @@ fn run(key: String, jobs: Receiver<Job>, events: Sender<Event>, cancel: Arc<Atom
         // A panic in a job must not leave the panel "busy" for good: report it, then send `Done`.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), Error> {
             if let Job::Pick(filter) = job {
-                let picked = pod_tone3000::oauth::select_tone_as(crate::app::PRODUCT_NAME, &key, filter, &cancel, |url| send(Event::Waiting(url.to_string())))?;
-                if let Err(e) = store().save(&picked.tokens) {
-                    // E.g. no desktop keyring: stay signed in for this session, and say why it won't last.
+                let picked = pod_tone3000::oauth::select_tone_for(&app, &key, filter, &cancel, |url| send(Event::Waiting(url.to_string())))?;
+                if let Err(e) = store(&app).save(&picked.tokens) {
+                    // E.g. no desktop keyring, or Android's Keystore refused: stay signed in for
+                    // this session, and say why it won't last.
                     send(Event::Failed(Error::Other(format!("Signed in for this session only ({e}). You'll be asked to sign in again next time."))));
                 }
-                client = Some(Client::new(key.clone(), picked.tokens, store()));
+                client = Some(Client::with_app(app.clone(), key.clone(), picked.tokens, store(&app)));
                 send(Event::SignedIn);
                 match picked.tone_id {
                     Some(id) => {
@@ -306,7 +313,7 @@ fn run(key: String, jobs: Receiver<Job>, events: Sender<Event>, cancel: Arc<Atom
         });
         if let Err(e) = result {
             if e == Error::SignedOut {
-                store().clear();
+                store(&app).clear();
                 client = None;
                 send(Event::SignedOut);
             } else {

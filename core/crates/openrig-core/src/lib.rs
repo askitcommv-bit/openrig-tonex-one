@@ -14,6 +14,7 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+pub mod adaptive;
 pub mod auto_backup;
 pub mod bluetooth_panel;
 pub mod controller_display;
@@ -23,6 +24,7 @@ pub mod files;
 pub mod fx_card;
 pub mod icons;
 pub mod key_map;
+pub mod layout;
 pub mod mapping;
 pub mod meta;
 pub mod meters;
@@ -32,6 +34,7 @@ pub mod rig;
 mod safe_area;
 pub mod shell;
 pub mod single_instance;
+mod shot;
 pub mod store;
 pub mod support;
 pub mod text_field;

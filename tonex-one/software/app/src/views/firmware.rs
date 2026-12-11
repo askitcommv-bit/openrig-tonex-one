@@ -13,6 +13,11 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke, Vec2};
 use pod_midi::tonex::InstalledFirmware;
 
 const MODAL_W: f32 = 500.0;
+
+/// The dialog's content width: [`MODAL_W`], narrower on a phone.
+fn modal_w(ctx: &egui::Context) -> f32 {
+    openrig_core::adaptive::dialog_width(ctx, MODAL_W)
+}
 const CARD_PAD_X: i8 = 14;
 const CARD_PAD_Y: i8 = 11;
 const BTN_H: f32 = 32.0;
@@ -108,7 +113,7 @@ fn pill(ui: &mut egui::Ui, label: &str, col: Color32) {
 }
 
 fn step_card(ui: &mut egui::Ui, tone: CardTone, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let inner_w = MODAL_W - (CARD_PAD_X as f32) * 2.0;
+    let inner_w = modal_w(ui.ctx()) - (CARD_PAD_X as f32) * 2.0;
     egui::Frame::NONE
         .fill(tone.fill())
         .stroke(Stroke::new(1.0_f32, tone.border()))
@@ -183,7 +188,7 @@ fn inline_callout(ui: &mut egui::Ui, col: Color32, text: &str) {
 }
 
 fn step_connector(ui: &mut egui::Ui, complete: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(MODAL_W, 14.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(modal_w(ui.ctx()), 14.0), egui::Sense::hover());
     let cx = rect.center().x;
     let col = if complete {
         theme::OK.gamma_multiply(0.65)
@@ -205,7 +210,7 @@ fn status_banner(
     subline: Option<&str>,
     right_pill: Option<(&str, Color32)>,
 ) {
-    let inner_w = MODAL_W - (CARD_PAD_X as f32) * 2.0;
+    let inner_w = modal_w(ui.ctx()) - (CARD_PAD_X as f32) * 2.0;
     egui::Frame::NONE
         .fill(Color32::from_rgb(0x13, 0x16, 0x1b))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2b, 0x31, 0x3d)))
@@ -438,15 +443,15 @@ pub fn show(
     let mut open = fw.open;
     let mut close_clicked = false;
 
-    egui::Window::new(format!("OpenRig Firmware ({BUNDLED_FW_VERSION})"))
+    openrig_core::adaptive::sheet_window(openrig_core::layout::get(ctx), ctx, egui::Window::new(format!("OpenRig Firmware ({BUNDLED_FW_VERSION})"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(MODAL_W + 20.0)
+        .default_width(modal_w(ctx) + 20.0))
         .show(ctx, |ui| {
-            ui.set_min_width(MODAL_W);
-            ui.set_max_width(MODAL_W);
+            ui.set_min_width(modal_w(ui.ctx()));
+            ui.set_max_width(modal_w(ui.ctx()));
             ui.spacing_mut().item_spacing.y = 4.0;
 
             let installed_same = tonex.fw_installed == Some(InstalledFirmware::Same);
@@ -890,7 +895,7 @@ pub fn show(
             // ── Footer ────────────────────────────────────────────────────────
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.set_min_width(MODAL_W);
+                ui.set_min_width(modal_w(ui.ctx()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let close_btn = egui::Button::new(RichText::new("Close").size(12.0))
                         .min_size(Vec2::new(76.0, 28.0));
@@ -928,15 +933,15 @@ pub fn show(
                 .to_string()
         };
 
-        egui::Window::new(title)
+        openrig_core::adaptive::sheet_window(openrig_core::layout::get(ctx), ctx, egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(440.0)
+            .default_width(440.0))
             .show(ctx, |ui| {
-                ui.set_min_width(416.0);
-                ui.set_max_width(416.0);
+                ui.set_min_width(openrig_core::adaptive::dialog_width(ui.ctx(), 416.0));
+                ui.set_max_width(openrig_core::adaptive::dialog_width(ui.ctx(), 416.0));
                 ui.spacing_mut().item_spacing.y = 9.0;
 
                 ui.add(
@@ -994,7 +999,7 @@ pub fn show(
 
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    ui.set_min_width(416.0);
+                    ui.set_min_width(openrig_core::adaptive::dialog_width(ui.ctx(), 416.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let confirm_lbl =
                             if is_install { "Confirm & Flash" } else { "Confirm & Restore" };

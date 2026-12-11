@@ -1,10 +1,15 @@
 //! UI intents & transient window state for OpenRig for ToneX One.
 
 use pod_midi::map::{Control, Light, Press, Target};
+use std::path::PathBuf;
 
 pub enum Intent {
     Tone3000(crate::tone3000::Request),
     MidiReconnect,
+    /// Show (and edit) this controller's map in the MIDI menu.
+    MidiShowController(crate::midi_surface::Shown),
+    /// The Bluetooth section of the MIDI menu was opened: start Bluetooth.
+    BluetoothStart,
     MidiLearn(Target),
     /// "Learn MIDI for Hold…": the button learned runs this when held 0.6 s.
     MidiLearnHold(Target),
@@ -57,6 +62,18 @@ pub enum Intent {
     FirmwareInstallOpenRig,
     FirmwareRestoreStock,
     FirmwareCancelFlashOp,
+    /// The file a dialog above asked for was picked: carry on with it.
+    FilePicked(PickedFile),
+}
+
+/// A file picked in a dialog an [`Intent`] asked for (`MidiExport`, `FirmwareImportBackup`…),
+/// with what to do with it (see [`crate::file_requests`]).
+pub enum PickedFile {
+    MidiExport(PathBuf),
+    MidiImport(PathBuf),
+    /// Copy the verified stock backup `src` to `dst`.
+    FirmwareBackupExport { src: PathBuf, dst: PathBuf },
+    FirmwareBackupImport(PathBuf),
 }
 
 #[derive(Default)]
@@ -74,4 +91,6 @@ pub struct UiState {
     pub stage_view: bool,
     /// The window was already full screen when Stage view opened.
     pub was_fullscreen: bool,
+    /// Phone and tablet layouts: the pane shown, the setlist drawer, the "more" sheet.
+    pub chrome: crate::views::panes::Chrome,
 }

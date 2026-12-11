@@ -40,7 +40,7 @@ pub fn viewport_size_override() -> Option<[f32; 2]> {
     let (w, h) = raw.trim().split_once(['x', 'X'])?;
     let w: f32 = w.parse().ok()?;
     let h: f32 = h.parse().ok()?;
-    (w >= 640.0 && h >= 480.0).then_some([w, h])
+    (w >= 320.0 && h >= 320.0).then_some([w, h])
 }
 
 /// Strips directory prefixes from any saved file paths so screenshots never leak a Windows username.
@@ -115,6 +115,21 @@ pub fn apply(
     tonex.demo_load_slot(0);
     // The showcase setlist is the one on the pedal: no "Push to Pedal" card, "On pedal" in the list.
     tonex.pedal_setlist = Some(idx);
+
+    // `OPENRIG_SHOT_PANE`: the phone pane (`presets`, `chain`, `edit`), the tablet's setlist
+    // drawer (`drawer`), the touch "more" sheet (`more`) or the Stage view (`stage`).
+    if let Ok(pane) = std::env::var("OPENRIG_SHOT_PANE") {
+        match pane.trim() {
+            "more" => ui.chrome.more_open = true,
+            "drawer" => ui.chrome.presets_drawer = true,
+            "stage" => ui.stage_view = true,
+            name => {
+                if let Some(p) = crate::views::panes::Pane::from_name(name) {
+                    ui.chrome.pane = p;
+                }
+            }
+        }
+    }
 
     // Default: hide welcome card so non-welcome scenes stay clean.
     support.set_demo_state(true, false, None, false, false);

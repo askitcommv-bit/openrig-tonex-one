@@ -3,6 +3,7 @@
 //! reports what is still queued and takes more, and the OS volume control for its output.
 //! - Windows: `pod_device::wasapi` (shared-mode WASAPI and `IAudioEndpointVolume`), unchanged.
 //! - macOS: `openrig_audio`'s Core Audio streams and the device's own volume control.
+//! - Android: the same `openrig_audio` streams on AAudio; Android's volume buttons set the level.
 //! - Elsewhere: no device is ever found, so the looper says it can't run here.
 
 /// Shown while waiting for the ToneX One's input / output, as the OS names them.
@@ -18,12 +19,16 @@ pub const PLAYBACK_NAME: &str = "ToneX One (output)";
 /// How the looper's volume row names the OS volume control.
 #[cfg(windows)]
 pub const VOLUME_LABEL: &str = "Windows volume (Speakers · ToneX One)";
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+pub const VOLUME_LABEL: &str = "Android volume (ToneX One)";
+#[cfg(not(any(windows, target_os = "android")))]
 pub const VOLUME_LABEL: &str = "macOS volume (ToneX One)";
 /// Said where that control is muted.
 #[cfg(windows)]
 pub const MUTED_NOTE: &str = "Muted in Windows: the loop is silent";
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+pub const MUTED_NOTE: &str = "Muted in Android: the loop is silent";
+#[cfg(not(any(windows, target_os = "android")))]
 pub const MUTED_NOTE: &str = "Muted in macOS: the loop is silent";
 
 const TONEX_NAME_NEEDLE: &str = "ToneX One";
@@ -44,7 +49,7 @@ mod platform {
     pub const NO_CONTROL_NOTE: Option<&str> = None;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 mod platform {
     use openrig_audio::backend::{CaptureStream, RenderStream};
     use openrig_audio::{BufferPreference, LatencyMode};
@@ -76,8 +81,10 @@ mod platform {
 
     // Buffer: "Auto (Lowest)", the monitor's default, so the looper doesn't change the IO cycle
     // the monitor runs at (Core Audio shares one buffer size per device within a process).
+    // Shared, not exclusive: on Android an exclusive (MMAP) stream would lock the monitor and
+    // the PC outputs out of the ToneX One.
 
-    /// What the ToneX One's input hears (Core Audio shares it, so DAWs can record it too).
+    /// What the ToneX One's input hears (shared, so other apps can record it too).
     pub struct Capture {
         stream: CaptureStream,
         scratch: Vec<[f32; 2]>,
@@ -131,38 +138,72 @@ mod platform {
         pub muted: bool,
     }
 
-    /// The device's own volume control. Opening fails when the device has none, which is the
-    /// ToneX One's case: macOS then plays the loop exactly at the level it was recorded.
-    pub struct EndpointVolume {
-        uid: String,
-    }
+    #[cfg(target_os = "macos")]
+    pub use self::volume::{EndpointVolume, NO_CONTROL_NOTE};
+    #[cfg(target_os = "android")]
+    pub use self::android_volume::{EndpointVolume, NO_CONTROL_NOTE};
 
-    impl EndpointVolume {
-        pub fn open(id: &str) -> anyhow::Result<EndpointVolume> {
-            match openrig_audio::device_volume(id)? {
-                Some(_) => Ok(EndpointVolume { uid: id.to_string() }),
-                None => anyhow::bail!("no volume control"),
+    #[cfg(target_os = "macos")]
+    mod volume {
+        use super::{Lost, VolumeState};
+
+        /// The device's own volume control. Opening fails when the device has none, which is the
+        /// ToneX One's case: macOS then plays the loop exactly at the level it was recorded.
+        pub struct EndpointVolume {
+            uid: String,
+        }
+
+        impl EndpointVolume {
+            pub fn open(id: &str) -> anyhow::Result<EndpointVolume> {
+                match openrig_audio::device_volume(id)? {
+                    Some(_) => Ok(EndpointVolume { uid: id.to_string() }),
+                    None => anyhow::bail!("no volume control"),
+                }
+            }
+
+            pub fn get(&self) -> Result<VolumeState, Lost> {
+                match openrig_audio::device_volume(&self.uid) {
+                    Ok(Some(v)) => Ok(VolumeState { level: v.level, db: v.db, muted: v.muted }),
+                    _ => Err(Lost),
+                }
+            }
+
+            pub fn set(&self, level: f32) -> Result<(), Lost> {
+                openrig_audio::set_device_volume(&self.uid, level).map_err(|_| Lost)
             }
         }
 
-        pub fn get(&self) -> Result<VolumeState, Lost> {
-            match openrig_audio::device_volume(&self.uid) {
-                Ok(Some(v)) => Ok(VolumeState { level: v.level, db: v.db, muted: v.muted }),
-                _ => Err(Lost),
+        /// Why there is no volume row: the ToneX One exposes no volume control to macOS.
+        pub const NO_CONTROL_NOTE: Option<&str> =
+            Some("macOS has no volume control for the ToneX One: the loop plays at the level it was recorded");
+    }
+
+    /// Android gives apps no per-device volume: its own volume buttons set the ToneX One's level.
+    #[cfg(target_os = "android")]
+    mod android_volume {
+        use super::{Lost, VolumeState};
+
+        pub struct EndpointVolume;
+
+        impl EndpointVolume {
+            pub fn open(_id: &str) -> anyhow::Result<EndpointVolume> {
+                anyhow::bail!("Android has no per-device volume control for apps")
+            }
+            pub fn get(&self) -> Result<VolumeState, Lost> {
+                Err(Lost)
+            }
+            pub fn set(&self, _level: f32) -> Result<(), Lost> {
+                Err(Lost)
             }
         }
 
-        pub fn set(&self, level: f32) -> Result<(), Lost> {
-            openrig_audio::set_device_volume(&self.uid, level).map_err(|_| Lost)
-        }
+        /// Why there is no volume row.
+        pub const NO_CONTROL_NOTE: Option<&str> =
+            Some("Android's volume buttons set the ToneX One's level: the loop plays at the level it was recorded");
     }
-
-    /// Why there is no volume row: the ToneX One exposes no volume control to macOS.
-    pub const NO_CONTROL_NOTE: Option<&str> =
-        Some("macOS has no volume control for the ToneX One: the loop plays at the level it was recorded");
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
 mod platform {
     use std::collections::VecDeque;
 

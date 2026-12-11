@@ -25,6 +25,10 @@ use openrig_core::views::looper_panel::{
 use openrig_core::widgets::{apply_wheel_f32, apply_wheel_u8, apply_wheel_u8_distinct};
 use openrig_core::mapping::{MappingAction, MappingInfo};
 use openrig_core::rig::{self, card_frame, inline_label, left_label, BlockActions, BlockTile, BlockType, FlowHost, FlowLayout, FlowView, InspectorHost, IoTile, LaneSpec, NodeId, NodeTile, RigEvent};
+use openrig_core::platform::prompt::TextPrompt;
+use openrig_core::text_field::{drag_value, NativeEdit, TextField};
+use openrig_core::adaptive::{self, FitWidth};
+use openrig_core::layout::Layout;
 use openrig_core::CoreShell;
 use pod_midi::map::Target;
 use pod_midi::tonex::{
@@ -208,7 +212,7 @@ pub fn show_ir_prompt(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<I
     let file_name = |p: &str| std::path::Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or("This IR").to_string();
     let mut answer = None;
     let modal = egui::Modal::new(egui::Id::new("tonex-ir-prompt")).show(ctx, |ui| {
-        ui.set_width(460.0);
+        ui.set_width(adaptive::dialog_width(ui.ctx(), 460.0));
         let mut button = |ui: &mut egui::Ui, text: &str, choice: IrPromptChoice, main: bool| {
             let t = if main { RichText::new(text).strong() } else { RichText::new(text) };
             if ui.button(t).clicked() {
@@ -262,7 +266,7 @@ pub fn show_limit_popup(ctx: &egui::Context, tonex: &mut TonexManager) {
     let Some((title, body)) = tonex.limit_prompt.clone() else { return };
     let mut close = false;
     let modal = egui::Modal::new(egui::Id::new("tonex-fx-limit-popup")).show(ctx, |ui| {
-        ui.set_width(440.0);
+        ui.set_width(adaptive::dialog_width(ui.ctx(), 440.0));
         ui.heading(RichText::new(title).color(theme::WARN));
         ui.add_space(6.0);
         ui.label(body);
@@ -282,7 +286,7 @@ pub fn show_delay_cap_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut
     let Some(p) = tonex.delay_cap_prompt.as_ref() else { return };
     let mut answer = None;
     let modal = egui::Modal::new(egui::Id::new("tonex-delay-cap-popup")).show(ctx, |ui| {
-        ui.set_width(470.0);
+        ui.set_width(adaptive::dialog_width(ui.ctx(), 470.0));
         ui.heading(RichText::new("Two delays on: 435 ms of delay memory in all").color(theme::WARN));
         ui.add_space(6.0);
         ui.label("The two delays share the pedal's 435 ms of delay memory, and together they're set longer. To fit:");
@@ -322,7 +326,7 @@ pub fn show_cpu_warn_popup(ctx: &egui::Context, tonex: &mut TonexManager) {
     }
     let mut close = false;
     let modal = egui::Modal::new(egui::Id::new("tonex-cpu-warn-popup")).show(ctx, |ui| {
-        ui.set_width(430.0);
+        ui.set_width(adaptive::dialog_width(ui.ctx(), 430.0));
         ui.heading(RichText::new(format!("⚠ High ToneX One DSP CPU ({}%)", tonex.cpu_pct)).color(theme::ERR));
         ui.add_space(6.0);
         ui.label(
@@ -346,9 +350,12 @@ pub fn show_cpu_warn_popup(ctx: &egui::Context, tonex: &mut TonexManager) {
 }
 
 /// Left sidebar: Setlists + 16 Hardware Preset Slots.
+/// The setlist sidebar of an expanded window (desktop, tablet sideways), unless hidden from the
+/// Panels menu.
 pub fn show_library(
     ctx: &egui::Context,
     shell: &mut CoreShell,
+    layout: Layout,
     tonex: &mut TonexManager,
     midi: Midi,
     out: &mut Vec<Intent>,
@@ -356,12 +363,19 @@ pub fn show_library(
     if !openrig_core::widgets::panel_visible(ctx, "tonex_library") {
         return;
     }
+    // Touch: wide enough for the finger-sized rows' ⋯ and ⠿.
+    let (default_w, min_w) = if layout.touch { (300.0, 260.0) } else { (248.0, 200.0) };
     let panel = egui::SidePanel::left("tonex_library")
-        .default_width(248.0)
-        .width_range(200.0..=520.0)
+        .default_width(default_w)
+        .width_range(min_w..=520.0)
         .resizable(true)
         .frame(egui::Frame::default().fill(theme::PANEL).inner_margin(12.0));
-    panel.show(ctx, |ui| {
+    panel.show(ctx, |ui| library_body(ui, shell, layout, tonex, midi, out));
+}
+
+/// The setlist and its 16 preset slots: the desktop sidebar, a tablet's drawer, a phone's
+/// Presets pane. Fills `ui`'s rectangle.
+pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, tonex: &mut TonexManager, midi: Midi, out: &mut Vec<Intent>) {
             // Isolate sidebar contents in a clipped `new_child` so no inner widget (TextEdit,
             // ComboBox, ScrollArea scrollbar, or dirty row) can ever expand SidePanel's width.
             let panel_body = ui.max_rect();
@@ -375,6 +389,7 @@ pub fn show_library(
             child.set_clip_rect(panel_body.intersect(ui.clip_rect()));
             let ui = &mut child;
             let panel_w = panel_body.width();
+            let touch = layout.touch;
 
             let connected = tonex.is_connected();
             let on_pedal = tonex.is_active_setlist_on_pedal();
@@ -439,10 +454,8 @@ pub fn show_library(
                             .clicked();
                         ui.spacing_mut().button_padding = saved_pad;
                         let edit_w = ui.available_width().max(60.0);
-                        let resp = ui.add_sized(
-                            vec2(edit_w, ROW_H),
-                            egui::TextEdit::singleline(&mut draft).hint_text("Setlist name"),
-                        );
+                        let field = TextField::singleline(&mut draft).title("Setlist name").hint("Setlist name").show_sized(ui, vec2(edit_w, ROW_H));
+                        let resp = &field.response;
                         if ui.ctx().data_mut(|d| d.remove_temp::<bool>(rename_focus_id).unwrap_or(false)) {
                             resp.request_focus();
                             if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
@@ -455,8 +468,8 @@ pub fn show_library(
                                 state.store(ui.ctx(), resp.id);
                             }
                         }
-                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        let enter = field.submitted;
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape)) || field.cancelled;
                         if ok || enter {
                             let trimmed = draft.trim().to_string();
                             if !trimmed.is_empty() {
@@ -693,19 +706,39 @@ pub fn show_library(
                             theme::MUTED
                         };
                         let display_title = if is_dirty { format!("{title} *") } else { title };
-                        let row_h = if is_dirty { 56.0 } else { 28.0 };
+                        // Touch: finger-height rows, with ⋯ (the right-click menu) and ⠿ (drag to swap) at the end.
+                        let row_h = match (touch, is_dirty) {
+                            (false, false) => 28.0,
+                            (false, true) => 56.0,
+                            (true, false) => 48.0,
+                            (true, true) => 92.0,
+                        };
 
                         // Allocate exact fixed-width row rect and register click+drag UNDERNEATH
                         // the inline Save/Reset buttons & rename field so they receive input first.
                         let (rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
                         let row_id = ui.make_persistent_id(("tonex_slot_row", s));
-                        let row_sense = if is_renaming { Sense::hover() } else { Sense::click_and_drag() };
+                        let row_sense = if is_renaming {
+                            Sense::hover()
+                        } else if touch {
+                            // A finger drag on the row scrolls the list; ⠿ moves it.
+                            Sense::click()
+                        } else {
+                            Sense::click_and_drag()
+                        };
                         let row_tip = "Click to select · Double-click to rename · Drag to swap · Right-click: Rename / Notes / Duplicate / Save / MIDI";
                         let resp = ui
                             .interact(rect, row_id, row_sense)
                             .on_hover_text(if notes.is_empty() { row_tip.to_owned() } else { format!("{notes}\n\n{row_tip}") });
+                        let top_cy = rect.top() + if touch { 24.0 } else { 14.0 };
+                        let more_rect = egui::Rect::from_center_size(pos2(rect.right() - 54.0, top_cy), vec2(40.0, 44.0));
+                        let grip = (touch && !is_renaming).then(|| {
+                            let grip_rect = egui::Rect::from_center_size(pos2(rect.right() - 17.0, top_cy), vec2(34.0, 44.0));
+                            ui.interact(grip_rect, row_id.with("grip"), Sense::drag())
+                        });
+                        let drag_src = grip.as_ref().unwrap_or(&resp);
                         if !is_renaming {
-                            resp.dnd_set_drag_payload(DraggedTonexSlot(s_u8));
+                            drag_src.dnd_set_drag_payload(DraggedTonexSlot(s_u8));
                         }
                         if let Some(d) = resp.dnd_release_payload::<DraggedTonexSlot>() {
                             if d.0 != s_u8 {
@@ -713,7 +746,7 @@ pub fn show_library(
                             }
                         }
                         let dnd_hover = resp.dnd_hover_payload::<DraggedTonexSlot>().is_some_and(|d| d.0 != s_u8);
-                        if !is_renaming && resp.dragged() {
+                        if !is_renaming && drag_src.dragged() {
                             if let Some(ptr) = ui.ctx().pointer_interact_pos() {
                                 let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tonex_slot_drag_ghost"));
                                 let gp = ui.ctx().layer_painter(layer);
@@ -741,8 +774,11 @@ pub fn show_library(
                             painter.rect_stroke(rect, CornerRadius::same(6), stroke, egui::StrokeKind::Inside);
                         }
 
-                        // Top line (y centered at rect.top() + 14.0): LED dot + slot num + scrolling name (or inline rename) + optional 2xNAM tag
-                        let top_cy = rect.top() + 14.0;
+                        // Top line (y centered at rect.top() + 14.0, 24.0 on touch): LED dot + slot num + scrolling name (or inline rename) + optional 2xNAM tag
+                        if let Some(g) = &grip {
+                            let col = if g.dragged() { theme::TEXT } else { theme::MUTED };
+                            openrig_core::icons::paint_sized(painter, g.rect, openrig_core::icons::Icon::Grip, col, 16.0);
+                        }
                         let dot_center = pos2(rect.left() + 13.0, top_cy);
                         let effective_dot = if !loaded_hw {
                             Color32::from_rgb(55, 58, 64)
@@ -763,28 +799,29 @@ pub fn show_library(
                         let title_left = rect.left() + 44.0;
                         if is_renaming {
                             let edit_rect = egui::Rect::from_min_max(
-                                pos2(title_left - 2.0, rect.top() + 3.0),
-                                pos2((rect.right() - 6.0).max(title_left + 20.0), rect.top() + 25.0),
+                                pos2(title_left - 2.0, top_cy - 11.0),
+                                pos2((rect.right() - 6.0).max(title_left + 20.0), top_cy + 11.0),
                             );
                             let mut finish_commit: Option<String> = None;
                             let mut finish_cancel = false;
                             if let Some((_, draft, just_opened)) = tonex.renaming_slot.as_mut() {
                                 let edit_w = (edit_rect.width() - 8.0).max(20.0);
-                                let r = ui.put(
-                                    edit_rect,
-                                    egui::TextEdit::singleline(draft)
-                                        .font(egui::FontId::proportional(12.5))
-                                        .char_limit(48)
-                                        .desired_width(edit_w)
-                                        .hint_text(format!("Slot {} name", s + 1)),
-                                );
+                                let field = TextField::singleline(&mut *draft)
+                                    .title(format!("Slot {} name", s + 1))
+                                    .hint(format!("Slot {} name", s + 1))
+                                    .char_limit(48)
+                                    .with(|te| te.font(egui::FontId::proportional(12.5)).desired_width(edit_w))
+                                    .show_at(ui, edit_rect);
+                                let r = &field.response;
                                 let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
                                 if *just_opened {
                                     r.request_focus();
                                     *just_opened = false;
-                                } else if esc {
+                                } else if esc || field.cancelled {
                                     finish_cancel = true;
-                                } else if enter || r.clicked_elsewhere() || r.lost_focus() {
+                                } else if field.prompting {
+                                    // Android's text dialog is up: still renaming.
+                                } else if enter || field.submitted || r.clicked_elsewhere() || r.lost_focus() {
                                     finish_commit = Some(draft.trim().to_string());
                                 }
                             }
@@ -795,7 +832,7 @@ pub fn show_library(
                                 tonex.renaming_slot = None;
                             }
                         } else {
-                            let mut title_right = rect.right() - 8.0;
+                            let mut title_right = rect.right() - if touch { 78.0 } else { 8.0 };
                             // Key and MIDI badges, the same shared widget every OpenRig app uses.
                             let map = midi_menu::info(ui.ctx(), &Target::TonexPreset { slot: s_u8 }, midi);
                             let used = openrig_core::widgets::paint_mapping_badges(painter, pos2(title_right, top_cy), true, map.key.as_deref(), map.midi.as_deref());
@@ -808,8 +845,8 @@ pub fn show_library(
                             }
 
                             let title_rect = egui::Rect::from_min_max(
-                                pos2(title_left, rect.top() + 3.0),
-                                pos2(title_right, rect.top() + 25.0),
+                                pos2(title_left, top_cy - 11.0),
+                                pos2(title_right, top_cy + 11.0),
                             );
                             paint_scrolling_text(
                                 ui,
@@ -822,7 +859,7 @@ pub fn show_library(
 
                         let mut row_action_clicked = false;
                         if is_dirty {
-                            let bot_cy = rect.bottom() - 15.0;
+                            let bot_cy = rect.bottom() - if touch { 24.0 } else { 15.0 };
                             ui.painter().text(
                                 pos2(rect.left() + 10.0, bot_cy),
                                 egui::Align2::LEFT_CENTER,
@@ -831,9 +868,7 @@ pub fn show_library(
                                 theme::ERR,
                             );
 
-                            let btn_h = 20.0;
-                            let reset_w = 54.0;
-                            let save_w = 50.0;
+                            let (btn_h, reset_w, save_w, btn_text) = if touch { (36.0, 80.0, 76.0, 14.0) } else { (20.0, 54.0, 50.0, 11.0) };
                             let reset_rect = egui::Rect::from_min_size(
                                 pos2(rect.right() - 8.0 - reset_w, bot_cy - btn_h * 0.5),
                                 vec2(reset_w, btn_h),
@@ -846,7 +881,7 @@ pub fn show_library(
                             let save_resp = ui
                                 .put(
                                     save_rect,
-                                    egui::Button::new(RichText::new("Save").size(11.0).strong().color(theme::OK))
+                                    egui::Button::new(RichText::new("Save").size(btn_text).strong().color(theme::OK))
                                         .wrap_mode(egui::TextWrapMode::Extend)
                                         .small(),
                                 )
@@ -859,7 +894,7 @@ pub fn show_library(
                             let reset_resp = ui
                                 .put(
                                     reset_rect,
-                                    egui::Button::new(RichText::new("Reset").size(11.0).color(theme::WARN))
+                                    egui::Button::new(RichText::new("Reset").size(btn_text).color(theme::WARN))
                                         .wrap_mode(egui::TextWrapMode::Extend)
                                         .small(),
                                 )
@@ -878,6 +913,12 @@ pub fn show_library(
                             }
                         }
                         let can_clear = tonex.can_clear_slot(s_u8);
+                        if touch && !is_renaming {
+                            let more = adaptive::more_button_over(ui, more_rect, ("tonex_slot_more", s));
+                            if more.clicked() {
+                                adaptive::open_context_menu(&resp, more.rect.left_bottom());
+                            }
+                        }
                         midi_menu::attach_with(&resp, Target::TonexPreset { slot: s_u8 }, midi, out, |ui, out| {
                             if ui.button("Rename").clicked() {
                                 start_rename = Some((s_u8, raw_name.clone()));
@@ -937,7 +978,6 @@ pub fn show_library(
             } else {
                 render_slots(ui, tonex, out, None);
             }
-        });
 }
 
 /// "Clear Preset…" asks first: Clear empties the slot (in OpenRig and on the pedal), Cancel or
@@ -951,7 +991,7 @@ pub fn show_clear_slot_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mu
     let old_fw = on_pedal && !tonex.pedal_fw().clears_slots();
     let mut answer: Option<bool> = None;
     let modal = egui::Modal::new(egui::Id::new("tonex-clear-slot-popup")).show(ctx, |ui| {
-        ui.set_width(440.0);
+        ui.set_width(adaptive::dialog_width(ui.ctx(), 440.0));
         ui.heading(RichText::new(format!("Clear {title}?")).color(theme::WARN));
         ui.add_space(6.0);
         let mut gone = vec!["its name, captures and IRs", "its effect settings"];
@@ -996,21 +1036,40 @@ pub fn show_notes_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out: &mu
         let n = tonex.setlists.get(setlist).and_then(|sl| sl.slots.get(idx)).map_or("", |p| p.name.as_str());
         if n.is_empty() { format!("Slot {:02}", idx + 1) } else { format!("{:02} \"{n}\"", idx + 1) }
     };
+    // Android: the whole edit in the system's text dialog (every keyboard); no egui window.
+    let native = openrig_core::text_field::native_edit(ctx, egui::Id::new(("tonex-notes-prompt", setlist, slot)), || {
+        TextPrompt::new("", format!("Notes · {title}"), draft.as_str())
+            .hint("e.g. Capo 2 · neck pickup · solo after the 2nd chorus")
+            .multiline(true)
+            .max_len(2000)
+    });
+    match native {
+        NativeEdit::Unavailable => {}
+        NativeEdit::Waiting => return,
+        NativeEdit::Done(answer) => {
+            if let Some(notes) = answer {
+                out.push(Intent::Tonex(TonexIntent::SetSlotNotes { setlist, slot, notes: notes.trim_end().to_string() }));
+            }
+            tonex.editing_notes = None;
+            return;
+        }
+    }
     let mut close = false;
 
     let modal = egui::Modal::new(egui::Id::new("tonex-notes-dialog")).show(ctx, |ui| {
-        ui.set_width(460.0);
+        ui.set_width(adaptive::dialog_width(ui.ctx(), 460.0));
         ui.heading(format!("Notes · {title}"));
         ui.add_space(4.0);
         ui.label(RichText::new("Song, cues, capo, which pickup… Shown in Stage view. Saved with the preset and its exports; nothing goes to the pedal.").size(11.5).color(theme::MUTED));
         ui.add_space(6.0);
-        let r = ui.add(
-            egui::TextEdit::multiline(&mut draft)
-                .desired_width(f32::INFINITY)
-                .desired_rows(8)
-                .char_limit(2000)
-                .hint_text("e.g. Capo 2 · neck pickup · solo after the 2nd chorus"),
-        );
+        // Only reached where there's no native prompt (desktop): there `TextField` is this `TextEdit`.
+        let r = TextField::multiline(&mut draft)
+            .title(format!("Notes · {title}"))
+            .hint("e.g. Capo 2 · neck pickup · solo after the 2nd chorus")
+            .char_limit(2000)
+            .with(|te| te.desired_width(f32::INFINITY).desired_rows(8))
+            .show(ui)
+            .response;
         if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
             r.request_focus();
         }
@@ -1047,18 +1106,19 @@ pub fn show_duplicate_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out:
     let mut close = false;
 
     let modal = egui::Modal::new(egui::Id::new("tonex-duplicate-dialog")).show(ctx, |ui| {
-        ui.set_width(520.0);
+        ui.set_width(adaptive::dialog_width(ui.ctx(), 520.0));
         ui.heading(format!("Duplicate Slot {:02} \"{}\" to…", src_idx + 1, src_title));
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        let compact = openrig_core::layout::get(ui.ctx()).compact();
+        adaptive::row(ui, |ui| {
             ui.label("New Name:");
-            ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(220.0).char_limit(24));
+            TextField::singleline(&mut draft.name).title("New name").char_limit(24).with(|te| te.desired_width(220.0)).show(ui);
             ui.add_space(8.0);
             ui.label("Setlist:");
             let cur_sl_name = tonex.setlists.get(draft.dst_setlist).map(|s| s.name.as_str()).unwrap_or("Main Setlist").to_string();
             egui::ComboBox::from_id_salt("tonex_dup_setlist")
                 .selected_text(&cur_sl_name)
-                .width(140.0)
+                .fit_width(ui, 140.0)
                 .show_ui(ui, |ui| {
                     for (i, sl) in tonex.setlists.iter().enumerate() {
                         ui.selectable_value(&mut draft.dst_setlist, i, &sl.name);
@@ -1071,7 +1131,11 @@ pub fn show_duplicate_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out:
 
         let same_setlist = draft.dst_setlist == tonex.active_setlist;
         let dst_slots = tonex.setlists.get(draft.dst_setlist).map(|s| s.slots.clone()).unwrap_or_default();
-        egui::Grid::new("tonex_dup_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+        // A phone: one column of finger-sized slots that scrolls.
+        let cols = if compact { 1 } else { 2 };
+        let slot_w = if compact { ui.available_width() } else { 246.0 };
+        let mut grid = |ui: &mut egui::Ui| {
+        egui::Grid::new("tonex_dup_grid").num_columns(cols).spacing([8.0, 6.0]).show(ui, |ui| {
             for s in 0..NUM_SLOTS {
                 let s_u8 = s as u8;
                 let is_same = same_setlist && s_u8 == draft.src_slot;
@@ -1090,7 +1154,7 @@ pub fn show_duplicate_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out:
                 let btn = egui::Button::new(
                     RichText::new(lbl).color(if is_same { theme::MUTED } else { theme::TEXT }),
                 )
-                .min_size(vec2(246.0, 26.0))
+                .min_size(vec2(slot_w, 26.0))
                 .stroke(Stroke::new(1.0_f32, if loaded_hw { dot_col.gamma_multiply(0.65) } else { Color32::from_rgb(55, 58, 66) }));
                 if ui.add_enabled(!is_same, btn).clicked() {
                     out.push(Intent::Tonex(TonexIntent::DuplicateSlot {
@@ -1101,11 +1165,18 @@ pub fn show_duplicate_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out:
                     }));
                     close = true;
                 }
-                if s % 2 == 1 {
+                if s % cols == cols - 1 {
                     ui.end_row();
                 }
             }
         });
+        };
+        if compact {
+            let max_h = (ui.ctx().screen_rect().height() - 300.0).max(160.0);
+            egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, grid);
+        } else {
+            grid(ui);
+        }
         ui.add_space(8.0);
         if ui.button("Cancel").clicked() {
             close = true;
@@ -1120,9 +1191,22 @@ pub fn show_duplicate_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out:
 }
 
 /// Center workspace: sleek top strip + responsive wrapping Signal Flow (IN -> 12 FX -> OUT) + Inspector stack.
+/// Which part of the rig [`show_workspace`] draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspacePane {
+    /// Rig controls, chain and settings, as the Panels menu shows them (desktop, tablets).
+    All,
+    /// A phone's Chain pane: rig controls and the chain.
+    Chain,
+    /// A phone's Edit pane: the settings of the selected block(s).
+    Edit,
+}
+
 pub fn show_workspace(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
+    layout: Layout,
+    pane: WorkspacePane,
     tonex: &mut TonexManager,
     midi: Midi,
     out: &mut Vec<Intent>,
@@ -1136,11 +1220,12 @@ pub fn show_workspace(
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
 
-    if let Some(err) = &tonex.error {
+    let edit_only = pane == WorkspacePane::Edit;
+    if let Some(err) = tonex.error.as_ref().filter(|_| !edit_only) {
         ui.label(RichText::new(err).color(theme::ERR));
     }
 
-    if tonex.slot_sync_state() == crate::tonex::SlotSyncState::PedalDiffersFromPc {
+    if !edit_only && tonex.slot_sync_state() == crate::tonex::SlotSyncState::PedalDiffersFromPc {
         let slot = tonex.active_slot;
         egui::Frame::NONE
             .fill(theme::WARN.gamma_multiply(0.14))
@@ -1179,7 +1264,15 @@ pub fn show_workspace(
 
     // Hardware bar: play controls on the first row; Footswitch / Cycle LED / Pedal knobs on the next.
     let (in_peak, out_peak) = tonex.audio_peaks();
-    let show_toolbar = openrig_core::widgets::panel_visible(ctx, "tonex_toolbar");
+    let show_toolbar = match pane {
+        WorkspacePane::All => openrig_core::widgets::panel_visible(ctx, "tonex_toolbar"),
+        WorkspacePane::Chain => true,
+        WorkspacePane::Edit => false,
+    };
+    // A phone shows the play controls; the pedal's rows (footswitch, LED, knobs, looper) open from "Pedal".
+    let pedal_open_id = egui::Id::new("tonex_phone_pedal_rows");
+    let pedal_open = ctx.data(|d| d.get_temp::<bool>(pedal_open_id)).unwrap_or(false);
+    let pedal_rows = !layout.compact() || pedal_open;
     if show_toolbar {
     rig::toolbar::toolbar(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1269,21 +1362,20 @@ pub fn show_workspace(
                 }
                 midi_menu::attach(&tap_btn, Target::TonexTapTempo, midi, out);
                 let mut bpm_val = tonex.bpm;
-                let mut bpm_resp = ui
-                    .add(
-                        egui::DragValue::new(&mut bpm_val)
-                            .range(40.0..=240.0)
-                            .speed(0.5)
-                            .max_decimals(0)
-                            .suffix(" BPM"),
-                    )
+                let mut bpm_resp = drag_value(ui, &mut bpm_val, 40.0..=240.0, "Tempo (BPM)", |d| d.speed(0.5).max_decimals(0).suffix(" BPM"))
                     .on_hover_text("Drag, scroll wheel (±1 BPM), or double-click to type exact BPM (40–240)");
                 apply_wheel_f32(ui, &mut bpm_resp, &mut bpm_val, 40.0..=240.0, 1.0);
                 if bpm_resp.changed() {
                     out.push(Intent::Tonex(TonexIntent::SetBpm(bpm_val)));
                 }
+                if layout.compact() {
+                    if ui.selectable_label(pedal_open, if pedal_open { "Pedal ▴" } else { "Pedal ▾" }).clicked() {
+                        ctx.data_mut(|d| d.insert_temp(pedal_open_id, !pedal_open));
+                    }
+                }
             });
 
+            if pedal_rows {
             ui.horizontal_wrapped(|ui| {
                 if tonex.stomp_mode == 2 && tonex.ext_led_mode != 0 {
                     // Extended Cycle: pedal LEDs show the step's bank color & 4-LED pattern.
@@ -1379,13 +1471,14 @@ pub fn show_workspace(
                     }
                 }
             });
+            }
 
             if tonex.tuner_active {
                 ui.add_space(6.0);
                 show_tuner_bar(ui, tonex, out);
             }
 
-            if tonex.show_hardware_drawer {
+            if pedal_rows && tonex.show_hardware_drawer {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(4.0);
@@ -1446,7 +1539,7 @@ pub fn show_workspace(
                         ui.label(RichText::new("A:").size(11.5).strong().color(theme::OK));
                         egui::ComboBox::from_id_salt("tonex_ab_a")
                             .selected_text(label_for(tonex.ab_slot_a))
-                            .width(120.0)
+                            .fit_width(ui, 120.0)
                             .show_ui(ui, |ui| {
                                 for s in 0..NUM_SLOTS as u8 {
                                     if ui.selectable_label(tonex.ab_slot_a == s, label_for(s)).clicked() {
@@ -1457,7 +1550,7 @@ pub fn show_workspace(
                         ui.label(RichText::new("B:").size(11.5).strong().color(Color32::from_rgb(245, 165, 65)));
                         egui::ComboBox::from_id_salt("tonex_ab_b")
                             .selected_text(label_for(tonex.ab_slot_b))
-                            .width(120.0)
+                            .fit_width(ui, 120.0)
                             .show_ui(ui, |ui| {
                                 for s in 0..NUM_SLOTS as u8 {
                                     if ui.selectable_label(tonex.ab_slot_b == s, label_for(s)).clicked() {
@@ -1518,27 +1611,27 @@ pub fn show_workspace(
                 }
             }
 
-            if tonex.show_knob_drawer {
+            if pedal_rows && tonex.show_knob_drawer {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(4.0);
                 knob_menu::drawer(ui, tonex, out);
             }
 
-            if tonex.show_looper_drawer && tonex.fw_ver.is_none_or(|v| v >= (1, 3, 20)) {
+            if pedal_rows && tonex.show_looper_drawer && tonex.fw_ver.is_none_or(|v| v >= (1, 3, 20)) {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(4.0);
                 show_looper_drawer(ui, tonex, midi, out);
             }
         });
-    } else if tonex.tuner_active {
+    } else if tonex.tuner_active && !edit_only {
         rig::toolbar::toolbar(ui, |ui| {
             show_tuner_bar(ui, tonex, out);
         });
     }
 
-    if tonex.cpu_pct >= 90 {
+    if tonex.cpu_pct >= 90 && !edit_only {
         ui.add_space(6.0);
         rig::toolbar::high_load_banner(
             ui,
@@ -1549,18 +1642,30 @@ pub fn show_workspace(
         );
     }
 
-    let show_flow = openrig_core::widgets::panel_visible(ctx, "tonex_flow");
-    let show_inspector = openrig_core::widgets::panel_visible(ctx, "tonex_inspector");
+    let (show_flow, show_inspector) = match pane {
+        WorkspacePane::All => (
+            openrig_core::widgets::panel_visible(ctx, "tonex_flow"),
+            openrig_core::widgets::panel_visible(ctx, "tonex_inspector"),
+        ),
+        WorkspacePane::Chain => (true, false),
+        WorkspacePane::Edit => (false, true),
+    };
 
     if !show_flow && !show_inspector {
         return;
     }
+    if layout.compact() {
+        // A phone: sliders take what the settings cards leave beside their name and value columns
+        // (name 128, value 64, card margins and gaps ~64), so no card is wider than the screen.
+        ui.spacing_mut().slider_width = (ui.available_width() - 256.0).clamp(80.0, 160.0);
+    }
 
     // 2. Signal flow (its "Blocks:" line sits right under the toolbar, in what was an 8 px gap) and 3. inspector stack: the shared OpenRig rig screen (openrig_core::rig).
-    let flow_title = if tonex.split.enabled {
-        "Signal Flow · 2-Path Parallel Split (Drag Blocks Across PRE / Path A / Path B / POST)"
-    } else {
-        "Signal Flow (Click IN / FX / OUT to Edit · Drag Blocks to Reorder)"
+    let flow_title = match (tonex.split.enabled, layout.touch) {
+        (true, false) => "Signal Flow · 2-Path Parallel Split (Drag Blocks Across PRE / Path A / Path B / POST)",
+        (false, false) => "Signal Flow (Click IN / FX / OUT to Edit · Drag Blocks to Reorder)",
+        (true, true) => "Signal Flow · 2-Path Split (drag blocks across PRE / A / B / POST)",
+        (false, true) => "Signal Flow (tap a block to edit · drag to reorder)",
     };
     let in_active = connected || audio_st.input_active;
     let out_active = connected || audio_st.listen_active;
@@ -1844,7 +1949,7 @@ fn show_tuner_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(12, 6))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            adaptive::row(ui, |ui| {
                 let tun_hdr = if tonex.tuner_mute { "TUNER (MUTED)" } else { "TUNER (LIVE)" };
                 ui.label(RichText::new(tun_hdr).strong().size(11.5).color(Color32::from_rgb(65, 225, 235)));
                 ui.add_space(8.0);
@@ -2250,7 +2355,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                 };
                 egui::ComboBox::from_id_salt("tonex_ext_led_mode")
                     .selected_text(led_mode_name(led_mode))
-                    .width(210.0)
+                    .fit_width(ui, 210.0)
                     .show_ui(ui, |ui| {
                         for m in [1u8, 4, 2, 3, 0] {
                             let ok = m != 4 || tonex.ext_preset_alt_supported();
@@ -2291,7 +2396,7 @@ fn show_ext_cycle_config(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<
                         let cur_ci = (bank_colors[b] as usize) & 7;
                         egui::ComboBox::from_id_salt(("tonex_bank_col", b))
                             .selected_text(RichText::new(PALETTE_NAMES[cur_ci]).color(PALETTE_COLORS[cur_ci]))
-                            .width(74.0)
+                            .fit_width(ui, 74.0)
                             .show_ui(ui, |ui| {
                                 for ci in 0..7usize {
                                     if ui
@@ -2439,7 +2544,7 @@ fn split_inspector_card(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<I
             });
             if sp.split_type == 1 {
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                adaptive::row(ui, |ui| {
                     left_label(ui, 128.0, RichText::new("Crossover Freq").size(12.0));
                     let mut r = ui.add(rig::primary_slider(ui, &mut sp.xover_cc, 0..=127).show_value(false));
                     rig::reset_on_double_click(ui, &mut r, &mut sp.xover_cc, 64);
@@ -2532,7 +2637,7 @@ fn merge_inspector_card(
                     format!("{}% A + B", ((127 - v) as u32 * 100) / 63)
                 }
             };
-            ui.horizontal(|ui| {
+            adaptive::row(ui, |ui| {
                 left_label(ui, 128.0, RichText::new("A / B Blend").size(12.0));
                 let mut br = ui
                     .add(rig::primary_slider(ui, &mut sp.blend_cc, 0..=127).show_value(false))
@@ -2547,7 +2652,7 @@ fn merge_inspector_card(
                     ui.separator();
                 });
             });
-            ui.horizontal(|ui| {
+            adaptive::row(ui, |ui| {
                 left_label(ui, 128.0, RichText::new("Path A Level").size(12.0));
                 let mut r = ui.add(rig::primary_slider(ui, &mut sp.level_a, 0..=127).show_value(false));
                 rig::reset_on_double_click(ui, &mut r, &mut sp.level_a, 96);
@@ -2555,7 +2660,7 @@ fn merge_inspector_card(
                 rig::typable_u8(ui, "level_a", 64.0, &mut sp.level_a, 0..=127, lvl_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
                 knob_menu::attach(ui, &r, KNOB_BLK_EXT as usize, KNOB_EXT_SPLIT_LVL_A as usize, "Path A Level", out);
             });
-            ui.horizontal(|ui| {
+            adaptive::row(ui, |ui| {
                 left_label(ui, 128.0, RichText::new("Path A Pan").size(12.0));
                 let mut r = ui.add(rig::primary_slider(ui, &mut sp.pan_a, 0..=127).show_value(false));
                 rig::reset_on_double_click(ui, &mut r, &mut sp.pan_a, 64);
@@ -2563,7 +2668,7 @@ fn merge_inspector_card(
                 rig::typable_u8(ui, "pan_a", 64.0, &mut sp.pan_a, 0..=127, pan_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
                 knob_menu::attach(ui, &r, KNOB_BLK_EXT as usize, KNOB_EXT_SPLIT_PAN_A as usize, "Path A Pan", out);
             });
-            ui.horizontal(|ui| {
+            adaptive::row(ui, |ui| {
                 left_label(ui, 128.0, RichText::new("Path B Level").size(12.0));
                 let mut r = ui.add(rig::primary_slider(ui, &mut sp.level_b, 0..=127).show_value(false));
                 rig::reset_on_double_click(ui, &mut r, &mut sp.level_b, 96);
@@ -2571,7 +2676,7 @@ fn merge_inspector_card(
                 rig::typable_u8(ui, "level_b", 64.0, &mut sp.level_b, 0..=127, lvl_fmt, |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
                 knob_menu::attach(ui, &r, KNOB_BLK_EXT as usize, KNOB_EXT_SPLIT_LVL_B as usize, "Path B Level", out);
             });
-            ui.horizontal(|ui| {
+            adaptive::row(ui, |ui| {
                 left_label(ui, 128.0, RichText::new("Path B Pan").size(12.0));
                 let mut r = ui.add(rig::primary_slider(ui, &mut sp.pan_b, 0..=127).show_value(false));
                 rig::reset_on_double_click(ui, &mut r, &mut sp.pan_b, 64);
@@ -2625,6 +2730,7 @@ fn input_inspector_card(
                 ui.add_space(16.0);
                 level_meter(ui, "Guitar In", in_peak, active);
             });
+            crate::mic_permission::note(ui, "record your DI");
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -2733,7 +2839,7 @@ fn input_inspector_card(
                             ui.label(RichText::new("No saved DI riffs yet").size(11.0).color(theme::MUTED));
                         } else {
                             for riff in &saved_riffs {
-                                ui.horizontal(|ui| {
+                                adaptive::row(ui, |ui| {
                                     if ui.button(&riff.name).clicked() {
                                         out.push(Intent::Tonex(TonexIntent::DiLoopLoadPath(riff.path.clone())));
                                         ui.close_menu();
@@ -2755,12 +2861,12 @@ fn input_inspector_card(
                 if has_loop {
                     // Save / clear sit in the toolbar while a loop exists; the status moves to the trim row.
                     ui.separator();
-                    let name_r = ui.add(
-                        egui::TextEdit::singleline(&mut tonex.di_save_name)
-                            .desired_width(120.0)
-                            .hint_text("Save riff name…"),
-                    );
-                    let enter = name_r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = TextField::singleline(&mut tonex.di_save_name)
+                        .title("Riff name")
+                        .hint("Save riff name…")
+                        .with(|te| te.desired_width(120.0))
+                        .show(ui)
+                        .submitted;
                     if (ui.small_button("Save Riff").clicked() || enter) && !tonex.di_save_name.trim().is_empty() {
                         let nm = tonex.di_save_name.trim().to_string();
                         out.push(Intent::Tonex(TonexIntent::DiLoopSaveAs(nm)));
@@ -2833,10 +2939,12 @@ fn input_inspector_card(
                     let mut te = di.trim_end;
                     let di_step = (0.01 / total_secs.max(0.01)).clamp(0.0005, 0.05);
                     ui.label(RichText::new(format!("Start {:.2}s", ts * total_secs)).monospace().size(11.0).color(theme::MUTED));
+                    adaptive::fit_slider(ui, 0.0);
                     let mut r_s = ui.add(rig::primary_slider(ui, &mut ts, 0.0..=0.96).show_value(false).custom_formatter(|_, _| String::new()));
                     rig::reset_on_double_click(ui, &mut r_s, &mut ts, 0.0);
                     apply_wheel_f32(ui, &mut r_s, &mut ts, 0.0..=0.96, di_step);
                     ui.label(RichText::new(format!("End {:.2}s", te * total_secs)).monospace().size(11.0).color(theme::MUTED));
+                    adaptive::fit_slider(ui, 0.0);
                     let mut r_e = ui.add(rig::primary_slider(ui, &mut te, 0.04..=1.0).show_value(false).custom_formatter(|_, _| String::new()));
                     rig::reset_on_double_click(ui, &mut r_e, &mut te, 1.0);
                     apply_wheel_f32(ui, &mut r_e, &mut te, 0.04..=1.0, di_step);
@@ -2847,8 +2955,7 @@ fn input_inspector_card(
                     let mut g_db = di.gain_db;
                     ui.separator();
                     ui.label(RichText::new("DI Level:").size(11.0).color(theme::MUTED));
-                    let mut g_r = ui
-                        .add(egui::DragValue::new(&mut g_db).range(-12.0..=12.0).speed(0.2).fixed_decimals(1).suffix(" dB"))
+                    let mut g_r = drag_value(ui, &mut g_db, -12.0..=12.0, "DI level (dB)", |d| d.speed(0.2).fixed_decimals(1).suffix(" dB"))
                         .on_hover_text("Adjust looped DI level (-12 to +12 dB · scroll wheel: ±0.1 dB) to test cleaner or hotter pickup response");
                     apply_wheel_f32(ui, &mut g_r, &mut g_db, -12.0..=12.0, 0.1);
                     if g_r.changed() {
@@ -2885,6 +2992,7 @@ fn os_volume_row(
     }
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(crate::di_looper::OS_VOLUME_LABEL).size(11.0).color(theme::MUTED));
+        adaptive::fit_slider(ui, 44.0);
         let Some(v) = vol else {
             ui.label(RichText::new("device not found").size(11.0).color(theme::MUTED));
             return;
@@ -3018,7 +3126,7 @@ fn output_inspector_card(
                             let db = ((cc as u32 * 24 + 63) / 127) as f32 * 0.5;
                             format!("+{db:.1} dB")
                         };
-                        ui.horizontal(|ui| {
+                        adaptive::row(ui, |ui| {
                             left_label(ui, 128.0, RichText::new("Headphone Boost").size(12.0));
                             let mut br = ui
                                 .add(rig::primary_slider(ui, &mut boost_cc, 0..=127).show_value(false))
@@ -3357,8 +3465,10 @@ fn block_inspector_card(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             // Card Header — uniform 26px control height so bar, ON button, Type picker & Presets align cleanly
-            ui.horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = 26.0;
+            adaptive::row(ui, |ui| {
+                if !openrig_core::layout::get(ui.ctx()).touch {
+                    ui.spacing_mut().interact_size.y = 26.0;
+                }
                 let assignable = fx_is_assignable(blk);
                 let bar_h = if assignable { 26.0 } else { 30.0 };
                 let (bar, _) = ui.allocate_exact_size(vec2(5.0, bar_h), Sense::hover());
@@ -3408,7 +3518,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                     let prev_cat = cur_cat;
                     egui::ComboBox::from_id_salt(("tonex_fx_cat", blk))
                         .selected_text(block_category_title(cur_cat))
-                        .width(175.0)
+                        .fit_width(ui, 175.0)
                         .height(260.0)
                         .show_ui(ui, |ui| {
                             for cat_blk in tonex.offered_effect_types() {
@@ -3451,7 +3561,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                             ui.separator();
                             ui.label(RichText::new("My Favorites").size(10.5).strong().color(theme::OK));
                             for (name, m, p) in &user_favs {
-                                ui.horizontal(|ui| {
+                                adaptive::row(ui, |ui| {
                                     if ui.button(name).clicked() {
                                         out.push(Intent::Tonex(TonexIntent::ApplyFxPreset {
                                             block: blk,
@@ -3471,13 +3581,13 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         }
                         ui.separator();
                         ui.label(RichText::new("Save current as Favorite:").size(10.5).color(theme::MUTED));
-                        ui.horizontal(|ui| {
-                            let r = ui.add(
-                                egui::TextEdit::singleline(&mut tonex.fav_name_draft)
-                                    .desired_width(135.0)
-                                    .hint_text("Favorite name…"),
-                            );
-                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        adaptive::row(ui, |ui| {
+                            let enter = TextField::singleline(&mut tonex.fav_name_draft)
+                                .title("Favorite name")
+                                .hint("Favorite name…")
+                                .with(|te| te.desired_width(135.0))
+                                .show(ui)
+                                .submitted;
                             if (ui.small_button("Save").clicked() || enter) && !tonex.fav_name_draft.trim().is_empty() {
                                 let name = tonex.fav_name_draft.trim().to_string();
                                 tonex.fav_name_draft.clear();
@@ -3564,7 +3674,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         &tm::GATE_MODELS,
                         out,
                     );
-                    ui.horizontal(|ui| {
+                    adaptive::row(ui, |ui| {
                         let mut tone = tonex.fx_tone;
                         match unsaved::saved_fx_tone(ui.ctx()).filter(|t| t.gate_sidechain() != tone.gate_sidechain()) {
                             Some(saved) => {
@@ -3662,7 +3772,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                             };
                             fx_slider(ui, blk, 0, "Drop Tuning", fb.p[0], drop_fmt, out);
                             let cur_drop = ((fb.p[0] as u32 * 12 + 63) / 127) as u8;
-                            ui.horizontal(|ui| {
+                            adaptive::row(ui, |ui| {
                                 ui.add_space(132.0);
                                 if ui.small_button("Up (+1 st)").on_hover_text("Raise tuning by 1 semitone toward Standard").clicked() && cur_drop > 0 {
                                     let cc = (((cur_drop - 1) as u32 * 127 + 6) / 12) as u8;
@@ -3930,7 +4040,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         let prev_m = cur_m;
                         let amp_combo = egui::ComboBox::from_id_salt(("tonex_amp_model", blk))
                             .selected_text(amp_full_name(cur_m))
-                            .width(340.0)
+                            .fit_width(ui, 340.0)
                             .show_ui(ui, |ui| {
                                 let mut last_cat = "";
                                 for &&tm::ListedModel { model: id, name: full, group: cat, .. } in &tm::menu_order(&tm::AMP_MODELS) {
@@ -4059,7 +4169,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                         let sel_txt = if cur_m == 0 { custom_lbl.as_str() } else { cab_full_name(cur_m) };
                         let cab_combo = egui::ComboBox::from_id_salt(("tonex_cab_model", blk))
                             .selected_text(sel_txt)
-                            .width(360.0)
+                            .fit_width(ui, 360.0)
                             .show_ui(ui, |ui| {
                                 let mut last_cat = "";
                                 for &&tm::ListedModel { model: id, name: full, group: cat, .. } in &tm::menu_order(&tm::CAB_MODELS) {
@@ -4146,7 +4256,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                                                 }
                                             });
                                             ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
+                                            adaptive::row(ui, |ui| {
                                                 left_label(ui, 118.0, RichText::new("IR 1 ↔ IR 2 Blend").size(11.5));
                                                 let mut blend = mic_cfg.mic_blend;
                                                 let mut r = ui.add(rig::primary_slider(ui, &mut blend, 0..=127).show_value(false));
@@ -4199,13 +4309,13 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                     {
                         let mut mic_cfg = tonex.cab_mics[unit];
                         let prev_flags = mic_cfg.flags;
-                        ui.horizontal(|ui| {
+                        adaptive::row(ui, |ui| {
                             left_label(ui, 128.0, RichText::new("Cut Slopes").size(11.5).color(theme::MUTED));
                             ui.label(RichText::new("Low:").size(11.0).color(theme::MUTED));
                             let lo_s = CutSlope::from_bits(mic_cfg.lo_slope());
                             egui::ComboBox::from_id_salt(("cab_lo_slope", blk))
                                 .selected_text(lo_s.short_label())
-                                .width(64.0)
+                                .fit_width(ui, 64.0)
                                 .show_ui(ui, |ui| {
                                     for s in CutSlope::ALL {
                                         if ui.selectable_label(lo_s == s, s.label()).clicked() {
@@ -4218,7 +4328,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                             let hi_s = CutSlope::from_bits(mic_cfg.hi_slope());
                             egui::ComboBox::from_id_salt(("cab_hi_slope", blk))
                                 .selected_text(hi_s.short_label())
-                                .width(64.0)
+                                .fit_width(ui, 64.0)
                                 .show_ui(ui, |ui| {
                                     for s in CutSlope::ALL {
                                         if ui.selectable_label(hi_s == s, s.label()).clicked() {
@@ -4245,7 +4355,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                             eq_cfg.low_cut_slope = tonex.fx_tone.eq_lo_slope();
                             eq_cfg.high_cut_slope = tonex.fx_tone.eq_hi_slope();
                             if sub_m == 6 {
-                                ui.horizontal(|ui| {
+                                adaptive::row(ui, |ui| {
                                     inline_label(ui, RichText::new("Bands:").size(11.5).color(theme::MUTED));
                                     let mut is5 = (eq_cfg.flags & EQ_FLAG_PARAM5) != 0;
                                     let prev5 = is5;
@@ -4405,7 +4515,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                                 ms(max)
                             )
                         };
-                        ui.horizontal(|ui| {
+                        adaptive::row(ui, |ui| {
                             ui.add_space(132.0);
                             ui.label(RichText::new(text).size(11.0).color(theme::MUTED));
                         });
@@ -4418,7 +4528,7 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                     }
                     let mut tone = tonex.fx_tone;
                     let prev_tone = tone;
-                    ui.horizontal(|ui| {
+                    adaptive::row(ui, |ui| {
                         ui.add_space(132.0);
                         let mut kd = tone.dly_kill_dry();
                         let saved_kd = unsaved::saved_fx_tone(ui.ctx()).map(|t| t.dly_kill_dry()).filter(|&k| k != kd);
@@ -4543,7 +4653,8 @@ fn show_cab_dual_mic_studio(
             });
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            let compact = openrig_core::layout::get(ui.ctx()).compact();
+            adaptive::row(ui, |ui| {
                 // Interactive Speaker Cone + Draggable Dual-Mic Placement (126 x 126 px)
                 let (rect, cone_resp) = ui.allocate_exact_size(vec2(126.0, 126.0), Sense::click_and_drag());
                 let center = rect.center();
@@ -4622,7 +4733,12 @@ fn show_cab_dual_mic_studio(
                 }
                 p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, Color32::from_rgb(50, 54, 64)), egui::StrokeKind::Inside);
 
-                ui.add_space(6.0);
+                if compact {
+                    // A phone: the mics' settings under the cone, full width.
+                    ui.end_row();
+                } else {
+                    ui.add_space(6.0);
+                }
                 ui.vertical(|ui| {
                     // MIC 1 controls
                     ui.horizontal_wrapped(|ui| {
@@ -4633,7 +4749,7 @@ fn show_cab_dual_mic_studio(
                         }
                         egui::ComboBox::from_id_salt(("cab_mic1_type", unit))
                             .selected_text(MIC_NAMES[(cfg.mic1_type as usize) & 7])
-                            .width(185.0)
+                            .fit_width(ui, 185.0)
                             .show_ui(ui, |ui| {
                                 for i in mic_menu_order() {
                                     ui.selectable_value(&mut cfg.mic1_type, i as u8, MIC_NAMES[i]);
@@ -4679,7 +4795,7 @@ fn show_cab_dual_mic_studio(
                         };
                         egui::ComboBox::from_id_salt(("cab_mic2_type", unit))
                             .selected_text(m2_txt)
-                            .width(185.0)
+                            .fit_width(ui, 185.0)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut cfg.mic2_type, 0, "Off (Single Mic)");
                                 for i in mic_menu_order() {
@@ -4798,7 +4914,7 @@ fn wet_cuts_row(ui: &mut egui::Ui, id: impl std::hash::Hash, lo_cc: &mut u8, hi_
             ("Wet Low Cut", lo_cc, 0u8, &lo_fmt as &dyn Fn(u8) -> String, saved_lo),
             ("Wet High Cut", hi_cc, 127u8, &hi_fmt as &dyn Fn(u8) -> String, saved_hi),
         ] {
-            ui.horizontal(|ui| {
+            adaptive::row(ui, |ui| {
                 let saved = saved.filter(|&s| s != *val);
                 if saved.is_some() {
                     rig::unsaved::setting_label(ui, 128.0, lbl, 12.0, saved.map(fmt).as_deref());
@@ -4914,7 +5030,7 @@ fn fx_slider_limited(
     out: &mut Vec<Intent>,
 ) {
     let mut v = value;
-    ui.horizontal(|ui| {
+    adaptive::row(ui, |ui| {
         let saved = unsaved::saved_param(ui.ctx(), block, pidx, value);
         let lbl_r = rig::unsaved::setting_label(ui, 128.0, label, 12.0, saved.map(&fmt).as_deref());
         // Right-click on either parameter name or slider opens Pedal knob menu — primary_slider
@@ -5079,7 +5195,7 @@ fn cc_slider_fmt(
     out: &mut Vec<Intent>,
 ) {
     let mut v = value;
-    ui.horizontal(|ui| {
+    adaptive::row(ui, |ui| {
         let knob = unsaved::cc_setting(cc);
         if let Some((block, pidx)) = knob {
             knob_menu::remember_setting_name(ui.ctx(), block, pidx, label);
@@ -5124,14 +5240,21 @@ fn cc_slider_fmt(
 }
 
 fn level_meter(ui: &mut egui::Ui, label: &str, peak: f32, active: bool) {
-    ui.horizontal(|ui| {
+    let add = |ui: &mut egui::Ui| {
         ui.label(RichText::new(label).size(11.0).color(theme::MUTED));
         let (rect, _) = ui.allocate_exact_size(vec2(104.0, 11.0), Sense::hover());
         rig::paint_inline_vu(ui.painter(), rect, peak, active);
-    });
+    };
+    // A phone: straight into the card's wrapping header, so the meter wraps under the title.
+    if openrig_core::layout::get(ui.ctx()).compact() {
+        add(ui);
+    } else {
+        ui.horizontal(add);
+    }
 }
 
 fn show_pc_audio_section(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    crate::mic_permission::note(ui, "hear the ToneX One and re-amp through it");
     let mut dual_cfg = tonex.audio.to_dual_rig_config();
     let telemetry = tonex.audio_telemetry();
     let labels = AudioPanelLabels {

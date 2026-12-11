@@ -36,6 +36,9 @@ pub enum TonexAction {
     ToggleAutosave,
     /// Switch a block to a type with its own settings (on/off stays).
     SetBlockType { block: usize, model: u8 },
+    /// The previous (`forward: false`) or next preset, in the footswitch's order: the app works
+    /// out which slot that is (Stage view's ◀ / ▶).
+    StepPreset { forward: bool },
     /// An on/off function set to on or off (a mapping with "On/Off by value").
     SetSwitch(Switch, bool),
 }
@@ -97,6 +100,8 @@ pub fn press_action(target: &Target) -> Option<TonexAction> {
         Target::TonexLoopReverse { index } => TonexAction::ToggleLooperReverse(*index),
         Target::TonexLoopHalf { index } => TonexAction::ToggleLooperHalf(*index),
         Target::TonexSetBlockType { block, model } => TonexAction::SetBlockType { block: *block, model: *model },
+        Target::TonexPreviousPreset => TonexAction::StepPreset { forward: false },
+        Target::TonexNextPreset => TonexAction::StepPreset { forward: true },
         _ => return None,
     })
 }
@@ -497,6 +502,8 @@ mod tests {
             Target::TonexLoopStop { index: 1 },
             Target::TonexLoopClear { index: 2 },
             Target::TonexAutosave,
+            Target::TonexPreviousPreset,
+            Target::TonexNextPreset,
         ];
         for (i, t) in targets.iter().enumerate() {
             assert!(t.is_key_mappable() && t.is_tonex(), "{t:?}");

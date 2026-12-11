@@ -15,6 +15,9 @@
 //!   access and in-place xrun recovery, PipeWire / PulseAudio through ALSA's plugins for desktop
 //!   use (and as the fallback when the server holds a card), `SCHED_FIFO` worker threads (directly
 //!   or via rtkit, `rtkit` feature). Built without `alsa`, Linux gets a stub that lists nothing.
+//! - **Android:** AAudio in callback mode (low-latency performance mode, exclusive MMAP where
+//!   Android grants it, a latency tuner that grows buffers only on glitches), devices from
+//!   `AudioManager` with stable ids, the microphone permission ([`android`]).
 //! - **Adaptive Sample-Rate & Clock-Drift Compensation:** Lock-free SPSC ring buffer + 4-point
 //!   Catmull-Rom cubic fractional resampler steered by a PI loop keeps two independent quartz
 //!   hardware clocks locked cleanly with zero clicks, supporting arbitrary rate mismatches (e.g.
@@ -39,6 +42,15 @@ pub use backend::{device_volume, set_device_volume, DeviceVolume};
 /// How the audio threads' real-time request went (Linux: direct `SCHED_FIFO`, rtkit, or neither).
 #[cfg(all(target_os = "linux", feature = "alsa"))]
 pub use backend::{realtime_status, RealtimeStatus};
+/// Android-only pieces: the activity the permission prompt needs, the microphone permission, and
+/// live stream counters (see `backend::aaudio`).
+#[cfg(target_os = "android")]
+pub mod android {
+    pub use crate::backend::aaudio::{
+        open_app_settings, record_permission, record_permission_granted, request_record_permission,
+        set_activity, RecordPermission, StreamStats,
+    };
+}
 pub use bridge::{DualRigBridge, DualRigConfig, DualRigTelemetry};
 pub use pull::{CaptureSource, PullCapture, PullCaptureConfig};
 pub use push::{PushRender, PushRenderConfig};

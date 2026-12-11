@@ -174,18 +174,7 @@ pub fn create_snapshot(
 pub fn open_folder(data_dir: &Path) -> Result<PathBuf> {
     let dir = auto_backup_root(data_dir);
     std::fs::create_dir_all(&dir)?;
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(&dir).spawn();
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
-    }
+    crate::platform::open_folder(&dir).map_err(anyhow::Error::msg)?;
     Ok(dir)
 }
 

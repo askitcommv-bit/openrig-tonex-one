@@ -4,6 +4,9 @@ All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lit
 
 ## [v1.4.89] - 2026-12-11 (Bundled Firmware v1.3.57)
 
+### New
+- **Android app release (`OpenRig-for-ToneX-One-v1.4.89-android.1.apk`, arm64-v8a, Android 10+):** Full OpenRig for ToneX One on Android with adaptive phone and tablet layouts (`openrig-core 1.31.0`), native Android text dialogs and number pad, USB-OTG pedal link, Bluetooth LE MIDI controllers in the MIDI menu, TONE3000 cloud browser with built-in key, AAudio low-latency DI looper/monitor (`openrig-audio 1.8.0`), USB firmware Step 1 RAM boot (`tonex-sdp` over `openrig-usb`) + Steps 2/3 over USB MIDI, and SHA-256 verified in-app updates signed with the persistent OpenRig release key (16 KB page-aligned, `targetSdk 35`).
+
 ### Improved
 - **Cleaner Studio Plate and Cloud reverbs with 32-bit float tank and anti-aliasing.** Upgraded the Dattorro figure-of-eight reverb tank (`Studio Plate` and `Cloud`) from 16-bit half-float (`fp16`) with boxcar/linear resampling to a 32-bit `float` tank with 2nd-order 8.5 kHz Butterworth anti-aliasing and reconstruction filters, cutting 48 kHz high-frequency quantization hiss and ultrasonic mirror images by 58 dB (`-61.5 dB` -> `-119.5 dB`). Lifted internal tank headroom to `+/-4.0` (+12 dB) so hot amp/NAM signals no longer clip inside the feedback loop, trimmed output gain, and refined input bandwidth, damping, and modulation depth.
 

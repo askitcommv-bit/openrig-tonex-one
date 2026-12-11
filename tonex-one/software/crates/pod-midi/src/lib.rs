@@ -1,6 +1,8 @@
-//! ToneX One USB MIDI engine and external MIDI controller surface (e.g. Akai APC mini).
+//! ToneX One USB MIDI engine, and the maps and router of the external MIDI controller surface
+//! (e.g. Akai APC mini; the ports themselves are openrig-midi's).
 
-pub mod device;
+// External controllers are opened by openrig-midi's `MidiService` (every OS, Bluetooth included);
+// the app's `midi_surface` runs them. This crate keeps the ToneX map, router and pedal protocol.
 pub mod map;
 pub mod quick_setup;
 pub mod resample;

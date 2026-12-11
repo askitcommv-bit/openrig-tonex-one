@@ -1,0 +1,12 @@
+[package]
+name = "openrig-usb"
+description = "Hardware-agnostic OpenRig USB device access: list devices, ask for permission, claim interfaces, control / interrupt / bulk transfers, and HID reports over them. Android implementation (UsbManager through JNI); the same API for a desktop backend later"
+edition.workspace = true
+version = "0.1.0"
+license.workspace = true
+
+# Android only for now: android.hardware.usb through JNI and the Java helper in android/. On other
+# OSes every call returns `UsbError::Unsupported`, so apps can call it unconditionally.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"

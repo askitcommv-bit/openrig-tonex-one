@@ -42,13 +42,13 @@ jobs:
       - name: System deps (D-Bus / ALSA for zbus + midir)
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libasound2-dev pkg-config
 
-      - name: Test shared crates
+      - name: Test shared crates (incl. TONE3000's Linux crypto: core's pod-tone3000)
         working-directory: core
-        run: cargo test -p openrig-audio -p openrig-core
+        run: cargo test -p openrig-audio -p openrig-core -p openrig-usb -p pod-tone3000
 
-      - name: Test TONE3000 + MIDI + store (incl. Linux crypto)
+      - name: Test MIDI + store + SDP
         working-directory: tonex-one/software
-        run: cargo test --locked -p pod-tone3000 -p pod-midi -p pod-store
+        run: cargo test --locked -p pod-midi -p pod-store -p tonex-sdp
         env:
           # Publishable key optional for unit tests; empty is fine for crypto/oauth unit tests.
           TONE3000_PUBLISHABLE_KEY: ${{ secrets.TONE3000_PUBLISHABLE_KEY }}

@@ -50,11 +50,8 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
 
-    // Android: as wide as a phone held upright leaves room for (desktop windows are wider).
-    #[cfg(target_os = "android")]
+    // As wide as the window leaves room for: a phone held upright (desktop windows are wider).
     let card_w = CARD_W.min(ctx.screen_rect().width() - 2.0 * CARD_PAD - 32.0).max(240.0);
-    #[cfg(not(target_os = "android"))]
-    let card_w = CARD_W;
     // How a release is named: its tag; on Android its full build (`v1.4.81-android.3`).
     #[cfg(target_os = "android")]
     let shown = |info: &ReleaseInfo| updater.release_label(info);
@@ -103,12 +100,12 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
     let mut close_clicked = false;
     let mut action = None;
 
-    egui::Window::new("OpenRig Updater — by askit.fun")
+    crate::adaptive::sheet_window(crate::layout::get(ctx), ctx, egui::Window::new("OpenRig Updater — by askit.fun")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(card_w + 24.0)
+        .default_width(card_w + 24.0))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
 

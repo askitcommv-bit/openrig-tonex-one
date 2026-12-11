@@ -36,6 +36,10 @@ You might also need to run this command after you have allowed it in security se
 xattr -cr "/Applications/OpenRig for ToneX One.app"
 ```
 
+**Android 10 or later (arm64-v8a)**: full app with phone and tablet layouts, USB-OTG pedal control, Bluetooth LE MIDI controllers, TONE3000 browser, AAudio DI looper/monitor, USB firmware Step 1 RAM boot + Steps 2/3 over USB MIDI, and in-app SHA-256 verified updates.
+- `OpenRig-for-ToneX-One-v1.4.89-android.1.apk`
+- `OpenRig-for-ToneX-One-v1.4.89-android.1.apk.sha256`
+
 **Linux**: build from source (below).
 
 The app has a built-in updater: it checks this repository's releases and verifies the SHA-256 checksum before it installs anything. On Linux it fetches the release and rebuilds from your source folder.
@@ -57,9 +61,9 @@ The app has a built-in updater: it checks this repository's releases and verifie
 
 ## Repository Layout
 
-- [`tonex-one/software/`](tonex-one/software/) — Rust / `egui` desktop editor (`OpenRig for ToneX One`)
-- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) — Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.3.56`)
-- [`core/`](core/) — Shared hardware-agnostic Rust crates (`openrig-core`, `openrig-audio`, `openrig-midi`, `openrig-fx`, `openrig-nam`)
+- [`tonex-one/software/`](tonex-one/software/) - Rust / `egui` desktop & Android editor (`OpenRig for ToneX One`)
+- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) - Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.3.57`)
+- [`core/`](core/) - Shared hardware-agnostic Rust crates (`openrig-core`, `openrig-audio`, `openrig-midi`, `openrig-usb`, `openrig-fx`, `openrig-nam`, `pod-tone3000`)
 
 ## Build from Source
 
@@ -101,7 +105,7 @@ Because Linux distributions vary widely, prebuilt Linux binaries are not provide
      ```bash
      sudo pacman -S base-devel pkgconf alsa-lib dbus curl
      ```
-2. **Build** (optional smoke: `cargo test --locked --manifest-path tonex-one/software/Cargo.toml -p pod-tone3000` first):
+2. **Build** (optional smoke: `cargo test --manifest-path core/Cargo.toml -p pod-tone3000` first):
    ```bash
    cargo build --release --manifest-path tonex-one/software/Cargo.toml -p tonex-one-software
    ```

@@ -9,9 +9,13 @@ license.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
-midir = "0.10"
 # MMC (MIDI Machine Control) parsing and names, shared with every OpenRig app.
 openrig-midi.workspace = true
+
+# midir has no Android backend: there the pedal link opens through openrig-midi's port layer
+# (Android's MIDI API, `TonexMidi::connect_via`).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+midir = "0.10"
 
 [dev-dependencies]
 # tests/sysex_catalog.rs: checks the offered models against core's catalogue and writes the

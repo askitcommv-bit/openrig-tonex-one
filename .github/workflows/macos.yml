@@ -60,10 +60,10 @@ jobs:
         working-directory: core
         # No --locked: the public core/ is a library workspace without a Cargo.lock (the app's
         # own build below stays --locked on tonex-one/software/Cargo.lock).
-        run: cargo test -p openrig-audio -p openrig-core
+        run: cargo test -p openrig-audio -p openrig-core -p pod-tone3000
 
       - name: Test the app on macOS
-        run: cargo test --locked -p tonex-one-software -p pod-midi -p pod-store -p pod-tone3000
+        run: cargo test --locked -p tonex-one-software -p pod-midi -p pod-store
 
       - name: Import signing certificate
         env:

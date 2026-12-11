@@ -57,6 +57,18 @@ pub fn form_row<R>(
     let button_h =
         ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
     let h = choice_row_height(ui).max(button_h);
+    if crate::layout::get(ui.ctx()).compact() {
+        // A phone: the name over its choices, which wrap, so no row runs off the screen.
+        if !label.is_empty() {
+            ui.label(RichText::new(label).size(FORM_LABEL_TEXT).color(theme::MUTED));
+        }
+        return ui
+            .horizontal_wrapped(|ui| {
+                ui.spacing_mut().interact_size.y = h;
+                add(ui)
+            })
+            .inner;
+    }
     let w = ui.available_width();
     ui.allocate_ui_with_layout(
         vec2(w, h),

@@ -8,6 +8,7 @@ use crate::intent::Intent;
 use crate::theme;
 use crate::tonex::{TempoSubdiv, TonexIntent, TonexManager, TonexPreset};
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
+use pod_midi::map::Target;
 use pod_midi::router::TonexAction;
 use pod_midi::tonex::{
     fx_effective_block, fx_sub_model, CC_BASS, CC_GAIN, CC_MID, CC_PB_FOCUS, CC_TREBLE, CC_TUNER, CC_VOLUME, FX_CAB1, FX_CAB2, FX_DELAY,
@@ -38,9 +39,6 @@ fn shown_presets(tonex: &TonexManager) -> &[TonexPreset] {
 /// nearest slot in that direction that holds a preset (loaded on the pedal, or named when offline),
 /// wrapping around at the ends.
 pub fn neighbour_slot(tonex: &TonexManager, forward: bool) -> Option<u8> {
-    let cur = tonex.active_slot as usize;
-    let connected = tonex.is_connected();
-    let usable = |s: usize| slot_usable(tonex, connected, s);
     // The presets the footswitch can reach, in its order.
     let order: Vec<usize> = match footswitch(tonex) {
         Footswitch::AB => vec![tonex.ab_slot_a as usize, tonex.ab_slot_b as usize],
@@ -48,6 +46,31 @@ pub fn neighbour_slot(tonex: &TonexManager, forward: bool) -> Option<u8> {
         Footswitch::Stomp => (0..NUM_SLOTS).collect(),
         Footswitch::Looper | Footswitch::Pedalboard => return None,
     };
+    step_in(tonex, order, forward)
+}
+
+/// The previous / next preset for a controller or key mapped to it: as Stage view's ◀ / ▶
+/// ([`neighbour_slot`]), and through every slot in the modes whose footswitch steps through
+/// something else (Looper, Pedalboard).
+pub fn preset_step(tonex: &TonexManager, forward: bool) -> Option<u8> {
+    neighbour_slot(tonex, forward).or_else(|| match footswitch(tonex) {
+        Footswitch::Looper | Footswitch::Pedalboard => step_in(tonex, (0..NUM_SLOTS).collect(), forward),
+        _ => None,
+    })
+}
+
+/// Right-click (long-press on a touch screen) on ◀ / ▶: map a key or a controller button to
+/// previous / next preset (the map published this frame).
+fn map_step_button(resp: &egui::Response, forward: bool, out: &mut Vec<Intent>) {
+    let target = if forward { Target::TonexNextPreset } else { Target::TonexPreviousPreset };
+    super::midi_menu::attach_with_published(resp, target, out, |_, _| {});
+}
+
+/// The nearest usable slot from the active one in `order`, wrapping around.
+fn step_in(tonex: &TonexManager, order: Vec<usize>, forward: bool) -> Option<u8> {
+    let cur = tonex.active_slot as usize;
+    let connected = tonex.is_connected();
+    let usable = |s: usize| slot_usable(tonex, connected, s);
     let order: Vec<usize> = order.into_iter().map(|s| s.min(NUM_SLOTS - 1)).collect();
     let n = order.len();
     // From outside the cycle, NEXT goes to its first step and PREVIOUS to its last.
@@ -160,15 +183,28 @@ const CARD_BG: Color32 = Color32::from_rgb(17, 19, 25);
 const CARD_EDGE: Color32 = Color32::from_rgb(36, 40, 50);
 
 pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
-    egui::CentralPanel::default().frame(egui::Frame::default().fill(STAGE_BG).inner_margin(24.0)).show(ctx, |ui| {
+    let layout = openrig_core::layout::get(ctx);
+    let margin = if layout.compact() { 12.0 } else { 24.0 };
+    egui::CentralPanel::default().frame(egui::Frame::default().fill(STAGE_BG).inner_margin(margin)).show(ctx, |ui| {
         let slot = tonex.active_slot;
         let connected = tonex.is_connected();
         let (setlist, unknown) = shown_setlist(tonex);
 
-        // Top strip: setlist on the left; exit, tuner and status pills on the right.
-        ui.horizontal(|ui| {
+        // Top strip: setlist on the left; exit, tuner and status pills on the right. A phone held
+        // upright puts the setlist on a line of its own.
+        let setlist_row = |ui: &mut egui::Ui| {
             ui.label(RichText::new("SETLIST").size(13.0).strong().color(theme::MUTED));
             ui.label(RichText::new(&tonex.setlists[setlist].name).size(18.0).strong().color(theme::TEXT));
+        };
+        let stacked = layout.compact() && layout.portrait;
+        if stacked {
+            ui.horizontal(setlist_row);
+            ui.add_space(6.0);
+        }
+        ui.horizontal(|ui| {
+            if !stacked {
+                setlist_row(ui);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 if ui
@@ -252,8 +288,16 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
             return;
         }
 
-        let notes_h = (mid_rect.height() / 3.0).max(90.0);
-        let card_rect = egui::Rect::from_min_max(mid_rect.min, pos2(mid_rect.right(), mid_rect.bottom() - notes_h - gap));
+        let notes = shown_presets(tonex).get(slot as usize).map_or("", |p| p.notes.trim());
+        // A phone with no notes for this preset: the hint gets one small box (none at all on a
+        // phone on its side) and the card the rest.
+        let notes_h = match (layout.compact() && notes.is_empty(), mid_rect.height() < 240.0) {
+            (true, true) => 0.0,
+            (true, false) => 120.0,
+            _ => (mid_rect.height() / 3.0).max(90.0),
+        };
+        let card_gap = if notes_h > 0.0 { gap } else { 0.0 };
+        let card_rect = egui::Rect::from_min_max(mid_rect.min, pos2(mid_rect.right(), mid_rect.bottom() - notes_h - card_gap));
         let notes_rect = egui::Rect::from_min_max(pos2(mid_rect.left(), mid_rect.bottom() - notes_h), mid_rect.max);
         let (led, _) = slot_pedal_led_color(tonex, slot);
         let name_size = (card_rect.width() / 12.0).min(card_rect.height() / 5.0).clamp(34.0, 92.0);
@@ -266,7 +310,9 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
         }
 
         // Notes: what the player wrote for this preset, as large as reads comfortably.
-        let notes = shown_presets(tonex).get(slot as usize).map_or("", |p| p.notes.trim());
+        if notes_h <= 0.0 {
+            return;
+        }
         let mut ui = region(ui, notes_rect);
         card().show(&mut ui, |ui| {
             ui.set_width(ui.available_width());
@@ -275,7 +321,10 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
             ui.add_space(6.0);
             if notes.is_empty() {
                 ui.label(
-                    RichText::new("No notes yet. In the editor, right-click the preset and pick Notes…")
+                    RichText::new(layout.hint(
+                        "No notes yet. In the editor, right-click the preset and pick Notes…",
+                        "No notes yet. In the editor, long-press the preset (or tap its ⋯) and pick Notes…",
+                    ))
                         .size(18.0)
                         .italics()
                         .color(theme::MUTED),
@@ -632,33 +681,39 @@ fn footswitch_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
                     let caption = if forward { format!("NEXT  ▶{step}") } else { format!("◀  PREVIOUS{step}") };
                     let hover =
                         if forward { "Next step, as a footswitch tap (Space / → / Page Down)" } else { "Previous step (← / Page Up)" };
-                    if slot_btn(ui, w, &caption, target, false).on_hover_text(hover).clicked() {
+                    let resp = slot_btn(ui, w, &caption, target, false).on_hover_text(hover);
+                    if resp.clicked() {
                         if let Some(s) = target {
                             out.push(Intent::Tonex(TonexIntent::SelectSlot(s)));
                         }
                     }
+                    map_step_button(&resp, forward, out);
                 }
             }
             Footswitch::Stomp => {
                 let side = split(3.0) * 1.1;
                 let mid = full - 2.0 * (side + gap);
                 let prev = neighbour_slot(tonex, false);
-                if slot_btn(ui, side, "◀  PREVIOUS   ·   ALT + HOLD", prev, false).on_hover_text("← / Page Up").clicked() {
+                let resp = slot_btn(ui, side, "◀  PREVIOUS   ·   ALT + HOLD", prev, false).on_hover_text("← / Page Up");
+                if resp.clicked() {
                     if let Some(s) = prev {
                         out.push(Intent::Tonex(TonexIntent::SelectSlot(s)));
                     }
                 }
+                map_step_button(&resp, false, out);
                 let title = if tonex.bypass { "Bypassed" } else { "Rig active" };
                 let lit = tonex.bypass.then_some(theme::WARN);
                 if big_button(ui, mid, "TAP: BYPASS", None, title, lit, true).on_hover_text("Space / B").clicked() {
                     out.push(Intent::Tonex(TonexIntent::ToggleBypass));
                 }
                 let next = neighbour_slot(tonex, true);
-                if slot_btn(ui, side, "NEXT  ▶   ·   HOLD", next, false).on_hover_text("→ / Page Down").clicked() {
+                let resp = slot_btn(ui, side, "NEXT  ▶   ·   HOLD", next, false).on_hover_text("→ / Page Down");
+                if resp.clicked() {
                     if let Some(s) = next {
                         out.push(Intent::Tonex(TonexIntent::SelectSlot(s)));
                     }
                 }
+                map_step_button(&resp, true, out);
             }
             Footswitch::Looper => {
                 let w = split(3.0);
@@ -721,6 +776,8 @@ fn big_button(
     enabled: bool,
 ) -> egui::Response {
     let h = 124.0;
+    // A phone: the text scales down with a narrow button so the names still fit (desktop: 1).
+    let k = if openrig_core::layout::get(ui.ctx()).compact() { (w / 300.0).clamp(0.55, 1.0) } else { 1.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), if enabled { Sense::click() } else { Sense::hover() });
     let hovered = enabled && resp.hovered();
     let p = ui.painter();
@@ -733,16 +790,16 @@ fn big_button(
     let edge = lit.map_or(Stroke::new(1.0_f32, CARD_EDGE), |c| Stroke::new(2.0_f32, c));
     p.rect_stroke(rect, CornerRadius::same(16), edge, egui::StrokeKind::Inside);
 
-    let pad = 20.0;
+    let pad = 20.0 * k;
     let cap_col = lit.unwrap_or(Color32::from_rgb(170, 176, 190));
-    let cap = fit_galley(ui, caption, 28.0, cap_col, w - pad * 2.0);
+    let cap = fit_galley(ui, caption, 28.0 * k, cap_col, w - pad * 2.0);
     bold_galley(p, pos2(rect.center().x - cap.size().x / 2.0, rect.top() + 16.0), &cap, cap_col);
     let mut job = egui::text::LayoutJob::default();
     if let Some((n, c)) = &num {
-        job.append(n, 0.0, egui::TextFormat::simple(egui::FontId::monospace(26.0), *c));
+        job.append(n, 0.0, egui::TextFormat::simple(egui::FontId::monospace(26.0 * k), *c));
     }
     let title_col = if enabled { Color32::WHITE } else { theme::MUTED };
-    job.append(title, 0.0, egui::TextFormat::simple(egui::FontId::proportional(30.0), title_col));
+    job.append(title, 0.0, egui::TextFormat::simple(egui::FontId::proportional(30.0 * k), title_col));
     job.wrap = egui::text::TextWrapping::truncate_at_width(w - pad * 2.0);
     let galley = ui.fonts(|f| f.layout_job(job));
     ui.painter().galley(pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 66.0), galley, Color32::WHITE);
@@ -885,6 +942,28 @@ mod tests {
         m.looper_sel = 1;
         assert!(matches!(tap_intent(&m), Some(Intent::ControlAction(TonexAction::LooperTap(1)))));
         assert!(step_intent(&m, true).is_none(), "the looper's footswitch doesn't change presets");
+    }
+
+    /// A controller's or key's previous / next preset steps as Stage view's ◀ / ▶, and through
+    /// every preset in the modes whose footswitch steps through something else.
+    #[test]
+    fn previous_and_next_preset_mappings_follow_the_footswitch_order() {
+        let mut m = mgr();
+        for s in [2, 9, 14] {
+            m.presets_mut()[s].name = format!("Song {s}");
+        }
+        m.active_slot = 14;
+        assert_eq!((preset_step(&m, true), preset_step(&m, false)), (Some(2), Some(9)), "Stomp: as ◀ / ▶");
+        for looper_or_pedalboard in [3, 4] {
+            m.stomp_mode = looper_or_pedalboard;
+            assert_eq!(neighbour_slot(&m, true), None);
+            assert_eq!((preset_step(&m, true), preset_step(&m, false)), (Some(2), Some(9)), "mode {looper_or_pedalboard}: every preset");
+        }
+        m.stomp_mode = 0;
+        m.ab_slot_a = 2;
+        m.ab_slot_b = 9;
+        m.active_slot = 2;
+        assert_eq!(preset_step(&m, true), Some(9), "A/B: the other one");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pod-store", "crates/pod-device", "crates/pod-midi", "crates/pod-tone3000", "app"]
+members = ["crates/pod-store", "crates/pod-device", "crates/pod-midi", "crates/tonex-sdp", "app", "android"]
 
 [workspace.package]
 edition = "2021"
@@ -11,10 +11,12 @@ license = "MIT OR Apache-2.0"
 pod-store = { path = "crates/pod-store" }
 pod-device = { path = "crates/pod-device" }
 pod-midi = { path = "crates/pod-midi" }
-pod-tone3000 = { path = "crates/pod-tone3000" }
+pod-tone3000 = { path = "../../core/crates/pod-tone3000" }
+tonex-sdp = { path = "crates/tonex-sdp" }
 openrig-audio = { path = "../../core/crates/openrig-audio" }
 openrig-core = { path = "../../core/crates/openrig-core" }
 openrig-midi = { path = "../../core/crates/openrig-midi" }
+openrig-usb = { path = "../../core/crates/openrig-usb" }
 # The effect catalogue only (no audio engine): the source of the public sysex-catalog.json.
 openrig-fx = { path = "../../core/crates/openrig-fx", default-features = false }
 serde = { version = "1", features = ["derive"] }

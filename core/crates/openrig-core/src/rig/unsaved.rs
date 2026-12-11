@@ -44,6 +44,7 @@ pub fn setting_label(ui: &mut egui::Ui, width: f32, text: &str, size: f32, saved
         let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(pos, galley, UNSAVED);
     }
+    crate::adaptive::fit_slider(ui, 64.0);
     resp.on_hover_text(format!("Saved: {saved}"))
 }
 

@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OpenRig for ToneX One on Android: the full app (the `app` crate). versionCode / versionName,
+     minSdk and targetSdk are set by core/packaging/android/build-apk.ps1 (aapt2 link). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="fun.askit.openrig.tonexone">
+
+    <!-- The pedal link: Android's MIDI service (USB MIDI class devices, no USB permission). -->
+    <uses-feature android:name="android.software.midi" android:required="true" />
+    <!-- egui draws with OpenGL ES 3 (glow). -->
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <!-- The DI looper, re-amp and the monitor record the ToneX One's USB input, which Android
+         gates behind the microphone permission (openrig-audio asks for it). No mic needed. -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- Network: core's HTTP on Android (update check, supporters wall, TONE3000), and the
+         TONE3000 sign-in's loopback listener the browser returns to. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- In-app updates (core 1.27.0): install the downloaded APK; silent once the app is installer of record. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+    <!-- Optional light haptic feedback (core 1.28.0 platform::haptic). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Bluetooth MIDI controllers (openrig-midi's OpenRigBluetooth): find and connect them.
+         Android 12+: "Nearby devices", never used for location. Before: location for scans. -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+
+    <application
+        android:label="OpenRig for ToneX One"
+        android:icon="@mipmap/ic_launcher"
+        android:hasCode="true"
+        android:extractNativeLibs="false"
+        android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+
+        <!-- The app is Rust (eframe on android-activity). Core's OpenRigActivity, a NativeActivity,
+             adds the Java side (file picker, browser, Back); the APK also carries openrig-midi's
+             MIDI and Bluetooth helpers. No orientation lock: phones and portrait tablets too.
+             configChanges: the activity is never recreated (that would lose a file dialog's
+             answer). -->
+        <activity
+            android:name="fun.askit.openrig.core.OpenRigActivity"
+            android:label="OpenRig for ToneX One"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:enableOnBackInvokedCallback="true"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode">
+            <meta-data android:name="android.app.lib_name" android:value="tonex_one_software" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Links into the app (core's platform::app_link / take_links): the TONE3000 page
+                 after signing in comes back here (fun.askit.openrig.tonexone://tone3000). The
+                 scheme is the package name, so no other app claims it. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="fun.askit.openrig.tonexone" />
+            </intent-filter>
+            <!-- The firmware updater's Step 1: the pedal's NXP SDP loader (1FC9:0135). Listing it
+                 here lets Android offer this app when the loader appears, and "Always" in that
+                 dialog grants USB permission for good (tonex-sdp opens it through openrig-usb). -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_loader_filter" />
+        </activity>
+
+        <!-- Core's DocumentsProvider: the app's own files (presets, backups, captures) as a storage
+             location in the system Files app ("Open Auto-Backups Folder" opens it there). -->
+        <provider
+            android:name="fun.askit.openrig.core.OpenRigDocuments"
+            android:authorities="fun.askit.openrig.tonexone.openrig.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+    </application>
+</manifest>

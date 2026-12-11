@@ -5,6 +5,8 @@
 //! The settings ([`IoAudioConfig`]) are saved by the app; the panel only edits them. Device lists
 //! come from the app, listed off the UI thread.
 
+use crate::adaptive::FitWidth;
+
 use eframe::egui::{self, RichText, Stroke, Vec2};
 use openrig_audio::{AudioEndpoint, BufferPreference, ChannelMix, LatencyMode, RouteTelemetry};
 use serde::{Deserialize, Serialize};
@@ -93,7 +95,7 @@ fn device_combo(ui: &mut egui::Ui, salt: &str, width: f32, current: &mut Option<
         || if current.is_some() { "(device not connected)".to_string() } else { default_label.to_string() },
         |d| d.name.clone(),
     );
-    egui::ComboBox::from_id_salt(salt).width(width).selected_text(shown).truncate().show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(salt).fit_width(ui, width).selected_text(shown).truncate().show_ui(ui, |ui| {
         if ui.selectable_label(current.is_none(), default_label).clicked() {
             *current = None;
             changed = true;
@@ -172,7 +174,7 @@ pub fn io_driver_rows(ui: &mut egui::Ui, salt: &str, cfg: &mut IoAudioConfig) ->
     let mut r = IoAudioResponse::default();
     ui.horizontal_wrapped(|ui| {
         caption(ui, "Engine:");
-        egui::ComboBox::from_id_salt(format!("{salt}_mode")).width(185.0).selected_text(cfg.latency_mode.label()).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt(format!("{salt}_mode")).fit_width(ui, 185.0).selected_text(cfg.latency_mode.label()).show_ui(ui, |ui| {
             for &m in LatencyMode::available() {
                 if ui.selectable_label(cfg.latency_mode == m, m.label()).clicked() && cfg.latency_mode != m {
                     cfg.latency_mode = m;
@@ -181,7 +183,7 @@ pub fn io_driver_rows(ui: &mut egui::Ui, salt: &str, cfg: &mut IoAudioConfig) ->
             }
         });
         caption(ui, "Buffer:");
-        egui::ComboBox::from_id_salt(format!("{salt}_buf")).width(110.0).selected_text(cfg.buffer_preference.label()).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt(format!("{salt}_buf")).fit_width(ui, 110.0).selected_text(cfg.buffer_preference.label()).show_ui(ui, |ui| {
             for b in BUFFERS {
                 if ui.selectable_label(cfg.buffer_preference == b, b.label()).clicked() && cfg.buffer_preference != b {
                     cfg.buffer_preference = b;

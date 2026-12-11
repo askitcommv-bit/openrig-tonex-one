@@ -36,6 +36,8 @@ pub struct CoreShell {
     /// The UI preferences as last written to disk (see [`crate::ui_prefs`]).
     ui_prefs_saved: UiPrefs,
     last_prefs_save: Instant,
+    /// A screenshot run is capturing (it owns the zoom: one pixel per point).
+    capturing: bool,
 }
 
 impl CoreShell {
@@ -57,6 +59,7 @@ impl CoreShell {
             last_window_save: Instant::now(),
             ui_prefs_saved: UiPrefs::default(),
             last_prefs_save: Instant::now(),
+            capturing: false,
         }
     }
 
@@ -230,48 +233,20 @@ impl CoreShell {
     }
 
     /// Renders the right-aligned footer controls (`by askit.fun | Updates | <shortcuts_hint>`).
+    /// On touch screens the zoom read-out moves to [`Self::show_size_row`] (in the app's "more" sheet).
     pub fn show_footer_right(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         shortcuts_hint: &str,
     ) {
-        let update_status = self.updater.status();
+        let touch = crate::layout::get(ctx).touch;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.hyperlink_to(
-                RichText::new("by askit.fun")
-                    .size(11.5)
-                    .strong()
-                    .color(theme::CYAN),
-                "https://askit.fun",
-            )
-            .on_hover_text("Visit askit.fun");
-            ui.separator();
-            let (upd_lbl, upd_col) = match &update_status {
-                #[cfg(not(target_os = "android"))]
-                UpdateStatus::Available(info) => (format!("Update {}", info.tag), theme::OK),
-                #[cfg(target_os = "android")]
-                UpdateStatus::Available(info) => (format!("Update {}", self.updater.status_label(info)), theme::OK),
-                #[cfg(target_os = "android")]
-                UpdateStatus::ReadyToInstall { .. } => ("Install update".to_string(), theme::OK),
-                #[cfg(target_os = "android")]
-                UpdateStatus::Installing { .. } => ("Updating…".to_string(), theme::CYAN),
-                UpdateStatus::Checking => ("Checking…".to_string(), theme::CYAN),
-                UpdateStatus::Downloading { .. }
-                | UpdateStatus::ReadyToRestart { .. }
-                | UpdateStatus::Building { .. } => ("Updating…".to_string(), theme::CYAN),
-                UpdateStatus::Built { .. } => ("Restart to update".to_string(), theme::OK),
-                _ => ("Updates".to_string(), theme::MUTED),
-            };
-            if ui
-                .add(egui::Button::new(RichText::new(upd_lbl).size(11.5).color(upd_col)).frame(false))
-                .on_hover_text("Check for OpenRig software updates on GitHub")
-                .clicked()
-            {
-                self.open_updater(ctx);
+            self.footer_links_rtl(ui, ctx);
+            if !touch {
+                ui.separator();
+                self.show_zoom_control(ui, ctx);
             }
-            ui.separator();
-            self.show_zoom_control(ui, ctx);
             // The hint takes only the room the status on the left leaves (elided with "…", or
             // gone when there is almost none), so a long status message never runs under it.
             if !shortcuts_hint.is_empty() && ui.available_width() > 80.0 {
@@ -280,6 +255,51 @@ impl CoreShell {
                     .on_hover_text(shortcuts_hint);
             }
         });
+    }
+
+    /// `Updates | by askit.fun`, right-aligned: the end of the status bar, for the footer of a
+    /// sheet or menu on screens that have no status bar (phones).
+    pub fn show_footer_links(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.footer_links_rtl(ui, ctx));
+        });
+    }
+
+    /// `by askit.fun`, then `Updates` to its left (in a right-to-left layout).
+    fn footer_links_rtl(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let update_status = self.updater.status();
+        ui.hyperlink_to(
+            RichText::new("by askit.fun")
+                .size(11.5)
+                .strong()
+                .color(theme::CYAN),
+            "https://askit.fun",
+        )
+        .on_hover_text("Visit askit.fun");
+        ui.separator();
+        let (upd_lbl, upd_col) = match &update_status {
+            #[cfg(not(target_os = "android"))]
+            UpdateStatus::Available(info) => (format!("Update {}", info.tag), theme::OK),
+            #[cfg(target_os = "android")]
+            UpdateStatus::Available(info) => (format!("Update {}", self.updater.status_label(info)), theme::OK),
+            #[cfg(target_os = "android")]
+            UpdateStatus::ReadyToInstall { .. } => ("Install update".to_string(), theme::OK),
+            #[cfg(target_os = "android")]
+            UpdateStatus::Installing { .. } => ("Updating…".to_string(), theme::CYAN),
+            UpdateStatus::Checking => ("Checking…".to_string(), theme::CYAN),
+            UpdateStatus::Downloading { .. }
+            | UpdateStatus::ReadyToRestart { .. }
+            | UpdateStatus::Building { .. } => ("Updating…".to_string(), theme::CYAN),
+            UpdateStatus::Built { .. } => ("Restart to update".to_string(), theme::OK),
+            _ => ("Updates".to_string(), theme::MUTED),
+        };
+        if ui
+            .add(egui::Button::new(RichText::new(upd_lbl).size(11.5).color(upd_col)).frame(false))
+            .on_hover_text("Check for OpenRig software updates on GitHub")
+            .clicked()
+        {
+            self.open_updater(ctx);
+        }
     }
 
     /// Renders the one-time sidebar Welcome card if not yet dismissed.
@@ -405,9 +425,10 @@ impl CoreShell {
                 }
             }
         }
+        crate::layout::publish(ctx);
         // Ctrl − / + / 0 (egui's own zoom keys) change the zoom: keep it in range and remember it.
         let zoom = ctx.zoom_factor();
-        if (zoom - ui_prefs::get(ctx).zoom).abs() > 0.001 {
+        if !self.capturing && (zoom - ui_prefs::get(ctx).zoom).abs() > 0.001 {
             ui_prefs::set_zoom(ctx, zoom);
         }
         if !self.demo_mode && self.last_prefs_save.elapsed() >= Duration::from_millis(400) {
@@ -427,7 +448,8 @@ impl CoreShell {
 
     /// The UI zoom read-out for the status bar: click for − / 100 % / +.
     fn show_zoom_control(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let zoom = ctx.zoom_factor();
+        // The remembered zoom (the same as egui's, except while a screenshot run owns the zoom).
+        let zoom = ui_prefs::get(ctx).zoom;
         let pct = (zoom * 100.0).round() as i32;
         let col = if pct == 100 { theme::MUTED } else { theme::CYAN };
         let btn = ui
@@ -447,6 +469,32 @@ impl CoreShell {
                 }
                 if ui.add_enabled(zoom < ui_prefs::MAX_ZOOM - 0.001, egui::Button::new(RichText::new(" + ").strong())).on_hover_text("Larger (Ctrl +)").clicked() {
                     ui_prefs::set_zoom(ctx, zoom + 0.1);
+                }
+            });
+        });
+    }
+
+    /// "Interface size  −  100 %  +" as a row, finger-sized: the status bar's zoom read-out for a
+    /// touch screen's "more" sheet. Remembered like the zoom.
+    pub fn show_size_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let zoom = ui_prefs::get(ctx).zoom;
+        let pct = (zoom * 100.0).round() as i32;
+        let side = crate::layout::get(ctx).target().max(ui.spacing().interact_size.y);
+        ui.horizontal(|ui| {
+            ui.label("Interface size");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let btn = |ui: &mut egui::Ui, text: &str, enabled: bool| {
+                    ui.add_enabled(enabled, egui::Button::new(RichText::new(text).strong()).min_size(egui::vec2(side, side)))
+                };
+                if btn(ui, "+", zoom < ui_prefs::MAX_ZOOM - 0.001).clicked() {
+                    ui_prefs::set_zoom(ctx, zoom + 0.1);
+                }
+                let col = if pct == 100 { theme::TEXT } else { theme::CYAN };
+                if ui.add(egui::Button::new(RichText::new(format!("{pct}%")).color(col)).frame(false).min_size(egui::vec2(56.0, side))).clicked() {
+                    ui_prefs::set_zoom(ctx, 1.0);
+                }
+                if btn(ui, "−", zoom > ui_prefs::MIN_ZOOM + 0.001).clicked() {
+                    ui_prefs::set_zoom(ctx, zoom - 0.1);
                 }
             });
         });
@@ -518,11 +566,13 @@ struct OpenRigHost<R: RigModule> {
     shell: CoreShell,
     rig: R,
     ctx: egui::Context,
+    /// Screenshot runs only (`OPENRIG_SHOT_PNG`).
+    shot: Option<crate::shot::ShotCapture>,
 }
 
 impl<R: RigModule> OpenRigHost<R> {
     /// `persist_window`: remember the window's geometry (desktop).
-    fn new(cc: &eframe::CreationContext<'_>, meta: AppMeta, persist_window: bool) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, meta: AppMeta, persist_window: bool, shot_size: Option<[f32; 2]>) -> Self {
         theme::apply(&cc.egui_ctx);
         crate::wake::set(&cc.egui_ctx);
         let mut shell = CoreShell::new(meta);
@@ -540,7 +590,9 @@ impl<R: RigModule> OpenRigHost<R> {
         if !shell.demo_mode && shell.updater.supported() {
             shell.updater.start_check(cc.egui_ctx.clone(), true);
         }
-        Self { shell, rig, ctx: cc.egui_ctx.clone() }
+        let shot = if shell.demo_mode { crate::shot::ShotCapture::from_env(shot_size) } else { None };
+        shell.capturing = shot.is_some();
+        Self { shell, rig, ctx: cc.egui_ctx.clone(), shot }
     }
 
     /// Android's Back: the top core modal, else the app, else to the background (never finish).
@@ -559,6 +611,9 @@ impl<R: RigModule> eframe::App for OpenRigHost<R> {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(shot) = self.shot.as_mut() {
+            shot.frame(ctx);
+        }
         self.shell.begin_frame(ctx);
         #[cfg(target_os = "android")]
         if crate::android::back::take() {
@@ -597,7 +652,8 @@ pub fn run_app<R: RigModule>(viewport_size_override: Option<[f32; 2]>) -> eframe
 
     let mut base_vp = egui::ViewportBuilder::default()
         .with_title(meta.window_title())
-        .with_min_inner_size(meta.min_window_size);
+        // Screenshot runs may ask for a phone-sized window, below the app's desktop minimum.
+        .with_min_inner_size(if viewport_size_override.is_some() { [100.0, 100.0] } else { meta.min_window_size });
     if let Some(icon) = R::icon() {
         base_vp = base_vp.with_icon(icon);
     }
@@ -615,7 +671,7 @@ pub fn run_app<R: RigModule>(viewport_size_override: Option<[f32; 2]>) -> eframe
     eframe::run_native(
         &app_name,
         options,
-        Box::new(move |cc| Ok(Box::new(OpenRigHost::<R>::new(cc, meta, true)))),
+        Box::new(move |cc| Ok(Box::new(OpenRigHost::<R>::new(cc, meta, true, viewport_size_override)))),
     )
 }
 
@@ -641,7 +697,7 @@ pub fn run_app_android<R: RigModule>(app: crate::android::AndroidApp) -> eframe:
     let r = eframe::run_native(
         &app_name,
         options,
-        Box::new(move |cc| Ok(Box::new(OpenRigHost::<R>::new(cc, meta, false)))),
+        Box::new(move |cc| Ok(Box::new(OpenRigHost::<R>::new(cc, meta, false, None)))),
     );
     if let Err(e) = &r {
         log::error!("eframe: {e}");

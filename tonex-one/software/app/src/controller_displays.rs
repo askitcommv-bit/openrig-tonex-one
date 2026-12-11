@@ -3,30 +3,26 @@
 //! templates, the change tracking and the window; this module feeds it what's playing and sends).
 //!
 //! Sending never blocks the UI: other outputs go through `openrig_midi::MidiOut`, started only
-//! once an output is set up, and the controller this app already reads from gets its bytes on its
-//! own open output (on Windows a port opens for one program at a time).
+//! once an output is set up, and a controller this app already reads from gets its bytes on its
+//! own open output, through the MIDI service (on Windows a port opens for one program at a time).
 
 use openrig_core::controller_display::{display_window, DisplayFeed, DisplaySend, DisplaySettings, DisplayVars};
-use openrig_midi::device::base_name;
 use openrig_midi::{MidiOut, PortFilter, Waker};
 use std::path::PathBuf;
 
 const FILE: &str = "controller_displays.json";
 
-/// The controller this app reads from, if one is connected: its name and how to send on its own
-/// output (bytes for it go there, not through a second connection).
-pub type ControllerOut<'a> = Option<(&'a str, &'a mut dyn FnMut(&[u8]) -> bool)>;
+/// The controllers this app reads from: sends bytes meant for a display port through that
+/// controller's own open output and says `true`, or `false` when the port isn't one of them.
+pub type ControllerOut<'a> = Option<&'a mut dyn FnMut(&str, &[u8]) -> bool>;
 
-/// Runs `f` with `midi`'s controller as a [`ControllerOut`].
+/// Runs `f` with `midi`'s controllers as a [`ControllerOut`].
 pub fn with_controller<R>(midi: &mut Option<crate::midi_surface::MidiSurface>, f: impl FnOnce(ControllerOut) -> R) -> R {
     match midi.as_mut() {
-        Some(m) => match m.controller_name().map(str::to_string) {
-            Some(name) => {
-                let mut send = |b: &[u8]| m.send_raw(b);
-                f(Some((name.as_str(), &mut send)))
-            }
-            None => f(None),
-        },
+        Some(m) => {
+            let mut send = |port: &str, b: &[u8]| m.send_to_port(port, b);
+            f(Some(&mut send))
+        }
         None => f(None),
     }
 }
@@ -98,11 +94,9 @@ impl Displays {
 
     fn send(&mut self, sends: Vec<DisplaySend>, mut controller: ControllerOut) {
         for s in sends {
-            match controller.as_mut() {
-                Some((name, send)) if base_name(name) == base_name(&s.port) => {
-                    send(&s.bytes);
-                }
-                _ => self.out().send(&s.port, s.bytes),
+            let ours = controller.as_mut().is_some_and(|send| send(&s.port, &s.bytes));
+            if !ours {
+                self.out().send(&s.port, s.bytes);
             }
         }
     }

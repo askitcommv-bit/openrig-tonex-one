@@ -241,7 +241,7 @@ fn header(
     cmd: &mut impl FnMut(LooperCommand),
     decorate: &mut impl FnMut(LooperWidget, &Response),
 ) {
-    ui.horizontal(|ui| {
+    crate::adaptive::row(ui, |ui| {
         crate::rig::inline_label(ui, RichText::new("Looper").strong());
         ui.add_space(6.0);
         let mut sel = snap.selected;
@@ -303,7 +303,7 @@ fn loop_card(
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
 
             // Name (click: select) and state with length.
-            ui.horizontal(|ui| {
+            crate::adaptive::row(ui, |ui| {
                 let name = ui
                     .add(egui::Label::new(RichText::new(format!("Loop {}", i + 1)).strong()).sense(Sense::click()))
                     .on_hover_text("Select this loop");
@@ -325,7 +325,7 @@ fn loop_card(
 
             // Tap / Stop / Clear: one row, equal widths.
             let bw = ((iw - 2.0 * 6.0) / 3.0).floor();
-            ui.horizontal(|ui| {
+            crate::adaptive::row(ui, |ui| {
                 let tap = ui
                     .add_sized([bw, ROW_H], Button::new(RichText::new(tap_label(l.state, snap.restart)).color(tap_color(l.state, snap.restart))))
                     .on_hover_text(hover(help.tap, help));
@@ -351,7 +351,7 @@ fn loop_card(
             match snap.modes {
                 LoopModes::Available => {
                     let mw = ((iw - 6.0) / 2.0).floor();
-                    ui.horizontal(|ui| {
+                    crate::adaptive::row(ui, |ui| {
                         for (on, text, tip, widget) in [
                             (l.reverse, "Reverse", help.reverse, LooperWidget::Reverse(i)),
                             (l.half_speed, "Half speed", help.half_speed, LooperWidget::HalfSpeed(i)),
@@ -412,7 +412,7 @@ fn loop_card(
 
 /// Label, slider, value. `tone_range`: a tone band (+/- dB, flat in the middle) instead of a level.
 fn level_row(ui: &mut Ui, label: &str, value: &mut u8, slider_w: f32, tip: &str, tone_range: Option<f32>) -> Response {
-    ui.horizontal(|ui| {
+    crate::adaptive::row(ui, |ui| {
         ui.add_sized([LABEL_W, ROW_H], egui::Label::new(RichText::new(label).small().color(theme::MUTED)));
         ui.spacing_mut().slider_width = slider_w;
         let mut r = ui.add(crate::rig::primary_slider(ui, value, 0..=127).show_value(false)).on_hover_text(tip);

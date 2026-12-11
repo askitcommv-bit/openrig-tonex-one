@@ -282,11 +282,30 @@ fn draw_flow(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, densit
     }
 }
 
+/// Narrowest a serial tile gets on a phone.
+const COMPACT_CARD_MIN_W: f32 = 96.0;
+
+/// Width of a serial-chain tile: [`CARD_W`], except on a compact (phone) window too narrow for
+/// three of them, where tiles narrow (to no less than [`COMPACT_CARD_MIN_W`]) so three fit a row.
+fn serial_card_w(avail_w: f32, compact: bool) -> f32 {
+    let fits = |w: f32| (((avail_w - BUS_PAD * 2.0) + ARROW_W) / (w + ARROW_W)).floor();
+    if !compact || fits(CARD_W) >= 3.0 {
+        return CARD_W;
+    }
+    let three = ((avail_w - BUS_PAD * 2.0) - 2.0 * ARROW_W) / 3.0;
+    if three >= COMPACT_CARD_MIN_W {
+        three.floor().min(CARD_W)
+    } else {
+        CARD_W
+    }
+}
+
 fn serial(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, d: FlowDensity) -> FlowMetrics {
     let (card_h, row_gap) = (d.card_h(), d.row_gap());
     let total_tiles = view.blocks.len() + 2;
     let avail_w = ui.available_width().max(CARD_W * 2.0 + ARROW_W + BUS_PAD * 2.0);
-    let cols = (((avail_w - BUS_PAD * 2.0) + ARROW_W) / (CARD_W + ARROW_W)).floor().clamp(2.0, total_tiles as f32) as usize;
+    let card_w = serial_card_w(avail_w, crate::layout::get(ui.ctx()).compact());
+    let cols = (((avail_w - BUS_PAD * 2.0) + ARROW_W) / (card_w + ARROW_W)).floor().clamp(2.0, total_tiles as f32) as usize;
     let num_rows = total_tiles.div_ceil(cols);
     let total_h = num_rows as f32 * card_h + (num_rows.saturating_sub(1)) as f32 * row_gap;
     let (flow_rect, _) = ui.allocate_exact_size(vec2(avail_w, total_h), Sense::hover());
@@ -295,9 +314,9 @@ fn serial(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, d: FlowDe
     let tile_rect_for = |idx: usize| -> egui::Rect {
         let r = idx / cols;
         let c = idx % cols;
-        let x = flow_rect.left() + BUS_PAD + c as f32 * (CARD_W + ARROW_W);
+        let x = flow_rect.left() + BUS_PAD + c as f32 * (card_w + ARROW_W);
         let y = flow_rect.top() + r as f32 * (card_h + row_gap);
-        egui::Rect::from_min_size(pos2(x, y), vec2(CARD_W, card_h))
+        egui::Rect::from_min_size(pos2(x, y), vec2(card_w, card_h))
     };
 
     // Arrows and wrap-back buses first, so the tiles sit on top of them.
@@ -695,4 +714,21 @@ pub fn paint_inline_vu(painter: &egui::Painter, rect: egui::Rect, peak: f32, act
         painter.rect_filled(fill_rect, CornerRadius::same(3), col);
     }
     painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(0.8_f32, Color32::from_rgb(48, 52, 62)), egui::StrokeKind::Inside);
+}
+
+#[cfg(test)]
+mod card_width_tests {
+    use super::*;
+
+    #[test]
+    fn phone_tiles_narrow_to_fit_three_a_row_and_other_windows_keep_theirs() {
+        // A 412-point phone leaves about 388 for the chain.
+        let w = serial_card_w(388.0, true);
+        assert!((COMPACT_CARD_MIN_W..CARD_W).contains(&w), "{w}");
+        let cols = (((388.0 - BUS_PAD * 2.0) + ARROW_W) / (w + ARROW_W)).floor();
+        assert_eq!(cols, 3.0);
+        assert_eq!(serial_card_w(388.0, false), CARD_W, "a narrow desktop chain is unchanged");
+        assert_eq!(serial_card_w(1200.0, true), CARD_W, "room for three already");
+        assert_eq!(serial_card_w(300.0, true), CARD_W, "too narrow for three readable tiles: two a row");
+    }
 }

@@ -46,6 +46,39 @@ pub fn apply(ctx: &egui::Context) {
     install_fallback_fonts(ctx);
 }
 
+/// Finger-sized controls and larger text for touch screens ([`crate::layout`] applies it once,
+/// on top of [`apply`]). Text sized explicitly in the views keeps its size; default text, buttons,
+/// sliders, check boxes, combo boxes and menus grow.
+pub fn apply_touch(ctx: &egui::Context) {
+    use egui::{FontFamily, FontId, TextStyle};
+    ctx.style_mut(|s| {
+        let sp = &mut s.spacing;
+        sp.interact_size = egui::vec2(44.0, 36.0);
+        sp.button_padding = egui::vec2(12.0, 8.0);
+        sp.item_spacing = egui::vec2(8.0, 8.0);
+        sp.slider_width = 160.0;
+        sp.icon_width = 20.0;
+        sp.icon_width_inner = 11.0;
+        sp.icon_spacing = 8.0;
+        sp.combo_height = 320.0;
+        sp.menu_margin = egui::Margin::same(8);
+        sp.scroll.bar_width = 8.0;
+        sp.scroll.floating_allocated_width = 0.0;
+        s.text_styles = [
+            (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
+        ]
+        .into();
+        // Tooltips need a hover: none on a touch screen.
+        s.interaction.show_tooltips_only_when_still = true;
+    });
+    // A finger moves a little while it taps.
+    ctx.options_mut(|o| o.input_options.max_click_dist = 12.0);
+}
+
 /// Registers system UI/symbol fallback fonts after egui's bundled `Ubuntu-Light` / `Hack` so
 /// arrows (`→`, `↔`), carets (`▾`, `▴`), drag handles (`⋮`), transport icons (`●`, `▶`, `■`),
 /// and warning glyphs (`⚠`) render cleanly instead of missing-glyph tofu boxes (`□`).

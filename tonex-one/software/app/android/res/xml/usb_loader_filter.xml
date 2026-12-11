@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The ToneX One's firmware loader: the NXP i.MX RT boot ROM's SDP over USB HID (VID 0x1FC9,
+     PID 0x0135, in decimal here). The pedal's normal mode is USB MIDI, which needs no filter. -->
+<resources>
+    <usb-device vendor-id="8137" product-id="309" />
+</resources>

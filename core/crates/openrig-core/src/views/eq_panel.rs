@@ -5,6 +5,7 @@
 //! standard MIDI SysEx with zero 7-bit bit-packing overhead.
 
 use super::eq_spectrum::{self, Smoothed, SpectrumFeed, SpectrumShow};
+use crate::adaptive::FitWidth;
 use crate::theme;
 use crate::widgets::{apply_wheel_u8, apply_wheel_u8_distinct, wheel_steps};
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke};
@@ -857,10 +858,15 @@ fn show_graphic_ui(
 
     // 2. Crisp vertical graphic EQ faders (5 or 10 bands)
     let fader_h = 128.0_f32;
-    let total_w = ui.available_width().max(380.0);
-    let col_w = ((total_w - 36.0) / n_bands as f32).clamp(34.0, 86.0);
+    let col_w = if crate::layout::get(ui.ctx()).compact() {
+        // A phone: every fader on one row (the scale column and 2 pt gaps taken out first).
+        ((ui.available_width() - 32.0 - 2.0 * n_bands as f32) / n_bands as f32).clamp(24.0, 86.0)
+    } else {
+        let total_w = ui.available_width().max(380.0);
+        ((total_w - 36.0) / n_bands as f32).clamp(34.0, 86.0)
+    };
 
-    ui.horizontal(|ui| {
+    crate::adaptive::row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
 
         // Left dB scale column (+12 / 0 / -12)
@@ -1174,14 +1180,14 @@ fn show_parametric_ui(
         ISO_10_FREQS_HZ[sel]
     };
     let def_q = if mode == EqPanelMode::Parametric3 { 38 } else { 50 };
-    ui.horizontal(|ui| {
+    crate::adaptive::row(ui, |ui| {
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Freq", sel + 1)).size(12.0).color(bcol));
         let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.bands[sel].freq_cc, 0..=127).show_value(false));
         crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.bands[sel].freq_cc, hz_to_freq_cc(def_hz));
         apply_wheel_u8(ui, &mut r, &mut cfg.bands[sel].freq_cc, 0..=127, 1);
         crate::rig::typable_u8(ui, ("eq_freq", sel), 72.0, &mut cfg.bands[sel].freq_cc, 0..=127, |v| fmt_freq_hz(freq_cc_to_hz(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
     });
-    ui.horizontal(|ui| {
+    crate::adaptive::row(ui, |ui| {
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Gain", sel + 1)).size(12.0));
         let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.bands[sel].gain_cc, 0..=127).show_value(false));
         crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.bands[sel].gain_cc, 64);
@@ -1190,7 +1196,7 @@ fn show_parametric_ui(
         });
         crate::rig::typable_u8(ui, ("eq_gain", sel), 72.0, &mut cfg.bands[sel].gain_cc, 0..=127, |v| fmt_db(gain_cc_to_db(v)), |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED));
     });
-    ui.horizontal(|ui| {
+    crate::adaptive::row(ui, |ui| {
         eq_left_label(ui, 128.0, RichText::new(format!("Band {} Q (Width)", sel + 1)).size(12.0));
         let mut r = ui.add(crate::rig::primary_slider(ui, &mut cfg.bands[sel].q_cc, 0..=127).show_value(false));
         crate::rig::reset_on_double_click(ui, &mut r, &mut cfg.bands[sel].q_cc, def_q);
@@ -1226,7 +1232,7 @@ pub fn cut_sliders_saved(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, saved: Opt
         ("Low Cut", "Removes lows below this · double-click: Off", &mut cfg.low_cut_cc, &mut cfg.low_cut_slope, LOW_CUT_OFF, low_cut_hz as fn(u8) -> Option<f32>, saved_lo),
         ("High Cut", "Removes highs above this · double-click: Off", &mut cfg.high_cut_cc, &mut cfg.high_cut_slope, HIGH_CUT_OFF, high_cut_hz as fn(u8) -> Option<f32>, saved_hi),
     ] {
-        ui.horizontal(|ui| {
+        crate::adaptive::row(ui, |ui| {
             let saved = saved.filter(|s| *s != (*value, *slope_bits));
             let saved_text = saved.map(|(v, sl)| format!("{} · {}", cut_label(fmt(v)), CutSlope::from_bits(sl).label()));
             crate::rig::unsaved::setting_label(ui, 128.0, label, 12.0, saved_text.as_deref());
@@ -1240,7 +1246,7 @@ pub fn cut_sliders_saved(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, saved: Opt
             let cur_slope = CutSlope::from_bits(*slope_bits);
             egui::ComboBox::from_id_salt(ui.id().with(("eq_cut_slope", label)))
                 .selected_text(cur_slope.short_label())
-                .width(64.0)
+                .fit_width(ui, 64.0)
                 .show_ui(ui, |ui| {
                     for s in CutSlope::ALL {
                         if ui.selectable_label(cur_slope == s, s.label()).clicked() {
@@ -1255,7 +1261,7 @@ pub fn cut_sliders_saved(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, saved: Opt
 
 fn show_eq_footer_controls(ui: &mut egui::Ui, cfg: &mut MultiBandEqCfg, _accent: Color32, saved: Option<&MultiBandEqCfg>) {
     cut_sliders_saved(ui, cfg, saved);
-    ui.horizontal(|ui| {
+    crate::adaptive::row(ui, |ui| {
         let saved_lvl = saved.map(|s| s.level_cc).filter(|l| *l != cfg.level_cc);
         let saved_text = saved_lvl.map(|l| fmt_db(gain_cc_to_db(l)));
         crate::rig::unsaved::setting_label(ui, 128.0, "Output Level", 12.0, saved_text.as_deref());

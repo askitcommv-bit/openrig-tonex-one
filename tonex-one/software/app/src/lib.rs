@@ -1,0 +1,84 @@
+//! OpenRig for ToneX One: the app as a library. The desktop binary (`main.rs`) calls
+//! [`run_desktop`]; on Android, `scripts/build-android-app.ps1` links this crate as the APK's native
+//! library (`libtonex_one_software.so`) and the activity enters at [`android_main`].
+
+mod app;
+mod auto_backup;
+mod controller_displays;
+mod demo_scenes;
+mod di_looper;
+mod file_requests;
+mod flash_backup;
+mod flash_ops;
+mod fx_favorites;
+mod intent;
+mod key_map;
+mod mic_permission;
+mod midi_surface;
+mod pedal_session;
+mod sdp;
+mod tone3000;
+mod tonex;
+mod tonex_artists;
+mod tonex_audio;
+mod tonex_bundle;
+mod views;
+
+// Core's file requests (feature "files") and OS helpers, as `crate::files` / `crate::platform`.
+use openrig_core::{files, platform};
+use openrig_core::theme;
+
+const LEGACY_TONEX_FILES: &[&str] = &[
+    "tonex_presets.json",
+    "tonex_presets.json.bak",
+    "tonex_fx_favorites.json",
+    "key_mappings.json",
+    "tonex_window_state.json",
+    "tonex_window_state.ui.json",
+    "tone3000-key.txt",
+    "tone3000-session.bin",
+    "supporters.json",
+    "support_state.json",
+    "tuning-lock.txt",
+    "windows-sound.json",
+    "sound-device-off",
+];
+
+const LEGACY_TONEX_DIRS: &[&str] = &["backups", "midi", "tone3000", "imported", "di_loops"];
+
+/// The desktop app (Windows, macOS, Linux): moves a pre-v1.4.50 data folder into place, then runs
+/// the window.
+pub fn run_desktop() -> eframe::Result {
+    if demo_scenes::active_scene().is_some() {
+        // Screenshots show demo data only: nothing the user saved, and nothing of theirs written.
+        openrig_core::store::use_empty_data_root("openrig-shot-data");
+    } else {
+        let _ = openrig_core::store::migrate_legacy_dir(
+            &pod_store::legacy_data_dir(),
+            &pod_store::data_dir(),
+            LEGACY_TONEX_FILES,
+            LEGACY_TONEX_DIRS,
+            &["tonex_presets.json", "tonex_presets.json.bak"],
+        );
+    }
+    openrig_core::run_app::<app::TonexOneRig>(demo_scenes::viewport_size_override())
+}
+
+/// The APK's entry point (android-activity calls it on the app's main thread). Core does the
+/// rest: logging, panic hook and crash log, the data folder, screen-on, MIDI's activity, insets
+/// and Back; it also logs how the app ended.
+#[cfg(target_os = "android")]
+#[no_mangle]
+fn android_main(app: openrig_core::android::AndroidApp) {
+    let _ = openrig_core::run_app_android::<app::TonexOneRig>(app);
+}
+
+#[cfg(test)]
+mod data_dir_tests {
+    use openrig_core::RigModule;
+
+    #[test]
+    fn meta_data_dir_matches_pod_store_under_openrig_tonex_one() {
+        assert_eq!(crate::app::TonexOneRig::meta().data_dir(), pod_store::data_dir());
+    }
+}

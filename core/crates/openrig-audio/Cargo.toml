@@ -1,8 +1,8 @@
 [package]
 name = "openrig-audio"
-description = "Modular ultra-low-latency cross-device audio router (WASAPI Exclusive / IAudioClient3 Shared on Windows, Core Audio HAL on macOS, direct ALSA hw: + PipeWire/PulseAudio with SCHED_FIFO/rtkit on Linux, adaptive clock-drift resampler) for OpenRig apps"
+description = "Modular ultra-low-latency cross-device audio router (WASAPI Exclusive / IAudioClient3 Shared on Windows, Core Audio HAL on macOS, direct ALSA hw: + PipeWire/PulseAudio with SCHED_FIFO/rtkit on Linux, AAudio on Android, adaptive clock-drift resampler) for OpenRig apps"
 edition.workspace = true
-version = "1.6.0"
+version = "1.8.0"
 license.workspace = true
 
 [dependencies]
@@ -31,6 +31,13 @@ libc = { version = "0.2", optional = true }
 dbus = { version = "0.9", optional = true }
 # Reads `pactl -f json` to find the sound server's node for a busy `hw:` card.
 serde_json = { workspace = true, optional = true }
+
+# AAudio is a system library (libaaudio.so, linked directly); devices and the microphone
+# permission go through JNI on system classes.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+libc = "0.2"
 
 [features]
 default = ["alsa", "rtkit"]

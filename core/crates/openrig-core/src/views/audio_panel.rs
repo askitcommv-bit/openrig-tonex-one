@@ -4,6 +4,8 @@
 //! ASIO-class WASAPI Exclusive / IAudioClient3 Shared monitoring, buffer controls, Bluetooth
 //! latency warnings, and live clock-drift/xrun telemetry in ~10 lines of code.
 
+use crate::adaptive::FitWidth;
+
 use crate::theme;
 use eframe::egui::{self, RichText};
 use openrig_audio::{
@@ -92,7 +94,7 @@ pub fn show_dual_rig_panel(
             .unwrap_or("(Select output device)");
         egui::ComboBox::from_id_salt(format!("{salt}_listen_out"))
             .selected_text(selected_out_name)
-            .width(220.0)
+            .fit_width(ui, 220.0)
             .show_ui(ui, |ui| {
                 for dev in outputs {
                     let is_sel = cfg.output_device_id.as_deref() == Some(dev.id.as_str());
@@ -175,7 +177,7 @@ pub fn show_dual_rig_panel(
             let prev_mode = cfg.latency_mode;
             egui::ComboBox::from_id_salt(format!("{salt}_latency_mode"))
                 .selected_text(cfg.latency_mode.label())
-                .width(185.0)
+                .fit_width(ui, 185.0)
                 .show_ui(ui, |ui| {
                     for &candidate in LatencyMode::available() {
                         ui.selectable_value(&mut cfg.latency_mode, candidate, candidate.label());
@@ -189,7 +191,7 @@ pub fn show_dual_rig_panel(
             let prev_buf = cfg.buffer_preference;
             egui::ComboBox::from_id_salt(format!("{salt}_buffer_pref"))
                 .selected_text(cfg.buffer_preference.label())
-                .width(110.0)
+                .fit_width(ui, 110.0)
                 .show_ui(ui, |ui| {
                     for candidate in [
                         BufferPreference::AutoLowest,
@@ -270,7 +272,7 @@ pub fn show_dual_rig_panel(
                 .unwrap_or("(Select guitar interface)");
             egui::ComboBox::from_id_salt(format!("{salt}_input_src"))
                 .selected_text(selected_in_name)
-                .width(210.0)
+                .fit_width(ui, 210.0)
                 .show_ui(ui, |ui| {
                     for dev in inputs {
                         let is_sel = cfg.input_device_id.as_deref() == Some(dev.id.as_str());

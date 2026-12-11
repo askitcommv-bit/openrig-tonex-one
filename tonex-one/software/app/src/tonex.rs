@@ -10,6 +10,7 @@ use eframe::egui;
 use openrig_core::views::eq_panel::MultiBandEqCfg;
 use openrig_core::views::eq_spectrum::{SpectrumFeed, SpectrumFrame};
 use crate::pedal_session::PedalSession;
+use crate::intent::Intent;
 use pod_midi::router::TonexAction;
 use pod_midi::tonex_out::{self, OutMode, Output};
 use pod_midi::tonex_tempo::{self as tempo, TapCounter};
@@ -817,6 +818,20 @@ impl PresetBank {
 /// How the status line starts while the pedal switches its USB audio device (and reconnects).
 const USB_SWITCH_STATUS: &str = "Switching the pedal to";
 
+/// A file picked in a dialog a [`TonexIntent`] asked for (`PickCaptureFile`, `ExportPreset`…),
+/// with what to do with it. The answer comes in a later intent, as on Android the picker answers
+/// frames later (see [`crate::file_requests`]).
+pub enum PickedFile {
+    Capture { slot: u8, nam_unit: u8, path: PathBuf },
+    Ir { slot: u8, cab_unit: u8, path: PathBuf },
+    ExportPreset { slot: u8, path: PathBuf },
+    ImportPreset { slot: u8, path: PathBuf },
+    ExportSetlist(PathBuf),
+    ImportSetlist(PathBuf),
+    ExportFullBackup(PathBuf),
+    ImportFullBackup(PathBuf),
+}
+
 pub enum TonexIntent {
     Reconnect,
     SelectSlot(u8),
@@ -926,6 +941,8 @@ pub enum TonexIntent {
     ImportSetlist,
     ExportFullBackup,
     ImportFullBackup,
+    /// The file a dialog above asked for was picked: carry on with it.
+    FilePicked(PickedFile),
     OpenAutoBackupsFolder,
     LoadArtistSetlist,
     // Signal-flow FX clipboard & dynamic block type assignment (FW v1.2.6+)
@@ -3569,6 +3586,9 @@ impl TonexManager {
                     self.apply(TonexIntent::SetAutosave(!a.enabled));
                 }
             }
+            // Which slot is previous / next depends on the footswitch mode, as Stage view steps:
+            // the app turns it into a `SelectSlot` (`app.rs` `run_control_action`).
+            TonexAction::StepPreset { .. } => {}
         }
     }
 
@@ -4058,10 +4078,13 @@ impl TonexManager {
                 Some(IrPrompt::LongIr { slot, .. } | IrPrompt::MemoryFull { slot, .. }) => UndoKind::ForgetSlot(*slot),
                 None => UndoKind::Keep,
             },
-            TonexIntent::PickCaptureFile { slot, .. }
-            | TonexIntent::PickIrFile { slot, .. }
-            | TonexIntent::ImportPreset(slot) => UndoKind::ForgetIfChanged(Some(*slot)),
-            TonexIntent::ImportSetlist | TonexIntent::ImportFullBackup => UndoKind::ForgetIfChanged(None),
+            // The dialogs only ask (`PickCaptureFile`…: nothing changes); the file picked changes things.
+            TonexIntent::FilePicked(
+                PickedFile::Capture { slot, .. } | PickedFile::Ir { slot, .. } | PickedFile::ImportPreset { slot, .. },
+            ) => UndoKind::ForgetIfChanged(Some(*slot)),
+            TonexIntent::FilePicked(PickedFile::ImportSetlist(_) | PickedFile::ImportFullBackup(_)) => {
+                UndoKind::ForgetIfChanged(None)
+            }
             TonexIntent::SwapSlots { .. }
             | TonexIntent::PushAllSaved
             | TonexIntent::LoadArtistSetlist => UndoKind::ForgetAll,
@@ -4748,14 +4771,11 @@ impl TonexManager {
                 }
             }
             TonexIntent::PickCaptureFile { slot, nam_unit } => {
-                let mut dlg = rfd::FileDialog::new().add_filter("NAM A2 Capture", &["nam", "namb"]);
-                if let Some(dir) = self.nam_history.last_dir.as_deref().filter(|d| Path::new(d).is_dir()) {
-                    dlg = dlg.set_directory(dir);
-                }
-                if let Some(path) = dlg.pick_file() {
-                    let path_str = path.to_string_lossy().into_owned();
-                    self.upload_file_unit(slot, nam_unit, &path_str);
-                }
+                let last_dir = self.nam_history.last_dir.clone();
+                crate::file_requests::open("Load NAM capture", "NAM A2 Capture", &["nam", "namb"])
+                    .start_dir(last_dir)
+                    .keep_copy()
+                    .then(move |path| Intent::Tonex(TonexIntent::FilePicked(PickedFile::Capture { slot, nam_unit, path })));
             }
             TonexIntent::UploadCaptureFile { slot, nam_unit, path } => {
                 self.upload_file_unit(slot, nam_unit, &path);
@@ -4780,14 +4800,11 @@ impl TonexManager {
                 self.status = Some(format!("Cleared NAM 2 on slot {}", slot + 1));
             }
             TonexIntent::PickIrFile { slot, cab_unit } => {
-                let mut dlg = rfd::FileDialog::new().add_filter("Cabinet Impulse Response (.wav)", &["wav", "WAV"]);
-                if let Some(dir) = self.ir_history.last_dir.as_deref().filter(|d| Path::new(d).is_dir()) {
-                    dlg = dlg.set_directory(dir);
-                }
-                if let Some(path) = dlg.pick_file() {
-                    let path_str = path.to_string_lossy().into_owned();
-                    self.request_ir_load(slot, cab_unit, path_str);
-                }
+                let last_dir = self.ir_history.last_dir.clone();
+                crate::file_requests::open("Load IR", "Cabinet Impulse Response (.wav)", &["wav", "WAV"])
+                    .start_dir(last_dir)
+                    .keep_copy()
+                    .then(move |path| Intent::Tonex(TonexIntent::FilePicked(PickedFile::Ir { slot, cab_unit, path })));
             }
             TonexIntent::IrPromptAnswer(choice) => self.answer_ir_prompt(choice),
             TonexIntent::ClearIr { slot, cab_unit } => {
@@ -5400,7 +5417,7 @@ impl TonexManager {
                 if let Some(dev) = self.device.as_mut() {
                     let _ = dev.reboot_to_sdp();
                 }
-                self.device = None;
+                close_after_reboot(self.device.take());
                 self.clear_fw_status();
                 self.status = Some("Rebooted ToneX One into SDP mode".into());
             }
@@ -5412,7 +5429,7 @@ impl TonexManager {
                 if let Some(dev) = self.device.as_mut() {
                     let _ = dev.reboot_to_installed();
                 }
-                self.device = None;
+                close_after_reboot(self.device.take());
                 self.clear_fw_status();
                 self.status = Some(format!("Restarting ToneX One with {what}"));
             }
@@ -5519,172 +5536,42 @@ impl TonexManager {
                 Err(e) => self.error = Some(format!("Could not load DI riff: {e}")),
             },
             TonexIntent::DiLoopImportWav => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Dry Guitar DI Riff (.wav)", &["wav", "WAV"])
-                    .pick_file()
-                {
-                    self.apply(TonexIntent::DiLoopLoadPath(path));
-                }
+                crate::file_requests::open("Load DI riff", "Dry Guitar DI Riff (.wav)", &["wav", "WAV"])
+                    .then(|path| Intent::Tonex(TonexIntent::DiLoopLoadPath(path)));
             }
             TonexIntent::DiLoopDeleteSaved(path) => {
                 self.di_looper.delete_saved(&path);
             }
             TonexIntent::ExportPreset(slot) => {
                 let s = (slot & 0x0F) as usize;
-                let mut preset = self.presets()[s].clone();
-                if slot == self.active_slot {
-                    preset.gain = self.gain;
-                    preset.bass = self.bass;
-                    preset.mid = self.mid;
-                    preset.treble = self.treble;
-                    preset.volume = self.volume;
-                    preset.color_idx = self.color_idx;
-                    preset.route_mode = self.route_mode;
-                    preset.chain_order = self.chain_order;
-                    preset.block_lane = self.block_lane;
-                    preset.split = self.split;
-                    preset.cab_mics = self.cab_mics;
-                    preset.eq_ext = self.eq_ext;
-                    preset.knobs = self.knobs;
-                    preset.knob_mode = Some(self.knob_mode);
-                    preset.fx = self.fx;
-                }
+                let preset = self.preset_for_export(slot);
                 let def_name = if preset.name.trim().is_empty() {
                     format!("Slot_{:02}.txpreset", s + 1)
                 } else {
                     format!("{}.txpreset", preset.name.trim())
                 };
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(&def_name)
-                    .add_filter("ToneX One Preset Bundle", &["txpreset", "json"])
-                    .save_file()
-                {
-                    match crate::tonex_bundle::export_preset(&path, preset) {
-                        Ok(n) => {
-                            self.error = None;
-                            self.status = Some(format!(
-                                "Exported preset ({n} embedded NAM/IR file(s)) -> {}",
-                                path.file_name().and_then(|s| s.to_str()).unwrap_or("preset")
-                            ));
-                        }
-                        Err(e) => self.error = Some(format!("Export preset failed: {e}")),
-                    }
-                }
+                crate::file_requests::save("Export preset", def_name, "ToneX One Preset Bundle", &["txpreset", "json"])
+                    .then(move |path| Intent::Tonex(TonexIntent::FilePicked(PickedFile::ExportPreset { slot, path })));
             }
             TonexIntent::ImportPreset(slot) => {
-                let s = slot & 0x0F;
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("ToneX One Preset Bundle", &["txpreset", "json"])
-                    .pick_file()
-                {
-                    match crate::tonex_bundle::import_bundle(&path) {
-                        Ok((crate::tonex_bundle::BundlePayload::Preset { preset }, n)) => {
-                            let name = preset.name.clone();
-                            self.presets_mut()[s as usize] = preset;
-                            self.unsaved_drafts[s as usize] = None;
-                            self.save_bank();
-                            if self.device.is_some() {
-                                let _ = self.push_preset_to_hw(s, true);
-                                if s == self.active_slot {
-                                    if let Some(dev) = self.device.as_mut() {
-                                        let _ = dev.select_slot(s);
-                                        let _ = dev.ping();
-                                        let _ = dev.request_fx_state();
-                                    }
-                                    self.baseline = None;
-                                }
-                            }
-                            self.error = None;
-                            self.status = Some(format!(
-                                "Imported preset \"{name}\" into Slot {:02} ({n} asset(s) unpacked)",
-                                s + 1
-                            ));
-                        }
-                        Ok(_) => self.error = Some("That file is a Setlist or Backup, not a single Preset — use Share/Backup -> Import instead.".into()),
-                        Err(e) => self.error = Some(format!("Import preset failed: {e}")),
-                    }
-                }
+                crate::file_requests::open("Import preset", "ToneX One Preset Bundle", &["txpreset", "json"])
+                    .then(move |path| Intent::Tonex(TonexIntent::FilePicked(PickedFile::ImportPreset { slot, path })));
             }
             TonexIntent::ExportSetlist => {
-                let mut sl = self.setlists[self.active_setlist].clone();
-                let a = self.active_slot as usize;
-                if let Some(p) = sl.slots.get_mut(a) {
-                    p.gain = self.gain;
-                    p.bass = self.bass;
-                    p.mid = self.mid;
-                    p.treble = self.treble;
-                    p.volume = self.volume;
-                    p.color_idx = self.color_idx;
-                    p.route_mode = self.route_mode;
-                    p.chain_order = self.chain_order;
-                    p.block_lane = self.block_lane;
-                    p.split = self.split;
-                    p.cab_mics = self.cab_mics;
-                    p.eq_ext = self.eq_ext;
-                    p.knobs = self.knobs;
-                    p.knob_mode = Some(self.knob_mode);
-                    p.fx = self.fx;
-                }
+                let sl = self.setlist_for_export();
                 let def_name = format!("{}.txsetlist", sl.name.trim());
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(&def_name)
-                    .add_filter("ToneX One Setlist Bundle", &["txsetlist", "json"])
-                    .save_file()
-                {
-                    match crate::tonex_bundle::export_setlist(&path, sl) {
-                        Ok(n) => {
-                            self.error = None;
-                            self.status = Some(format!(
-                                "Exported setlist ({n} embedded NAM/IR file(s)) -> {}",
-                                path.file_name().and_then(|s| s.to_str()).unwrap_or("setlist")
-                            ));
-                        }
-                        Err(e) => self.error = Some(format!("Export setlist failed: {e}")),
-                    }
-                }
+                crate::file_requests::save("Export setlist", def_name, "ToneX One Setlist Bundle", &["txsetlist", "json"])
+                    .then(|path| Intent::Tonex(TonexIntent::FilePicked(PickedFile::ExportSetlist(path))));
             }
             TonexIntent::ImportSetlist => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("ToneX One Setlist Bundle", &["txsetlist", "json"])
-                    .pick_file()
-                {
-                    match crate::tonex_bundle::import_bundle(&path) {
-                        Ok((crate::tonex_bundle::BundlePayload::Setlist { mut setlist }, n)) => {
-                            setlist.slots.resize_with(NUM_SLOTS, TonexPreset::default);
-                            let name = setlist.name.clone();
-                            self.setlists.push(setlist);
-                            self.active_setlist = self.setlists.len() - 1;
-                            self.unsaved_drafts = [const { None }; NUM_SLOTS];
-                            self.save_bank();
-                            self.error = None;
-                            self.status = Some(format!(
-                                "Imported setlist \"{name}\" ({n} asset(s) unpacked) — click \"Push to Pedal\" to load onto ToneX One"
-                            ));
-                        }
-                        Ok(_) => self.error = Some("That file is not a Setlist bundle (try Import Preset or Import Full Backup).".into()),
-                        Err(e) => self.error = Some(format!("Import setlist failed: {e}")),
-                    }
-                }
+                crate::file_requests::open("Import setlist", "ToneX One Setlist Bundle", &["txsetlist", "json"])
+                    .then(|path| Intent::Tonex(TonexIntent::FilePicked(PickedFile::ImportSetlist(path))));
             }
             TonexIntent::ExportFullBackup => {
-                let payload = self.build_full_backup_payload(true);
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("ToneX-One-Full-Backup.txbackup")
-                    .add_filter("ToneX One Complete Backup", &["txbackup", "json"])
-                    .save_file()
-                {
-                    match crate::tonex_bundle::export_full_backup(&path, payload) {
-                        Ok(n) => {
-                            self.error = None;
-                            self.status = Some(format!(
-                                "Exported complete backup ({} setlists, {n} embedded NAM/IR file(s))",
-                                self.setlists.len()
-                            ));
-                        }
-                        Err(e) => self.error = Some(format!("Export backup failed: {e}")),
-                    }
-                }
+                crate::file_requests::save("Export backup", "ToneX-One-Full-Backup.txbackup", "ToneX One Complete Backup", &["txbackup", "json"])
+                    .then(|path| Intent::Tonex(TonexIntent::FilePicked(PickedFile::ExportFullBackup(path))));
             }
+            TonexIntent::FilePicked(picked) => self.file_picked(picked),
             TonexIntent::OpenAutoBackupsFolder => {
                 match crate::auto_backup::open_folder(&pod_store::data_dir()) {
                     Ok(dir) => {
@@ -5695,81 +5582,10 @@ impl TonexManager {
                 }
             }
             TonexIntent::ImportFullBackup => {
-                let mut dialog = rfd::FileDialog::new()
-                    .add_filter("ToneX One Complete Backup", &["txbackup", "json"]);
                 let auto_dir = crate::auto_backup::auto_backup_root(&pod_store::data_dir());
-                if auto_dir.is_dir() {
-                    dialog = dialog.set_directory(auto_dir);
-                }
-                if let Some(path) = dialog.pick_file() {
-                    match crate::tonex_bundle::import_bundle(&path) {
-                        Ok((
-                            crate::tonex_bundle::BundlePayload::FullBackup {
-                                mut setlists,
-                                active_setlist,
-                                fx_favorites,
-                                vol_follow_knob,
-                                hp_boost_cc,
-                                input_trim_cc,
-                                stomp_mode,
-                                ab_slot_a,
-                                ab_slot_b,
-                                ext_count,
-                                ext_led_mode,
-                                ext_bank_colors,
-                                ext_slots,
-                                trails_enabled,
-                                tuner_hold_enabled,
-                                tuner_mute,
-                                auto_level_nam,
-                                stomp_hold_action,
-                                stomp_lock_mask,
-                                global_knobs,
-                            },
-                            n,
-                        )) => {
-                            if setlists.is_empty() {
-                                self.error = Some("Backup contains no setlists".into());
-                                return;
-                            }
-                            for sl in &mut setlists {
-                                sl.slots.resize_with(NUM_SLOTS, TonexPreset::default);
-                            }
-                            self.setlists = setlists;
-                            self.active_setlist = active_setlist.min(self.setlists.len() - 1);
-                            self.pedal_setlist = None;
-                            self.unsaved_drafts = [const { None }; NUM_SLOTS];
-                            for fav in fx_favorites {
-                                self.fx_favorites.add(fav.block, fav.name, fav.model, fav.p);
-                            }
-                            self.vol_follow_knob = vol_follow_knob;
-                            self.hp_boost_cc = hp_boost_cc.min(127);
-                            self.input_trim_cc = input_trim_cc.min(127);
-                            self.stomp_mode = stomp_mode.min(4);
-                            self.ab_slot_a = ab_slot_a & 0x0F;
-                            self.ab_slot_b = ab_slot_b & 0x0F;
-                            self.ext_count = ext_count.clamp(2, NUM_SLOTS as u8);
-                            self.ext_led_mode = ext_led_mode.min(tonex::EXT_LED_MODE_MAX);
-                            self.ext_bank_colors = ext_bank_colors;
-                            self.ext_slots = ext_slots;
-                            self.trails_enabled = trails_enabled;
-                            self.tuner_hold_enabled = tuner_hold_enabled;
-                            self.tuner_mute = tuner_mute;
-                            self.auto_level_nam = auto_level_nam;
-                            self.stomp_hold_action = stomp_hold_action.min(2);
-                            self.stomp_lock_mask = stomp_lock_mask;
-                            self.global_knobs = global_knobs;
-                            self.save_bank();
-                            self.error = None;
-                            self.status = Some(format!(
-                                "Restored full backup ({} setlist(s), {n} asset(s) unpacked) — click \"Push to Pedal\" to sync",
-                                self.setlists.len()
-                            ));
-                        }
-                        Ok(_) => self.error = Some("That file is not a Full Backup bundle.".into()),
-                        Err(e) => self.error = Some(format!("Import backup failed: {e}")),
-                    }
-                }
+                crate::file_requests::open("Import backup", "ToneX One Complete Backup", &["txbackup", "json"])
+                    .start_dir(Some(auto_dir))
+                    .then(|path| Intent::Tonex(TonexIntent::FilePicked(PickedFile::ImportFullBackup(path))));
             }
             TonexIntent::LoadArtistSetlist => {
                 let fresh = crate::tonex_artists::showcase_setlist();
@@ -6204,6 +6020,233 @@ impl TonexManager {
         self.route_mode = restore;
         self.push_route_live();
         self.set_di_reamp(start_playing);
+    }
+
+    /// Carries on with a file the user picked in a dialog an intent asked for (see
+    /// [`crate::file_requests`]).
+    fn file_picked(&mut self, picked: PickedFile) {
+        match picked {
+            PickedFile::ExportPreset { slot, path } => {
+                let preset = self.preset_for_export(slot);
+                let written = crate::tonex_bundle::export_preset(&path, preset)
+                    .map_err(|e| e.to_string())
+                    .and_then(|n| crate::file_requests::finish_save(&path).map(|()| n));
+                match written {
+                    Ok(n) => {
+                        self.error = None;
+                        self.status = Some(format!(
+                            "Exported preset ({n} embedded NAM/IR file(s)) -> {}",
+                            path.file_name().and_then(|s| s.to_str()).unwrap_or("preset")
+                        ));
+                    }
+                    Err(e) => self.error = Some(format!("Export preset failed: {e}")),
+                }
+            }
+            PickedFile::ImportPreset { slot, path } => {
+                let s = slot & 0x0F;
+                match crate::tonex_bundle::import_bundle(&path) {
+                    Ok((crate::tonex_bundle::BundlePayload::Preset { preset }, n)) => {
+                        let name = preset.name.clone();
+                        self.presets_mut()[s as usize] = preset;
+                        self.unsaved_drafts[s as usize] = None;
+                        self.save_bank();
+                        if self.device.is_some() {
+                            let _ = self.push_preset_to_hw(s, true);
+                            if s == self.active_slot {
+                                if let Some(dev) = self.device.as_mut() {
+                                    let _ = dev.select_slot(s);
+                                    let _ = dev.ping();
+                                    let _ = dev.request_fx_state();
+                                }
+                                self.baseline = None;
+                            }
+                        }
+                        self.error = None;
+                        self.status = Some(format!(
+                            "Imported preset \"{name}\" into Slot {:02} ({n} asset(s) unpacked)",
+                            s + 1
+                        ));
+                    }
+                    Ok(_) => self.error = Some("That file is a Setlist or Backup, not a single Preset — use Share/Backup -> Import instead.".into()),
+                    Err(e) => self.error = Some(format!("Import preset failed: {e}")),
+                }
+            }
+            PickedFile::ExportSetlist(path) => {
+                let sl = self.setlist_for_export();
+                let written = crate::tonex_bundle::export_setlist(&path, sl)
+                    .map_err(|e| e.to_string())
+                    .and_then(|n| crate::file_requests::finish_save(&path).map(|()| n));
+                match written {
+                    Ok(n) => {
+                        self.error = None;
+                        self.status = Some(format!(
+                            "Exported setlist ({n} embedded NAM/IR file(s)) -> {}",
+                            path.file_name().and_then(|s| s.to_str()).unwrap_or("setlist")
+                        ));
+                    }
+                    Err(e) => self.error = Some(format!("Export setlist failed: {e}")),
+                }
+            }
+            PickedFile::ImportSetlist(path) => {
+                match crate::tonex_bundle::import_bundle(&path) {
+                    Ok((crate::tonex_bundle::BundlePayload::Setlist { mut setlist }, n)) => {
+                        setlist.slots.resize_with(NUM_SLOTS, TonexPreset::default);
+                        let name = setlist.name.clone();
+                        self.setlists.push(setlist);
+                        self.active_setlist = self.setlists.len() - 1;
+                        self.unsaved_drafts = [const { None }; NUM_SLOTS];
+                        self.save_bank();
+                        self.error = None;
+                        self.status = Some(format!(
+                            "Imported setlist \"{name}\" ({n} asset(s) unpacked) — click \"Push to Pedal\" to load onto ToneX One"
+                        ));
+                    }
+                    Ok(_) => self.error = Some("That file is not a Setlist bundle (try Import Preset or Import Full Backup).".into()),
+                    Err(e) => self.error = Some(format!("Import setlist failed: {e}")),
+                }
+            }
+            PickedFile::ExportFullBackup(path) => {
+                let payload = self.build_full_backup_payload(true);
+                let written = crate::tonex_bundle::export_full_backup(&path, payload)
+                    .map_err(|e| e.to_string())
+                    .and_then(|n| crate::file_requests::finish_save(&path).map(|()| n));
+                match written {
+                    Ok(n) => {
+                        self.error = None;
+                        self.status = Some(format!(
+                            "Exported complete backup ({} setlists, {n} embedded NAM/IR file(s))",
+                            self.setlists.len()
+                        ));
+                    }
+                    Err(e) => self.error = Some(format!("Export backup failed: {e}")),
+                }
+            }
+            PickedFile::ImportFullBackup(path) => {
+                match crate::tonex_bundle::import_bundle(&path) {
+                    Ok((
+                        crate::tonex_bundle::BundlePayload::FullBackup {
+                            mut setlists,
+                            active_setlist,
+                            fx_favorites,
+                            vol_follow_knob,
+                            hp_boost_cc,
+                            input_trim_cc,
+                            stomp_mode,
+                            ab_slot_a,
+                            ab_slot_b,
+                            ext_count,
+                            ext_led_mode,
+                            ext_bank_colors,
+                            ext_slots,
+                            trails_enabled,
+                            tuner_hold_enabled,
+                            tuner_mute,
+                            auto_level_nam,
+                            stomp_hold_action,
+                            stomp_lock_mask,
+                            global_knobs,
+                        },
+                        n,
+                    )) => {
+                        if setlists.is_empty() {
+                            self.error = Some("Backup contains no setlists".into());
+                            return;
+                        }
+                        for sl in &mut setlists {
+                            sl.slots.resize_with(NUM_SLOTS, TonexPreset::default);
+                        }
+                        self.setlists = setlists;
+                        self.active_setlist = active_setlist.min(self.setlists.len() - 1);
+                        self.pedal_setlist = None;
+                        self.unsaved_drafts = [const { None }; NUM_SLOTS];
+                        for fav in fx_favorites {
+                            self.fx_favorites.add(fav.block, fav.name, fav.model, fav.p);
+                        }
+                        self.vol_follow_knob = vol_follow_knob;
+                        self.hp_boost_cc = hp_boost_cc.min(127);
+                        self.input_trim_cc = input_trim_cc.min(127);
+                        self.stomp_mode = stomp_mode.min(4);
+                        self.ab_slot_a = ab_slot_a & 0x0F;
+                        self.ab_slot_b = ab_slot_b & 0x0F;
+                        self.ext_count = ext_count.clamp(2, NUM_SLOTS as u8);
+                        self.ext_led_mode = ext_led_mode.min(tonex::EXT_LED_MODE_MAX);
+                        self.ext_bank_colors = ext_bank_colors;
+                        self.ext_slots = ext_slots;
+                        self.trails_enabled = trails_enabled;
+                        self.tuner_hold_enabled = tuner_hold_enabled;
+                        self.tuner_mute = tuner_mute;
+                        self.auto_level_nam = auto_level_nam;
+                        self.stomp_hold_action = stomp_hold_action.min(2);
+                        self.stomp_lock_mask = stomp_lock_mask;
+                        self.global_knobs = global_knobs;
+                        self.save_bank();
+                        self.error = None;
+                        self.status = Some(format!(
+                            "Restored full backup ({} setlist(s), {n} asset(s) unpacked) — click \"Push to Pedal\" to sync",
+                            self.setlists.len()
+                        ));
+                    }
+                    Ok(_) => self.error = Some("That file is not a Full Backup bundle.".into()),
+                    Err(e) => self.error = Some(format!("Import backup failed: {e}")),
+                }
+            }
+            PickedFile::Capture { slot, nam_unit, path } => {
+                let path_str = path.to_string_lossy().into_owned();
+                self.upload_file_unit(slot, nam_unit, &path_str);
+            }
+            PickedFile::Ir { slot, cab_unit, path } => {
+                let path_str = path.to_string_lossy().into_owned();
+                self.request_ir_load(slot, cab_unit, path_str);
+            }
+        }
+    }
+
+    /// `slot`'s preset as an export carries it: the live edits too when it is the active one.
+    fn preset_for_export(&self, slot: u8) -> TonexPreset {
+        let s = (slot & 0x0F) as usize;
+        let mut preset = self.presets()[s].clone();
+        if slot == self.active_slot {
+            preset.gain = self.gain;
+            preset.bass = self.bass;
+            preset.mid = self.mid;
+            preset.treble = self.treble;
+            preset.volume = self.volume;
+            preset.color_idx = self.color_idx;
+            preset.route_mode = self.route_mode;
+            preset.chain_order = self.chain_order;
+            preset.block_lane = self.block_lane;
+            preset.split = self.split;
+            preset.cab_mics = self.cab_mics;
+            preset.eq_ext = self.eq_ext;
+            preset.knobs = self.knobs;
+            preset.knob_mode = Some(self.knob_mode);
+            preset.fx = self.fx;
+        }
+        preset
+    }
+
+    /// The active setlist as an export carries it: the live edits of the active preset too.
+    fn setlist_for_export(&self) -> TonexSetlist {
+        let mut sl = self.setlists[self.active_setlist].clone();
+        let a = self.active_slot as usize;
+        if let Some(p) = sl.slots.get_mut(a) {
+            p.gain = self.gain;
+            p.bass = self.bass;
+            p.mid = self.mid;
+            p.treble = self.treble;
+            p.volume = self.volume;
+            p.color_idx = self.color_idx;
+            p.route_mode = self.route_mode;
+            p.chain_order = self.chain_order;
+            p.block_lane = self.block_lane;
+            p.split = self.split;
+            p.cab_mics = self.cab_mics;
+            p.eq_ext = self.eq_ext;
+            p.knobs = self.knobs;
+            p.knob_mode = Some(self.knob_mode);
+            p.fx = self.fx;
+        }
+        sl
     }
 
     pub fn upload_file_unit(&mut self, slot: u8, nam_unit: u8, path_str: &str) -> bool {
@@ -7839,4 +7882,20 @@ mod undo_tests {
         }
         assert_eq!(m.undo[m.active_slot as usize].past.len(), UNDO_MAX_STEPS);
     }
+}
+
+/// Closes the pedal's link right after a reboot command. Android's MIDI service sends
+/// asynchronously and closing the port at once can lose the message (the pedal then never
+/// reboots), so there the port closes half a second later on a worker thread, never on the UI
+/// thread. Desktop sends synchronously and closes at once, as before.
+fn close_after_reboot(dev: Option<TonexMidi>) {
+    #[cfg(target_os = "android")]
+    if let Some(dev) = dev {
+        let _ = std::thread::Builder::new().name("tonex-close-after-reboot".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(dev);
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    drop(dev);
 }

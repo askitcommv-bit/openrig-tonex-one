@@ -274,12 +274,13 @@ pub fn display_window(
 ) -> DisplayAction {
     let mut act = DisplayAction::default();
     let before = s.clone();
-    egui::Window::new("Send to controller displays")
+    let window = egui::Window::new("Send to controller displays")
         .open(open)
         .default_width(600.0)
         .max_width(720.0)
         .resizable(true)
-        .collapsible(false)
+        .collapsible(false);
+    crate::adaptive::sheet_window(crate::layout::get(ctx), ctx, window)
         .show(ctx, |ui| {
             ui.label(
                 RichText::new(

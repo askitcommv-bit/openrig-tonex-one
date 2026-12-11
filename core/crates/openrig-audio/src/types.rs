@@ -44,7 +44,7 @@ impl LatencyMode {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     pub fn label(self) -> &'static str {
         match self {
             LatencyMode::SharedLowLatency => "Low-Latency Shared (Win10+)",
@@ -72,6 +72,18 @@ impl LatencyMode {
             LatencyMode::SharedLowLatency => "Low-Latency (ALSA)",
             LatencyMode::Exclusive => "Direct hardware (ALSA hw)",
             LatencyMode::SharedStandard => "Standard (ALSA)",
+        }
+    }
+
+    /// AAudio: Exclusive asks for the MMAP path Android grants on some devices (other apps can't
+    /// use the device meanwhile); Low-Latency is AAudio's low-latency performance mode, shared;
+    /// Standard is AAudio's default (power-saving buffers).
+    #[cfg(target_os = "android")]
+    pub fn label(self) -> &'static str {
+        match self {
+            LatencyMode::SharedLowLatency => "Low-Latency (AAudio)",
+            LatencyMode::Exclusive => "Exclusive (AAudio MMAP)",
+            LatencyMode::SharedStandard => "Standard (AAudio)",
         }
     }
 

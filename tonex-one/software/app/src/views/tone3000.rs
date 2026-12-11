@@ -7,6 +7,7 @@ use crate::theme;
 use crate::tone3000::{credit_line, Request, Tone3000};
 use eframe::egui::{self, RichText};
 use pod_device::hub::ChainKind;
+use openrig_core::text_field::TextField;
 use pod_tone3000::Format;
 
 /// What's typed in the window.
@@ -25,7 +26,7 @@ pub struct Draft {
 pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<Intent>) {
     let mut open = draft.open;
     let req = |r: Request| Intent::Tone3000(r);
-    egui::Window::new("TONE3000 — Neural Amp Modeler (NAM) A2").open(&mut open).default_width(480.0).default_height(560.0).collapsible(false).show(ctx, |ui| {
+    openrig_core::adaptive::sheet_window(openrig_core::layout::get(ctx), ctx, egui::Window::new("TONE3000 — Neural Amp Modeler (NAM) A2").open(&mut open).default_width(480.0).default_height(560.0).collapsible(false)).show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(RichText::new("Powered by").size(11.0).color(theme::MUTED));
@@ -109,8 +110,12 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
                 });
             });
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut draft.query).hint_text("Search: plexi, tube screamer, 4x12 v30…").desired_width(300.0));
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter = TextField::singleline(&mut draft.query)
+                    .title("Search TONE3000")
+                    .hint("Search: plexi, tube screamer, 4x12 v30…")
+                    .with(|te| te.desired_width(300.0))
+                    .show(ui)
+                    .submitted;
                 if (ui.add_enabled(t.busy.is_none(), egui::Button::new("Search")).clicked() || enter) && !draft.query.trim().is_empty() {
                     out.push(req(Request::Search(draft.query.trim().to_string())));
                 }
@@ -178,7 +183,7 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
                 ui.add_space(10.0);
             }
 
-            section(ui, "On this computer");
+            section(ui, if cfg!(target_os = "android") { "On this device" } else { "On this computer" });
             if t.local.is_empty() {
                 ui.label(RichText::new("Nothing downloaded yet.").color(theme::MUTED));
             }
@@ -215,7 +220,7 @@ fn key_setup(ui: &mut egui::Ui, draft: &mut Draft, out: &mut Vec<Intent>) {
     ui.label("2. Settings → API Keys → create a key, and copy the publishable one (t3k_pub_…).");
     ui.hyperlink_to("Open TONE3000 settings", "https://www.tone3000.com/settings");
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut draft.key).hint_text("t3k_pub_…").desired_width(300.0));
+        TextField::singleline(&mut draft.key).title("TONE3000 publishable key").hint("t3k_pub_…").with(|te| te.desired_width(300.0)).show(ui);
         if ui.button("Save").clicked() {
             out.push(Intent::Tone3000(Request::SetKey(std::mem::take(&mut draft.key))));
         }

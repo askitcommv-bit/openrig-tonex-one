@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dev tool for the test tablet, never shipped: keeps adb reachable over Wi-Fi while the tablet is
+     a USB host (the pedal in its only port), where the system stops adbd. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="fun.askit.adbkeeper"
+    android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="31" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Only to read the Wi-Fi BSSID, which wireless debugging trusts per network. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <application android:label="adb keeper">
+        <service android:name=".Keeper" android:exported="true" />
+    </application>
+</manifest>

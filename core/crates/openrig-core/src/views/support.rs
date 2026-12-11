@@ -219,7 +219,7 @@ pub fn show_modal_with_licenses(
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(18));
 
-    egui::Window::new("Support & About OpenRig")
+    crate::adaptive::sheet_window(crate::layout::get(ctx), ctx, egui::Window::new("Support & About OpenRig")
         .id(egui::Id::new("support_openrig_modal"))
         .title_bar(false)
         .collapsible(false)
@@ -229,7 +229,7 @@ pub fn show_modal_with_licenses(
         .default_width(modal_w)
         .max_width(modal_w)
         .max_height(max_modal_h)
-        .frame(frame)
+        .frame(frame))
         .show(ctx, |ui| {
             ui.set_width(modal_w - 36.0);
             ui.spacing_mut().item_spacing.y = 9.0;

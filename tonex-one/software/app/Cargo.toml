@@ -5,6 +5,13 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+# The app itself: rlib for the desktop binary and tests, cdylib for the Android APK
+# (libtonex_one_software.so via core/packaging/android/build-apk.ps1).
+[lib]
+name = "tonex_one_software"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
 [[bin]]
 name = "tonex-one-software"
 path = "src/main.rs"
@@ -15,33 +22,14 @@ pod-midi.workspace = true
 pod-device.workspace = true
 pod-tone3000.workspace = true
 openrig-audio.workspace = true
-openrig-core.workspace = true
+# `files`: non-blocking file dialogs (rfd on desktop, the system picker on Android).
+openrig-core = { workspace = true, features = ["files"] }
 openrig-midi.workspace = true
+tonex-sdp.workspace = true
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
-windows-sys = { version = "0.59", features = [
-    "Win32_Devices_DeviceAndDriverInstallation",
-    "Win32_Devices_HumanInterfaceDevice",
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-    "Win32_System_Threading",
-] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-rfd = { version = "0.15", default-features = false }
-
-[target.'cfg(all(not(windows), not(target_os = "macos")))'.dependencies]
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
 
 [build-dependencies]
 embed-resource = "3"

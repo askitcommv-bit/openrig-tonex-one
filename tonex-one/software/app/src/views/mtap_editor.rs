@@ -18,6 +18,8 @@ const MEMORY_MS: f32 = 2000.0;
 const LEFT: Color32 = Color32::from_rgb(75, 200, 235);
 const RIGHT: Color32 = Color32::from_rgb(245, 160, 70);
 const LABEL_W: f32 = 128.0;
+/// Room a phone keeps for a row's value ("100% of Feedback") beside its slider.
+const VALUE_W: f32 = 116.0;
 
 /// Colour of a tap panned `pan` (0 = left, 64 = centre, 127 = right).
 fn pan_colour(pan: u8) -> Color32 {
@@ -58,7 +60,7 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, time_ms: f32, o
     let mut sel: usize = ui.ctx().data(|d| d.get_temp(sel_id)).unwrap_or(0);
 
     // Heading: which taps play, Sync / Free, back to the original taps.
-    ui.horizontal(|ui| {
+    openrig_core::adaptive::row(ui, |ui| {
         rig::unsaved::setting_label(ui, LABEL_W, "Taps", 12.0, None);
         let mut free = unit.is_free();
         let r_sync = ui.selectable_label(!free, "Sync").on_hover_text("Tap times follow the delay's Time (share of it)");
@@ -138,7 +140,9 @@ fn timeline(ui: &mut egui::Ui, blk: usize, unit: &mut TonexMtapUnit, sel: &mut u
     let span = span_ms(ui, blk, unit, time_ms, dragging_tap.is_some());
 
     // Under the sliders, as wide as a slider row (label column left free).
-    let w = (ui.available_width() - LABEL_W - 8.0).clamp(240.0, 440.0);
+    // A phone's column is narrower than the desktop minimum: there it shrinks to fit.
+    let min_w = if openrig_core::layout::get(ui.ctx()).compact() { 120.0 } else { 240.0 };
+    let w = (ui.available_width() - LABEL_W - 8.0).clamp(min_w, 440.0);
     let (row, _) = ui.allocate_exact_size(vec2(LABEL_W + 4.0 + w, 82.0), Sense::hover());
     let rect = egui::Rect::from_min_size(row.min + vec2(LABEL_W + 4.0, 2.0), vec2(w, 78.0));
     let resp = ui.interact(rect, egui::Id::new(("mtap_strip", blk)), Sense::click_and_drag());
@@ -234,6 +238,7 @@ fn time_row(ui: &mut egui::Ui, blk: usize, unit: &mut TonexMtapUnit, i: usize, t
     let free = unit.is_free();
     ui.horizontal(|ui| {
         rig::unsaved::setting_label(ui, LABEL_W, "Time", 12.0, None);
+        openrig_core::adaptive::fit_slider(ui, VALUE_W);
         let mut r;
         if free {
             let mut ms = unit.tap_ms(i, time_ms);
@@ -272,6 +277,7 @@ fn time_row(ui: &mut egui::Ui, blk: usize, unit: &mut TonexMtapUnit, i: usize, t
 fn u8_row(ui: &mut egui::Ui, id: impl std::hash::Hash + Copy, label: &str, v: &mut u8, default: u8, fmt: impl Fn(u8) -> String + Copy) {
     ui.horizontal(|ui| {
         rig::unsaved::setting_label(ui, LABEL_W, label, 12.0, None);
+        openrig_core::adaptive::fit_slider(ui, VALUE_W);
         let before = *v;
         let mut r = ui.add(rig::primary_slider(ui, v, 0..=127).show_value(false));
         rig::reset_on_double_click(ui, &mut r, v, default);

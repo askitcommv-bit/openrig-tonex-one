@@ -5,12 +5,12 @@
 //! in `openrig-core` + `openrig-audio`. This file wires only ToneX One-specific hardware,
 //! MIDI surface, TONE3000 browser, and firmware flashing.
 
-use crate::intent::{Intent, UiState};
+use crate::intent::{Intent, PickedFile, UiState};
 use crate::midi_surface::MidiSurface;
 use crate::tone3000::Tone3000;
 use crate::views;
 use eframe::egui;
-use openrig_core::{theme, AppMeta, CoreShell, CreditEntry, LicenseNotice, RigModule, WelcomeCreditLink};
+use openrig_core::{AppMeta, CoreShell, CreditEntry, LicenseNotice, RigModule, WelcomeCreditLink};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -125,7 +125,7 @@ impl RigModule for TonexOneRig {
                 let ctx = cc.egui_ctx.clone();
                 crate::controller_displays::Displays::load(Arc::new(move || ctx.request_repaint()))
             },
-            tone3000: Tone3000::new(cc.egui_ctx.clone()),
+            tone3000: Tone3000::new(cc.egui_ctx.clone(), crate::tone3000::app_info(&Self::meta())),
             tone3000_loads: Default::default(),
             tonex: crate::tonex::TonexManager::new(cc.egui_ctx.clone()),
             fw_boot: crate::sdp::FirmwareBootState::new(),
@@ -172,7 +172,7 @@ impl RigModule for TonexOneRig {
             let led_state = self.tonex.is_connected().then(|| self.tonex.led_state());
             let (actions, hold_due) = m.pump(led_state.as_ref());
             for act in actions {
-                self.tonex.apply_midi_action(act);
+                run_control_action(&mut self.tonex, act);
             }
             if let Some(due) = hold_due {
                 ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
@@ -214,12 +214,13 @@ impl RigModule for TonexOneRig {
                 };
                 let wanted = m.syncs_to_pedal()
                     || (self.tonex.pedal_map_empty() && m.has_pedal_mappings(self.tonex.pedal_fw()));
-                let cur_map = m.router().map();
+                // The wired controller's map: Bluetooth controllers' maps run in the app only.
+                let cur_map = m.pedal_router().map();
                 if ready
                     && wanted
                     && (!self.tonex.midi_map_synced || self.last_synced_midi_map.as_ref() != Some(cur_map))
                 {
-                    self.tonex.sync_midi_map_to_device(cur_map, m.lit_velocity());
+                    self.tonex.sync_midi_map_to_device(cur_map, m.pedal_lit_velocity());
                     self.last_synced_midi_map = Some(cur_map.clone());
                     if self.tonex.midi_map_synced {
                         m.synced_to_pedal();
@@ -238,6 +239,13 @@ impl RigModule for TonexOneRig {
             crate::controller_displays::with_controller(&mut self.midi, |c| displays.update(&vars, &lights, c));
         }
 
+        // Links into the app (Android): the TONE3000 page after signing in brings the app back;
+        // show the window it was started from, in case it was closed meanwhile.
+        for link in openrig_core::platform::take_links() {
+            if link.split_once("://").is_some_and(|(_, rest)| rest.trim_end_matches('/') == crate::tone3000::RETURN_LINK_PATH) {
+                self.ui.tone3000.open = true;
+            }
+        }
         for (kind, path) in self.tone3000.poll() {
             let slot = self
                 .ui
@@ -363,16 +371,35 @@ impl RigModule for TonexOneRig {
             .as_ref()
             .map(|r| (crate::demo_scenes::DEMO_MIDI_NAME, Some(r), None))
             .or(self.midi.as_ref().map(|m| (m.name(), Some(m.router()), m.just_pressed())));
+        let controllers_menu = self.midi.as_ref().filter(|_| self.ui.demo_midi.is_none()).map(MidiSurface::menu);
+        // How the window is laid out (size class, orientation, touch): decided by the shell once
+        // per frame, passed down from here.
+        let layout = openrig_core::layout::get(ctx);
         if !stage {
             views::top_bar::show(
                 ctx,
+                layout,
                 shell,
                 midi_for_bar,
+                controllers_menu.as_ref(),
+                &self.tonex,
+                self.fw_boot.sdp_present,
+                &mut self.ui.chrome,
+                &mut out,
+            );
+            views::panes::show_nav(ctx, layout, &mut self.ui.chrome, &self.tonex, &mut out);
+            views::status_bar::show(ctx, layout, shell, &self.tonex, learning, key_learning, &mut out);
+            views::more_sheet::show(
+                ctx,
+                layout,
+                shell,
+                &mut self.ui.chrome,
+                midi_for_bar,
+                controllers_menu.as_ref(),
                 &self.tonex,
                 self.fw_boot.sdp_present,
                 &mut out,
             );
-            views::status_bar::show(ctx, shell, &self.tonex, learning, key_learning, &mut out);
         }
 
         // A preset-bank note stays until dismissed (`error` is cleared by any success), and while
@@ -402,14 +429,11 @@ impl RigModule for TonexOneRig {
         }
 
         if stage {
+            // ◀ / ▶ take a mapping (right-click): their menus read the map published here.
+            views::midi_menu::publish(ctx, router);
             views::stage::show(ctx, &self.tonex, &mut out);
         } else {
-            views::tonex::show_library(ctx, shell, &mut self.tonex, router, &mut out);
-            egui::CentralPanel::default()
-                .frame(egui::Frame::default().fill(theme::BG).inner_margin(16.0))
-                .show(ctx, |ui| {
-                    views::tonex::show_workspace(ui, ctx, &mut self.tonex, router, &mut out);
-                });
+            views::panes::show_editor(ctx, layout, shell, &mut self.tonex, router, &mut self.ui.chrome, &mut out);
             views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
             views::tonex::show_clear_slot_popup(ctx, &self.tonex, &mut out);
             views::tonex::show_notes_dialog(ctx, &mut self.tonex, &mut out);
@@ -435,6 +459,24 @@ impl RigModule for TonexOneRig {
         for intent in out {
             self.apply(intent, shell);
         }
+        // File dialogs answer through core: at once on desktop (so an action asked for above carries
+        // on this frame, as before), frames later on Android.
+        for done in crate::file_requests::take_done() {
+            match done {
+                crate::file_requests::Done::Then(intent) => self.apply(intent, shell),
+                crate::file_requests::Done::Failed(msg) => shell.error = Some(msg),
+            }
+        }
+    }
+
+    /// Android's Back: leaves Stage view, closes the "more" sheet or the setlist drawer, or goes
+    /// from a block's settings back to the chain (phone); else the app goes to the background.
+    fn on_back(&mut self, ctx: &egui::Context, shell: &mut CoreShell) -> bool {
+        if self.ui.stage_view {
+            self.apply(Intent::StageView(false), shell);
+            return true;
+        }
+        self.ui.chrome.back(openrig_core::layout::get(ctx))
     }
 
     fn before_app_update(&mut self, _shell: &mut CoreShell) {
@@ -449,48 +491,127 @@ impl TonexOneRig {
         self.midi = Some(MidiSurface::open(Arc::new(move || ctx.request_repaint())));
     }
 
-    fn export_midi(&mut self, shell: &mut CoreShell) {
+    fn export_midi(&mut self) {
         let Some(m) = self.midi.as_ref() else { return };
         let name = format!("{} mappings.json", m.name());
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(name)
-            .add_filter("MIDI mappings", &["json"])
-            .save_file()
-        {
-            match m.export(&path) {
-                Ok(()) => {
-                    shell.notice = Some(format!("MIDI mappings saved to {}", path.display()))
+        crate::file_requests::save("Saving the mappings", name, "MIDI mappings", &["json"])
+            .then(|path| Intent::FilePicked(PickedFile::MidiExport(path)));
+    }
+
+    fn import_midi(&mut self) {
+        if self.midi.is_none() {
+            return;
+        }
+        crate::file_requests::open("Loading the mappings", "MIDI mappings", &["json"])
+            .then(|path| Intent::FilePicked(PickedFile::MidiImport(path)));
+    }
+
+    /// Carries on with a file the user picked in a dialog an intent asked for.
+    fn file_picked(&mut self, picked: PickedFile, shell: &mut CoreShell) {
+        match picked {
+            PickedFile::MidiExport(path) => {
+                let Some(m) = self.midi.as_ref() else { return };
+                let written = m.export(&path).map_err(|e| e.to_string()).and_then(|()| crate::file_requests::finish_save(&path));
+                match written {
+                    Ok(()) => {
+                        shell.notice = Some(format!("MIDI mappings saved to {}", crate::file_requests::shown(&path)))
+                    }
+                    Err(e) => shell.error = Some(format!("Couldn't save the mappings: {e}")),
                 }
-                Err(e) => shell.error = Some(format!("Couldn't save the mappings: {e}")),
+            }
+            PickedFile::MidiImport(path) => {
+                let Some(m) = self.midi.as_mut() else { return };
+                match m.import(&path) {
+                    Ok(()) => {
+                        let map = m.router().map();
+                        let app_only = map
+                            .mappings
+                            .iter()
+                            .zip(pod_midi::tonex::pedal_stored(map, self.tonex.pedal_fw()))
+                            .filter(|(mp, stored)| !stored && pod_midi::tonex::pedal_map_entry(&mp.target).is_some())
+                            .count();
+                        shell.notice = Some(if app_only == 0 {
+                            "MIDI mappings loaded.".into()
+                        } else {
+                            format!(
+                                "MIDI mappings loaded. {app_only} of them don't fit in the pedal's memory ({} mappings) and work only while OpenRig is running.",
+                                pod_midi::tonex::PEDAL_MIDI_MAP_MAX
+                            )
+                        });
+                    }
+                    Err(e) => shell.error = Some(e),
+                }
+            }
+            PickedFile::FirmwareBackupExport { src, dst } => self.export_backup_copy(&src, &dst, shell),
+            PickedFile::FirmwareBackupImport(src) => self.import_backup(&src, shell),
+        }
+    }
+
+    /// Copies the verified stock backup `src` to `dst` (with its `.sha256` where the OS allows).
+    fn export_backup_copy(&mut self, src_bin: &std::path::Path, dst_bin: &std::path::Path, shell: &mut CoreShell) {
+        let copied = std::fs::copy(src_bin, dst_bin).map_err(|e| e.to_string()).and_then(|_| {
+            let src_sha = src_bin.with_extension("sha256");
+            if crate::file_requests::SIDE_FILES && src_sha.exists() {
+                let _ = std::fs::copy(&src_sha, dst_bin.with_extension("sha256"));
+            }
+            crate::file_requests::finish_save(dst_bin)
+        });
+        match copied {
+            Ok(()) => {
+                shell.notice = Some(format!(
+                    "Copied verified stock backup to {}",
+                    crate::file_requests::shown(dst_bin)
+                ));
+            }
+            Err(e) => {
+                shell.error = Some(format!("Failed to copy backup: {e}"));
             }
         }
     }
 
-    fn import_midi(&mut self, shell: &mut CoreShell) {
-        let Some(m) = self.midi.as_mut() else { return };
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("MIDI mappings", &["json"])
-            .pick_file()
-        {
-            match m.import(&path) {
-                Ok(()) => {
-                    let map = m.router().map();
-                    let app_only = map
-                        .mappings
-                        .iter()
-                        .zip(pod_midi::tonex::pedal_stored(map, self.tonex.pedal_fw()))
-                        .filter(|(mp, stored)| !stored && pod_midi::tonex::pedal_map_entry(&mp.target).is_some())
-                        .count();
-                    shell.notice = Some(if app_only == 0 {
-                        "MIDI mappings loaded.".into()
+    /// Checks the stock backup `src_bin` and, when it is one, keeps it in the backups folder.
+    fn import_backup(&mut self, src_bin: &std::path::Path, shell: &mut CoreShell) {
+        match crate::flash_ops::validate_stock_backup_file(src_bin) {
+            Ok(valid) => {
+                let dir = pod_store::data_dir().join("backups");
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    self.fw_boot.backup_notice =
+                        Some(format!("Failed to prepare backups folder: {e}"));
+                } else {
+                    let fname = src_bin
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("tonex_one_stock_imported.bin");
+                    let dst_bin = dir.join(fname);
+                    let dst_sha = dst_bin.with_extension("sha256");
+                    let same_file = std::fs::canonicalize(src_bin).ok()
+                        == std::fs::canonicalize(&dst_bin).ok();
+                    let copy_res = if same_file {
+                        Ok(())
                     } else {
-                        format!(
-                            "MIDI mappings loaded. {app_only} of them don't fit in the pedal's memory ({} mappings) and work only while OpenRig is running.",
-                            pod_midi::tonex::PEDAL_MIDI_MAP_MAX
-                        )
-                    });
+                        let tmp = dst_bin.with_extension("bin.tmp");
+                        std::fs::write(&tmp, &valid.data)
+                            .and_then(|_| std::fs::rename(&tmp, &dst_bin))
+                            .and_then(|_| std::fs::write(&dst_sha, &valid.sidecar_text))
+                    };
+                    match copy_res {
+                        Ok(()) => {
+                            self.fw_boot.verified_backup_path = Some(dst_bin);
+                            self.fw_boot.backup_notice = None;
+                            shell.notice = Some(format!(
+                                "Verified & loaded stock backup ({fname}, SHA {}…).",
+                                &valid.sha256_hex[..12]
+                            ));
+                        }
+                        Err(e) => {
+                            self.fw_boot.backup_notice =
+                                Some(format!("Failed to import verified backup: {e}"));
+                        }
+                    }
                 }
-                Err(e) => shell.error = Some(e),
+            }
+            Err(reason) => {
+                self.fw_boot.backup_notice = Some(reason);
             }
         }
     }
@@ -521,8 +642,19 @@ impl TonexOneRig {
                 Some(m) => m.rescan(),
                 None => self.connect_midi(),
             },
+            Intent::MidiShowController(shown) => {
+                if let Some(m) = self.midi.as_mut() {
+                    m.show(shown);
+                }
+            }
+            Intent::BluetoothStart => {
+                if let Some(m) = self.midi.as_mut() {
+                    m.start_bluetooth();
+                }
+            }
             Intent::MidiLearn(t) => {
-                let router = self.midi.as_ref().map(MidiSurface::router);
+                // Only the pedal's map (the wired controller's) has to fit the pedal's table.
+                let router = self.midi.as_ref().filter(|m| m.shows_pedal_map()).map(MidiSurface::router);
                 if self.tonex.is_connected() && views::midi_menu::pedal_full_for(router, &t, self.tonex.pedal_fw()) {
                     self.ui.midi_full_prompt = Some(t);
                 } else {
@@ -530,7 +662,8 @@ impl TonexOneRig {
                 }
             }
             Intent::MidiLearnHold(t) => {
-                let router = self.midi.as_ref().map(MidiSurface::router);
+                // Only the pedal's map (the wired controller's) has to fit the pedal's table.
+                let router = self.midi.as_ref().filter(|m| m.shows_pedal_map()).map(MidiSurface::router);
                 if self.tonex.is_connected() && views::midi_menu::pedal_full_for(router, &t, self.tonex.pedal_fw()) {
                     self.ui.midi_full_prompt = Some(t);
                 } else {
@@ -571,8 +704,9 @@ impl TonexOneRig {
             Intent::MidiSetByValue(t, on) => self.edit_midi(|r| r.set_by_value(&t, on)),
             Intent::MidiSetDefaultLight(l) => self.edit_midi(|r| r.set_default_light(l)),
             Intent::MidiResetLights => self.edit_midi(|r| r.reset_lights()),
-            Intent::MidiExport => self.export_midi(shell),
-            Intent::MidiImport => self.import_midi(shell),
+            Intent::MidiExport => self.export_midi(),
+            Intent::MidiImport => self.import_midi(),
+            Intent::FilePicked(picked) => self.file_picked(picked, shell),
             Intent::KeyLearn(t) => {
                 shell.notice = None;
                 self.key_map.start_learn(t);
@@ -616,7 +750,7 @@ impl TonexOneRig {
                 self.tone3000.rescan();
             }
             Intent::Tonex(ti) => self.tonex.apply(ti),
-            Intent::ControlAction(a) => self.tonex.apply_midi_action(a),
+            Intent::ControlAction(a) => run_control_action(&mut self.tonex, a),
             Intent::OpenFirmware => {
                 self.fw_boot.refresh_backup_status();
                 self.fw_boot.sdp_present = crate::sdp::is_sdp_present();
@@ -661,87 +795,21 @@ impl TonexOneRig {
             }
             Intent::FirmwareExportBackupCopy => {
                 self.fw_boot.refresh_backup_status();
-                if let Some(src_bin) = self.fw_boot.verified_backup_path.clone() {
-                    let default_name = src_bin
+                if let Some(src) = self.fw_boot.verified_backup_path.clone() {
+                    let default_name = src
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("tonex_one_stock_backup.bin")
                         .to_string();
-                    if let Some(dst_bin) = rfd::FileDialog::new()
-                        .set_file_name(&default_name)
-                        .add_filter("Stock QSPI Flash Backup", &["bin"])
-                        .save_file()
-                    {
-                        match std::fs::copy(&src_bin, &dst_bin) {
-                            Ok(_) => {
-                                let src_sha = src_bin.with_extension("sha256");
-                                if src_sha.exists() {
-                                    let _ =
-                                        std::fs::copy(&src_sha, dst_bin.with_extension("sha256"));
-                                }
-                                shell.notice = Some(format!(
-                                    "Copied verified stock backup to {}",
-                                    dst_bin.display()
-                                ));
-                            }
-                            Err(e) => {
-                                shell.error = Some(format!("Failed to copy backup: {e}"));
-                            }
-                        }
-                    }
+                    crate::file_requests::save("Copying the backup", default_name, "Stock QSPI Flash Backup", &["bin"])
+                        .then(move |dst| Intent::FilePicked(PickedFile::FirmwareBackupExport { src, dst }));
                 }
             }
             Intent::FirmwareImportBackup => {
                 self.fw_boot.backup_notice = None;
-                if let Some(src_bin) = rfd::FileDialog::new()
-                    .set_title("Load Verified OpenRig Stock Backup (.bin)")
-                    .add_filter("OpenRig Stock QSPI Backup", &["bin"])
-                    .pick_file()
-                {
-                    match crate::flash_ops::validate_stock_backup_file(&src_bin) {
-                        Ok(valid) => {
-                            let dir = pod_store::data_dir().join("backups");
-                            if let Err(e) = std::fs::create_dir_all(&dir) {
-                                self.fw_boot.backup_notice =
-                                    Some(format!("Failed to prepare backups folder: {e}"));
-                            } else {
-                                let fname = src_bin
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("tonex_one_stock_imported.bin");
-                                let dst_bin = dir.join(fname);
-                                let dst_sha = dst_bin.with_extension("sha256");
-                                let same_file = std::fs::canonicalize(&src_bin).ok()
-                                    == std::fs::canonicalize(&dst_bin).ok();
-                                let copy_res = if same_file {
-                                    Ok(())
-                                } else {
-                                    let tmp = dst_bin.with_extension("bin.tmp");
-                                    std::fs::write(&tmp, &valid.data)
-                                        .and_then(|_| std::fs::rename(&tmp, &dst_bin))
-                                        .and_then(|_| std::fs::write(&dst_sha, &valid.sidecar_text))
-                                };
-                                match copy_res {
-                                    Ok(()) => {
-                                        self.fw_boot.verified_backup_path = Some(dst_bin);
-                                        self.fw_boot.backup_notice = None;
-                                        shell.notice = Some(format!(
-                                            "Verified & loaded stock backup ({fname}, SHA {}…).",
-                                            &valid.sha256_hex[..12]
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        self.fw_boot.backup_notice =
-                                            Some(format!("Failed to import verified backup: {e}"));
-                                    }
-                                }
-                            }
-                        }
-                        Err(reason) => {
-                            self.fw_boot.backup_notice = Some(reason);
-                        }
-                    }
-                }
+                crate::file_requests::open("Loading the backup", "OpenRig Stock QSPI Backup", &["bin"])
+                    .title("Load Verified OpenRig Stock Backup (.bin)")
+                    .then(|path| Intent::FilePicked(PickedFile::FirmwareBackupImport(path)));
             }
             Intent::FirmwareInstallOpenRig => {
                 self.fw_boot.confirm_install = false;
@@ -782,5 +850,18 @@ impl TonexOneRig {
                 self.tonex.cancel_flash_op();
             }
         }
+    }
+}
+
+/// Runs a controller's or key's action on the pedal. Previous / next preset step the way the
+/// footswitch does (Stage view's order), which only the views know.
+fn run_control_action(tonex: &mut crate::tonex::TonexManager, action: pod_midi::router::TonexAction) {
+    match action {
+        pod_midi::router::TonexAction::StepPreset { forward } => {
+            if let Some(slot) = views::stage::preset_step(tonex, forward) {
+                tonex.apply(crate::tonex::TonexIntent::SelectSlot(slot));
+            }
+        }
+        a => tonex.apply_midi_action(a),
     }
 }

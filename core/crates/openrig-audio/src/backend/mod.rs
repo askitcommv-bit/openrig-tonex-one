@@ -5,6 +5,8 @@
 //! - macOS: Core Audio HAL IOProcs with per-process buffer sizes and Mach real-time threads.
 //! - Linux (`alsa` feature, on by default): direct ALSA `hw:` devices with small periods, the
 //!   PipeWire / PulseAudio servers through ALSA's plugins, `SCHED_FIFO` threads (direct or rtkit).
+//! - Android: AAudio in callback mode (low-latency, exclusive MMAP where granted), devices from
+//!   `AudioManager` through JNI, the microphone permission.
 //! - Elsewhere, or Linux built without `alsa`: a stub that lists nothing and explains why
 //!   streams can't open.
 
@@ -14,7 +16,13 @@ pub mod wasapi;
 pub mod coreaudio;
 #[cfg(all(target_os = "linux", feature = "alsa"))]
 pub mod alsa;
-#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", feature = "alsa"))))]
+#[cfg(target_os = "android")]
+pub mod aaudio;
+// The Android device naming has no JNI in it: its tests run on every host.
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "aaudio/names.rs"]
+mod aaudio_names;
+#[cfg(not(any(windows, target_os = "macos", target_os = "android", all(target_os = "linux", feature = "alsa"))))]
 mod stub;
 
 use crate::convert::StreamFormat;
@@ -65,7 +73,7 @@ pub use wasapi::{
 };
 
 /// The real-time scheduling guard a stream's worker thread holds (MMCSS on Windows; Mach
-/// time-constraint policy + IO workgroup on macOS; `SCHED_FIFO` on Linux). Get it from
+/// time-constraint policy + IO workgroup on macOS; `SCHED_FIFO` on Linux; nice -19 on Android). Get it from
 /// `stream.realtime_guard()`.
 #[cfg(target_os = "macos")]
 pub use coreaudio::{
@@ -79,7 +87,13 @@ pub use self::alsa::{
     CaptureStream, RealtimeGuard as MmcssGuard, RealtimeStatus, RenderStream,
 };
 
-#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", feature = "alsa"))))]
+#[cfg(target_os = "android")]
+pub use self::aaudio::{
+    boost_audio_thread, ensure_com, list_endpoints, resolve_endpoint, CaptureStream,
+    RealtimeGuard as MmcssGuard, RenderStream,
+};
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "android", all(target_os = "linux", feature = "alsa"))))]
 pub use stub::{
     boost_audio_thread, ensure_com, list_endpoints, resolve_endpoint, CaptureStream, MmcssGuard,
     RenderStream,

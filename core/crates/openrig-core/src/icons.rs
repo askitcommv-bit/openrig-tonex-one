@@ -16,6 +16,22 @@ pub enum Icon {
     Redo,
     /// A window split into a left sidebar, a main area and a bottom strip: the workspace sections.
     Panels,
+    /// Three lines with a dot before each: a list (of presets, say).
+    List,
+    /// Three boxes joined by a line: a signal chain.
+    Flow,
+    /// Three slider tracks with their knobs: settings to edit.
+    Sliders,
+    /// A spotlight over a stage: play live.
+    Stage,
+    /// Three dots in a row: more actions.
+    More,
+    /// Three lines: open a menu or drawer.
+    Menu,
+    /// An arrow pointing left: back.
+    Back,
+    /// Two columns of dots: drag here to move.
+    Grip,
 }
 
 /// Side of the square the icon is drawn in, in points.
@@ -23,10 +39,70 @@ pub const ICON_SIZE: f32 = 14.0;
 
 /// Draws `icon` centred in `rect`, `ICON_SIZE` (or smaller if `rect` is) across, in `color`.
 pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
-    let s = ICON_SIZE.min(rect.width()).min(rect.height());
+    paint_sized(painter, rect, icon, color, ICON_SIZE);
+}
+
+/// Draws `icon` centred in `rect`, `size` points across (or smaller if `rect` is), in `color`.
+pub fn paint_sized(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32, size: f32) {
+    let s = size.min(rect.width()).min(rect.height());
     let c = rect.center();
     let stroke = Stroke::new((s / 9.0).max(1.4), color);
+    let seg = |a: Pos2, b: Pos2| painter.line_segment([a, b], stroke);
     match icon {
+        Icon::List => {
+            for i in -1..=1 {
+                let y = c.y + i as f32 * s * 0.32;
+                painter.circle_filled(pos2(c.x - s * 0.40, y), stroke.width * 0.85, color);
+                seg(pos2(c.x - s * 0.20, y), pos2(c.x + s * 0.48, y));
+            }
+        }
+        Icon::Flow => {
+            let b = s * 0.26;
+            for i in -1..=1 {
+                let x = c.x + i as f32 * s * 0.38;
+                painter.rect_stroke(Rect::from_center_size(pos2(x, c.y), vec2(b, b)), 1.5, stroke, egui::StrokeKind::Middle);
+                if i < 1 {
+                    seg(pos2(x + b * 0.5, c.y), pos2(x + s * 0.38 - b * 0.5, c.y));
+                }
+            }
+        }
+        Icon::Sliders => {
+            for (i, k) in [(-1, 0.25), (0, -0.2), (1, 0.1)] {
+                let x = c.x + i as f32 * s * 0.34;
+                seg(pos2(x, c.y - s * 0.46), pos2(x, c.y + s * 0.46));
+                painter.circle_filled(pos2(x, c.y + k * s), stroke.width * 2.0, color);
+            }
+        }
+        Icon::Stage => {
+            // A light at the top casting a cone onto a floor line.
+            painter.circle_filled(pos2(c.x, c.y - s * 0.38), stroke.width * 1.4, color);
+            seg(pos2(c.x - s * 0.06, c.y - s * 0.28), pos2(c.x - s * 0.36, c.y + s * 0.30));
+            seg(pos2(c.x + s * 0.06, c.y - s * 0.28), pos2(c.x + s * 0.36, c.y + s * 0.30));
+            seg(pos2(c.x - s * 0.50, c.y + s * 0.42), pos2(c.x + s * 0.50, c.y + s * 0.42));
+        }
+        Icon::More => {
+            for i in -1..=1 {
+                painter.circle_filled(pos2(c.x + i as f32 * s * 0.36, c.y), stroke.width * 1.15, color);
+            }
+        }
+        Icon::Menu => {
+            for i in -1..=1 {
+                let y = c.y + i as f32 * s * 0.32;
+                seg(pos2(c.x - s * 0.46, y), pos2(c.x + s * 0.46, y));
+            }
+        }
+        Icon::Back => {
+            seg(pos2(c.x - s * 0.42, c.y), pos2(c.x + s * 0.44, c.y));
+            seg(pos2(c.x - s * 0.42, c.y), pos2(c.x - s * 0.06, c.y - s * 0.36));
+            seg(pos2(c.x - s * 0.42, c.y), pos2(c.x - s * 0.06, c.y + s * 0.36));
+        }
+        Icon::Grip => {
+            for col in [-1.0, 1.0] {
+                for row in -1..=1 {
+                    painter.circle_filled(pos2(c.x + col * s * 0.16, c.y + row as f32 * s * 0.30), stroke.width * 0.9, color);
+                }
+            }
+        }
         Icon::Undo => paint_turn_arrow(painter, c, s, stroke, false),
         Icon::Redo => paint_turn_arrow(painter, c, s, stroke, true),
         Icon::Panels => {

@@ -1,0 +1,78 @@
+//! The "more" sheet of touch screens (the ⋯ in the top bar): what the desktop keeps in its top
+//! and status bars but a phone or tablet has no room or no hover for. The MIDI controller, Stage
+//! view, the firmware, reconnecting, updates, support & about, the interface size, and the
+//! "Updates | by askit.fun" links.
+
+use eframe::egui::{self, RichText};
+use openrig_core::adaptive;
+use openrig_core::layout::Layout;
+use openrig_core::CoreShell;
+
+use super::panes::Chrome;
+use super::top_bar::{self, MidiBar};
+use crate::intent::Intent;
+use crate::theme;
+use crate::tonex::{TonexIntent, TonexManager};
+
+#[allow(clippy::too_many_arguments)]
+pub fn show(
+    ctx: &egui::Context,
+    layout: Layout,
+    shell: &mut CoreShell,
+    chrome: &mut Chrome,
+    midi: MidiBar<'_>,
+    controllers: Option<&crate::midi_surface::ControllersMenu>,
+    tonex: &TonexManager,
+    sdp_present: bool,
+    out: &mut Vec<Intent>,
+) {
+    if !layout.touch {
+        return;
+    }
+    let mut open = chrome.more_open;
+    let mut done = false;
+    adaptive::bottom_sheet(ctx, "tonex_more", &mut open, |ui| {
+        let connected = tonex.is_connected();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("OpenRig").size(18.0).strong());
+            ui.label(RichText::new(&shell.meta.target_subtitle).size(13.0).color(theme::MUTED));
+        });
+        let pedal = tonex
+            .fw_version_label()
+            .map(|ver| format!("ToneX One connected · firmware {ver}"))
+            .unwrap_or_else(|| "ToneX One not connected (plug it in over USB-C)".into());
+        ui.label(RichText::new(pedal).size(12.5).color(if connected { theme::OK } else { theme::MUTED }));
+
+        adaptive::sheet_heading(ui, "MIDI controller");
+        ui.horizontal_wrapped(|ui| top_bar::midi_pills(ui, midi, controllers, connected, out));
+
+        adaptive::sheet_heading(ui, "Pedal");
+        if adaptive::sheet_button(ui, layout, "Stage view").clicked() {
+            out.push(Intent::StageView(true));
+            done = true;
+        }
+        let fw = if !connected && sdp_present { "Firmware · SDP ready" } else { "Firmware" };
+        if adaptive::sheet_button(ui, layout, fw).clicked() {
+            out.push(Intent::OpenFirmware);
+            done = true;
+        }
+        if adaptive::sheet_button(ui, layout, "Reconnect").clicked() {
+            out.push(Intent::Tonex(TonexIntent::Reconnect));
+            done = true;
+        }
+
+        adaptive::sheet_heading(ui, "App");
+        if adaptive::sheet_button(ui, layout, "Updates").clicked() {
+            shell.open_updater(ctx);
+            done = true;
+        }
+        if adaptive::sheet_button(ui, layout, "Support & About").clicked() {
+            shell.open_support(ctx);
+            done = true;
+        }
+        shell.show_size_row(ui, ctx);
+        ui.separator();
+        shell.show_footer_links(ui, ctx);
+    });
+    chrome.more_open = open && !done;
+}

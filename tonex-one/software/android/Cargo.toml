@@ -1,0 +1,33 @@
+[package]
+name = "openrig-tonex-android"
+description = "OpenRig for ToneX One (by askit.fun) on Android: proof of concept (pedal link over Android's MIDI API, presets, link check)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+# The APK's native library (libopenrig_tonex_one.so), loaded by android.app.NativeActivity. Built by
+# scripts/build-android.ps1; see packaging/android/README.md. On other OSes it builds as an
+# empty-entry library, so `cargo check --workspace` stays green.
+[lib]
+name = "openrig_tonex_one"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+pod-midi.workspace = true
+openrig-core.workspace = true
+openrig-midi.workspace = true
+# The firmware probe (src/fw_probe.rs): the SDP loader and RAM boot, and the USB device list.
+tonex-sdp.workspace = true
+openrig-usb.workspace = true
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+log = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+android_logger = "0.14"
+# The AndroidApp type NativeOptions takes (the winit eframe already uses).
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }

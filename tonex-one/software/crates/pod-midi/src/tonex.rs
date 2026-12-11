@@ -2,11 +2,16 @@
 //!
 //! Speaks standard USB MIDI (Program Change + CC + 7-bit SysEx `F0 7D 4E 32 ... F7`) over `midir`,
 //! so it works natively in Windows alongside DAWs and the existing APC mini MIDI surface.
+//!
+//! The protocol doesn't care which MIDI layer carries it: [`TonexMidi::connect_via`] opens the
+//! pedal through any `openrig_midi` port [`Backend`](openrig_midi::Backend). Android has no midir
+//! backend, so there [`TonexMidi::connect`] goes through Android's MIDI API that way.
 
 pub use crate::tonex_proto::{BlockRecord, HelloReply, PedalErrorCode, PresetEntry, PresetNameStatus};
 use crate::tonex_proto::{self as proto, PRESET_NAME_MAX};
 use anyhow::{anyhow, bail, Context, Result};
-use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
+#[cfg(not(target_os = "android"))]
+use midir::{MidiInput, MidiOutput, MidiOutputConnection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -1641,9 +1646,17 @@ trait MidiSink: Send + 'static {
     fn send_bytes(&mut self, bytes: &[u8]) -> bool;
 }
 
+#[cfg(not(target_os = "android"))]
 impl MidiSink for MidiOutputConnection {
     fn send_bytes(&mut self, bytes: &[u8]) -> bool {
         self.send(bytes).is_ok()
+    }
+}
+
+/// An output port of any `openrig_midi` port layer (Android's MIDI API; see [`TonexMidi::connect_via`]).
+impl MidiSink for Box<dyn openrig_midi::OutputPort> {
+    fn send_bytes(&mut self, bytes: &[u8]) -> bool {
+        self.send(bytes)
     }
 }
 
@@ -1877,7 +1890,8 @@ impl AsyncMidiOut {
 
 pub struct TonexMidi {
     port_name: String,
-    input: Option<MidiInputConnection<()>>,
+    /// The open input port (midir, or any port layer's connection); dropping it closes the port.
+    input: Option<Box<dyn Send>>,
     output: AsyncMidiOut,
     events: Receiver<TonexEvent>,
     /// The pedal's firmware: before `SYSEX_PARAMS_FW` parameters and presets go as CC and Program
@@ -1919,6 +1933,18 @@ impl TonexMidi {
     /// session: the first things the pedal hears are HELLO (role editor, named `editor_name`, e.g.
     /// "OpenRig 1.4.66") and PING (see [`proto::editor_opening`]). Opening the ports blocks on a
     /// wedged driver: call this off the UI thread.
+    ///
+    /// Android: through Android's MIDI API ([`Self::connect_via`] with `openrig_midi::OsBackend`).
+    #[cfg(target_os = "android")]
+    pub fn connect(waker: Waker, editor_name: &str) -> Result<Self> {
+        Self::connect_via(&mut openrig_midi::OsBackend::new(MIDI_IN_CLIENT), waker, editor_name)
+    }
+
+    /// Finds and opens the `"ToneX One NAM A2-Lite"` USB MIDI IN + OUT ports and opens the editor
+    /// session: the first things the pedal hears are HELLO (role editor, named `editor_name`, e.g.
+    /// "OpenRig 1.4.66") and PING (see [`proto::editor_opening`]). Opening the ports blocks on a
+    /// wedged driver: call this off the UI thread.
+    #[cfg(not(target_os = "android"))]
     pub fn connect(waker: Waker, editor_name: &str) -> Result<Self> {
         let midi_in = MidiInput::new(MIDI_IN_CLIENT)?;
         let in_port = midi_in
@@ -1954,6 +1980,40 @@ impl TonexMidi {
             .connect(&out_port, "tonex-a2-out")
             .map_err(|e| anyhow!("opening ToneX MIDI output: {e}"))?;
         let output = AsyncMidiOut::new(Box::new(output), echo, queue);
+        Ok(Self::open_session(port_name, Some(Box::new(input)), output, ev_rx, redeclare_tx, opening))
+    }
+
+    /// [`Self::connect`] through any `openrig_midi` port layer: the first input and output port
+    /// whose name contains [`PORT_MATCH`]. The layer must hand over whole messages, one per call
+    /// (every `openrig_midi` backend does). Blocks while the ports open: off the UI thread.
+    pub fn connect_via<B: openrig_midi::Backend>(backend: &mut B, waker: Waker, editor_name: &str) -> Result<Self> {
+        let (in_key, port_name) = backend
+            .inputs()
+            .into_iter()
+            .find(|(_, name)| name.contains(PORT_MATCH))
+            .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI input not found"))?;
+        let (out_key, _) = backend
+            .outputs()
+            .into_iter()
+            .find(|(_, name)| name.contains(PORT_MATCH))
+            .ok_or_else(|| anyhow!("ToneX One NAM A2-Lite MIDI output not found"))?;
+
+        let opening = proto::editor_opening(editor_name);
+        let (ev_tx, ev_rx) = channel();
+        let echo = Arc::new(AtomicU8::new(0));
+        let queue = tx_channel();
+        let redeclare_tx: SharedTx = Arc::new(Mutex::new(Some(queue.0.clone())));
+        let side = InputSide {
+            echo: Arc::clone(&echo),
+            events: ev_tx,
+            redeclare: Redeclare::new(Arc::clone(&redeclare_tx), opening.clone()),
+            waker,
+        };
+        let input = backend
+            .open_input(&in_key, Box::new(move |bytes: &[u8]| side.handle(bytes)))
+            .map_err(|e| anyhow!("opening ToneX MIDI input: {e}"))?;
+        let output = backend.open_output(&out_key).map_err(|e| anyhow!("opening ToneX MIDI output: {e}"))?;
+        let output = AsyncMidiOut::new(Box::new(output), echo, queue);
         Ok(Self::open_session(port_name, Some(input), output, ev_rx, redeclare_tx, opening))
     }
 
@@ -1963,7 +2023,7 @@ impl TonexMidi {
     /// connection, and the declaration is the first thing queued on it.
     fn open_session(
         port_name: String,
-        input: Option<MidiInputConnection<()>>,
+        input: Option<Box<dyn Send>>,
         output: AsyncMidiOut,
         events: Receiver<TonexEvent>,
         redeclare_tx: SharedTx,

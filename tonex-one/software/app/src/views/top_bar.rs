@@ -6,28 +6,63 @@ use crate::sdp::BUNDLED_FW_VERSION;
 use crate::theme;
 use crate::tonex::{TonexIntent, TonexManager};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
+use openrig_core::adaptive;
+use openrig_core::icons::{self, Icon};
+use openrig_core::layout::Layout as Screen;
 use openrig_core::CoreShell;
+
+use super::panes::{Chrome, Pane};
 
 const TOP_BAR_H: f32 = 26.0;
 
+/// What the top bar shows of the MIDI controller: its name, router and the control just pressed.
+pub type MidiBar<'a> = Option<(&'a str, Midi<'a>, Option<pod_midi::map::Control>)>;
+
+/// The top bar for the layout: the desktop bar on expanded windows (with a ⋯ for the "more" sheet
+/// on touch), a compact app bar on tablets upright and phones.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ctx: &egui::Context,
+    layout: Screen,
     shell: &mut CoreShell,
-    midi: Option<(&str, Midi, Option<pod_midi::map::Control>)>,
+    midi: MidiBar<'_>,
+    controllers: Option<&crate::midi_surface::ControllersMenu>,
     tonex: &TonexManager,
     sdp_present: bool,
+    chrome: &mut Chrome,
     out: &mut Vec<Intent>,
 ) {
+    if layout.expanded() {
+        desktop_bar(ctx, layout, shell, midi, controllers, tonex, sdp_present, chrome, out);
+    } else {
+        app_bar(ctx, layout, shell, midi, controllers, tonex, chrome, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn desktop_bar(
+    ctx: &egui::Context,
+    layout: Screen,
+    shell: &mut CoreShell,
+    midi: MidiBar<'_>,
+    controllers: Option<&crate::midi_surface::ControllersMenu>,
+    tonex: &TonexManager,
+    sdp_present: bool,
+    chrome: &mut Chrome,
+    out: &mut Vec<Intent>,
+) {
+    // Touch: as tall as its finger-sized buttons.
+    let (bar_h, margin_y) = if layout.touch { (layout.target() - 4.0, 6) } else { (TOP_BAR_H, 10) };
     egui::TopBottomPanel::top("top")
         .frame(
             egui::Frame::default()
                 .fill(theme::PANEL)
-                .inner_margin(egui::Margin::symmetric(16, 10)),
+                .inner_margin(egui::Margin::symmetric(16, margin_y)),
         )
         .show(ctx, |ui| {
             // Fixed row height keeps brand text, CPU readout, heart, pills, and buttons on one centerline.
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), TOP_BAR_H),
+                egui::vec2(ui.available_width(), bar_h),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     let connected = tonex.is_connected();
@@ -74,19 +109,15 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                     });
 
                     ui.separator();
-                    midi_menu::pills(
-                        ui,
-                        midi.map(|(name, _, _)| name),
-                        midi.and_then(|(_, r, _)| r),
-                        midi.and_then(|(_, _, p)| p),
-                        connected,
-                        out,
-                    );
+                    midi_pills(ui, midi, controllers, connected, out);
 
                     let fw_update_available =
                         connected && !tonex.is_fw_current() && !tonex.fw_newer_than_bundled();
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if layout.touch && adaptive::more_button(ui, layout).clicked() {
+                            chrome.more_open = true;
+                        }
                         let fw_btn = if !connected && sdp_present {
                             egui::Button::new(
                                 RichText::new("Firmware · SDP Ready!")
@@ -224,6 +255,160 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                 },
             );
         });
+}
+
+/// The MIDI (and Keys) pills: the controller, its mappings, the controller picker and Bluetooth
+/// (in the MIDI menu, as intents after it).
+pub fn midi_pills(
+    ui: &mut egui::Ui,
+    midi: MidiBar<'_>,
+    controllers: Option<&crate::midi_surface::ControllersMenu>,
+    connected: bool,
+    out: &mut Vec<Intent>,
+) {
+    let mut from_section = Vec::new();
+    let mut draw_section = |ui: &mut egui::Ui| match controllers {
+        Some(c) => super::controllers_menu::section(ui, c, &mut from_section),
+        None => false,
+    };
+    midi_menu::pills(
+        ui,
+        midi.map(|(name, _, _)| name),
+        midi.and_then(|(_, r, _)| r),
+        midi.and_then(|(_, _, p)| p),
+        connected && controllers.is_none_or(|c| c.pedal_map_shown),
+        controllers.is_some().then_some(&mut draw_section as &mut dyn FnMut(&mut egui::Ui) -> bool),
+        out,
+    );
+    out.extend(from_section);
+}
+
+/// Tablet upright and phone: one finger-sized row. On the left the current preset, with its
+/// setlist and the pedal's state under it (a tablet opens the setlist drawer from it, a phone its
+/// Presets pane). On the right ⋯ (the "more" sheet: MIDI, firmware, updates, size, about), Stage
+/// on a tablet (a phone has it in the navigation), redo, undo, Save while the preset has unsaved
+/// edits, and Update when a release is out.
+#[allow(clippy::too_many_arguments)]
+fn app_bar(
+    ctx: &egui::Context,
+    layout: Screen,
+    shell: &mut CoreShell,
+    _midi: MidiBar<'_>,
+    _controllers: Option<&crate::midi_surface::ControllersMenu>,
+    tonex: &TonexManager,
+    chrome: &mut Chrome,
+    out: &mut Vec<Intent>,
+) {
+    let h = layout.target().max(32.0);
+    egui::TopBottomPanel::top("top")
+        .frame(egui::Frame::default().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8, 4)))
+        .show(ctx, |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), h), Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if adaptive::more_button(ui, layout).clicked() {
+                    chrome.more_open = true;
+                }
+                if layout.medium()
+                    && ui
+                        .button("Stage")
+                        .on_hover_text("Stage view: the current preset in large type with big previous / next buttons, for playing live")
+                        .clicked()
+                {
+                    out.push(Intent::StageView(true));
+                }
+                let side = egui::vec2(h, h);
+                let redo = tonex.redo_label();
+                if icon_square(ui, Icon::Redo, redo.is_some(), side).on_hover_text("Redo").clicked() {
+                    out.push(Intent::Tonex(TonexIntent::Redo));
+                }
+                let undo = tonex.undo_label();
+                if icon_square(ui, Icon::Undo, undo.is_some(), side).on_hover_text("Undo").clicked() {
+                    out.push(Intent::Tonex(TonexIntent::Undo));
+                }
+                let slot = tonex.active_slot;
+                let dirty = tonex.is_active_setlist_on_pedal() && tonex.is_slot_dirty(slot);
+                if dirty
+                    && ui
+                        .add(egui::Button::new(RichText::new("Save").strong().color(theme::OK)).min_size(egui::vec2(64.0, h)))
+                        .on_hover_text("Save this preset's edits to ToneX One")
+                        .clicked()
+                {
+                    out.push(Intent::Tonex(TonexIntent::SaveSlot(slot)));
+                }
+                shell.show_update_button(ui, ctx);
+                // The rest of the row: the preset.
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
+                let hover_fill = resp.is_pointer_button_down_on().then_some(theme::CARD_HOVER);
+                if let Some(fill) = hover_fill {
+                    ui.painter().rect_filled(rect, 8.0, fill);
+                }
+                let mut left = rect.left() + 6.0;
+                if layout.medium() {
+                    let icon = egui::Rect::from_min_size(egui::pos2(left, rect.top()), egui::vec2(28.0, h));
+                    icons::paint_sized(ui.painter(), icon, Icon::Menu, theme::TEXT, 18.0);
+                    left = icon.right() + 8.0;
+                }
+                paint_preset_title(ui, egui::Rect::from_min_max(egui::pos2(left, rect.top()), rect.max), tonex, dirty);
+                if resp.clicked() {
+                    if layout.medium() {
+                        chrome.presets_drawer = true;
+                    } else {
+                        chrome.pane = Pane::Presets;
+                    }
+                }
+            });
+        });
+}
+
+/// The app bar's title: "01  Preset name" (red with * when unsaved) over "Setlist · 54% CPU"
+/// (or "Offline"), each cut short with … when too long.
+fn paint_preset_title(ui: &egui::Ui, rect: egui::Rect, tonex: &TonexManager, dirty: bool) {
+    let slot = tonex.active_slot as usize;
+    let name = tonex.presets().get(slot).map(|p| p.name.as_str()).unwrap_or("");
+    let shown = if name.is_empty() { "Empty slot" } else { name };
+    let title = if dirty { format!("{:02}  {shown} *", slot + 1) } else { format!("{:02}  {shown}", slot + 1) };
+    let connected = tonex.is_connected();
+    let setlist = tonex.setlists.get(tonex.active_setlist).map(|s| s.name.as_str()).unwrap_or("");
+    let (sub, sub_col) = if connected {
+        (format!("{setlist} · {}% CPU", tonex.cpu_pct), cpu_color(tonex.cpu_pct))
+    } else {
+        (format!("{setlist} · Offline"), theme::MUTED)
+    };
+    let one_line = |text: String, size: f32, color: Color32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text, egui::FontId::proportional(size), color);
+        job.wrap.max_width = (rect.width() - 16.0).max(10.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        ui.painter().layout_job(job)
+    };
+    let top = one_line(title, 15.5, if dirty { theme::ERR } else { theme::TEXT });
+    let bottom = one_line(sub, 11.5, sub_col);
+    let total = top.size().y + bottom.size().y;
+    let y = rect.center().y - total * 0.5;
+    let dot_x = rect.left() + 4.0;
+    ui.painter().circle_filled(egui::pos2(dot_x, y + top.size().y * 0.5), 4.0, if connected { theme::OK } else { theme::MUTED });
+    let x = dot_x + 12.0;
+    ui.painter().galley(egui::pos2(x, y), top, theme::TEXT);
+    ui.painter().galley(egui::pos2(x, y + total - bottom.size().y), bottom, sub_col);
+}
+
+fn cpu_color(pct: u8) -> Color32 {
+    if pct >= 88 {
+        theme::ERR
+    } else if pct >= 72 {
+        theme::WARN
+    } else {
+        Color32::from_rgb(75, 200, 225)
+    }
+}
+
+/// A square icon button `side` big (finger-sized in the app bar).
+fn icon_square(ui: &mut egui::Ui, icon: Icon, enabled: bool, side: egui::Vec2) -> egui::Response {
+    let resp = ui.add_enabled(enabled, egui::Button::new("").frame(false).min_size(side));
+    let col = if enabled { theme::TEXT } else { ui.visuals().weak_text_color().gamma_multiply(0.6) };
+    icons::paint_sized(ui.painter(), resp.rect, icon, col, 18.0);
+    resp
 }
 
 /// A line of the offline CPU estimate's breakdown: the block's type (its slot when that differs).

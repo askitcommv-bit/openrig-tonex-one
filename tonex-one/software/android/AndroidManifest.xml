@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OpenRig for ToneX One on Android (proof of concept). versionCode / versionName, minSdk and
+     targetSdk are set by scripts/build-android.ps1 (aapt2 link). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="fun.askit.openrig.tonexone">
+
+    <!-- The pedal link: Android's MIDI service (USB MIDI class devices, no USB permission). -->
+    <uses-feature android:name="android.software.midi" android:required="true" />
+    <!-- egui draws with OpenGL ES 3 (glow). -->
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <!-- The firmware updater talks to the pedal's NXP SDP loader (USB HID) through the USB host API
+         (openrig-usb's OpenRigUsb). Not required: the app works without it. -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+
+    <!-- Bluetooth MIDI controllers (openrig-midi's OpenRigBluetooth): find and connect them.
+         Android 12+: "Nearby devices", never used for location. Before: location for scans. -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+
+    <application
+        android:label="OpenRig for ToneX One"
+        android:icon="@mipmap/ic_launcher"
+        android:hasCode="true"
+        android:extractNativeLibs="true"
+        android:allowBackup="false"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+
+        <!-- The whole app is Rust (eframe on android-activity). hasCode: the APK also carries
+             OpenRig's small Java MIDI helper (openrig-midi), which Rust loads through JNI. -->
+        <activity
+            android:name="android.app.NativeActivity"
+            android:label="OpenRig for ToneX One"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode">
+            <meta-data android:name="android.app.lib_name" android:value="openrig_tonex_one" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- The ToneX One in its firmware loader (NXP SDP, 1FC9:0135) is a new USB device each
+                 time it enters it. With this filter Android offers "Open OpenRig for ToneX One?"
+                 when it appears; OK grants the USB permission, "Always" for every later time. -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" android:resource="@xml/usb_loader_filter" />
+        </activity>
+    </application>
+</manifest>

@@ -5,7 +5,7 @@ use crate::intent::Intent;
 use crate::theme;
 use eframe::egui::{self, RichText};
 use openrig_core::mapping::{
-    attach_mapping_menu, device_memory_full_prompt, shared_control_prompt, SharedControlChoice, SharedControlPrompt, manual_midi_dialog, mapping_pills_full, DeviceMidiMemory, ManualMidi, ManualMidiDialog,
+    attach_mapping_menu, device_memory_full_prompt, shared_control_prompt, SharedControlChoice, SharedControlPrompt, manual_midi_dialog, mapping_pills_with_section, DeviceMidiMemory, MidiMenuSection, ManualMidi, ManualMidiDialog,
     ManualMidiNotes, ManualMidiOutcome, MappingAction, MappingInfo, MappingRow, MappingSummary, MidiKind, MidiLight, MidiRole, MidiRows, PillAction,
     QuickMap, QuickMaps,
 };
@@ -421,7 +421,9 @@ pub fn shared_prompt(ctx: &egui::Context, midi: Midi, out: &mut Vec<Intent>) {
 /// `pedal` is connected). Only ToneX One mappings are listed: the controller's file may also hold
 /// OpenRig for POD HD Pro mappings, which stay in it untouched. `pressed` = the control just
 /// pressed on the controller, highlighted in the list.
-pub fn pills(ui: &mut egui::Ui, device: Option<&str>, midi: Midi, pressed: Option<Control>, pedal: bool, out: &mut Vec<Intent>) {
+/// The Keys and MIDI pills. `pedal`: the map shown is the pedal's (its memory applies);
+/// `section`: the app's own part of the MIDI menu ([`super::controllers_menu`]).
+pub fn pills(ui: &mut egui::Ui, device: Option<&str>, midi: Midi, pressed: Option<Control>, pedal: bool, section: Option<MidiMenuSection>, out: &mut Vec<Intent>) {
     let km = crate::key_map::current(ui.ctx());
     let keys: Vec<(MappingRow, Target)> = km
         .as_ref()
@@ -432,7 +434,7 @@ pub fn pills(ui: &mut egui::Ui, device: Option<&str>, midi: Midi, pressed: Optio
                 .collect()
         })
         .unwrap_or_default();
-    let lit = pod_midi::device::lit_velocity(device.unwrap_or(""));
+    let lit = pod_midi::map::lit_velocity(device.unwrap_or(""));
     let mine: Vec<&pod_midi::map::Mapping> = midi.map(|r| r.map().mappings.iter().filter(|m| m.target.is_tonex()).collect()).unwrap_or_default();
     let midi_rows: Vec<(MappingRow, Target)> = mine
         .iter()
@@ -503,13 +505,14 @@ pub fn pills(ui: &mut egui::Ui, device: Option<&str>, midi: Midi, pressed: Optio
             .collect(),
         picked: None,
     };
-    let picked = mapping_pills_full(
+    let picked = mapping_pills_with_section(
         ui,
         &summary,
         memory.as_ref(),
         Some(&mut extra),
         Some(&mut by_value_edit),
         midi.is_some().then_some(&mut quick),
+        section,
     );
     if let Some((i, channel)) = quick.picked {
         out.push(Intent::MidiQuickSetup { setup: QuickSetup::ALL[i], channel: channel.unwrap_or(ANY_CHANNEL) });

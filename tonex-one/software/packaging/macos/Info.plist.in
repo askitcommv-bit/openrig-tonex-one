@@ -32,6 +32,8 @@
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>OpenRig listens to the ToneX One's USB audio input for the monitor, the DI looper and re-amping.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>OpenRig connects to Bluetooth MIDI controllers (foot switches, pads, a phone running OpenRig BT Midi) that you pick in its MIDI menu.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>MIT License · by askit.fun</string>
 </dict>

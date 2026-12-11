@@ -1,0 +1,25 @@
+{
+  "_about": "Settings for core's OpenRig audio probe (core/tools/android-audio-probe) with a ToneX One on OpenRig firmware 1.3.x. The pedal makes the loop itself: USB re-amp (SET_PARAM 22) feeds what Android plays into the pedal, whose output comes back as USB recording. Setup claims the editor role (HELLO role 1, or SET_PARAM is refused) and turns re-amp on; the glitch run also bypasses the preset (SET_PARAM 19) so the looped tone stays clean of modulation and gates. Both parameters live in RAM only (never saved to the pedal's flash) and teardown turns them off; a power cycle resets them too. Push with: build.ps1 -Install -Config <this file>.",
+  "loop_device": "ToneX One",
+  "midi_port": "ToneX One",
+  "setup": [
+    "F0 7D 4E 32 28 01 00 01 00 05 70 72 6F 62 65 F7",
+    "F0 7D 4E 32 26 16 7F F7"
+  ],
+  "glitch_setup": [
+    "F0 7D 4E 32 26 13 7F F7"
+  ],
+  "teardown": [
+    "F0 7D 4E 32 26 13 00 F7",
+    "F0 7D 4E 32 26 16 00 F7"
+  ],
+  "settle_ms": 400,
+  "modes": ["SharedLowLatency", "Exclusive", "SharedStandard"],
+  "latency_runs": 5,
+  "clicks_per_run": 6,
+  "glitch_minutes": 10,
+  "glitch_mode": "SharedLowLatency",
+  "monitor_output": "speaker",
+  "monitor_seconds": 60,
+  "autostart": true
+}

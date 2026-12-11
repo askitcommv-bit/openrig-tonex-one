@@ -158,6 +158,10 @@ pub enum Target {
     /// Switch `block` to the type `model` (its model byte), with that type's own settings in the
     /// preset; on/off stays as it was (firmware v1.3.55+, pedal MIDI map action 25).
     TonexSetBlockType { block: usize, model: u8 },
+    /// The previous / next preset, in the order the footswitch steps through them (Stage view's
+    /// ◀ / ▶). Run by the app: the pedal's own mapping table has no such function.
+    TonexPreviousPreset,
+    TonexNextPreset,
 }
 
 /// A block slot's name in mapping labels (the block it holds in the default chain).
@@ -231,6 +235,8 @@ impl Target {
                 | Target::TonexLoopHalf { .. }
                 | Target::TonexAutosave
                 | Target::TonexSetBlockType { .. }
+                | Target::TonexPreviousPreset
+                | Target::TonexNextPreset
         )
     }
 
@@ -321,6 +327,8 @@ impl Target {
             Target::TonexSetBlockType { block, model } => {
                 format!("ToneX {} slot → {}", block_name(*block), crate::tonex_models::type_name(*block, *model))
             }
+            Target::TonexPreviousPreset => "ToneX previous preset".into(),
+            Target::TonexNextPreset => "ToneX next preset".into(),
             Target::TonexTogglePanel { panel } => {
                 let nm = match panel.as_str() {
                     "tonex_library" => "Setlists & Presets",
@@ -348,6 +356,20 @@ impl Target {
 pub struct Light {
     pub on: u8,
     pub off: u8,
+}
+
+/// Pad LED velocity for a lit pad on the controller called `name`. Akai APC mini (mk1) uses 1 for green; the mk2 uses a colour
+/// palette where 21 is green; generic controllers use 127. Inferred from Akai's documentation,
+/// to be confirmed on the owner's APC mini.
+pub fn lit_velocity(name: &str) -> u8 {
+    let n = name.to_ascii_lowercase();
+    if n.contains("apc mini mk2") {
+        21
+    } else if n.contains("apc mini") {
+        1
+    } else {
+        127
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

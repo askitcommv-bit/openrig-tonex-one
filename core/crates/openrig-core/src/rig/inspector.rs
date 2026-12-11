@@ -164,6 +164,7 @@ pub fn left_label(ui: &mut egui::Ui, width: f32, text: RichText) -> egui::Respon
         let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(pos, galley, ui.visuals().text_color());
     }
+    crate::adaptive::fit_slider(ui, 64.0);
     resp
 }
 
@@ -526,6 +527,7 @@ pub fn inline_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egu
         let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(pos, galley, ui.visuals().text_color());
     }
+    crate::adaptive::fit_slider(ui, 48.0);
     resp
 }
 
