@@ -1,7 +1,7 @@
 //! Clean, calm centered GitHub Auto-Updater modal shared across all OpenRig apps.
 
 use crate::theme;
-use crate::updater::{UpdateStatus, Updater};
+use crate::updater::{ReleaseInfo, UpdateStatus, Updater};
 use crate::widgets::{card, status_badge};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
 
@@ -19,6 +19,15 @@ pub enum UpdaterAction {
     CancelBuild,
     /// Linux: go on despite local edits, as offered (keep them, or set them aside).
     UpdateAnyway,
+    /// Android: stop the download, or the wait for "Install unknown apps".
+    #[cfg(target_os = "android")]
+    CancelDownload,
+    /// Android: open the "Install unknown apps" settings screen for this app.
+    #[cfg(target_os = "android")]
+    OpenInstallSettings,
+    /// Android: install the downloaded update, or try again after a failure.
+    #[cfg(target_os = "android")]
+    Install,
 }
 
 fn fmt_mb(bytes: u64) -> String {
@@ -41,6 +50,17 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
 
+    // Android: as wide as a phone held upright leaves room for (desktop windows are wider).
+    #[cfg(target_os = "android")]
+    let card_w = CARD_W.min(ctx.screen_rect().width() - 2.0 * CARD_PAD - 32.0).max(240.0);
+    #[cfg(not(target_os = "android"))]
+    let card_w = CARD_W;
+    // How a release is named: its tag; on Android its full build (`v1.4.81-android.3`).
+    #[cfg(target_os = "android")]
+    let shown = |info: &ReleaseInfo| updater.release_label(info);
+    #[cfg(not(target_os = "android"))]
+    let shown = |info: &ReleaseInfo| info.tag.clone();
+
     let cfg = updater.config().clone();
     let current_version = cfg.current_version_tag();
     let cyan = theme::CYAN;
@@ -51,6 +71,10 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
         | UpdateStatus::Downloading { info, .. }
         | UpdateStatus::Building { info, .. }
         | UpdateStatus::Built { info, .. } => info.html_url.clone(),
+        #[cfg(target_os = "android")]
+        UpdateStatus::ReadyToInstall { info, .. }
+        | UpdateStatus::Installing { info, .. }
+        | UpdateStatus::InstallFailed { info: Some(info), .. } => info.html_url.clone(),
         _ => releases_url.clone(),
     };
 
@@ -58,14 +82,22 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
         UpdateStatus::Idle => ("READY".to_string(), theme::MUTED),
         UpdateStatus::Checking => ("CHECKING…".to_string(), cyan),
         UpdateStatus::UpToDate { .. } => ("UP TO DATE".to_string(), theme::OK),
-        UpdateStatus::Available(info) => (format!("UPDATE AVAILABLE: {}", info.tag), cyan),
+        UpdateStatus::Available(info) => (format!("UPDATE AVAILABLE: {}", shown(info)), cyan),
         UpdateStatus::Downloading { .. } => ("DOWNLOADING…".to_string(), cyan),
         UpdateStatus::ReadyToRestart { .. } => ("RESTARTING…".to_string(), theme::OK),
         UpdateStatus::Building { .. } => ("BUILDING…".to_string(), cyan),
         UpdateStatus::Built { .. } => ("READY TO RESTART".to_string(), theme::OK),
         UpdateStatus::ManualSteps { .. } => ("ACTION NEEDED".to_string(), theme::WARN),
         UpdateStatus::Error(_) => ("CHECK FAILED".to_string(), theme::ERR),
+        #[cfg(target_os = "android")]
+        UpdateStatus::ReadyToInstall { .. } => ("READY TO INSTALL".to_string(), theme::OK),
+        #[cfg(target_os = "android")]
+        UpdateStatus::Installing { .. } => ("INSTALLING…".to_string(), cyan),
+        #[cfg(target_os = "android")]
+        UpdateStatus::InstallFailed { .. } => ("NOT INSTALLED".to_string(), theme::ERR),
     };
+    #[cfg(target_os = "android")]
+    let needs_permission = updater.needs_install_permission();
 
     let mut open = updater.open;
     let mut close_clicked = false;
@@ -76,13 +108,13 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(CARD_W + 24.0)
+        .default_width(card_w + 24.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
 
             card(
                 ui,
-                CARD_W,
+                card_w,
                 CARD_PAD,
                 Color32::from_rgb(0x1a, 0x1f, 0x27),
                 badge_col.gamma_multiply(0.45),
@@ -115,7 +147,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                 UpdateStatus::Idle => {
                     card(
                         ui,
-                        CARD_W,
+                        card_w,
                         CARD_PAD,
                         Color32::from_rgb(0x18, 0x1b, 0x21),
                         theme::LINE,
@@ -131,7 +163,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                 UpdateStatus::Checking => {
                     card(
                         ui,
-                        CARD_W,
+                        card_w,
                         CARD_PAD,
                         Color32::from_rgb(0x17, 0x20, 0x29),
                         cyan.gamma_multiply(0.45),
@@ -150,7 +182,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                 UpdateStatus::UpToDate { checked_at, note } => {
                     card(
                         ui,
-                        CARD_W,
+                        card_w,
                         CARD_PAD,
                         Color32::from_rgb(0x17, 0x22, 0x1d),
                         theme::OK.gamma_multiply(0.45),
@@ -177,14 +209,14 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                 UpdateStatus::Available(info) => {
                     card(
                         ui,
-                        CARD_W,
+                        card_w,
                         CARD_PAD,
                         Color32::from_rgb(0x17, 0x20, 0x29),
                         cyan.gamma_multiply(0.55),
                         |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("New version {} available", info.tag))
+                                    RichText::new(format!("New version {} available", shown(info)))
                                         .strong()
                                         .size(13.5)
                                         .color(theme::TEXT),
@@ -251,7 +283,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                 } => {
                     card(
                         ui,
-                        CARD_W,
+                        card_w,
                         CARD_PAD,
                         Color32::from_rgb(0x17, 0x20, 0x29),
                         cyan.gamma_multiply(0.55),
@@ -259,7 +291,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                             ui.label(
                                 RichText::new(format!(
                                     "Updating to {} ({})",
-                                    info.tag, info.asset_name
+                                    shown(info), info.asset_name
                                 ))
                                 .strong()
                                 .size(12.5)
@@ -281,11 +313,15 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                             ui.label(RichText::new(phase).size(11.5).color(cyan));
                         },
                     );
+                    #[cfg(target_os = "android")]
+                    if needs_permission && install_permission_card(ui, card_w, &cfg.product_name, true) {
+                        action = Some(UpdaterAction::OpenInstallSettings);
+                    }
                 }
                 UpdateStatus::ReadyToRestart { version } => {
                     card(
                         ui,
-                        CARD_W,
+                        card_w,
                         CARD_PAD,
                         Color32::from_rgb(0x17, 0x22, 0x1d),
                         theme::OK.gamma_multiply(0.55),
@@ -304,7 +340,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                 UpdateStatus::Building { info, done, total, phase } => {
                     card(
                         ui,
-                        CARD_W,
+                        card_w,
                         CARD_PAD,
                         Color32::from_rgb(0x17, 0x20, 0x29),
                         cyan.gamma_multiply(0.55),
@@ -340,7 +376,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                 UpdateStatus::Built { info, note } => {
                     card(
                         ui,
-                        CARD_W,
+                        card_w,
                         CARD_PAD,
                         Color32::from_rgb(0x17, 0x22, 0x1d),
                         theme::OK.gamma_multiply(0.55),
@@ -365,7 +401,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                 UpdateStatus::ManualSteps { reason, details, commands, anyway } => {
                     card(
                         ui,
-                        CARD_W,
+                        card_w,
                         CARD_PAD,
                         Color32::from_rgb(0x26, 0x22, 0x18),
                         theme::WARN.gamma_multiply(0.55),
@@ -411,7 +447,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                 UpdateStatus::Error(err) => {
                     card(
                         ui,
-                        CARD_W,
+                        card_w,
                         CARD_PAD,
                         Color32::from_rgb(0x28, 0x1b, 0x1b),
                         theme::ERR.gamma_multiply(0.55),
@@ -426,11 +462,84 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                         },
                     );
                 }
+                #[cfg(target_os = "android")]
+                UpdateStatus::ReadyToInstall { info, note } => {
+                    card(
+                        ui,
+                        card_w,
+                        CARD_PAD,
+                        Color32::from_rgb(0x17, 0x22, 0x1d),
+                        theme::OK.gamma_multiply(0.55),
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!("{} is downloaded and verified", shown(info)))
+                                    .strong()
+                                    .size(12.5)
+                                    .color(theme::OK),
+                            );
+                            if let Some(note) = note {
+                                ui.label(RichText::new(note).size(11.5).color(theme::TEXT));
+                            } else if !needs_permission {
+                                ui.label(
+                                    RichText::new("Tap Install to update. Android may ask you to confirm.")
+                                        .size(11.5)
+                                        .color(theme::TEXT),
+                                );
+                            }
+                        },
+                    );
+                    if needs_permission {
+                        install_permission_card(ui, card_w, &cfg.product_name, false);
+                    }
+                }
+                #[cfg(target_os = "android")]
+                UpdateStatus::Installing { info, phase } => {
+                    card(
+                        ui,
+                        card_w,
+                        CARD_PAD,
+                        Color32::from_rgb(0x17, 0x20, 0x29),
+                        cyan.gamma_multiply(0.55),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(format!("Installing {}", shown(info)))
+                                        .strong()
+                                        .size(12.5)
+                                        .color(theme::TEXT),
+                                );
+                            });
+                            ui.label(RichText::new(phase).size(11.5).color(cyan));
+                            ui.label(
+                                RichText::new("The app closes while Android replaces it. If it doesn't reopen by itself, open it again.")
+                                    .size(11.0)
+                                    .color(theme::MUTED),
+                            );
+                        },
+                    );
+                }
+                #[cfg(target_os = "android")]
+                UpdateStatus::InstallFailed { title, detail, .. } => {
+                    card(
+                        ui,
+                        card_w,
+                        CARD_PAD,
+                        Color32::from_rgb(0x28, 0x1b, 0x1b),
+                        theme::ERR.gamma_multiply(0.55),
+                        |ui| {
+                            ui.label(RichText::new(title).strong().size(12.5).color(theme::ERR));
+                            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                ui.add(egui::Label::new(RichText::new(detail).size(11.5).color(theme::TEXT)).wrap());
+                            });
+                        },
+                    );
+                }
             }
 
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.set_min_width(CARD_W);
+                ui.set_min_width(card_w);
                 if ui
                     .add(egui::Button::new("View on GitHub").min_size(Vec2::new(112.0, 28.0)))
                     .on_hover_text(&github_url)
@@ -502,9 +611,57 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                                 action = Some(UpdaterAction::CheckNow);
                             }
                         }
-                        UpdateStatus::Checking
-                        | UpdateStatus::Downloading { .. }
-                        | UpdateStatus::ReadyToRestart { .. } => {}
+                        UpdateStatus::Checking | UpdateStatus::ReadyToRestart { .. } => {}
+                        #[cfg(not(target_os = "android"))]
+                        UpdateStatus::Downloading { .. } => {}
+                        #[cfg(target_os = "android")]
+                        UpdateStatus::Downloading { .. } => {
+                            if ui
+                                .add(egui::Button::new("Cancel").min_size(Vec2::new(84.0, 28.0)))
+                                .on_hover_text("Stop the download. Nothing is installed; you can update later.")
+                                .clicked()
+                            {
+                                action = Some(UpdaterAction::CancelDownload);
+                            }
+                        }
+                        #[cfg(target_os = "android")]
+                        UpdateStatus::ReadyToInstall { .. } => {
+                            let (label, act) = if needs_permission {
+                                ("Open settings", UpdaterAction::OpenInstallSettings)
+                            } else {
+                                ("Install", UpdaterAction::Install)
+                            };
+                            let btn = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+                                .fill(Color32::from_rgb(0x1b, 0x6f, 0x4b))
+                                .min_size(Vec2::new(120.0, 28.0));
+                            if ui.add(btn).clicked() {
+                                action = Some(act);
+                            }
+                            if needs_permission
+                                && ui
+                                    .add(egui::Button::new("Cancel").min_size(Vec2::new(72.0, 28.0)))
+                                    .on_hover_text("Don't install now. You can update later.")
+                                    .clicked()
+                            {
+                                action = Some(UpdaterAction::CancelDownload);
+                            }
+                        }
+                        #[cfg(target_os = "android")]
+                        UpdateStatus::Installing { .. } => {}
+                        #[cfg(target_os = "android")]
+                        UpdateStatus::InstallFailed { info, .. } => {
+                            let (label, act) = if info.is_some() {
+                                ("Try again", UpdaterAction::Install)
+                            } else {
+                                ("Check Now", UpdaterAction::CheckNow)
+                            };
+                            let btn = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+                                .fill(Color32::from_rgb(0x28, 0x35, 0x42))
+                                .min_size(Vec2::new(96.0, 28.0));
+                            if ui.add(btn).clicked() {
+                                action = Some(act);
+                            }
+                        }
                     }
                 });
             });
@@ -512,4 +669,46 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
 
     updater.open = open && !close_clicked;
     action
+}
+
+/// Android: why the update waits for "Install unknown apps", and what to do. `meanwhile`: the
+/// download is still running (the card then has its own "Open settings" button; returns whether it
+/// was tapped).
+#[cfg(target_os = "android")]
+fn install_permission_card(ui: &mut egui::Ui, card_w: f32, product: &str, meanwhile: bool) -> bool {
+    let mut open = false;
+    card(
+        ui,
+        card_w,
+        CARD_PAD,
+        Color32::from_rgb(0x26, 0x22, 0x18),
+        theme::WARN.gamma_multiply(0.55),
+        |ui| {
+            ui.label(
+                RichText::new("Android needs your OK once")
+                    .strong()
+                    .size(12.5)
+                    .color(theme::WARN),
+            );
+            let then = if meanwhile {
+                "While it downloads, tap Open settings"
+            } else {
+                "Tap Open settings"
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Updates install from inside {product}, so Android asks you to allow \"Install unknown apps\" for it. {then}, turn on \"Allow from this source\", then come back here: the update installs by itself."
+                    ))
+                    .size(11.5)
+                    .color(theme::TEXT),
+                )
+                .wrap(),
+            );
+            if meanwhile && ui.button("Open settings").clicked() {
+                open = true;
+            }
+        },
+    );
+    open
 }

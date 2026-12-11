@@ -5,7 +5,8 @@
 //! Performance & failure rules:
 //! - The ONLY network request is fetching the shout-outs wall, and ONLY when the support
 //!   modal is opened — never at startup.
-//! - Runs on a background thread using native Windows WinHTTP (8 s timeout, 2 MB cap).
+//! - Runs on a background thread using native Windows WinHTTP (8 s timeout, 2 MB cap); `curl` on
+//!   macOS and Linux; Java's `HttpURLConnection` on Android (`platform::http`).
 //! - The last good answer is cached atomically on disk; any failure leaves the cache untouched.
 
 use eframe::egui;
@@ -164,7 +165,7 @@ impl Support {
     }
 
     pub fn open_support_page(&self) {
-        open_url_in_browser(&self.support_url);
+        crate::platform::open_url(&self.support_url);
     }
 
     /// Sets purely in-memory state for deterministic screenshot capture (`OPENRIG_SHOT`).
@@ -356,25 +357,6 @@ fn fetch_wall(url: &str, user_agent: &str) -> Result<Wall, String> {
     parse_shoutouts(&body, now_ms())
 }
 
-#[cfg(windows)]
-fn open_url_in_browser(url: &str) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("cmd.exe")
-        .args(["/C", "start", "", url])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-}
-
-#[cfg(not(windows))]
-fn open_url_in_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    let cmd = "open";
-    #[cfg(not(target_os = "macos"))]
-    let cmd = "xdg-open";
-    let _ = std::process::Command::new(cmd).arg(url).spawn();
-}
-
 mod http {
     use super::MAX_BYTES;
     #[cfg(windows)]
@@ -557,7 +539,7 @@ mod http {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "android")))]
     mod win {
         use super::MAX_BYTES;
         use std::process::Command;
@@ -613,6 +595,31 @@ mod http {
                 return Err("response exceeded 2 MB limit".into());
             }
             Ok((status, body))
+        }
+    }
+
+    /// Android has no `curl`: Java's `HttpURLConnection` (`platform::http`), same limits.
+    #[cfg(target_os = "android")]
+    mod win {
+        use super::MAX_BYTES;
+        use crate::platform::http::{http_get, HttpRequest};
+        use std::time::Duration;
+
+        pub fn get_json(
+            url: &str,
+            user_agent: &str,
+            api_key: Option<&str>,
+        ) -> Result<(u16, Vec<u8>), String> {
+            let mut req = HttpRequest::new(url)
+                .user_agent(user_agent)
+                .header("Accept", "application/json")
+                .timeouts(Duration::from_secs(8), Duration::from_secs(10))
+                .max_bytes(MAX_BYTES);
+            if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+                req = req.header("X-API-Key", key);
+            }
+            let resp = http_get(&req)?;
+            Ok((resp.status, resp.body))
         }
     }
 

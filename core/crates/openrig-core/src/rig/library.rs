@@ -119,14 +119,22 @@ pub fn preset_row(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, width: f32, 
     let mut out = PresetRowResponse { row: resp, save: false, reset: false, rename: None };
     if let Some(draft) = rename {
         let edit_rect = egui::Rect::from_min_max(pos2(title_left - 2.0, rect.top() + 3.0), pos2((rect.right() - 6.0).max(title_left + 20.0), rect.top() + 25.0));
-        let r = ui.put(edit_rect, egui::TextEdit::singleline(&mut draft.text).font(egui::FontId::proportional(12.5)).char_limit(64).desired_width((edit_rect.width() - 8.0).max(20.0)).hint_text("Preset name"));
+        let field = crate::text_field::TextField::singleline(&mut draft.text)
+            .title("Preset name")
+            .hint("Preset name")
+            .char_limit(64)
+            .with(|te| te.font(egui::FontId::proportional(12.5)).desired_width((edit_rect.width() - 8.0).max(20.0)))
+            .show_at(ui, edit_rect);
+        let r = &field.response;
         let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
         if draft.just_opened {
             r.request_focus();
             draft.just_opened = false;
-        } else if esc {
+        } else if esc || field.cancelled {
             out.rename = Some(RenameOutcome::Cancel);
-        } else if enter || r.clicked_elsewhere() || r.lost_focus() {
+        } else if field.prompting {
+            // Android's text dialog is up: still renaming.
+        } else if enter || field.submitted || r.clicked_elsewhere() || r.lost_focus() {
             out.rename = Some(RenameOutcome::Commit(draft.text.trim().to_string()));
         }
     } else {

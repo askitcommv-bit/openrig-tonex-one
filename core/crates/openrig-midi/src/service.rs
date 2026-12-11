@@ -18,7 +18,7 @@
 //!   [`SHUTDOWN_TIMEOUT`] (400 ms); a worker still stuck in the driver after that is left to
 //!   finish on its own.
 
-use crate::backend::{Backend, InputConnection, InputSink, Midir, OutputPort};
+use crate::backend::{Backend, InputConnection, InputSink, OsBackend, OutputPort};
 use crate::device::{assign_profiles, pair_output, DeviceId, PortFilter};
 use crate::map::Control;
 use crate::message::Message;
@@ -45,6 +45,11 @@ pub struct MidiConfig {
     pub poll_interval: Duration,
     /// Also open each controller's output, for lights.
     pub open_outputs: bool,
+    /// Opt-in: also hand over each System Exclusive message an input receives, whole, as
+    /// [`MidiEvent::SysEx`] (e.g. the MIDI Machine Control commands some foot controllers send,
+    /// see [`crate::mmc`]). Off by default: then SysEx is dropped as early as the OS allows
+    /// (midir's `Ignore`). Clock and active sensing are always dropped.
+    pub sysex: bool,
 }
 
 impl Default for MidiConfig {
@@ -54,6 +59,7 @@ impl Default for MidiConfig {
             filter: PortFilter::default(),
             poll_interval: Duration::from_secs(1),
             open_outputs: true,
+            sysex: false,
         }
     }
 }
@@ -74,6 +80,9 @@ pub enum MidiEvent {
     OpenFailed { device: DeviceId, error: String },
     /// A message from a controller. It may come just before that controller's `Connected`.
     Message { device: DeviceId, message: Message },
+    /// A whole System Exclusive message (`F0` … `F7`) from a controller. Only with
+    /// [`MidiConfig::sysex`] on.
+    SysEx { device: DeviceId, bytes: Vec<u8> },
 }
 
 /// A controller that is open now.
@@ -86,6 +95,8 @@ pub struct ConnectedDevice {
 
 enum Command {
     Send { key: Arc<str>, messages: Vec<Vec<u8>> },
+    /// The OS port list changed (a Bluetooth link): list now.
+    PortsChanged,
     Rescan,
     Reconnect,
     SetFilter(PortFilter),
@@ -102,6 +113,8 @@ pub struct MidiService {
     connected: Vec<ConnectedDevice>,
     /// Last light value sent per control, per device key: only changes go out.
     lights_sent: HashMap<Arc<str>, HashMap<Control, u8>>,
+    /// Registered with the backend's port-change hook while the service runs.
+    _ports_listener: crate::backend::PortsListener,
 }
 
 impl MidiService {
@@ -110,18 +123,27 @@ impl MidiService {
     /// on the main thread before this.
     pub fn start(config: MidiConfig, waker: Waker) -> MidiService {
         let client = config.client_name.clone();
-        Self::start_with(config, waker, move || Midir::new(&client))
+        Self::start_with(config, waker, move || OsBackend::new(&client))
     }
 
     pub(crate) fn start_with<B: Backend + 'static>(config: MidiConfig, waker: Waker, make_backend: impl FnOnce() -> B + Send + 'static) -> MidiService {
         let (cmd_tx, cmd_rx) = channel();
         let (ev_tx, ev_rx) = channel();
+        let poke = std::sync::Mutex::new(cmd_tx.clone());
+        let ports_listener: crate::backend::PortsListener = Arc::new(move || {
+            if let Ok(tx) = poke.lock() {
+                let _ = tx.send(Command::PortsChanged);
+            }
+        });
+        crate::backend::on_ports_changed(&ports_listener);
         let (done_tx, done_rx) = channel();
         let thread = std::thread::Builder::new()
             .name("openrig-midi".into())
             .spawn(move || {
+                let mut backend = make_backend();
+                backend.receive_sysex(config.sysex);
                 let worker = Worker {
-                    backend: make_backend(),
+                    backend,
                     config,
                     events: ev_tx,
                     waker,
@@ -141,6 +163,7 @@ impl MidiService {
             ports: Vec::new(),
             connected: Vec::new(),
             lights_sent: HashMap::new(),
+            _ports_listener: ports_listener,
         }
     }
 
@@ -159,7 +182,7 @@ impl MidiService {
                 self.connected.retain(|c| c.id.key() != device.key());
                 self.lights_sent.remove(device.key());
             }
-            MidiEvent::OpenFailed { .. } | MidiEvent::Message { .. } => {}
+            MidiEvent::OpenFailed { .. } | MidiEvent::Message { .. } | MidiEvent::SysEx { .. } => {}
         }
         Some(ev)
     }
@@ -247,12 +270,12 @@ impl Drop for MidiService {
 /// Lists the input ports now. Blocks on the OS MIDI API: for tools and background threads,
 /// never the UI thread.
 pub fn list_inputs(client_name: &str) -> Vec<DeviceId> {
-    assign_profiles(&Midir::new(client_name).inputs())
+    assign_profiles(&OsBackend::new(client_name).inputs())
 }
 
 /// Lists the output ports now. Blocks like [`list_inputs`].
 pub fn list_outputs(client_name: &str) -> Vec<DeviceId> {
-    assign_profiles(&Midir::new(client_name).outputs())
+    assign_profiles(&OsBackend::new(client_name).outputs())
 }
 
 struct Open {
@@ -292,6 +315,7 @@ impl<B: Backend> Worker<B> {
             match commands.recv_timeout(next_scan.saturating_duration_since(Instant::now())) {
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(Command::Send { key, messages }) => self.send(&key, &messages),
+                Ok(Command::PortsChanged) => next_scan = Instant::now(),
                 Ok(Command::Rescan) => {
                     self.failed.clear();
                     next_scan = Instant::now();
@@ -362,8 +386,13 @@ impl<B: Backend> Worker<B> {
         let tx = self.events.clone();
         let waker = self.waker.clone();
         let device = id.clone();
+        let sysex = self.config.sysex;
         let sink: InputSink = Box::new(move |bytes| {
-            if let Some(message) = Message::parse(bytes) {
+            if sysex && bytes.first() == Some(&0xF0) {
+                if tx.send(MidiEvent::SysEx { device: device.clone(), bytes: bytes.to_vec() }).is_ok() {
+                    waker();
+                }
+            } else if let Some(message) = Message::parse(bytes) {
                 if tx.send(MidiEvent::Message { device: device.clone(), message }).is_ok() {
                     waker();
                 }
@@ -462,14 +491,19 @@ mod tests {
             filter: PortFilter::default().exclude_containing("My Pedal"),
             poll_interval: Duration::from_millis(10),
             open_outputs: true,
+            sysex: false,
         }
     }
 
     fn start(state: &Shared) -> (MidiService, Arc<AtomicUsize>) {
+        start_with_config(state, config())
+    }
+
+    fn start_with_config(state: &Shared, config: MidiConfig) -> (MidiService, Arc<AtomicUsize>) {
         let wakes = Arc::new(AtomicUsize::new(0));
         let w = wakes.clone();
         let s = state.clone();
-        let svc = MidiService::start_with(config(), Arc::new(move || {
+        let svc = MidiService::start_with(config, Arc::new(move || {
             w.fetch_add(1, Ordering::SeqCst);
         }), move || FakeBackend(s));
         (svc, wakes)
@@ -647,6 +681,51 @@ mod tests {
         let ev = wait_for(&mut svc, "disconnect", |e| matches!(e, MidiEvent::Disconnected { .. }));
         assert!(matches!(ev, MidiEvent::Disconnected { device } if device.name() == "Keyboard"));
         assert_eq!(svc.connected().len(), 1);
+    }
+
+    #[test]
+    fn an_allow_list_opens_only_the_picked_controller_and_follows_a_new_pick() {
+        let state: Shared = Default::default();
+        state.lock().unwrap().inputs = vec![port("a", "Keyboard"), port("b", "APC MINI")];
+        let mut cfg = config();
+        cfg.filter = cfg.filter.only(["APC MINI"]);
+        let (mut svc, _) = start_with_config(&state, cfg);
+        let ev = wait_for(&mut svc, "connect", |e| matches!(e, MidiEvent::Connected { .. }));
+        assert!(matches!(ev, MidiEvent::Connected { device, .. } if device.name() == "APC MINI"));
+        let later = drain_for(&mut svc, Duration::from_millis(60));
+        assert!(!later.iter().any(|e| matches!(e, MidiEvent::Connected { .. })), "the keyboard stays closed: {later:?}");
+        assert_eq!(svc.ports().len(), 2, "the port list still names every input, for the app's pick");
+
+        svc.set_filter(PortFilter::default().exclude_containing("My Pedal").only(["Keyboard"]));
+        wait_for(&mut svc, "the APC closed", |e| matches!(e, MidiEvent::Disconnected { device } if device.name() == "APC MINI"));
+        wait_for(&mut svc, "the keyboard opened", |e| matches!(e, MidiEvent::Connected { device, .. } if device.name() == "Keyboard"));
+    }
+
+    #[test]
+    fn sysex_comes_through_only_when_asked_for() {
+        let mmc_play = [0xF0, 0x7F, 0x7F, 0x06, 0x02, 0xF7];
+        for sysex in [false, true] {
+            let state: Shared = Default::default();
+            state.lock().unwrap().inputs = vec![port("f", "FBV Shortboard")];
+            let mut cfg = config();
+            cfg.sysex = sysex;
+            let (mut svc, _) = start_with_config(&state, cfg);
+            wait_for(&mut svc, "connect", |e| matches!(e, MidiEvent::Connected { .. }));
+            {
+                let mut s = state.lock().unwrap();
+                let sink = s.sinks.get_mut("f").unwrap();
+                sink(&mmc_play);
+                sink(&[0xB0, 20, 127]);
+            }
+            let evs = drain_for(&mut svc, Duration::from_millis(40));
+            let got: Vec<&Vec<u8>> = evs.iter().filter_map(|e| if let MidiEvent::SysEx { bytes, .. } = e { Some(bytes) } else { None }).collect();
+            if sysex {
+                assert_eq!(got, vec![&mmc_play.to_vec()]);
+            } else {
+                assert!(got.is_empty(), "off by default: {evs:?}");
+            }
+            assert!(evs.iter().any(|e| matches!(e, MidiEvent::Message { message: Message::Cc { cc: 20, .. }, .. })), "channel messages either way");
+        }
     }
 
     #[test]

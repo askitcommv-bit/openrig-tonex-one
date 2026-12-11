@@ -11,6 +11,12 @@
 //! - [`MidiMap<T>`] binds controls to the app's own targets, with latching / momentary on/off,
 //!   value scaling, lights, MIDI Learn and the OpenRig controller-file JSON layout (see [`map`]
 //!   for the on/off rule). [`MidiMaps<T>`] keeps one per controller.
+//! - [`OsBackend`] is the OS port layer under all of it (midir on Windows / macOS / Linux,
+//!   Android's MIDI API on Android, see [`backend`]): an app's own device link can open its ports
+//!   through it too. [`framer::MidiFramer`] turns a raw byte stream back into whole messages.
+//! - [`bluetooth::Bluetooth`] scans for, connects, remembers and reconnects Bluetooth LE MIDI
+//!   controllers on every OS; once connected they are ordinary ports of [`OsBackend`], so the
+//!   service above opens them like USB controllers.
 //!
 //! A typical app:
 //!
@@ -43,8 +49,12 @@
 //! for profile in maps.take_changed() { /* save maps.get(&profile) */ }
 //! ```
 
-mod backend;
+#[cfg(target_os = "android")]
+pub mod android;
+pub mod backend;
+pub mod bluetooth;
 pub mod device;
+pub mod framer;
 pub mod map;
 pub mod maps;
 pub mod message;
@@ -52,6 +62,7 @@ pub mod mmc;
 pub mod out;
 pub mod service;
 
+pub use backend::{Backend, InputConnection, InputSink, OsBackend, OutputPort};
 pub use device::{known_light_hint, known_lit_value, DeviceId, PortFilter};
 pub use map::{Action, Control, Light, MapOutcome, Mapping, MidiMap, MidiTarget, Mode, Range, TargetKind};
 pub use maps::MidiMaps;

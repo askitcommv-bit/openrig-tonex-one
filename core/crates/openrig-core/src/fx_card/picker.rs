@@ -142,8 +142,12 @@ pub(crate) fn presets_menu(card: &mut Card, ui: &mut egui::Ui) {
         ui.label(RichText::new("Save current as Favorite:").size(10.5).color(theme::MUTED));
         ui.horizontal(|ui| {
             let mut draft: String = ui.data(|d| d.get_temp(draft_id)).unwrap_or_default();
-            let r = ui.add(egui::TextEdit::singleline(&mut draft).desired_width(135.0).hint_text("Favorite name…"));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter = crate::text_field::TextField::singleline(&mut draft)
+                .title("Favorite name")
+                .hint("Favorite name…")
+                .with(|te| te.desired_width(135.0))
+                .show(ui)
+                .submitted;
             if (ui.small_button("Save").clicked() || enter) && !draft.trim().is_empty() {
                 card.actions.push(CardAction::SaveFavorite(draft.trim().to_string()));
                 draft.clear();

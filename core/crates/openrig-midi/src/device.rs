@@ -103,6 +103,12 @@ pub struct PortFilter {
     pub exclude_containing: Vec<String>,
     /// Skip ports whose name starts with any of these (e.g. the app's other MIDI clients on Linux).
     pub exclude_prefixes: Vec<String>,
+    /// Opt-in: open only the ports named exactly one of these (as [`DeviceId::name`] gives
+    /// them), and still none the rules above skip. `None` (the default): every port. For an app
+    /// that picks its controllers itself from [`MidiEvent::Ports`](crate::MidiEvent::Ports) and
+    /// leaves the others free for other programs (on Windows a port opens for one program at a
+    /// time).
+    pub only: Option<Vec<String>>,
 }
 
 impl PortFilter {
@@ -116,8 +122,17 @@ impl PortFilter {
         self
     }
 
+    /// Opens only the ports named exactly one of `names` (see [`PortFilter::only`]).
+    pub fn only(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.only = Some(names.into_iter().map(Into::into).collect());
+        self
+    }
+
     /// Whether a port called `name` is opened.
     pub fn allows(&self, name: &str) -> bool {
+        if self.only.as_ref().is_some_and(|only| !only.iter().any(|o| o == name)) {
+            return false;
+        }
         let n = name.to_lowercase();
         let base = base_name(&n);
         !n.starts_with("midi through")
@@ -221,6 +236,18 @@ mod tests {
         assert!(f.allows("APC mini mk2:APC mini mk2 MIDI 1 24:0"));
         assert!(f.allows("nanoKONTROL2"));
         assert!(PortFilter::default().allows("anything"));
+    }
+
+    #[test]
+    fn an_allow_list_opens_only_the_ports_named_and_never_an_excluded_one() {
+        let f = PortFilter::default().exclude_containing("my pedal").only(["APC MINI", "My Pedal", "OpenRig BT Midi · Moto"]);
+        assert!(f.allows("APC MINI"));
+        assert!(f.allows("OpenRig BT Midi · Moto"));
+        assert!(!f.allows("2- APC MINI"), "exact names: another APC stays free for other programs");
+        assert!(!f.allows("apc mini"), "exact, case included");
+        assert!(!f.allows("nanoKONTROL2"));
+        assert!(!f.allows("My Pedal"), "the exclusions still apply");
+        assert!(!PortFilter::default().only(Vec::<String>::new()).allows("APC MINI"), "an empty list opens nothing");
     }
 
     #[test]

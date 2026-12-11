@@ -469,9 +469,28 @@ pub fn mapping_pills_full(
     ui: &mut egui::Ui,
     s: &MappingSummary,
     mem: Option<&DeviceMidiMemory>,
+    extra: Option<&mut MidiRows>,
+    switches: Option<&mut [Option<bool>]>,
+    quick: Option<&mut QuickMaps>,
+) -> Option<PillAction> {
+    mapping_pills_with_section(ui, s, mem, extra, switches, quick, None)
+}
+
+/// The app's own part of the MIDI menu (see [`mapping_pills_with_section`]): drawn into the open
+/// menu, it returns `true` to close the menu (after an action that leaves it, e.g. opening a window).
+pub type MidiMenuSection<'a> = &'a mut dyn FnMut(&mut egui::Ui) -> bool;
+
+/// [`mapping_pills_full`] with a section of the app's own in the MIDI menu, above "Look for a
+/// controller again", shown whether or not a controller is connected: e.g. a controller picker
+/// when several are, or Bluetooth controllers ([`crate::bluetooth_panel`]).
+pub fn mapping_pills_with_section(
+    ui: &mut egui::Ui,
+    s: &MappingSummary,
+    mem: Option<&DeviceMidiMemory>,
     mut extra: Option<&mut MidiRows>,
     mut switches: Option<&mut [Option<bool>]>,
     mut quick: Option<&mut QuickMaps>,
+    mut section: Option<MidiMenuSection>,
 ) -> Option<PillAction> {
     let mut picked = None;
 
@@ -560,10 +579,18 @@ pub fn mapping_pills_full(
                 picked = Some(PillAction::ClearMidi);
             }
         }
+        let mut close = false;
+        if let Some(section) = section.as_mut() {
+            if s.midi_device.is_some() {
+                ui.separator();
+            }
+            close = section(ui);
+            ui.separator();
+        }
         if ui.button("Look for a controller again").clicked() {
             picked = Some(PillAction::ReconnectMidi);
         }
-        if picked.as_ref().is_some_and(|p| !p.keeps_list_open()) || quick.as_ref().is_some_and(|q| q.picked.is_some()) {
+        if close || picked.as_ref().is_some_and(|p| !p.keeps_list_open()) || quick.as_ref().is_some_and(|q| q.picked.is_some()) {
             ui.close_menu();
         }
         close_on_escape(ui);

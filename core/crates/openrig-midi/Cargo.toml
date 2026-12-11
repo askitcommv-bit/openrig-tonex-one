@@ -1,11 +1,50 @@
 [package]
 name = "openrig-midi"
-description = "Hardware-agnostic OpenRig MIDI controller support: input/output ports with stable ids, hot-plug on a background thread, message parsing (CC, notes, Program Change) and a generic MidiMap<T> with MIDI Learn"
+description = "Hardware-agnostic OpenRig MIDI controller support: input/output ports with stable ids, hot-plug on a background thread, message parsing (CC, notes, Program Change) and a generic MidiMap<T> with MIDI Learn; the OS port layer (midir, or Android's MIDI API); Bluetooth LE MIDI controllers on Windows, macOS, Linux and Android"
 edition.workspace = true
-version = "0.3.0"
+version = "0.7.0"
 license.workspace = true
+
+[features]
+default = ["bluetooth"]
+# Bluetooth LE MIDI controllers (`openrig_midi::bluetooth`): WinRT on Windows, CoreBluetooth on
+# macOS, BlueZ over D-Bus on Linux, Android's MidiManager on Android. Off: the API is there and
+# reports `Adapter::Unsupported`.
+bluetooth = ["dep:windows", "dep:zbus", "dep:objc2", "dep:objc2-foundation", "dep:objc2-core-bluetooth", "dep:dispatch2"]
 
 [dependencies]
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
+
+# midir has no Android backend; Android uses android.media.midi through JNI (src/android.rs and
+# the Java helper in android/).
+[target.'cfg(not(target_os = "android"))'.dependencies]
 midir = "0.10"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+libc = "0.2"
+
+# Bluetooth LE MIDI (feature `bluetooth`). windows 0.58 and zbus 5 are already in the workspace
+# (openrig-audio, pod-tone3000), so they add no second copy.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", optional = true, features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Enumeration",
+    "Devices_Radios",
+    "Storage_Streams",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", optional = true, default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+objc2-core-bluetooth = { version = "0.3", optional = true }
+dispatch2 = { version = "0.3", optional = true }

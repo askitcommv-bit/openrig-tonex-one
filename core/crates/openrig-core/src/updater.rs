@@ -7,26 +7,32 @@
 //! installs the `.app` from the release's `-macOS.zip` (see `updater/macos.rs`). On Linux, where
 //! OpenRig is built from source, it fast-forwards the checkout to the release tag and rebuilds in
 //! the background while the app keeps running, then swaps and relaunches (see `updater/linux.rs`).
+//! On Android it installs the release's APK for this app through `PackageInstaller` (see
+//! `updater/android.rs`).
 
 use eframe::egui;
 use serde::Deserialize;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 use std::time::{Duration, Instant};
 
 use crate::meta::AppMeta;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 use crate::store;
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(any(target_os = "android", test))]
+pub mod apk;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 const MIN_EXE_BYTES: usize = 512 * 1024;
 #[cfg(windows)]
 const DOWNLOAD_CHUNK_BYTES: usize = 32 * 1024;
@@ -182,6 +188,29 @@ pub enum UpdateStatus {
         anyway: Option<UpdateAnyway>,
     },
     Error(String),
+    /// Android: the APK is downloaded and verified. Waiting for "Install unknown apps" (the
+    /// window explains it and opens the settings screen; the install starts by itself when the
+    /// user comes back with it granted), or for the user's tap after a restart or a cancelled
+    /// install. `note` says why it's waiting, when that isn't the permission.
+    #[cfg(target_os = "android")]
+    ReadyToInstall {
+        info: ReleaseInfo,
+        note: Option<String>,
+    },
+    /// Android: handed to Android's installer (silently, or with its confirm dialog up).
+    #[cfg(target_os = "android")]
+    Installing {
+        info: ReleaseInfo,
+        phase: String,
+    },
+    /// Android: the update didn't go in (download, verification or the installer). Nothing was
+    /// changed. `info` is the release, when known (the window offers to try again).
+    #[cfg(target_os = "android")]
+    InstallFailed {
+        info: Option<ReleaseInfo>,
+        title: String,
+        detail: String,
+    },
 }
 
 /// What a Linux source update does with local edits to tracked files in the checkout.
@@ -217,6 +246,8 @@ pub struct Updater {
     source: Option<SourceBuild>,
     #[cfg(target_os = "linux")]
     linux: linux::Runner,
+    #[cfg(target_os = "android")]
+    android: android::Runner,
 }
 
 impl Updater {
@@ -236,7 +267,16 @@ impl Updater {
             source: None,
             #[cfg(target_os = "linux")]
             linux: linux::Runner::default(),
+            #[cfg(target_os = "android")]
+            android: android::Runner::default(),
         }
+    }
+
+    /// Whether this build can check for and install updates itself (every platform OpenRig ships
+    /// on can). Where it can't, no check runs and "Updates" opens the GitHub releases page instead
+    /// ([`CoreShell::open_updater`](crate::CoreShell::open_updater)).
+    pub fn supported(&self) -> bool {
+        true
     }
 
     /// Tells the updater where this copy's source checkout is (Linux rebuilds it in place).
@@ -248,6 +288,8 @@ impl Updater {
     pub fn install_label(&self) -> &'static str {
         if cfg!(target_os = "linux") {
             "Update & Rebuild"
+        } else if cfg!(target_os = "android") {
+            "Download & Install"
         } else {
             "Download & Restart"
         }
@@ -332,6 +374,17 @@ impl Updater {
     /// Checks GitHub `/releases/latest` on a background thread.
     /// When `silent == true` (startup check), network errors remain `Idle` silently.
     pub fn start_check(&mut self, ctx: egui::Context, silent: bool) {
+        #[cfg(target_os = "android")]
+        {
+            let job = self.android_job(ctx);
+            self.android.start_check(job, silent);
+        }
+        #[cfg(not(target_os = "android"))]
+        self.start_desktop_check(ctx, silent);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn start_desktop_check(&mut self, ctx: egui::Context, silent: bool) {
         if self.busy.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -386,6 +439,8 @@ impl Updater {
     /// Installs the available release. Windows / macOS: downloads the package, verifies it
     /// (size, header, SHA-256), stages the swap script and requests a clean exit for relaunch.
     /// Linux: rebuilds this copy from source in the background (see `updater/linux.rs`).
+    /// Android: downloads the APK, verifies it and hands it to Android's installer (see
+    /// `updater/android.rs`).
     pub fn start_download_and_install(&mut self, ctx: egui::Context) {
         let info = match self.status() {
             UpdateStatus::Available(info) => info,
@@ -393,6 +448,11 @@ impl Updater {
         };
         if self.busy.swap(true, Ordering::SeqCst) {
             return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let job = self.android_job(ctx);
+            self.android.install(job, info);
         }
         #[cfg(target_os = "linux")]
         self.linux.start(
@@ -403,11 +463,11 @@ impl Updater {
             Arc::clone(&self.busy),
             ctx,
         );
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         self.start_package_install(info, ctx);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn start_package_install(&mut self, info: ReleaseInfo, ctx: egui::Context) {
         if let Ok(mut st) = self.shared.lock() {
             *st = UpdateStatus::Downloading {
@@ -449,6 +509,72 @@ impl Updater {
     }
 }
 
+/// Android: what the updater window and the shell need beyond the desktop flow.
+#[cfg(target_os = "android")]
+impl Updater {
+    fn android_job(&self, ctx: egui::Context) -> android::Job {
+        android::Job::new(self.config.clone(), Arc::clone(&self.shared), Arc::clone(&self.busy), ctx)
+    }
+
+    /// Stops the running download, or the wait for "Install unknown apps". Nothing is installed;
+    /// the release stays available.
+    pub fn cancel_download(&mut self) {
+        self.android.cancel(&self.shared);
+    }
+
+    /// Opens Android's "Install unknown apps" screen for this app. Returns at once.
+    pub fn open_install_settings(&self) {
+        self.android.open_settings();
+    }
+
+    /// Installs the downloaded APK ([`UpdateStatus::ReadyToInstall`]), or tries again after
+    /// [`UpdateStatus::InstallFailed`] (from the cache when the verified APK is still there).
+    pub fn install(&mut self, ctx: egui::Context) {
+        let info = match self.status() {
+            UpdateStatus::ReadyToInstall { info, .. } | UpdateStatus::InstallFailed { info: Some(info), .. } => info,
+            _ => return,
+        };
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let job = self.android_job(ctx);
+        self.android.install(job, info);
+    }
+
+    /// Whether Android still needs the user's OK ("Install unknown apps") before installing.
+    pub fn needs_install_permission(&self) -> bool {
+        self.android.needs_permission()
+    }
+
+    /// The release as the updater window names it (`v1.4.81-android.3`).
+    pub fn release_label(&self, info: &ReleaseInfo) -> String {
+        apk::window_label(info, &self.config.exe_prefix)
+    }
+
+    /// The release as the status bar names it: `v1.4.82`, or `v1.4.81-android.3` for a rebuild of
+    /// the installed version.
+    pub fn status_label(&self, info: &ReleaseInfo) -> String {
+        apk::status_label(info, &self.config.exe_prefix, self.config.current_version())
+    }
+
+    /// The app's own words on exporting a full backup, for the "signed with a different key"
+    /// message ([`RigModule::update_backup_hint`](crate::RigModule::update_backup_hint)).
+    pub fn set_backup_hint(&mut self, hint: Option<String>) {
+        self.android.set_backup_hint(hint);
+    }
+
+    /// Once per frame (the shell): the installer's answers, the return to the foreground (re-check
+    /// "Install unknown apps", the 24 h update check). Returns a notice for the status line
+    /// ("Updated to …"). Never waits: anything that asks Android runs on a worker thread.
+    pub(crate) fn android_frame(&mut self, ctx: &egui::Context) -> Option<String> {
+        let out = self.android.frame(|| android::Job::new(self.config.clone(), Arc::clone(&self.shared), Arc::clone(&self.busy), ctx.clone()));
+        if out.open {
+            self.open = true;
+        }
+        out.notice
+    }
+}
+
 /// Where the swap step (which runs after the app quits on macOS and Linux) writes why it
 /// failed; read and removed at the next launch.
 #[cfg(unix)]
@@ -466,6 +592,7 @@ fn take_last_failure() -> Option<String> {
     (!text.is_empty()).then(|| format!("The last update wasn't installed: {text}"))
 }
 
+#[cfg(not(target_os = "android"))]
 enum LatestRelease {
     NonePublished,
     Found(ReleaseInfo),
@@ -490,11 +617,20 @@ struct GhAsset {
     size: u64,
 }
 
+#[cfg(not(target_os = "android"))]
 fn fetch_latest_release(slug: &str, user_agent: &str) -> Result<LatestRelease, String> {
+    match fetch_latest_body(slug, user_agent)? {
+        None => Ok(LatestRelease::NonePublished),
+        Some(body) => Ok(LatestRelease::Found(parse_release_json(&body, slug)?)),
+    }
+}
+
+/// The repository's latest release as GitHub's JSON, `None` when none is published (HTTP 404).
+fn fetch_latest_body(slug: &str, user_agent: &str) -> Result<Option<Vec<u8>>, String> {
     let url = format!("https://api.github.com/repos/{slug}/releases/latest");
     let (status, body) = http::get_bytes(&url, user_agent, Some("application/vnd.github+json"))?;
     if status == 404 {
-        return Ok(LatestRelease::NonePublished);
+        return Ok(None);
     }
     if status == 403 {
         let text = String::from_utf8_lossy(&body);
@@ -506,10 +642,10 @@ fn fetch_latest_release(slug: &str, user_agent: &str) -> Result<LatestRelease, S
     if !(200..300).contains(&status) {
         return Err(format!("GitHub returned HTTP {status}."));
     }
-    let info = parse_release_json(&body, slug)?;
-    Ok(LatestRelease::Found(info))
+    Ok(Some(body))
 }
 
+#[cfg(not(target_os = "android"))]
 fn parse_release_json(body: &[u8], slug: &str) -> Result<ReleaseInfo, String> {
     let rel: GhRelease =
         serde_json::from_slice(body).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
@@ -563,7 +699,7 @@ fn parse_release_json(body: &[u8], slug: &str) -> Result<ReleaseInfo, String> {
 
 /// This platform's app package among a release's assets: the Windows `.exe` (an `openrig` one
 /// first), or the macOS `-macOS.zip`.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 fn pick_package_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     assets
         .iter()
@@ -579,12 +715,13 @@ fn pick_package_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     assets.iter().find(|a| macos::is_package_asset(&a.name))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 const MISSING_PACKAGE: &str = "has no Windows .exe asset";
 #[cfg(target_os = "macos")]
 use macos::MISSING_PACKAGE;
 
 /// Asset name without its package extension (`.exe` / `.zip`), used to find its `.sha256`.
+#[cfg(not(target_os = "android"))]
 fn package_stem(name: &str) -> &str {
     let low = name.to_ascii_lowercase();
     if low.ends_with(".exe") || low.ends_with(".zip") {
@@ -595,7 +732,7 @@ fn package_stem(name: &str) -> &str {
 }
 
 /// Fetches the release's `.sha256` file and checks `bytes` against it.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn verify_sha256(info: &ReleaseInfo, user_agent: &str, bytes: &[u8]) -> Result<(), String> {
     let Some(sha_url) = &info.sha256_url else {
         return Ok(());
@@ -647,7 +784,7 @@ fn parse_sha256_text(text: &str, asset_name: &str) -> Option<String> {
     None
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 fn resolve_target_path(
     current_exe: &Path,
     exe_dir_writable: bool,
@@ -685,7 +822,7 @@ fn run_download_and_install(
     macos::download_and_install(info, user_agent, shared, ctx)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 fn run_download_and_install(
     info: &ReleaseInfo,
     user_agent: &str,
@@ -864,7 +1001,7 @@ fn spawn_apply_script(
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux", target_os = "android")))]
 fn spawn_apply_script(
     _staging_path: &Path,
     _target_exe: &Path,
@@ -904,7 +1041,7 @@ fn local_time_hhmm() -> String {
 mod http {
     #[cfg(windows)]
     use super::DOWNLOAD_CHUNK_BYTES;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     use std::path::Path;
 
     #[cfg(windows)]
@@ -1183,7 +1320,30 @@ mod http {
         }
     }
 
-    #[cfg(not(windows))]
+    /// Android has no `curl`: Java's `HttpURLConnection` (`platform::http`). The APK itself is
+    /// downloaded by `updater/android.rs`, with progress and cancel.
+    #[cfg(target_os = "android")]
+    mod win {
+        use crate::platform::http::{http_get, HttpRequest};
+        use std::time::Duration;
+
+        pub fn get_bytes(
+            url: &str,
+            user_agent: &str,
+            accept: Option<&str>,
+        ) -> Result<(u16, Vec<u8>), String> {
+            let mut req = HttpRequest::new(url)
+                .user_agent(user_agent)
+                .timeouts(Duration::from_secs(10), Duration::from_secs(20));
+            if let Some(a) = accept {
+                req = req.header("Accept", a);
+            }
+            let resp = http_get(&req)?;
+            Ok((resp.status, resp.body))
+        }
+    }
+
+    #[cfg(all(not(windows), not(target_os = "android")))]
     mod win {
         #[cfg(not(target_os = "linux"))]
         use std::path::Path;
@@ -1297,7 +1457,7 @@ mod http {
         win::get_bytes(url, user_agent, accept)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub fn download_to_file(
         url: &str,
         user_agent: &str,

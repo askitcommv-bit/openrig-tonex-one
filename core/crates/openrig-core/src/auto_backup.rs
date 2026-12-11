@@ -118,17 +118,12 @@ pub fn create(mut s: Snapshot<'_>, reason: &str) -> Result<Option<PathBuf>, Stri
     Ok(Some(dir))
 }
 
-/// Opens the auto-backup folder in the system file manager.
+/// Opens the auto-backup folder in the system file manager ([`crate::platform::open_folder`]; on
+/// Android the Files app, at the app's own files).
 pub fn open_folder(data_dir: &Path) -> Result<PathBuf, String> {
     let dir = root(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    #[cfg(target_os = "windows")]
-    let cmd = "explorer.exe";
-    #[cfg(target_os = "macos")]
-    let cmd = "open";
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let cmd = "xdg-open";
-    std::process::Command::new(cmd).arg(&dir).spawn().map_err(|e| e.to_string())?;
+    crate::platform::open_folder(&dir)?;
     Ok(dir)
 }
 
@@ -196,7 +191,7 @@ fn tag(s: &str) -> String {
 }
 
 /// UTC `YYYYMMDD-HHMMSS` (civil-from-days, no date crate).
-fn utc_timestamp_compact() -> String {
+pub(crate) fn utc_timestamp_compact() -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;

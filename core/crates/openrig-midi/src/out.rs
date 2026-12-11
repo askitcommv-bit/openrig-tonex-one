@@ -4,7 +4,7 @@
 //! worker, so a stalled USB MIDI driver can never freeze the window. Ports are listed again every
 //! few seconds (hot-plug) and on [`MidiOut::refresh`].
 
-use crate::backend::{Backend, Midir, OutputPort};
+use crate::backend::{Backend, OsBackend, OutputPort};
 use crate::device::{assign_profiles, DeviceId, PortFilter};
 use crate::service::Waker;
 use std::collections::HashMap;
@@ -40,7 +40,7 @@ impl MidiOut {
     /// Starts the worker. `filter` hides ports the app opens itself (e.g. its own device).
     pub fn start(client: &str, filter: PortFilter, waker: Waker) -> MidiOut {
         let client = client.to_string();
-        Self::start_with(move || Box::new(Midir::new(&client)) as Box<dyn Backend>, filter, waker)
+        Self::start_with(move || Box::new(OsBackend::new(&client)) as Box<dyn Backend>, filter, waker)
     }
 
     fn start_with(make: impl FnOnce() -> Box<dyn Backend> + Send + 'static, filter: PortFilter, waker: Waker) -> MidiOut {

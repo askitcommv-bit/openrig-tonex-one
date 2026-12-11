@@ -1,13 +1,16 @@
 [package]
 name = "openrig-core"
-description = "Hardware-agnostic OpenRig desktop core: shell, theme, low-latency audio UI, GitHub auto-updater, askit.fun support wall, window state, single-instance guard, and generic keyboard mapping"
+description = "Hardware-agnostic OpenRig core: shell, theme, low-latency audio UI, GitHub auto-updater, askit.fun support wall, window state, single-instance guard, generic keyboard mapping, non-blocking file dialogs, and the Android runner"
 edition.workspace = true
-version = "1.25.3"
+version = "1.30.0"
 license.workspace = true
 
 [features]
 # `fx_card`: the effect inspector card, driven by the `openrig-fx` catalogue.
 fx = ["dep:openrig-fx"]
+# `files`: non-blocking file dialogs (`openrig_core::files`): rfd on desktop, the Storage Access
+# Framework on Android. Off by default so apps that don't use it don't build rfd.
+files = ["dep:rfd"]
 
 [dependencies]
 openrig-audio.workspace = true
@@ -22,6 +25,7 @@ serde_json.workspace = true
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"], optional = true }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
@@ -30,3 +34,19 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rfd = { version = "0.15", default-features = false, optional = true }
+
+[target.'cfg(all(not(windows), not(target_os = "macos"), not(target_os = "android")))'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"], optional = true }
+
+# Android (`openrig_core::run_app_android`): eframe on NativeActivity, JNI to the Java helpers in
+# `android/java/` (see `src/android/mod.rs` for what the app's APK and manifest need).
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+jni = "0.21"
+ndk-context = "0.1"
+android_logger = "0.14"
+log = "0.4"

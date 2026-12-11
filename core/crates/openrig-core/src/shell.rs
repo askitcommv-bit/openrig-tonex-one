@@ -1,7 +1,8 @@
-//! Core OpenRig application shell (`CoreShell`), plugin trait (`RigModule`), and native runner (`run_app`).
+//! Core OpenRig application shell (`CoreShell`), plugin trait (`RigModule`), and native runners
+//! (`run_app` on desktop, `run_app_android` on Android).
 //!
 //! Hardware-specific applications (such as OpenRig for ToneX One or OpenRig for POD HD Pro)
-//! implement [`RigModule`] and call [`run_app`]. Everything common to all OpenRig apps — single-instance
+//! implement [`RigModule`] and call [`run_app`] (or `run_app_android`, the same app on Android). Everything common to all OpenRig apps — single-instance
 //! enforcement, window state persistence, dark theme, GitHub auto-updater, askit.fun Support & About
 //! modal, welcome card, error banner, and status footer — is managed automatically by [`CoreShell`].
 
@@ -29,6 +30,8 @@ pub struct CoreShell {
     pub error: Option<String>,
     pub demo_mode: bool,
     window_state: Option<WindowState>,
+    /// Whether the window's geometry is remembered (not on Android, which sizes the window).
+    persist_window: bool,
     last_window_save: Instant,
     /// The UI preferences as last written to disk (see [`crate::ui_prefs`]).
     ui_prefs_saved: UiPrefs,
@@ -50,6 +53,7 @@ impl CoreShell {
             error: None,
             demo_mode: false,
             window_state,
+            persist_window: true,
             last_window_save: Instant::now(),
             ui_prefs_saved: UiPrefs::default(),
             last_prefs_save: Instant::now(),
@@ -66,11 +70,31 @@ impl CoreShell {
         !self.support.prompt_seen()
     }
 
-    /// Opens the GitHub updater modal and triggers an immediate check if still `Idle`.
+    /// Opens the GitHub updater modal and triggers an immediate check if still `Idle`. Where the
+    /// app can't update itself ([`Updater::supported`]), opens the GitHub releases page in the
+    /// browser instead.
     pub fn open_updater(&mut self, ctx: &egui::Context) {
+        if !self.updater.supported() {
+            crate::platform::open_url(&self.updater.config().releases_page_url());
+            return;
+        }
         self.updater.open = true;
         if matches!(self.updater.status(), UpdateStatus::Idle) {
             self.updater.start_check(ctx.clone(), false);
+        }
+    }
+
+    /// Closes the topmost modal core shows (the updater, then Support & About). Returns whether one
+    /// was open. Android's Back button does this first.
+    pub fn close_top_modal(&mut self) -> bool {
+        if self.updater.open {
+            self.updater.open = false;
+            true
+        } else if self.support.open {
+            self.support.close_modal();
+            true
+        } else {
+            false
         }
     }
 
@@ -122,11 +146,14 @@ impl CoreShell {
     pub fn show_update_button(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         match self.updater.status() {
             UpdateStatus::Available(info) => {
+                #[cfg(not(target_os = "android"))]
                 let ver = if info.tag.starts_with('v') || info.tag.starts_with('V') {
                     info.tag.clone()
                 } else {
                     format!("v{}", info.tag)
                 };
+                #[cfg(target_os = "android")]
+                let ver = self.updater.status_label(&info);
                 let upd_btn = egui::Button::new(
                     RichText::new(format!("Update {ver}"))
                         .strong()
@@ -146,15 +173,21 @@ impl CoreShell {
             UpdateStatus::Downloading { .. }
             | UpdateStatus::ReadyToRestart { .. }
             | UpdateStatus::Building { .. } => {
+                self.show_updating_button(ui, ctx);
+            }
+            #[cfg(target_os = "android")]
+            UpdateStatus::Installing { .. } => self.show_updating_button(ui, ctx),
+            #[cfg(target_os = "android")]
+            UpdateStatus::ReadyToInstall { info, .. } => {
                 let upd_btn = egui::Button::new(
-                    RichText::new("Updating…")
+                    RichText::new("Install update")
                         .strong()
                         .color(Color32::WHITE),
                 )
-                .fill(Color32::from_rgb(0x19, 0x6f, 0x8a));
+                .fill(Color32::from_rgb(0x1b, 0x6f, 0x4b));
                 if ui
                     .add(upd_btn)
-                    .on_hover_text("View update progress")
+                    .on_hover_text(format!("{} is downloaded and verified", self.updater.release_label(&info)))
                     .clicked()
                 {
                     self.open_updater(ctx);
@@ -179,6 +212,23 @@ impl CoreShell {
         }
     }
 
+    /// The top-bar "Updating…" pill (opens the updater window).
+    fn show_updating_button(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let upd_btn = egui::Button::new(
+            RichText::new("Updating…")
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(Color32::from_rgb(0x19, 0x6f, 0x8a));
+        if ui
+            .add(upd_btn)
+            .on_hover_text("View update progress")
+            .clicked()
+        {
+            self.open_updater(ctx);
+        }
+    }
+
     /// Renders the right-aligned footer controls (`by askit.fun | Updates | <shortcuts_hint>`).
     pub fn show_footer_right(
         &mut self,
@@ -198,7 +248,14 @@ impl CoreShell {
             .on_hover_text("Visit askit.fun");
             ui.separator();
             let (upd_lbl, upd_col) = match &update_status {
+                #[cfg(not(target_os = "android"))]
                 UpdateStatus::Available(info) => (format!("Update {}", info.tag), theme::OK),
+                #[cfg(target_os = "android")]
+                UpdateStatus::Available(info) => (format!("Update {}", self.updater.status_label(info)), theme::OK),
+                #[cfg(target_os = "android")]
+                UpdateStatus::ReadyToInstall { .. } => ("Install update".to_string(), theme::OK),
+                #[cfg(target_os = "android")]
+                UpdateStatus::Installing { .. } => ("Updating…".to_string(), theme::CYAN),
                 UpdateStatus::Checking => ("Checking…".to_string(), theme::CYAN),
                 UpdateStatus::Downloading { .. }
                 | UpdateStatus::ReadyToRestart { .. }
@@ -300,6 +357,15 @@ impl CoreShell {
                     before_update(self);
                     self.updater.update_anyway(ctx.clone())
                 }
+                #[cfg(target_os = "android")]
+                UpdaterAction::CancelDownload => self.updater.cancel_download(),
+                #[cfg(target_os = "android")]
+                UpdaterAction::OpenInstallSettings => self.updater.open_install_settings(),
+                #[cfg(target_os = "android")]
+                UpdaterAction::Install => {
+                    before_update(self);
+                    self.updater.install(ctx.clone())
+                }
             }
         }
         if let Some(act) = support_view::show_modal_with_licenses(
@@ -316,10 +382,15 @@ impl CoreShell {
     }
 
     fn begin_frame(&mut self, ctx: &egui::Context) {
+        crate::text_field::route(ctx);
         if self.updater.take_want_exit() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if !self.demo_mode {
+        #[cfg(target_os = "android")]
+        if let Some(notice) = self.updater.android_frame(ctx) {
+            self.notice = Some(notice);
+        }
+        if !self.demo_mode && self.persist_window {
             if let Some(ws) = WindowState::capture(
                 ctx,
                 self.window_state.as_ref(),
@@ -383,7 +454,7 @@ impl CoreShell {
 
     fn save_on_exit(&mut self, ctx: &egui::Context) {
         if !self.demo_mode {
-            if let Some(ws) = &self.window_state {
+            if let Some(ws) = self.window_state.as_ref().filter(|_| self.persist_window) {
                 ws.save(&self.meta.window_state_path());
             }
             self.save_ui_prefs(ctx);
@@ -423,8 +494,24 @@ pub trait RigModule: Sized + 'static {
     /// so the app can create an automatic backup of its setlists and settings beforehand.
     fn before_app_update(&mut self, _shell: &mut CoreShell) {}
 
+    /// Android: one or two sentences on how to export a full backup out of the app (e.g. "Open
+    /// Backups and tap Export all to save them to Downloads."), shown when an update is signed
+    /// with another key than the installed app and the user must reinstall, which deletes the
+    /// app's data. `None` uses core's generic advice. Not used on desktop.
+    fn update_backup_hint() -> Option<String> {
+        None
+    }
+
     /// Optional shutdown hook called right before the window exits.
     fn on_exit(&mut self, _shell: &mut CoreShell) {}
+
+    /// Android's Back button or gesture, when no core modal was open to close. Return `true` if
+    /// the app used it (closed its own dialog or menu, left a sub-view); `false` sends the app to
+    /// the background (it keeps running, like Home). Called before [`Self::update`] in the frame.
+    /// Never called on desktop.
+    fn on_back(&mut self, _ctx: &egui::Context, _shell: &mut CoreShell) -> bool {
+        false
+    }
 }
 
 struct OpenRigHost<R: RigModule> {
@@ -434,21 +521,34 @@ struct OpenRigHost<R: RigModule> {
 }
 
 impl<R: RigModule> OpenRigHost<R> {
-    fn new(cc: &eframe::CreationContext<'_>, meta: AppMeta) -> Self {
+    /// `persist_window`: remember the window's geometry (desktop).
+    fn new(cc: &eframe::CreationContext<'_>, meta: AppMeta, persist_window: bool) -> Self {
         theme::apply(&cc.egui_ctx);
+        crate::wake::set(&cc.egui_ctx);
         let mut shell = CoreShell::new(meta);
+        shell.persist_window = persist_window;
         shell.license_notices = R::license_notices();
         shell.updater.set_source_build(R::source_build());
+        #[cfg(target_os = "android")]
+        shell.updater.set_backup_hint(R::update_backup_hint());
         let rig = R::init(cc, &mut shell);
         // Screenshot (demo) runs use the defaults, plus whatever the scene set (a view switch, say),
         // and never write the file.
         let prefs = if shell.demo_mode { ui_prefs::get(&cc.egui_ctx) } else { UiPrefs::load(&shell.meta.ui_prefs_path()) };
         shell.ui_prefs_saved = prefs.clone();
         ui_prefs::install(&cc.egui_ctx, prefs);
-        if !shell.demo_mode {
+        if !shell.demo_mode && shell.updater.supported() {
             shell.updater.start_check(cc.egui_ctx.clone(), true);
         }
         Self { shell, rig, ctx: cc.egui_ctx.clone() }
+    }
+
+    /// Android's Back: the top core modal, else the app, else to the background (never finish).
+    #[cfg(target_os = "android")]
+    fn handle_back(&mut self, ctx: &egui::Context) {
+        if !self.shell.close_top_modal() && !self.rig.on_back(ctx, &mut self.shell) {
+            crate::android::back::to_background();
+        }
     }
 }
 
@@ -460,9 +560,25 @@ impl<R: RigModule> eframe::App for OpenRigHost<R> {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.shell.begin_frame(ctx);
+        #[cfg(target_os = "android")]
+        if crate::android::back::take() {
+            self.handle_back(ctx);
+        }
         self.rig.update(ctx, &mut self.shell);
         self.shell
             .show_modals_with(ctx, |shell| self.rig.before_app_update(shell));
+    }
+
+    /// Android: egui's screen is the part the system bars and cutout leave free.
+    #[cfg(target_os = "android")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::android::insets::apply(ctx, raw_input);
+    }
+
+    /// Android: the area under the system bars shows the app's background.
+    #[cfg(target_os = "android")]
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::BG.to_normalized_gamma_f32()
     }
 }
 
@@ -499,6 +615,36 @@ pub fn run_app<R: RigModule>(viewport_size_override: Option<[f32; 2]>) -> eframe
     eframe::run_native(
         &app_name,
         options,
-        Box::new(move |cc| Ok(Box::new(OpenRigHost::<R>::new(cc, meta)))),
+        Box::new(move |cc| Ok(Box::new(OpenRigHost::<R>::new(cc, meta, true)))),
     )
+}
+
+/// Launches any [`RigModule`] on Android, inside the same shell as [`run_app`]. Call it from the
+/// app's `android_main` (see [`crate::android`] for the entry point, the manifest and the Java the
+/// APK needs).
+///
+/// Before the first frame it points the app's data, temp and home folders at its Android storage,
+/// starts logcat logging and the crash log, registers the activity with openrig-midi, keeps the
+/// screen on and keeps the UI clear of the system bars and cutout. It has no single-instance
+/// guard or window geometry (Android owns the window). The updater installs the release's APK for
+/// the app (see `updater/android.rs`; the manifest lines are in [`crate::android`]). Back closes
+/// the top core modal, else goes to [`RigModule::on_back`], else sends the app to the background.
+#[cfg(target_os = "android")]
+pub fn run_app_android<R: RigModule>(app: crate::android::AndroidApp) -> eframe::Result {
+    let meta = crate::android::start::<R>(&app);
+    let app_name = meta.product_name.clone();
+    let options = eframe::NativeOptions {
+        android_app: Some(app),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    let r = eframe::run_native(
+        &app_name,
+        options,
+        Box::new(move |cc| Ok(Box::new(OpenRigHost::<R>::new(cc, meta, false)))),
+    );
+    if let Err(e) = &r {
+        log::error!("eframe: {e}");
+    }
+    r
 }

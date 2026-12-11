@@ -7,6 +7,7 @@
 //! (only what changed, per output), and [`display_window`] is the editor. Sending is the app's job
 //! (e.g. `openrig_midi::MidiOut`, which never blocks the UI).
 
+use crate::text_field::TextField;
 use crate::theme;
 use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
@@ -311,7 +312,7 @@ pub fn display_window(
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut o.enabled, "").on_hover_text("Send to this output");
-                            ui.add(egui::TextEdit::singleline(&mut o.label).hint_text("Name").desired_width(130.0));
+                            TextField::singleline(&mut o.label).title("Output name").hint("Name").with(|te| te.desired_width(130.0)).show(ui);
                             let shown = if o.port.is_empty() { "Pick an output…".to_string() } else { o.port.clone() };
                             egui::ComboBox::from_id_salt(("openrig-display-port", i)).selected_text(shown).width(190.0).show_ui(ui, |ui| {
                                 for p in ports {
@@ -345,12 +346,11 @@ pub fn display_window(
                                         ui.selectable_value(&mut m.when, w, w.label());
                                     }
                                 });
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut m.template)
-                                        .font(egui::TextStyle::Monospace)
-                                        .hint_text("F0 7D 01 {name:16} F7")
-                                        .desired_width(330.0),
-                                );
+                                TextField::singleline(&mut m.template)
+                                    .title("Message")
+                                    .hint("F0 7D 01 {name:16} F7")
+                                    .with(|te| te.font(egui::TextStyle::Monospace).desired_width(330.0))
+                                    .show(ui);
                                 if ui.small_button("×").clicked() {
                                     drop_msg = Some(j);
                                 }

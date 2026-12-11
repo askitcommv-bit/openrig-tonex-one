@@ -69,7 +69,15 @@ fn install_fallback_fonts(ctx: &egui::Context) {
             PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
         ));
     }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        // On every Android: Roboto (arrows, punctuation) and Noto's symbol subsets (transport,
+        // warning and box glyphs).
+        candidates.push(("openrig_android_roboto", PathBuf::from("/system/fonts/Roboto-Regular.ttf")));
+        candidates.push(("openrig_android_noto_sym", PathBuf::from("/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf")));
+        candidates.push(("openrig_android_noto_sym2", PathBuf::from("/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf")));
+    }
+    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "android")))]
     {
         for (idx, path) in [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",

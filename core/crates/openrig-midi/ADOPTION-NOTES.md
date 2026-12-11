@@ -1,8 +1,10 @@
 # Moving OpenRig for ToneX One onto `openrig-midi`
 
 These notes cover what the ToneX app (`tonex-one/software-wave`) would change to use `openrig-midi`
-for the generic controller parts it now gets from its own `pod-midi` crate. Nothing here has been
-done yet. The pedal protocol (`pod-midi::tonex`, `tonex_comp`, `resample`) stays in `pod-midi`.
+for the generic controller parts it gets from its own `pod-midi` crate. **Status (2026-12-10, ToneX
+`feat/android` c10f949):** sections 0 and 3 are done (ports on `MidiService`, one wired controller
+picked with `PortFilter::only` plus every Bluetooth one, map files by profile with the old name as a
+fallback, MMC through `MidiConfig::sysex`); the maps and router (sections 1, 2, 4) stay pod-midi's. The pedal protocol (`pod-midi::tonex`, `tonex_comp`, `resample`) stays in `pod-midi`.
 
 ## 0. Why switch: the controller is opened on the UI thread today (rule 5)
 

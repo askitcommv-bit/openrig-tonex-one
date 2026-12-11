@@ -228,6 +228,9 @@ fn typable_readout(ui: &mut egui::Ui, id: egui::Id, width: f32, shown: String, s
         }
         let resp = resp.on_hover_cursor(egui::CursorIcon::Text).on_hover_text("Click to type a value");
         if resp.clicked() {
+            // A plain number ("300 ms", "-6.0 dB") types on the number pad; "L 20", "Pent Minor" on the keyboard.
+            let numeric = readout_number(&shown).is_some_and(|(letters, _)| letters.is_empty());
+            ui.data_mut(|d| d.insert_temp(id.with("numeric"), numeric));
             let start = readout_number(&shown).map(|(_, n)| {
                 let n = (n * 100.0).round() / 100.0;
                 if n.fract() == 0.0 { format!("{n:.0}") } else { format!("{n}") }
@@ -239,7 +242,10 @@ fn typable_readout(ui: &mut egui::Ui, id: egui::Id, width: f32, shown: String, s
         }
         return None;
     };
-    let resp = ui.add_sized(vec2(width, row_h), egui::TextEdit::singleline(&mut text).font(egui::TextStyle::Monospace));
+    let numeric = ui.data(|d| d.get_temp::<bool>(id.with("numeric"))).unwrap_or(false);
+    let field = crate::text_field::TextField::singleline(&mut text).title("Value").with(|te| te.font(egui::TextStyle::Monospace));
+    let out = if numeric { field.number() } else { field }.show_sized(ui, vec2(width, row_h));
+    let resp = &out.response;
     if ui.data_mut(|d| d.remove_temp::<bool>(id.with("focus")).unwrap_or(false)) {
         resp.request_focus();
         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
@@ -249,12 +255,11 @@ fn typable_readout(ui: &mut egui::Ui, id: egui::Id, width: f32, shown: String, s
             state.store(ui.ctx(), resp.id);
         }
     }
-    if resp.lost_focus() {
+    // Enter (or the native prompt's OK) commits; Esc, Cancel or clicking away cancels. Focus leaves
+    // for the native prompt while it's up (Android): that's still editing.
+    if out.submitted || out.cancelled || (resp.lost_focus() && !out.prompting) {
         ui.data_mut(|d| d.remove_temp::<String>(id));
-        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            return Some(text); /* committed */
-        }
-        return None; /* Esc or clicked away: cancelled */
+        return out.submitted.then_some(text);
     }
     ui.data_mut(|d| d.insert_temp(id, text));
     None

@@ -53,7 +53,10 @@ function Get-ReleaseDistDir([Parameter(Mandatory)][string]$Root) {
     # Not a git checkout (or no git): stderr would throw under $ErrorActionPreference = "Stop".
     try { $common = git -C $Root rev-parse --path-format=absolute --git-common-dir 2>$null } catch { $common = $null }
     if ($LASTEXITCODE -eq 0 -and $common) {
-        $main = Split-Path -Parent ($common.Trim().Replace('/', '\'))
+        $common = $common.Trim()
+        # git prints forward slashes; only Windows wants them turned (Linux / macOS runners don't).
+        if (($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows) { $common = $common.Replace('/', '\') }
+        $main = Split-Path -Parent $common
     }
     $global:LASTEXITCODE = 0
     $dist = Join-Path $main "dist"

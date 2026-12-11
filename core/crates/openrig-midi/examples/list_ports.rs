@@ -41,6 +41,7 @@ fn main() {
                     let press = if message.is_press() { "press" } else { "release" };
                     println!("  {:<24} {:<16} value {:>3}  {press}", device.profile(), message.control().describe(), message.value());
                 }
+                MidiEvent::SysEx { device, bytes } => println!("  {:<24} SysEx {bytes:02X?}", device.profile()),
             }
         }
         std::thread::sleep(Duration::from_millis(5));

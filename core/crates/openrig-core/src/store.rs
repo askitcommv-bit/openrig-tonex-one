@@ -359,6 +359,10 @@ pub fn show_in_folder(file: &Path) -> Result<(), String> {
     // The file manager resolves a relative path against its own folder, not ours.
     let abs = std::path::absolute(file).map_err(|e| e.to_string())?;
     let file = abs.as_path();
+    // Android has no file manager to spawn: the app's folder opens in Files (core's documents provider).
+    if cfg!(target_os = "android") {
+        return crate::platform::open_folder(file.parent().unwrap_or(file));
+    }
     let (cmd, _) = show_in_folder_command(file);
     let mut c = std::process::Command::new(cmd);
     #[cfg(target_os = "windows")]
