@@ -18,6 +18,8 @@ pub struct PedalSession {
     /// The display name stored in each slot on the pedal, as far as the app knows; `None` when it
     /// doesn't (not asked yet, or a clone or upload just replaced it).
     names: [Option<String>; SLOTS],
+    /// Bitmask of slots the pedal reported as filled in PRESETS (`None` until first PRESETS reply).
+    filled_mask: Option<u16>,
     /// PRESET_SET_NAME writes not acknowledged yet: a PRESETS the pedal sent before handling them
     /// is older than what the app wrote, so it doesn't overwrite `names` for these slots.
     pending: [u8; SLOTS],
@@ -58,11 +60,30 @@ impl PedalSession {
     /// The pedal's preset list (after PRESETS_GET, and whenever a preset was renamed, filled or
     /// cleared).
     pub fn on_presets(&mut self, slots: &[PresetEntry]) {
+        let mut mask = 0u16;
         for (i, entry) in slots.iter().enumerate().take(SLOTS) {
+            if entry.filled {
+                mask |= 1u16 << i;
+            }
             if self.pending[i] == 0 {
                 self.names[i] = Some(entry.name.clone());
             }
         }
+        self.filled_mask = Some(mask);
+    }
+
+    /// The display name the pedal reported for `slot`, if known and non-empty.
+    pub fn name(&self, slot: u8) -> Option<&str> {
+        self.names
+            .get(slot as usize)
+            .and_then(|o| o.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Number of slots the pedal reported as filled (`0` before first PRESETS reply).
+    pub fn filled_count(&self) -> usize {
+        self.filled_mask.map_or(0, |m| m.count_ones() as usize)
     }
 
     /// A capture was uploaded into slot `slot` (NAM 1) as `upload_name`: the pedal replaced the

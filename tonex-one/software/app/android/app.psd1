@@ -5,7 +5,7 @@
     # dist/android/OpenRig-for-ToneX-One-v<version>-android.<N>.apk (core's updater looks for it on GitHub).
     DistName       = "OpenRig-for-ToneX-One"
     DistFolder     = "android"
-    Package        = "fun.askit.openrig.tonexone"
+    Package        = "com.askit.openrig"
     Crate          = "tonex-one-software"
     LibName        = "tonex_one_software"
     # Android 10: android.media.midi, AAudio low-latency, USB host, and OpenGL ES 3.

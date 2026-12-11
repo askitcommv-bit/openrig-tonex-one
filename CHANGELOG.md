@@ -2,6 +2,12 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.90] - 2026-12-11 (Bundled Firmware v1.3.57)
+
+### New
+- **Import all presets, names, per-type settings, and MIDI mappings from the pedal.** Connect a fresh phone, tablet, or second computer to a ToneX One and pull everything stored on the pedal in one click: all 16 slots, preset names, per-type saved settings, custom pedal knob assignments, and onboard MIDI mappings (captures and IRs already in pedal flash keep playing as stored). Fresh installs show a one-click import banner automatically; existing installs can use **Import all from pedal** in the Setlist `...` menu or **Pull from Pedal** next to Push to Pedal without overwriting existing setlists.
+- **Unified Android package ID (`com.askit.openrig`, `OpenRig-for-ToneX-One-v1.4.90-android.1.apk`).** Switched the Android APK package ID from `fun.askit.openrig.tonexone` to `com.askit.openrig` so Android installs upgrade seamlessly into the upcoming unified multi-driver OpenRig app. (If you installed `v1.4.89-android.1`, uninstall the old package before or after installing `v1.4.90-android.1`.)
+
 ## [v1.4.89] - 2026-12-11 (Bundled Firmware v1.3.57)
 
 ### New

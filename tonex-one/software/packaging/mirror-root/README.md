@@ -23,11 +23,11 @@ Open-source desktop rig editor and bare-metal **Neural Amp Modeler (NAM) A2-Lite
 Get the latest version from **[Releases](https://github.com/askitcommv-bit/openrig-tonex-one/releases/latest)**.
 
 **Windows**
-- `OpenRig-for-ToneX-One-v1.4.89.exe`
-- `OpenRig-for-ToneX-One-v1.4.89.exe.sha256`
+- `OpenRig-for-ToneX-One-v1.4.90.exe`
+- `OpenRig-for-ToneX-One-v1.4.90.exe.sha256`
 
 **macOS 11 or later (experimental)**: one universal app for Apple Silicon and Intel, built on GitHub's Mac runners. It is attached to the release a few minutes after it's published.
-- `OpenRig-for-ToneX-One-v1.4.89-macOS.dmg` (or `.zip`), each with a `.sha256`
+- `OpenRig-for-ToneX-One-v1.4.90-macOS.dmg` (or `.zip`), each with a `.sha256`
 - The app isn't notarized yet, so macOS refuses it the first time: open **System Settings → Privacy & Security** and click **Open Anyway** once. The `.dmg` has a "Read Me First" with the steps.
 
 You might also need to run this command after you have allowed it in security settings;
@@ -37,8 +37,8 @@ xattr -cr "/Applications/OpenRig for ToneX One.app"
 ```
 
 **Android 10 or later (arm64-v8a)**: full app with phone and tablet layouts, USB-OTG pedal control, Bluetooth LE MIDI controllers, TONE3000 browser, AAudio DI looper/monitor, USB firmware Step 1 RAM boot + Steps 2/3 over USB MIDI, and in-app SHA-256 verified updates.
-- `OpenRig-for-ToneX-One-v1.4.89-android.1.apk`
-- `OpenRig-for-ToneX-One-v1.4.89-android.1.apk.sha256`
+- `OpenRig-for-ToneX-One-v1.4.90-android.1.apk`
+- `OpenRig-for-ToneX-One-v1.4.90-android.1.apk.sha256`
 
 **Linux**: build from source (below).
 

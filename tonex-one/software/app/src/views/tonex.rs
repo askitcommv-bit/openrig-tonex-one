@@ -508,8 +508,17 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                     ui.memory_mut(|m| m.close_popup());
                                 }
                                 if connected {
+                                    let pulling = tonex.pedal_pull_progress().is_some();
                                     if ui
-                                        .button("Resync to pedal")
+                                        .add_enabled(!pulling, egui::Button::new("Import all from pedal"))
+                                        .on_hover_text("Read all 16 stored presets, names, per-type settings, and MIDI mappings from ToneX One into a setlist")
+                                        .clicked()
+                                    {
+                                        out.push(Intent::Tonex(TonexIntent::PullAllFromPedal));
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    if ui
+                                        .add_enabled(!pulling, egui::Button::new("Resync to pedal"))
                                         .on_hover_text("Re-upload all saved captures & FX chains in this setlist to ToneX One")
                                         .clicked()
                                     {
@@ -620,18 +629,26 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             );
                         }
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
+                            let pulling = tonex.pedal_pull_progress().is_some();
                             let push_btn = egui::Button::new(
                                 RichText::new("Push to Pedal").size(11.5).color(theme::WARN),
                             )
                             .stroke(Stroke::new(1.0_f32, theme::WARN.gamma_multiply(0.75)));
                             if ui
-                                .add(push_btn)
+                                .add_enabled(!pulling, push_btn)
                                 .on_hover_text("Upload all saved captures & FX chains in this setlist to ToneX One")
                                 .clicked()
                             {
                                 out.push(Intent::Tonex(TonexIntent::PushAllSaved));
+                            }
+                            if ui
+                                .add_enabled(!pulling, egui::Button::new(RichText::new("Pull from Pedal").size(11.5)))
+                                .on_hover_text("Import all 16 stored presets, names, per-type settings, and MIDI mappings from ToneX One")
+                                .clicked()
+                            {
+                                out.push(Intent::Tonex(TonexIntent::PullAllFromPedal));
                             }
                             if let Some((p_idx, _)) = other {
                                 if ui
@@ -1223,6 +1240,58 @@ pub fn show_workspace(
     let edit_only = pane == WorkspacePane::Edit;
     if let Some(err) = tonex.error.as_ref().filter(|_| !edit_only) {
         ui.label(RichText::new(err).color(theme::ERR));
+    }
+
+    if let Some((done, total)) = tonex.pedal_pull_progress() {
+        egui::Frame::NONE
+            .fill(theme::OK.gamma_multiply(0.14))
+            .stroke(Stroke::new(1.0_f32, theme::OK.gamma_multiply(0.55)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "Importing presets from ToneX One ({done} / {total})…"
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(theme::TEXT),
+                    );
+                });
+            });
+        ui.add_space(4.0);
+    } else if let Some(count) = tonex.show_fresh_pull_prompt() {
+        egui::Frame::NONE
+            .fill(theme::OK.gamma_multiply(0.14))
+            .stroke(Stroke::new(1.0_f32, theme::OK.gamma_multiply(0.55)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "This ToneX One has {} stored. Import them into OpenRig?",
+                            if count == 1 { "1 preset".to_string() } else { format!("{count} presets") }
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(theme::TEXT),
+                    );
+                    if ui
+                        .small_button("Import all from pedal")
+                        .on_hover_text("Reads all 16 presets, names, per-type settings, and MIDI mappings from the pedal (captures & IRs stay on the pedal)")
+                        .clicked()
+                    {
+                        out.push(Intent::Tonex(TonexIntent::PullAllFromPedal));
+                    }
+                    if ui.small_button("Dismiss").clicked() {
+                        out.push(Intent::Tonex(TonexIntent::DismissFreshPedalPrompt));
+                    }
+                });
+            });
+        ui.add_space(4.0);
     }
 
     if !edit_only && tonex.slot_sync_state() == crate::tonex::SlotSyncState::PedalDiffersFromPc {

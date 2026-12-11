@@ -212,6 +212,28 @@ impl RigModule for TonexOneRig {
                         }
                     }
                 };
+                if ready {
+                    if let Some(pulled_midi) = self.tonex.take_pulled_pedal_midi() {
+                        let pulled_midi: Vec<_> = pulled_midi
+                            .into_iter()
+                            .map(|mut mp| {
+                                if mp.light == Some(pod_midi::map::Light { on: 127, off: 0 }) {
+                                    mp.light = None;
+                                }
+                                mp
+                            })
+                            .collect();
+                        let n = pulled_midi.len();
+                        m.take_in_from_pedal(&pulled_midi);
+                        if let Some(ref mut s) = self.tonex.status {
+                            s.push_str(&format!(" (+ {n} MIDI mapping(s))"));
+                        } else {
+                            shell.notice = Some(format!(
+                                "Imported {n} MIDI mapping(s) from ToneX One."
+                            ));
+                        }
+                    }
+                }
                 let wanted = m.syncs_to_pedal()
                     || (self.tonex.pedal_map_empty() && m.has_pedal_mappings(self.tonex.pedal_fw()));
                 // The wired controller's map: Bluetooth controllers' maps run in the app only.

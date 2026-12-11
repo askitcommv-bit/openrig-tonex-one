@@ -40,7 +40,7 @@ $onWindows = ($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows
 $exe = if ($onWindows) { ".exe" } else { "" }
 $bat = if ($onWindows) { ".bat" } else { "" }
 
-$package = "fun.askit.openrig.tonexone"
+$package = "com.askit.openrig"
 $activity = "fun.askit.openrig.core.OpenRigActivity"
 $libName = "tonex_one_software"   # the app crate's [lib] name = the manifest's android.app.lib_name
 $minSdk = 29      # Android 10: android.media.midi and everything eframe needs.

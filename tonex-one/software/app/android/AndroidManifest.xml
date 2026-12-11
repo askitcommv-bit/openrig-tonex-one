@@ -2,7 +2,7 @@
 <!-- OpenRig for ToneX One on Android: the full app (the `app` crate). versionCode / versionName,
      minSdk and targetSdk are set by core/packaging/android/build-apk.ps1 (aapt2 link). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="fun.askit.openrig.tonexone">
+    package="com.askit.openrig">
 
     <!-- The pedal link: Android's MIDI service (USB MIDI class devices, no USB permission). -->
     <uses-feature android:name="android.software.midi" android:required="true" />
@@ -60,13 +60,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <!-- Links into the app (core's platform::app_link / take_links): the TONE3000 page
-                 after signing in comes back here (fun.askit.openrig.tonexone://tone3000). The
+                 after signing in comes back here (com.askit.openrig://tone3000). The
                  scheme is the package name, so no other app claims it. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="fun.askit.openrig.tonexone" />
+                <data android:scheme="com.askit.openrig" />
             </intent-filter>
             <!-- The firmware updater's Step 1: the pedal's NXP SDP loader (1FC9:0135). Listing it
                  here lets Android offer this app when the loader appears, and "Always" in that
@@ -82,7 +82,7 @@
              location in the system Files app ("Open Auto-Backups Folder" opens it there). -->
         <provider
             android:name="fun.askit.openrig.core.OpenRigDocuments"
-            android:authorities="fun.askit.openrig.tonexone.openrig.documents"
+            android:authorities="com.askit.openrig.openrig.documents"
             android:exported="true"
             android:grantUriPermissions="true"
             android:permission="android.permission.MANAGE_DOCUMENTS">

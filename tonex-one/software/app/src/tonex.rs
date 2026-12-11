@@ -848,6 +848,10 @@ pub enum TonexIntent {
     RevertSlot(u8),
     /// Save the pedal's stored preset for `slot` into `tonex_presets.json` (resolves PedalDiffersFromPc).
     PullSlotFromPedal(u8),
+    /// Import all 16 stored presets, names, per-type settings, and onboard MIDI mappings from the pedal.
+    PullAllFromPedal,
+    /// Hide the fresh-install "Import from pedal?" banner for this session.
+    DismissFreshPedalPrompt,
     /// Push the PC saved preset for `slot` onto the pedal (resolves PedalDiffersFromPc).
     PushSlotToPedal(u8),
     /// Auto-save of edits made on the pedal on / off (Firmware v1.3.6+).
@@ -1049,8 +1053,20 @@ struct MapReadback {
     next: u8,
     count: Option<u8>,
     learned: Vec<tonex::PedalMapEntry>,
+    all: Vec<tonex::PedalMapEntry>,
     asked: Instant,
     done: bool,
+}
+
+/// Progress of bulk-importing all 16 stored presets (plus names, per-type memory, and MIDI map)
+/// from a connected ToneX One into a local setlist.
+#[derive(Debug, Clone)]
+struct PedalPullState {
+    target_setlist: usize,
+    next_slot: u8,
+    completed: u8,
+    pulled_presets: u8,
+    asked: Instant,
 }
 
 pub enum PedalMapCheck {
@@ -1207,6 +1223,14 @@ pub struct TonexManager {
     /// The pedal's side of the public SysEx protocol session: HELLO_REPLY, stored preset names,
     /// refusals already logged.
     pedal_session: PedalSession,
+    /// True when this device started without any saved `tonex_presets.json` (brand-new install).
+    is_fresh_bank: bool,
+    /// Set when the user dismisses the first-run "Import from pedal?" prompt.
+    fresh_prompt_dismissed: bool,
+    /// Active bulk import of all 16 slots from the pedal (`PullAllFromPedal`).
+    pedal_pull: Option<PedalPullState>,
+    /// Set once `PullAllFromPedal` finishes so `app.rs` can also take in all onboard MIDI mappings.
+    pending_pull_midi: bool,
 
     pub fx: [TonexFxBlock; FX_NUM_BLOCKS],
     pub selected_node: TonexSelection,
@@ -1382,6 +1406,7 @@ impl TonexManager {
         };
         let (loaded_raw, keep_bank_files) = (loaded.bank, loaded.keep_files);
         let bank_note = if offline { None } else { loaded.note };
+        let is_fresh_bank = loaded_raw.is_none();
         let needs_seed_save = loaded_raw.as_ref().is_some_and(|b| !b.artist_setlist_seeded);
         let mut bank = loaded_raw
             .map(PresetBank::normalize)
@@ -1505,6 +1530,10 @@ impl TonexManager {
             live_cab1_ir_long: false,
             pedal_stored: [const { None }; NUM_SLOTS],
             pedal_session: PedalSession::default(),
+            is_fresh_bank,
+            fresh_prompt_dismissed: false,
+            pedal_pull: None,
+            pending_pull_midi: false,
 
             fx: default_fx_blocks(),
             selected_node: TonexSelection::Block(FX_NAM1),
@@ -2715,6 +2744,10 @@ impl TonexManager {
         }
         self.pump_spectrum(Instant::now());
         self.poll_type_switch(Instant::now());
+        self.tick_pedal_pull();
+        if self.pedal_pull.is_some() {
+            self.ctx.request_repaint_after(Duration::from_millis(25));
+        }
         let mut events = Vec::new();
         if let Some(dev) = self.device.as_ref() {
             while let Some(ev) = dev.poll() {
@@ -3038,6 +3071,9 @@ impl TonexManager {
                 self.baseline = Some(s);
             }
         }
+        if self.pedal_pull.as_ref().is_some_and(|p| p.next_slot == slot) {
+            self.on_pulled_slot(slot, stored);
+        }
         if self.autosave_reading & bit == 0 {
             return;
         }
@@ -3069,6 +3105,218 @@ impl TonexManager {
             ));
             self.autosave_taken.clear();
         }
+    }
+
+    /// Progress `(completed, total)` while a bulk "Import all from pedal" transfer is running.
+    pub fn pedal_pull_progress(&self) -> Option<(u8, u8)> {
+        self.pedal_pull.as_ref().map(|p| (p.completed, NUM_SLOTS as u8))
+    }
+
+    /// Returns `Some(preset_count)` when this is a brand-new install (no saved bank yet) connected
+    /// to a pedal that holds stored presets, so the UI can offer a one-click import banner.
+    pub fn show_fresh_pull_prompt(&self) -> Option<usize> {
+        if !self.is_connected()
+            || !self.is_fresh_bank
+            || self.fresh_prompt_dismissed
+            || self.pedal_pull.is_some()
+            || self.pedal_setlist.is_some()
+        {
+            return None;
+        }
+        let count = self
+            .pedal_session
+            .filled_count()
+            .max(self.valid_mask.count_ones() as usize);
+        (count > 0).then_some(count)
+    }
+
+    /// Once a bulk pull finishes (and the pedal's MIDI table readback has completed), returns all
+    /// onboard MIDI mappings stored on the pedal so `app.rs` can take them into the app's map.
+    pub fn take_pulled_pedal_midi(&mut self) -> Option<Vec<pod_midi::map::Mapping>> {
+        if !self.pending_pull_midi {
+            return None;
+        }
+        let rb = self.map_readback.as_ref()?;
+        if !rb.done {
+            return None;
+        }
+        self.pending_pull_midi = false;
+        let all: Vec<_> = rb.all.iter().filter_map(tonex::pedal_entry_mapping).collect();
+        if all.is_empty() {
+            None
+        } else {
+            Some(all)
+        }
+    }
+
+    fn unique_pedal_setlist_name(&self) -> String {
+        let base = "From ToneX One";
+        if !self.setlists.iter().any(|s| s.name.eq_ignore_ascii_case(base)) {
+            return base.to_string();
+        }
+        for n in 2..=99 {
+            let cand = format!("{base} ({n})");
+            if !self.setlists.iter().any(|s| s.name.eq_ignore_ascii_case(&cand)) {
+                return cand;
+            }
+        }
+        format!("{base} ({})", self.setlists.len() + 1)
+    }
+
+    /// Starts importing all 16 stored presets (plus names, per-type memory, and onboard MIDI
+    /// mappings) from the connected ToneX One into a local setlist.
+    fn start_pull_all_from_pedal(&mut self) {
+        if self.pedal_pull.is_some() {
+            return;
+        }
+        let target = if self.is_fresh_bank && self.setlists.len() == 1 {
+            self.setlists[0].name = "ToneX One".into();
+            for s in &mut self.setlists[0].slots {
+                *s = TonexPreset::default();
+            }
+            0
+        } else {
+            let name = self.unique_pedal_setlist_name();
+            self.setlists.push(TonexSetlist {
+                name,
+                slots: vec![TonexPreset::default(); NUM_SLOTS],
+            });
+            self.setlists.len() - 1
+        };
+        // Point active_setlist at target now so async `request_slot_type_mem(slot, true)` writes
+        // directly into the imported setlist as each slot arrives.
+        self.active_setlist = target;
+        self.pedal_setlist = Some(target);
+        self.unsaved_drafts = [const { None }; NUM_SLOTS];
+        self.fresh_prompt_dismissed = true;
+        self.pedal_pull = Some(PedalPullState {
+            target_setlist: target,
+            next_slot: 0,
+            completed: 0,
+            pulled_presets: 0,
+            asked: Instant::now(),
+        });
+        if let Some(dev) = self.device.as_mut() {
+            let _ = dev.request_presets();
+            let _ = dev.request_slot_state(0);
+        }
+        self.status = Some(format!("Importing presets from ToneX One (0 / {NUM_SLOTS})…"));
+    }
+
+    fn snapshot_from_stored_for_pull(&self, slot: u8, sp: &tonex::StoredPreset) -> SavedSnapshot {
+        let mut snap = self.snapshot_from_stored(slot, sp);
+        // Never carry over stale local file paths from another device.
+        snap.cab_ir = [None, None];
+        snap.cab_ir_name = [String::new(), String::new()];
+        if let Some(raw) = sp.fx.knobs {
+            let km = TonexKnobMap::from_wire(&raw);
+            if km != TonexKnobMap::default() {
+                snap.knob_mode = KnobMode::Custom;
+                snap.knobs = km;
+            } else {
+                snap.knob_mode = KnobMode::Factory;
+                snap.knobs = TonexKnobMap::default();
+            }
+        }
+        snap
+    }
+
+    fn on_pulled_slot(&mut self, slot: u8, stored: Option<&tonex::StoredPreset>) {
+        let Some(target) = self.pedal_pull.as_ref().map(|p| p.target_setlist) else {
+            return;
+        };
+        let idx = (slot as usize).min(NUM_SLOTS - 1);
+        if let Some(sp) = stored {
+            let snap = self.snapshot_from_stored_for_pull(slot, sp);
+            if let Some(sl) = self.setlists.get_mut(target) {
+                if let Some(p) = sl.slots.get_mut(idx) {
+                    *p = TonexPreset::default();
+                }
+            }
+            let prev_active = self.active_setlist;
+            self.active_setlist = target;
+            self.apply_snapshot_to_preset(slot, &snap);
+            if let Some(p) = self.setlists.get_mut(target).and_then(|sl| sl.slots.get_mut(idx)) {
+                p.name = self
+                    .pedal_session
+                    .name(slot)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Preset {}", slot + 1));
+                p.capture_path = None;
+                p.nam2_capture_path = None;
+                p.nam2_name.clear();
+            }
+            self.active_setlist = prev_active;
+            self.pedal_stored[idx] = Some(snap);
+            self.request_slot_type_mem(slot, true);
+            if let Some(p) = self.pedal_pull.as_mut() {
+                p.pulled_presets = p.pulled_presets.saturating_add(1);
+            }
+        } else if let Some(sl) = self.setlists.get_mut(target) {
+            if let Some(p) = sl.slots.get_mut(idx) {
+                *p = TonexPreset::default();
+            }
+        }
+        self.advance_pedal_pull();
+    }
+
+    fn advance_pedal_pull(&mut self) {
+        let Some(p) = self.pedal_pull.as_mut() else {
+            return;
+        };
+        p.completed = p.completed.saturating_add(1);
+        p.next_slot = p.next_slot.saturating_add(1);
+        p.asked = Instant::now();
+        let next = p.next_slot;
+        let done = p.completed;
+        if (next as usize) < NUM_SLOTS {
+            if let Some(dev) = self.device.as_mut() {
+                let _ = dev.request_slot_state(next);
+            }
+            self.status = Some(format!("Importing presets from ToneX One ({done} / {NUM_SLOTS})…"));
+        } else {
+            self.finish_pedal_pull();
+        }
+    }
+
+    fn tick_pedal_pull(&mut self) {
+        let timed_out = self
+            .pedal_pull
+            .as_ref()
+            .is_some_and(|p| p.asked.elapsed() >= Duration::from_millis(900));
+        if timed_out {
+            self.advance_pedal_pull();
+        }
+    }
+
+    fn finish_pedal_pull(&mut self) {
+        let Some(pull) = self.pedal_pull.take() else {
+            return;
+        };
+        self.is_fresh_bank = false;
+        self.fresh_prompt_dismissed = true;
+        self.active_setlist = pull.target_setlist;
+        self.pedal_setlist = Some(pull.target_setlist);
+        self.unsaved_drafts = [const { None }; NUM_SLOTS];
+        let active = (self.active_slot as usize).min(NUM_SLOTS - 1);
+        if let Some(snap) = self.pedal_stored[active].clone() {
+            self.set_from_snapshot(&snap);
+            self.baseline = Some(snap);
+        } else {
+            self.baseline = Some(self.preset_snapshot(self.active_slot));
+        }
+        self.pending_pull_midi = true;
+        self.save_bank();
+        let n = pull.pulled_presets;
+        let sl_name = self
+            .setlists
+            .get(pull.target_setlist)
+            .map(|s| s.name.as_str())
+            .unwrap_or("ToneX One");
+        self.status = Some(format!(
+            "Imported {} from ToneX One into \"{sl_name}\"",
+            if n == 1 { "1 preset".to_string() } else { format!("{n} presets") }
+        ));
     }
 
     fn apply_snapshot_to_preset(&mut self, slot: u8, snap: &SavedSnapshot) {
@@ -3409,7 +3657,14 @@ impl TonexManager {
             if let Some(dev) = self.device.as_mut() {
                 let _ = dev.request_midi_map_entry(0);
             }
-            self.map_readback = Some(MapReadback { next: 0, count: None, learned: Vec::new(), asked: Instant::now(), done: false });
+            self.map_readback = Some(MapReadback {
+                next: 0,
+                count: None,
+                learned: Vec::new(),
+                all: Vec::new(),
+                asked: Instant::now(),
+                done: false,
+            });
             return PedalMapCheck::Wait;
         };
         if rb.done {
@@ -3433,8 +3688,11 @@ impl TonexManager {
     fn on_pedal_map_entry(&mut self, index: u8, count: u8, entry: Option<tonex::PedalMapEntry>) {
         let Some(rb) = self.map_readback.as_mut().filter(|rb| !rb.done && rb.next == index) else { return };
         rb.count = Some(count);
-        if let Some(e) = entry.filter(|e| e.learned_on_pedal()) {
-            rb.learned.push(e);
+        if let Some(e) = entry {
+            if e.learned_on_pedal() {
+                rb.learned.push(e);
+            }
+            rb.all.push(e);
         }
         rb.next = index + 1;
         if rb.next < count {
@@ -4087,6 +4345,7 @@ impl TonexManager {
             }
             TonexIntent::SwapSlots { .. }
             | TonexIntent::PushAllSaved
+            | TonexIntent::PullAllFromPedal
             | TonexIntent::LoadArtistSetlist => UndoKind::ForgetAll,
             _ => UndoKind::Keep,
         }
@@ -4446,8 +4705,19 @@ impl TonexManager {
                     .clone()
                     .unwrap_or_else(|| self.live_snapshot());
                 self.apply_snapshot_to_preset(slot, &snap);
+                self.is_fresh_bank = false;
                 self.save_bank();
                 self.status = Some(format!("Saved ToneX One slot {} preset to PC", slot + 1));
+            }
+            TonexIntent::PullAllFromPedal => {
+                if self.is_connected() {
+                    self.start_pull_all_from_pedal();
+                } else {
+                    self.error = Some("Connect ToneX One to import presets from the pedal.".into());
+                }
+            }
+            TonexIntent::DismissFreshPedalPrompt => {
+                self.fresh_prompt_dismissed = true;
             }
             TonexIntent::PushSlotToPedal(slot) => {
                 let slot = slot & 0x0F;
@@ -6649,6 +6919,8 @@ impl TonexManager {
         self.autosave = None;
         self.autosave_reading = 0;
         self.autosave_taken.clear();
+        self.pedal_pull = None;
+        self.pending_pull_midi = false;
         self.pedal_stored = [const { None }; NUM_SLOTS];
         // Keep an offline baseline (PC saved preset) so `* unsaved` markers stay visible while unplugged.
         self.baseline = Some(self.preset_snapshot(self.active_slot));
@@ -7881,6 +8153,104 @@ mod undo_tests {
             }
         }
         assert_eq!(m.undo[m.active_slot as usize].past.len(), UNDO_MAX_STEPS);
+    }
+
+    #[test]
+    fn pull_all_from_pedal_populates_slots_names_custom_knobs_and_clears_empty() {
+        let mut m = mgr();
+        m.is_fresh_bank = true;
+        m.setlists.truncate(1);
+        m.active_setlist = 0;
+        m.pedal_setlist = None;
+
+        // Pedal reports 2 filled slots with names via PRESETS.
+        let mut entries = vec![
+            tonex::PresetEntry { filled: false, unsaved: false, name: String::new() };
+            NUM_SLOTS
+        ];
+        entries[0].filled = true;
+        entries[0].name = "Clean Twin".into();
+        entries[2].filled = true;
+        entries[2].name = "Lead 800".into();
+        m.pedal_session.on_presets(&entries);
+        assert_eq!(m.pedal_session.filled_count(), 2);
+
+        m.start_pull_all_from_pedal();
+        assert_eq!(m.setlists.len(), 1);
+        assert_eq!(m.setlists[0].name, "ToneX One");
+        assert_eq!(m.pedal_pull_progress(), Some((0, NUM_SLOTS as u8)));
+
+        let base_fx = |slot: u8| tonex::TonexFxState {
+            slot,
+            nam1_ready: true,
+            nam2_ready: false,
+            cab1_ir_ready: false,
+            cab2_ir_ready: false,
+            order: DEFAULT_CHAIN_ORDER,
+            lanes: default_block_lanes(),
+            split: TonexSplitCfg::default(),
+            cab_mics: default_cab_mics(),
+            eq_ext: None,
+            knobs: None,
+            eq_cuts: None,
+            fx_tone: None,
+            mtap: None,
+            tempo: None,
+            blocks: default_fx_blocks(),
+        };
+
+        let mut sp0 = tonex::StoredPreset {
+            gain: 77,
+            bass: 64,
+            mid: 64,
+            treble: 64,
+            volume: 101,
+            color_idx: 4,
+            route_mode: 0x80,
+            fx: base_fx(0),
+        };
+        sp0.fx.blocks[FX_NAM1].p[0] = 77;
+        let mut km = TonexKnobMap::default();
+        km.layers[1][1] = Some(tonex::TonexKnobTarget { block: FX_DELAY as u8, pidx: 1 });
+        sp0.fx.knobs = Some(km.to_wire());
+
+        let mut sp2 = tonex::StoredPreset {
+            gain: 64,
+            bass: 64,
+            mid: 64,
+            treble: 64,
+            volume: 88,
+            color_idx: 2,
+            route_mode: 0x80,
+            fx: base_fx(2),
+        };
+        sp2.fx.blocks[FX_DRIVE].enabled = true;
+
+        for slot in 0..NUM_SLOTS as u8 {
+            match slot {
+                0 => m.on_stored_preset(0, Some(&sp0)),
+                2 => m.on_stored_preset(2, Some(&sp2)),
+                s => m.on_stored_preset(s, None),
+            }
+        }
+
+        assert_eq!(m.pedal_pull_progress(), None);
+        assert!(!m.is_fresh_bank);
+        assert_eq!(m.pedal_setlist, Some(0));
+        assert_eq!(m.setlists[0].slots[0].name, "Clean Twin");
+        assert_eq!(m.setlists[0].slots[0].volume, 101);
+        assert_eq!(m.setlists[0].slots[0].gain, 77);
+        assert_eq!(m.setlists[0].slots[0].knob_mode, Some(KnobMode::Custom));
+        assert_eq!(m.setlists[0].slots[0].knobs, km);
+        assert_eq!(m.setlists[0].slots[1].name, "");
+        assert_eq!(m.setlists[0].slots[2].name, "Lead 800");
+        assert!(m.setlists[0].slots[2].fx[FX_DRIVE].enabled);
+
+        // Pulling again on a non-fresh bank creates a new "From ToneX One" setlist without overwriting.
+        m.start_pull_all_from_pedal();
+        assert_eq!(m.setlists.len(), 2);
+        assert_eq!(m.setlists[1].name, "From ToneX One");
+        assert_eq!(m.active_setlist, 1);
     }
 }
 
