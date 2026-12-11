@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/pod-store", "crates/pod-device", "crates/pod-midi", "crates/tonex-sdp", "app", "android"]
+members = ["crates/pod-store", "crates/pod-device", "crates/pod-midi", "crates/tonex-sdp", "crates/openrig-driver-tonex-one", "app", "android"]
 
 [workspace.package]
 edition = "2021"
-version = "1.4.90"
+version = "1.4.96"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -15,6 +15,7 @@ pod-tone3000 = { path = "../../core/crates/pod-tone3000" }
 tonex-sdp = { path = "crates/tonex-sdp" }
 openrig-audio = { path = "../../core/crates/openrig-audio" }
 openrig-core = { path = "../../core/crates/openrig-core" }
+openrig-device = { path = "../../core/crates/openrig-device" }
 openrig-midi = { path = "../../core/crates/openrig-midi" }
 openrig-usb = { path = "../../core/crates/openrig-usb" }
 # The effect catalogue only (no audio engine): the source of the public sysex-catalog.json.
@@ -30,3 +31,7 @@ opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[patch.crates-io]
+# Android Mali/MediaTek GPU crisp font rendering (#38): use highp float on GLES when supported.
+egui_glow = { path = "../../core/vendor/egui_glow-0.31.1" }

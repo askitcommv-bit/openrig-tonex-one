@@ -14,9 +14,10 @@ const CHIP_MAX: usize = 8;
 pub(crate) fn type_combo(card: &mut Card, ui: &mut egui::Ui) {
     let cur = card.family;
     let mut pick = None;
+    let combo_w = ui.available_width().clamp(90.0, 175.0);
     egui::ComboBox::from_id_salt(ui.id().with("fx_type"))
         .selected_text(cur.map_or("Unknown effect", super::title))
-        .width(175.0)
+        .width(combo_w)
         .height(260.0)
         .show_ui(ui, |ui| {
             for &f in card.ctx.families {
@@ -46,9 +47,10 @@ pub(crate) fn model_picker(card: &mut Card, ui: &mut egui::Ui) {
     if models.len() > CHIP_MAX {
         ui.horizontal_wrapped(|ui| {
             inline_label(ui, label());
+            let model_w = ui.available_width().clamp(140.0, 360.0);
             egui::ComboBox::from_id_salt(ui.id().with("fx_model"))
                 .selected_text(card.spec.map_or("Unknown model", |m| m.name))
-                .width(360.0)
+                .width(model_w)
                 .height(420.0)
                 .show_ui(ui, |ui| {
                     let mut group = None;
@@ -95,7 +97,13 @@ pub(crate) fn model_picker(card: &mut Card, ui: &mut egui::Ui) {
         card.pick_model(m);
     }
     if let Some(m) = card.spec {
-        ui.add(egui::Label::new(RichText::new(m.blurb).size(11.0).italics().color(theme::MUTED)).truncate()).on_hover_text(m.blurb);
+        let lbl = egui::Label::new(RichText::new(m.blurb).size(11.0).italics().color(theme::MUTED));
+        let lbl = if crate::layout::get(ui.ctx()).compact() {
+            lbl.wrap()
+        } else {
+            lbl.truncate()
+        };
+        ui.add(lbl).on_hover_text(m.blurb);
     }
 }
 

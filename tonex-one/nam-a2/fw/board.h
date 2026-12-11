@@ -22,6 +22,7 @@ typedef struct {
 void board_init_clocks_600mhz(void);
 void board_init_io(void);
 void board_led_set(int led, int r, int g, int b);
+void board_led_set_dc(int led, int r, int g, int b); /* 0 Hz flat DC on/off (zero PWM rail ripple) */
 void board_led_set_rgb15(int led, uint8_t r, uint8_t g, uint8_t b);
 void board_led_color_idx(int led, uint8_t color_idx);
 void board_led_pwm_tick(void);

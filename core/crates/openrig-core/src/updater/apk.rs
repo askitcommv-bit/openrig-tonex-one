@@ -2,9 +2,10 @@
 //! Android builds compare, how they are named, and what an installer failure means to the user.
 //! Built for Android and for tests (so it is tested on desktop), never into a desktop app.
 //!
-//! An Android build is named `<exe_prefix><MAJOR.MINOR.PATCH>-android.<N>.apk` (for example
-//! `OpenRig-for-ToneX-One-v1.4.81-android.3.apk`), carries the release's version plus a build
-//! number `N`, and has the versionCode `MAJOR·10⁷ + MINOR·10⁵ + PATCH·10³ + N`.
+//! An Android build is named `<exe_prefix><MAJOR.MINOR.PATCH>.apk` (for example
+//! `OpenRig-v2.0.0.apk`), with versionCode `MAJOR·10⁷ + MINOR·10⁵ + PATCH·10³`. Legacy
+//! `<exe_prefix><MAJOR.MINOR.PATCH>-android.<N>.apk` assets are also accepted so older installs
+//! upgrade smoothly.
 
 use serde::{Deserialize, Serialize};
 
@@ -39,10 +40,14 @@ impl AndroidVersion {
         major as i64 * 10_000_000 + minor as i64 * 100_000 + patch as i64 * 1_000 + self.build as i64
     }
 
-    /// `v1.4.81-android.3`.
+    /// `v1.4.91` (or legacy `v1.4.81-android.3` when `build > 0`).
     pub fn label(&self) -> String {
         let (major, minor, patch) = self.version;
-        format!("v{major}.{minor}.{patch}-android.{}", self.build)
+        if self.build == 0 {
+            format!("v{major}.{minor}.{patch}")
+        } else {
+            format!("v{major}.{minor}.{patch}-android.{}", self.build)
+        }
     }
 }
 
@@ -57,13 +62,19 @@ pub fn installed(app_version: &str, version_code: Option<i64>) -> AndroidVersion
     }
 }
 
-/// The build number `N` if `name` is this app's APK for `version`
-/// (`<exe_prefix><version>-android.<N>.apk`, letter case ignored), else `None`.
+/// The build number `N` if `name` is this app's APK for `version`:
+/// - `<exe_prefix><version>.apk` -> `Some(0)`
+/// - legacy `<exe_prefix><version>-android.<N>.apk` -> `Some(N)`
+/// (letter case ignored), else `None`.
 pub fn apk_build(name: &str, exe_prefix: &str, version: (u32, u32, u32)) -> Option<u32> {
     let (major, minor, patch) = version;
-    let expected = format!("{exe_prefix}{major}.{minor}.{patch}-android.").to_ascii_lowercase();
     let low = name.to_ascii_lowercase();
-    let digits = low.strip_prefix(&expected)?.strip_suffix(".apk")?;
+    let plain = format!("{exe_prefix}{major}.{minor}.{patch}.apk").to_ascii_lowercase();
+    if low == plain {
+        return Some(0);
+    }
+    let legacy = format!("{exe_prefix}{major}.{minor}.{patch}-android.").to_ascii_lowercase();
+    let digits = low.strip_prefix(&legacy)?.strip_suffix(".apk")?;
     // Up to 3 digits: N is the versionCode's last three.
     if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -324,6 +335,7 @@ mod tests {
         for (a, b) in [(v(1, 4, 81, 3), v(1, 4, 81, 2)), (v(1, 5, 0, 1), v(1, 4, 99, 9))] {
             assert_eq!(a > b, a.version_code() > b.version_code());
         }
+        assert_eq!(v(1, 4, 81, 0).label(), "v1.4.81");
         assert_eq!(v(1, 4, 81, 3).label(), "v1.4.81-android.3");
     }
 
@@ -339,6 +351,8 @@ mod tests {
     #[test]
     fn apk_names_match_exactly() {
         let ver = (1, 4, 81);
+        assert_eq!(apk_build("OpenRig-for-ToneX-One-v1.4.81.apk", PREFIX, ver), Some(0));
+        assert_eq!(apk_build("openrig-for-tonex-one-V1.4.81.APK", PREFIX, ver), Some(0));
         assert_eq!(apk_build("OpenRig-for-ToneX-One-v1.4.81-android.3.apk", PREFIX, ver), Some(3));
         assert_eq!(apk_build("openrig-for-tonex-one-V1.4.81-ANDROID.12.APK", PREFIX, ver), Some(12));
         assert_eq!(apk_build("OpenRig-for-ToneX-One-v1.4.81-android.999.apk", PREFIX, ver), Some(999));
@@ -346,11 +360,13 @@ mod tests {
             "OpenRig-for-ToneX-One-v1.4.81-android.1000.apk", // beyond the versionCode's 3 digits
             "OpenRig-for-ToneX-One-v1.4.81-android..apk",
             "OpenRig-for-ToneX-One-v1.4.81-android.3.apk.sha256",
+            "OpenRig-for-ToneX-One-v1.4.81.apk.sha256",
             "OpenRig-for-ToneX-One-v1.4.81-android.3a.apk",
             "OpenRig-for-ToneX-One-v1.4.80-android.3.apk", // another version than the tag
-            "OpenRig-for-ToneX-One-v1.4.81.apk",
+            "OpenRig-for-ToneX-One-v1.4.80.apk", // another version than the tag
             "OpenRig-for-ToneX-One-v1.4.81.exe",
             "OpenRig-for-POD-HD-Pro-v1.4.81-android.3.apk", // another app
+            "OpenRig-for-POD-HD-Pro-v1.4.81.apk", // another app
             "x-OpenRig-for-ToneX-One-v1.4.81-android.3.apk",
         ] {
             assert_eq!(apk_build(bad, PREFIX, ver), None, "{bad}");
@@ -405,6 +421,20 @@ mod tests {
         assert!(available(v(1, 4, 81, 3)).is_none());
         assert!(available(v(1, 4, 81, 4)).is_none());
         assert!(available(v(1, 4, 82, 1)).is_none());
+
+        // Plain <prefix><version>.apk upgrades seamlessly from a legacy -android.N install.
+        let plain = ["OpenRig-for-ToneX-One-v1.4.91.apk", "OpenRig-for-ToneX-One-v1.4.91.apk.sha256"];
+        match decide(release("v1.4.91", &plain), slug, PREFIX, v(1, 4, 90, 1)).unwrap() {
+            Decision::Available(info) => {
+                assert_eq!(info.asset_name, "OpenRig-for-ToneX-One-v1.4.91.apk");
+                assert_eq!(window_label(&info, PREFIX), "v1.4.91");
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+        assert!(matches!(
+            decide(release("v1.4.91", &plain), slug, PREFIX, v(1, 4, 91, 0)).unwrap(),
+            Decision::UpToDate { note: None }
+        ));
     }
 
     #[test]

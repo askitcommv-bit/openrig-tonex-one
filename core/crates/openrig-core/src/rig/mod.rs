@@ -15,7 +15,7 @@ pub mod split;
 pub mod toolbar;
 pub mod unsaved;
 
-pub use flow::{flow_blocks_choice, flow_header, flow_title_bar, flow_title_row, level_meter, paint_inline_vu, show_signal_flow, show_signal_flow_with, small_arrow, DraggedRigBlock, FlowDensity, FlowHost, FlowMetrics};
+pub use flow::{flow_blocks_choice, flow_header, flow_title_bar, flow_title_row, level_meter, paint_inline_vu, show_signal_flow, show_signal_flow_with, small_arrow, touch_drag_active, DraggedRigBlock, FlowDensity, FlowHost, FlowMetrics};
 pub use inspector::{card_frame, card_header, card_header_unsaved, clicked_inside, inline_label, inspector_view_bar, left_label, note, on_button, primary_slider, reset_on_double_click, secondary_pointer_active, show_inspector_stack, slider_change_is_primary, typable_f32, typable_u8, typable_u8_parse, InspectorHost};
 pub use library::{drag_ghost, preset_row, PresetRow, PresetRowResponse, RenameDraft, RenameOutcome};
 pub use split::FlowSplit;

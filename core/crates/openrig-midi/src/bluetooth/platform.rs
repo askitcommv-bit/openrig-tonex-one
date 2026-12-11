@@ -17,6 +17,9 @@ pub(crate) enum PlatformEvent {
     Dropped { id: String, why: String },
     /// A connect attempt failed.
     Failed { id: String, error: String },
+    /// Live signal strength (dBm) of a connected device.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Rssi { id: String, rssi: i16 },
     /// The OS stopped the scan by itself (`Some(why)` on an error).
     ScanStopped(Option<String>),
 }

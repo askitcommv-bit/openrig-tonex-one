@@ -101,6 +101,8 @@ pub fn pair_output<'a>(input: &DeviceId, outputs: &'a [DeviceId]) -> Option<&'a 
 pub struct PortFilter {
     /// Skip ports whose name contains any of these.
     pub exclude_containing: Vec<String>,
+    /// Skip ports whose exact OS name matches any of these (user-ignored MIDI devices).
+    pub exclude_exact: Vec<String>,
     /// Skip ports whose name starts with any of these (e.g. the app's other MIDI clients on Linux).
     pub exclude_prefixes: Vec<String>,
     /// Opt-in: open only the ports named exactly one of these (as [`DeviceId::name`] gives
@@ -114,6 +116,18 @@ pub struct PortFilter {
 impl PortFilter {
     pub fn exclude_containing(mut self, text: impl Into<String>) -> Self {
         self.exclude_containing.push(text.into());
+        self
+    }
+
+    /// Skip ports whose exact name matches `name` (used for user-ignored MIDI devices).
+    pub fn exclude_exact(mut self, name: impl Into<String>) -> Self {
+        self.exclude_exact.push(name.into());
+        self
+    }
+
+    /// Skip every port whose exact name is in `names`.
+    pub fn exclude_all(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.exclude_exact.extend(names.into_iter().map(Into::into));
         self
     }
 
@@ -131,6 +145,9 @@ impl PortFilter {
     /// Whether a port called `name` is opened.
     pub fn allows(&self, name: &str) -> bool {
         if self.only.as_ref().is_some_and(|only| !only.iter().any(|o| o == name)) {
+            return false;
+        }
+        if self.exclude_exact.iter().any(|x| x == name) {
             return false;
         }
         let n = name.to_lowercase();
@@ -248,6 +265,18 @@ mod tests {
         assert!(!f.allows("nanoKONTROL2"));
         assert!(!f.allows("My Pedal"), "the exclusions still apply");
         assert!(!PortFilter::default().only(Vec::<String>::new()).allows("APC MINI"), "an empty list opens nothing");
+    }
+
+    #[test]
+    fn an_ignore_list_skips_exact_names_and_allows_everything_else() {
+        let f = PortFilter::default()
+            .exclude_containing("my pedal")
+            .exclude_all(["MIDI 1", "Arturia KeyStep"]);
+        assert!(!f.allows("MIDI 1"));
+        assert!(f.allows("MIDI 10"), "exact ignore must not block prefix/substring siblings");
+        assert!(!f.allows("Arturia KeyStep"));
+        assert!(f.allows("M-VAVE Chocolate"));
+        assert!(!f.allows("My Pedal MIDI 1"));
     }
 
     #[test]

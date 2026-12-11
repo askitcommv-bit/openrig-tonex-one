@@ -86,7 +86,7 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_SLOTS           16u
 #define PROTO_BLOCKS          FX_NUM_BLOCKS /* block id = the firmware's FX_* index */
 #define PROTO_PARAM_FIRST     14u           /* PARAM_GAIN (param_sysex.h) */
-#define PROTO_PARAM_COUNT     28u           /* 14..41 (v1.3.51; 14..36 before) */
+#define PROTO_PARAM_COUNT     30u           /* 14..43 (v1.3.60: +Output Limiter; 14..41 before) */
 #define PROTO_NAME_MAX        19u           /* preset_slot_t.name[20] */
 #define PROTO_STREAM_TIMEOUT  500u          /* 100 Hz ticks: subscriptions end after 5 s of silence */
 

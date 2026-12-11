@@ -123,6 +123,7 @@ fn every_model_of_every_family_draws_without_editing_anything() {
             favorites: &favorites,
             families: &families,
             tone3000: true,
+            spectrum: None,
         };
         let other_family = ChainBlock::new(7, if m.family == Family::Delay { "reverb.hall" } else { "delay.tape" }, [64; 4]);
         let foreign = CardCtx { saved: Some(&other_family), ..CardCtx::default() };

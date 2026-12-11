@@ -306,6 +306,32 @@ fn a_user_scan_ends_by_itself_and_scanning_needs_bluetooth_on() {
 }
 
 #[test]
+fn connecting_attempt_on_stale_address_pivots_immediately_when_rotated_address_is_seen() {
+    let state = shared(true);
+    let mut bt = start(&state, BluetoothConfig::default());
+    wait_state(&mut bt, "ready", |s| s.adapter == Adapter::On);
+    bt.connect("OLD_MAC", "motorola edge 50 neo");
+    wait_state(&mut bt, "connecting old", |s| s.links.iter().any(|l| l.id == "OLD_MAC" && l.state == LinkState::Connecting));
+    seen(&state, "NEW_MAC", "motorola edge 50 neo");
+    wait_until("pivoted to new mac", || state.lock().unwrap().connects.iter().any(|c| c == "NEW_MAC"));
+    assert!(state.lock().unwrap().disconnects.iter().any(|d| d == "OLD_MAC"));
+}
+
+#[test]
+fn live_rssi_updates_connected_link_and_clears_on_drop() {
+    let state = shared(false);
+    let mut bt = start(&state, BluetoothConfig::default());
+    wait_state(&mut bt, "ready", |s| s.adapter == Adapter::On);
+    bt.connect("A", "Pedal");
+    connected(&state, "A", "Pedal");
+    wait_state(&mut bt, "connected", |s| s.links.iter().any(|l| l.id == "A" && l.state == LinkState::Connected));
+    fire(&state, PlatformEvent::Rssi { id: "A".into(), rssi: -63 });
+    wait_state(&mut bt, "rssi set", |s| s.links.iter().any(|l| l.id == "A" && l.rssi == Some(-63)));
+    fire(&state, PlatformEvent::Dropped { id: "A".into(), why: "gone".into() });
+    wait_state(&mut bt, "rssi cleared", |s| s.links.iter().any(|l| l.id == "A" && l.rssi.is_none()));
+}
+
+#[test]
 fn shutdown_is_bounded_when_the_platform_hangs() {
     let state = shared(true);
     state.lock().unwrap().shutdown_delay = Duration::from_secs(3);

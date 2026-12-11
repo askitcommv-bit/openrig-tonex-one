@@ -192,7 +192,7 @@ static void params_bytes(void) {
     for (int k = 0; k < (int)PROTO_PARAM_COUNT; k++) v[k] = (uint8_t)(k * 5);
     v[0] = 0xFF; /* masked to 7 bits */
     int n = proto_params_msg(m, v);
-    CHECK(n == 36 && n == (int)PROTO_PARAMS_LEN, "PARAMS is 36 bytes (v1.3.51: 14..41)");
+    CHECK(n == 38 && n == (int)PROTO_PARAMS_LEN, "PARAMS is 38 bytes (v1.3.60: 14..43)");
     const uint8_t head[] = { 0xF0, 0x7D, 0x4E, 0x32, 0x77, 0x0E, 0x1C };
     CHECK(memcmp(m, head, sizeof head) == 0 && m[7] == 0x7F && m[8] == 5 && m[34] == (135 & 0x7F) && m[35] == 0xF7,
           "PARAMS <first=14> <count=28> <values, id 14 first>");

@@ -901,8 +901,6 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.31.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "910906e3f042ea6d2378ec12a6fd07698e14ddae68aed2d819ffe944a73aab9e"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2230,36 +2228,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "openrig-audio-probe"
-version = "0.1.0"
-dependencies = [
- "android_logger",
- "anyhow",
- "eframe",
- "log",
- "openrig-audio",
- "openrig-core",
- "openrig-midi",
- "serde",
- "serde_json",
- "winit",
-]
-
-[[package]]
-name = "openrig-bt-midi"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "log",
- "openrig-core",
- "openrig-midi",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "openrig-core"
-version = "1.31.0"
+version = "1.33.3"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -2269,6 +2239,7 @@ dependencies = [
  "log",
  "ndk-context",
  "openrig-audio",
+ "openrig-device",
  "openrig-fx",
  "openrig-midi",
  "png",
@@ -2303,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "openrig-midi"
-version = "0.7.0"
+version = "0.7.3"
 dependencies = [
  "dispatch2",
  "jni 0.21.1",

@@ -458,6 +458,7 @@ impl RigModule for TonexOneRig {
             views::panes::show_editor(ctx, layout, shell, &mut self.tonex, router, &mut self.ui.chrome, &mut out);
             views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
             views::tonex::show_clear_slot_popup(ctx, &self.tonex, &mut out);
+            views::tonex::show_push_setlist_popup(ctx, &self.tonex, &mut out);
             views::tonex::show_notes_dialog(ctx, &mut self.tonex, &mut out);
         }
         views::tonex::show_cpu_warn_popup(ctx, &mut self.tonex);
@@ -473,6 +474,16 @@ impl RigModule for TonexOneRig {
             crate::controller_displays::with_controller(&mut self.midi, |c| displays.window(ctx, open, &vars, c));
         }
         views::firmware::show(ctx, &self.tonex, &mut self.fw_boot, &mut out);
+        if self.ui.chrome.bluetooth_open {
+            let bt_menu = self.midi.as_ref().filter(|_| self.ui.demo_midi.is_none()).map(MidiSurface::menu);
+            if openrig_core::bluetooth_panel::show_bluetooth_modal(
+                ctx,
+                &mut self.ui.chrome.bluetooth_open,
+                bt_menu.as_ref().and_then(|c| c.bluetooth),
+            ) {
+                out.push(Intent::BluetoothStart);
+            }
+        }
 
         if self.ui.tone3000.open {
             views::tone3000::show(ctx, &self.tone3000, &mut self.ui.tone3000, &mut out);
@@ -494,6 +505,14 @@ impl RigModule for TonexOneRig {
     /// Android's Back: leaves Stage view, closes the "more" sheet or the setlist drawer, or goes
     /// from a block's settings back to the chain (phone); else the app goes to the background.
     fn on_back(&mut self, ctx: &egui::Context, shell: &mut CoreShell) -> bool {
+        if self.tonex.push_setlist_prompt.is_some() {
+            self.tonex.push_setlist_prompt = None;
+            return true;
+        }
+        if self.ui.tone3000.open {
+            self.ui.tone3000.open = false;
+            return true;
+        }
         if self.ui.stage_view {
             self.apply(Intent::StageView(false), shell);
             return true;
@@ -670,6 +689,12 @@ impl TonexOneRig {
                 }
             }
             Intent::BluetoothStart => {
+                if let Some(m) = self.midi.as_mut() {
+                    m.start_bluetooth();
+                }
+            }
+            Intent::OpenBluetooth => {
+                self.ui.chrome.bluetooth_open = true;
                 if let Some(m) = self.midi.as_mut() {
                     m.start_bluetooth();
                 }

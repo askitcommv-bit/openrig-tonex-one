@@ -207,6 +207,7 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
+                openrig_core::status_widgets::show_status_clock_and_battery(ui, None);
                 if ui
                     .add(
                         egui::Button::new(RichText::new("Exit Stage view").size(15.0))

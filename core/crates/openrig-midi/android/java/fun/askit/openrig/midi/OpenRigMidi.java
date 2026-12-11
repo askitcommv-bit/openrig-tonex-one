@@ -1,5 +1,6 @@
 package fun.askit.openrig.midi;
 
+import android.bluetooth.BluetoothDevice;
 import android.content.Context;
 import android.media.midi.MidiDevice;
 import android.media.midi.MidiDeviceInfo;
@@ -89,6 +90,14 @@ public final class OpenRigMidi {
         return name;
     }
 
+    @SuppressWarnings("deprecation")
+    private static BluetoothDevice bluetoothDevice(MidiDeviceInfo info) {
+        if (info.getType() != MidiDeviceInfo.TYPE_BLUETOOTH) return null;
+        Bundle p = info.getProperties();
+        if (p == null) return null;
+        return p.getParcelable(MidiDeviceInfo.PROPERTY_BLUETOOTH_DEVICE);
+    }
+
     /**
      * Every port of one direction present now, one {@code "key\tname"} line each. The key is
      * {@code "<device id>:<port number>"}; the device id changes on a replug, like a midir port id.
@@ -99,6 +108,8 @@ public final class OpenRigMidi {
         int wanted = receive ? MidiDeviceInfo.PortInfo.TYPE_OUTPUT : MidiDeviceInfo.PortInfo.TYPE_INPUT;
         List<String> out = new ArrayList<>();
         for (MidiDeviceInfo info : infos(m)) {
+            BluetoothDevice btDev = bluetoothDevice(info);
+            if (btDev != null && !OpenRigBluetooth.isGattConnected(ctx, btDev)) continue;
             String dev = deviceName(info);
             int count = receive ? info.getOutputPortCount() : info.getInputPortCount();
             for (MidiDeviceInfo.PortInfo p : info.getPorts()) {

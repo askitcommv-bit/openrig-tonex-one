@@ -192,13 +192,22 @@ fn run_backup_worker(
             info.jedec_hex()
         ));
     }
+    if info.openrig_installed {
+        return Err(
+            "OpenRig is already installed in flash (not factory stock firmware), so a stock \
+             backup cannot be created now. To enable Restore Stock on this device, use Load... \
+             to import the stock backup (.bin + .sha256) saved before installing OpenRig."
+                .into(),
+        );
+    }
 
     // ── Phase 2: Hardware Double-Read SHA-256 (Pass 1 == Pass 2) ──────────────
     let summary = info.summary();
+    let verify_started = Instant::now();
     on_progress(
-        0.05,
-        &format!("Verifying {summary}…"),
-        "Double-read hardware SHA-256 check (watch the pedal LEDs!)",
+        0.02,
+        &format!("Verifying {summary} · Pass 1/2 (0%)"),
+        "Double-read hardware SHA-256 check (steady blue ALT LED)",
     );
     dev.request_flash_sha256()
         .map_err(|e| format!("Failed to request hardware SHA-256: {e}"))?;
@@ -207,11 +216,26 @@ fn run_backup_worker(
     let sha_deadline = Instant::now() + Duration::from_secs(300);
     let mut hw_sha256: Option<[u8; 32]> = None;
     let mut saw_any_midi = false;
+    let mut saw_verify_prog = false;
+    let mut last_tick_sec = 0u64;
     while Instant::now() < sha_deadline {
         if cancel.load(Ordering::Relaxed) {
             return Err("Backup cancelled (read-only - nothing written to flash).".into());
         }
         match poll_flash(dev, Duration::from_millis(100))? {
+            Some(TonexEvent::FlashVerifyProgress { pass, mode, pct }) => {
+                saw_any_midi = true;
+                saw_verify_prog = true;
+                let pass_n = pass.clamp(1, 2);
+                let pct_c = pct.min(100);
+                let frac = ((pass_n as f32 - 1.0) * 0.5 + (pct_c as f32 / 200.0)).clamp(0.02, 0.99);
+                let secs = verify_started.elapsed().as_secs();
+                on_progress(
+                    frac,
+                    &format!("Verifying {summary} · Pass {pass_n}/2 ({pct_c}%)"),
+                    &format!("Double-read hardware SHA-256 check (mode {mode} · {secs}s)"),
+                );
+            }
             Some(TonexEvent::FlashSha256 { status, sha256 }) => {
                 if status == 2 {
                     return Err(format_sha_mismatch_error(&info, running_fw, &sha256));
@@ -228,7 +252,18 @@ fn run_backup_worker(
             Some(_) => {
                 saw_any_midi = true;
             }
-            None => {}
+            None => {
+                // On older firmware without 0x67 progress ticks, keep elapsed seconds alive.
+                let secs = verify_started.elapsed().as_secs();
+                if !saw_verify_prog && secs > last_tick_sec {
+                    last_tick_sec = secs;
+                    on_progress(
+                        0.05,
+                        &format!("Verifying {summary} ({secs}s)…"),
+                        "Double-read hardware SHA-256 check in progress",
+                    );
+                }
+            }
         }
     }
     let hw_sha256 = hw_sha256.ok_or_else(|| {
@@ -300,8 +335,8 @@ fn run_backup_worker(
                         let pct = chunks_done as f32 / total_chunks.max(1) as f32;
                         let done_b = (chunks_done * CHUNK_SIZE).min(total_bytes);
                         on_progress(
-                            0.08 + 0.90 * pct,
-                            &format!("{summary} · {:.0}%", pct * 100.0),
+                            0.02 + 0.96 * pct,
+                            &format!("Downloading {summary} · {:.0}%", pct * 100.0),
                             &transfer_detail(done_b, total_bytes, dl_started.elapsed().as_secs_f32()),
                         );
                     }

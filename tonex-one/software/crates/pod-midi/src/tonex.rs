@@ -636,6 +636,11 @@ impl PedalFw {
         self.0.is_none_or(|v| v >= crate::tonex_out::OUT_MODES_FW)
     }
 
+    /// Has global Output Limiter on the output stage ([`crate::tonex_out::OUT_LIMITER_FW`]).
+    pub fn out_limiter(self) -> bool {
+        self.0.is_none_or(|v| v >= crate::tonex_out::OUT_LIMITER_FW)
+    }
+
     /// Keeps the tempo and counts taps itself; a tap mapping runs on the pedal
     /// ([`crate::tonex_tempo::TEMPO_FW`]).
     pub fn tempo(self) -> bool {
@@ -1423,7 +1428,23 @@ impl TonexFlashInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Metadata for one asset stored in a hardware slot (`0x1E` `SLOT_ASSET_INFO`, FW v1.3.60+).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotAssetMeta {
+    pub present: bool,
+    pub long_ir: bool,
+    pub len: u16,
+    pub scale: f32,
+    pub name: String,
+}
+
+impl Default for SlotAssetMeta {
+    fn default() -> Self {
+        Self { present: false, long_ir: false, len: 0, scale: 0.0, name: String::new() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum TonexEvent {
     Telemetry(TonexTelemetry),
     FxState(TonexFxState),
@@ -1431,8 +1452,17 @@ pub enum TonexEvent {
     /// (fx_slot_index order: Gate, Comp, Drive, EQ, Mod, Delay, Reverb, Pitch, Filter, Mod 2
     /// slots) as sent: `[gain, in, out]`, decoded by `tonex_comp::CompMeter::from_wire`; all
     /// neutral (`[64, 0, 0]`) from firmware before v1.3.8; `looper` holds per-loop peak dB7
-    /// (0..127) from FW v1.3.36+ (`[0; 3]` on older firmware).
-    Meters { in_db7: u8, out_db7: u8, comp: [[u8; 3]; 10], looper: [u8; 3] },
+    /// (0..127) from FW v1.3.36+ (`[0; 3]` on older firmware); `block_peaks` holds post-block
+    /// output peak dB7 for each chain block `0..FX_NUM_BLOCKS` from FW v1.3.59+ (`None` on older).
+    Meters {
+        in_db7: u8,
+        out_db7: u8,
+        comp: [[u8; 3]; 10],
+        looper: [u8; 3],
+        block_peaks: Option<[u8; FX_NUM_BLOCKS]>,
+        /// Global Output Limiter gain reduction in 0.5 dB steps (0 = 0 dB, 127 = 63.5 dB; FW v1.3.60+).
+        out_lim_gr_half_db: u8,
+    },
     Tuner { active: bool, note: u8, cents: i8, locked: bool },
     /// The pedal changed one of its parameters (`CC_*` id): SysEx 0x5D from v1.3.46, a CC on
     /// channel 1 from older firmware.
@@ -1449,6 +1479,15 @@ pub enum TonexEvent {
     ClearAck { slot: u8, status: u8 },
     ExtStompAck,
     FlashInfo(TonexFlashInfo),
+    /// Live progress emitted by FW v1.3.60+ during hardware full-chip SHA-256 verification (`0x4A`).
+    FlashVerifyProgress { pass: u8, mode: u8, pct: u8 },
+    /// Answer to [`TonexMidi::flush_persist`] (`0x4B`, FW v1.3.60+): 0 = saved to flash,
+    /// 1 = RAM-only (stock firmware still in flash), 2 = flash write failed.
+    FlushPersistAck { status: u8 },
+    /// Answer to [`TonexMidi::request_slot_asset_info`] (`0x1E`, FW v1.3.60+): NAM1, NAM2, CAB1, CAB2.
+    SlotAssetInfo { slot: u8, assets: [SlotAssetMeta; 4] },
+    /// Answer to [`TonexMidi::request_slot_asset_chunk`] (`0x1F`, FW v1.3.60+): CRC32-checked chunk.
+    SlotAssetChunk { ok: bool, slot: u8, kind: u8, offset: u16, len: u16, data: Vec<u8> },
     FlashSha256 { status: u8, sha256: [u8; 32] },
     FlashChunk { ok: bool, offset: u32, len: u16, crc32: u32, data: Vec<u8> },
     FlashFcbPart { part: u8, data: Vec<u8> },
@@ -2532,6 +2571,41 @@ impl TonexMidi {
         self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x25, slot & 0x0F, 0xF7]).map_err(|e| anyhow!("{e}"))
     }
 
+    /// Flushes the pedal's entire RAM preset bank to QSPI flash once (`0x54`, FW v1.3.60+).
+    /// Answered by [`TonexEvent::FlushPersistAck`]. Safe in RAM-only mode (returns status 1).
+    pub fn flush_persist(&mut self) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x54, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Queries the stored capture & IR metadata (names, lengths, scales) of `slot` (`0x55`, FW v1.3.60+).
+    /// Answered by [`TonexEvent::SlotAssetInfo`].
+    pub fn request_slot_asset_info(&mut self, slot: u8) -> Result<()> {
+        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x55, slot & 0x0F, 0xF7]).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Reads a chunk (up to 256 raw bytes) of a slot's stored capture/IR (`0x56`, FW v1.3.60+).
+    /// `kind`: `0 = NAM1`, `1 = NAM2`, `2 = CAB1 IR`, `3 = CAB2 IR`. Answered by [`TonexEvent::SlotAssetChunk`].
+    pub fn request_slot_asset_chunk(&mut self, slot: u8, kind: u8, offset: u16, len: u16) -> Result<()> {
+        let off = offset & 0x3FFF;
+        let len = len.min(256) & 0x3FFF;
+        self.output
+            .send(&[
+                0xF0,
+                0x7D,
+                0x4E,
+                0x32,
+                0x56,
+                slot & 0x0F,
+                kind & 0x03,
+                ((off >> 7) & 0x7F) as u8,
+                (off & 0x7F) as u8,
+                ((len >> 7) & 0x7F) as u8,
+                (len & 0x7F) as u8,
+                0xF7,
+            ])
+            .map_err(|e| anyhow!("{e}"))
+    }
+
     pub fn set_fx_order(&mut self, order: &[u8; FX_NUM_BLOCKS]) -> Result<()> {
         let mut msg = [0u8; 6 + FX_NUM_BLOCKS];
         msg[0] = 0xF0;
@@ -3290,11 +3364,27 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                 } else {
                     [0u8; 3]
                 };
+                let block_peaks = if bytes.len() >= 40 + FX_NUM_BLOCKS + 1 {
+                    let mut bp = [0u8; FX_NUM_BLOCKS];
+                    for (i, dst) in bp.iter_mut().enumerate() {
+                        *dst = bytes[40 + i] & 0x7F;
+                    }
+                    Some(bp)
+                } else {
+                    None
+                };
+                let out_lim_gr_half_db = if bytes.len() >= 40 + FX_NUM_BLOCKS + 2 {
+                    bytes[40 + FX_NUM_BLOCKS] & 0x7F
+                } else {
+                    0
+                };
                 return Some(TonexEvent::Meters {
                     in_db7: bytes[5] & 0x7F,
                     out_db7: bytes[6] & 0x7F,
                     comp,
                     looper,
+                    block_peaks,
+                    out_lim_gr_half_db,
                 });
             }
             0x1C if bytes.len() >= 9 => {
@@ -3347,6 +3437,70 @@ fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
             0x60 if bytes.len() >= 8 => return Some(TonexEvent::SaveAck { slot: bytes[5], ok: bytes[6] == 0 }),
             0x61 if bytes.len() >= 8 => return Some(TonexEvent::CloneAck { slot: bytes[5], ok: bytes[6] == 0 }),
             0x5B if bytes.len() >= 8 => return Some(TonexEvent::ClearAck { slot: bytes[5], status: bytes[6] }),
+            0x4A if bytes.len() >= 9 => {
+                return Some(TonexEvent::FlashVerifyProgress {
+                    pass: bytes[5] & 0x7F,
+                    mode: bytes[6] & 0x7F,
+                    pct: (bytes[7] & 0x7F).min(100),
+                });
+            }
+            0x4B if bytes.len() >= 7 => {
+                return Some(TonexEvent::FlushPersistAck { status: bytes[5] & 0x7F });
+            }
+            0x1E if bytes.len() >= 7 => {
+                let end = bytes.len() - usize::from(*bytes.last().unwrap_or(&0) == 0xF7);
+                let slot = bytes[5] & 0x0F;
+                let mut pos = 6usize;
+                let mut assets: [SlotAssetMeta; 4] = Default::default();
+                for dst in &mut assets {
+                    if pos + 9 > end {
+                        return None;
+                    }
+                    let flags = bytes[pos] & 0x7F;
+                    let len = (((bytes[pos + 1] & 0x7F) as u16) << 7) | ((bytes[pos + 2] & 0x7F) as u16);
+                    let scale_raw = unpack_7bit(&bytes[pos + 3..pos + 8]);
+                    let scale = if scale_raw.len() >= 4 {
+                        f32::from_le_bytes([scale_raw[0], scale_raw[1], scale_raw[2], scale_raw[3]])
+                    } else {
+                        0.0
+                    };
+                    let nlen = (bytes[pos + 8] & 0x7F) as usize;
+                    pos += 9;
+                    if pos + nlen > end {
+                        return None;
+                    }
+                    let name = String::from_utf8_lossy(&bytes[pos..pos + nlen]).trim().to_string();
+                    pos += nlen;
+                    *dst = SlotAssetMeta {
+                        present: (flags & 0x01) != 0,
+                        long_ir: (flags & 0x02) != 0,
+                        len,
+                        scale: if scale.is_finite() { scale } else { 0.0 },
+                        name,
+                    };
+                }
+                return Some(TonexEvent::SlotAssetInfo { slot, assets });
+            }
+            0x1F if bytes.len() >= 13 => {
+                let end = bytes.len() - usize::from(*bytes.last().unwrap_or(&0) == 0xF7);
+                let ok_flag = bytes[5] == 0;
+                let slot = bytes[6] & 0x0F;
+                let kind = bytes[7] & 0x03;
+                let offset = (((bytes[8] & 0x7F) as u16) << 7) | ((bytes[9] & 0x7F) as u16);
+                let len = (((bytes[10] & 0x7F) as u16) << 7) | ((bytes[11] & 0x7F) as u16);
+                if !ok_flag {
+                    return Some(TonexEvent::SlotAssetChunk { ok: false, slot, kind, offset, len, data: Vec::new() });
+                }
+                let raw = unpack_7bit(&bytes[12..end]);
+                let want = len as usize;
+                if raw.len() < want + 4 {
+                    return Some(TonexEvent::SlotAssetChunk { ok: false, slot, kind, offset, len, data: Vec::new() });
+                }
+                let data = raw[..want].to_vec();
+                let wire_crc = u32::from_le_bytes([raw[want], raw[want + 1], raw[want + 2], raw[want + 3]]);
+                let ok = crc32_ieee(&data) == wire_crc;
+                return Some(TonexEvent::SlotAssetChunk { ok, slot, kind, offset, len, data });
+            }
             0x68 if bytes.len() >= 24 => {
                 let end = bytes.len() - usize::from(*bytes.last().unwrap_or(&0) == 0xF7);
                 let raw = unpack_7bit(&bytes[5..end]);
@@ -4111,6 +4265,78 @@ fn find_a2lite_in_json(v: &Value, outer_sample_rate: Option<f64>) -> std::result
         }
     }
     first_err.map_or(Ok(None), Err)
+}
+
+/// Encodes raw 1,871 float32 NAM A2-Lite weights (as read off ToneX One flash/RAM) into a
+/// valid format-v1 `.namb` binary file (with IEEE CRC32) accepted by `parse_namb` and ToneX One.
+pub fn encode_a2lite_namb(weights: &[f32], sample_rate: f64, loudness_db: Option<f64>) -> Result<Vec<u8>> {
+    if weights.len() != A2LITE_WEIGHT_COUNT {
+        bail!("expected {} A2-Lite weights, got {}", A2LITE_WEIGHT_COUNT, weights.len());
+    }
+    const LEAKY_RELU: u8 = 4;
+    let mut model = vec![3u8, 0, 0, 0, 1, 0, 1, 0]; // WaveNet; in 1, no head, 1 array, no condition DSP
+    let mut la = vec![0u8; 60];
+    la[0..2].copy_from_slice(&1u16.to_le_bytes());
+    la[6..8].copy_from_slice(&3u16.to_le_bytes());
+    la[8..10].copy_from_slice(&3u16.to_le_bytes());
+    la[10..12].copy_from_slice(&16u16.to_le_bytes());
+    la[13] = 23;
+    la[18] = 1; // layer1x1 active
+    la.extend(A2LITE_DILATIONS.iter().flat_map(|&d| (d as i32).to_le_bytes()));
+    la.extend(A2LITE_KERNEL_SIZES.iter().flat_map(|&k| (k as u16).to_le_bytes()));
+    for _ in 0..23 {
+        la.extend([LEAKY_RELU, 1]);
+        la.extend(0.01f32.to_le_bytes());
+    }
+    la.extend([0u8; 23]); // gating: none
+    model.extend(la);
+
+    let weights_off = (80 + model.len()).next_multiple_of(4);
+    let total = weights_off + A2LITE_WEIGHT_COUNT * 4;
+    let mut b = vec![0u8; 80];
+    b[0..4].copy_from_slice(&0x4E41_4D42u32.to_le_bytes());
+    b[4..6].copy_from_slice(&1u16.to_le_bytes());
+    b[8..12].copy_from_slice(&(total as u32).to_le_bytes());
+    b[12..16].copy_from_slice(&(weights_off as u32).to_le_bytes());
+    b[16..20].copy_from_slice(&(A2LITE_WEIGHT_COUNT as u32).to_le_bytes());
+    b[35] = u8::from(loudness_db.is_some());
+    b[36..44].copy_from_slice(&sample_rate.to_le_bytes());
+    b[44..52].copy_from_slice(&loudness_db.unwrap_or(0.0).to_le_bytes());
+    b.extend(model);
+    b.resize(weights_off, 0);
+    for &w in weights {
+        let v = if w.is_finite() { w } else { 0.0 };
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    let crc = crc32_ieee(&[&b[..24], &b[28..]].concat());
+    b[24..28].copy_from_slice(&crc.to_le_bytes());
+    Ok(b)
+}
+
+/// Encodes a ToneX One hardware IR (`int16` PCM + float `scale`) into a standard 48 kHz mono
+/// 32-bit IEEE float RIFF/WAVE `.wav` file that round-trips cleanly through `extract_wav_ir_full`.
+pub fn encode_ir_wav_f32(pcm: &[i16], scale: f32) -> Vec<u8> {
+    let sc = if scale.is_finite() { scale } else { 1.0 / 32768.0 };
+    let data_len = (pcm.len() * 4) as u32;
+    let riff_len = 36u32.saturating_add(data_len);
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+    wav.extend_from_slice(&3u16.to_le_bytes());  // IEEE float
+    wav.extend_from_slice(&1u16.to_le_bytes());  // mono
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&4u16.to_le_bytes());  // block align
+    wav.extend_from_slice(&32u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for &s in pcm {
+        let f = (s as f32) * sc;
+        wav.extend_from_slice(&f.to_le_bytes());
+    }
+    wav
 }
 
 /// Reads a .namb (format v1, https://github.com/tone-3000/nam-binary-loader) with the checks
@@ -5633,5 +5859,97 @@ mod session_tests {
         let sent = wait_for(&log, 5);
         let begin = sent.iter().find(|m| cmd(m) == 0x15).expect("IR upload begin");
         assert_eq!(&begin[7..begin.len() - 1], b"Creme 4x12 - V30 ca");
+    }
+
+    #[test]
+    fn namb_and_ir_wav_readback_encoders_roundtrip() {
+        // 1871 A2-Lite weights -> .namb v1 -> parse_namb round-trip
+        let weights: Vec<f32> = (0..1871).map(|i| ((i as f32) * 0.001) - 0.9).collect();
+        let namb = encode_a2lite_namb(&weights, 48_000.0, None).expect("encode .namb");
+        let parsed = parse_namb(&namb, "Roundtrip".to_string()).expect("parse .namb back");
+        assert_eq!(parsed.weights.len(), 1871);
+        for (a, b) in weights.iter().zip(parsed.weights.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        // 1024-sample int16 + scale IR -> 48 kHz mono float32 WAV -> extract_wav_ir_full round-trip
+        let mut pcm = [0i16; CAB_IR_SAMPLES];
+        pcm[0] = 32767;
+        pcm[1] = -16384;
+        pcm[128] = 4096;
+        let scale = 0.0001f32;
+        let wav = encode_ir_wav_f32(&pcm, scale);
+        let tmp = std::env::temp_dir().join("openrig_test_ir_roundtrip.wav");
+        std::fs::write(&tmp, &wav).expect("write temp wav");
+        let ir = extract_wav_ir_full(&tmp).expect("extract WAV IR");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(ir.short.len(), CAB_IR_SAMPLES);
+        assert!(ir.short[0] > 20000 && ir.short[1] < -10000);
+    }
+
+    #[test]
+    fn v1360_sysex_replies_and_output_limiter_gr_parse_cleanly() {
+        // 0x4A FlashVerifyProgress (moved from 0x67)
+        assert_eq!(
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x4A, 2, 1, 75, 0xF7]),
+            Some(TonexEvent::FlashVerifyProgress { pass: 2, mode: 1, pct: 75 })
+        );
+        // 0x4B FlushPersistAck
+        assert_eq!(
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x4B, 2, 0xF7]),
+            Some(TonexEvent::FlushPersistAck { status: 2 })
+        );
+        // 0x1F SlotAssetChunk with valid IEEE CRC32
+        let payload = b"OpenRig-A2";
+        let mut raw = payload.to_vec();
+        raw.extend_from_slice(&crc32_ieee(payload).to_le_bytes());
+        let packed = pack_7bit_test(&raw);
+        let mut pkt = vec![0xF0, 0x7D, 0x4E, 0x32, 0x1F, 0, 3, 0, 0, 16, 0, payload.len() as u8];
+        pkt.extend_from_slice(&packed);
+        pkt.push(0xF7);
+        assert_eq!(
+            parse_incoming(&pkt),
+            Some(TonexEvent::SlotAssetChunk {
+                ok: true,
+                slot: 3,
+                kind: 0,
+                offset: 16,
+                len: payload.len() as u16,
+                data: payload.to_vec(),
+            })
+        );
+        // 0x42 Meters with FW v1.3.60 output limiter GR byte (0.5 dB steps)
+        let mut m = vec![0xF0, 0x7D, 0x4E, 0x32, 0x42, 80, 90];
+        m.extend(std::iter::repeat_n(64u8, 30)); // 10 comp slots x 3
+        m.extend([10, 20, 30]); // 3 looper peaks
+        m.extend([40u8; FX_NUM_BLOCKS]); // 14 block peaks
+        m.push(7); // 3.5 dB GR
+        m.push(0xF7);
+        match parse_incoming(&m) {
+            Some(TonexEvent::Meters { out_lim_gr_half_db, block_peaks, .. }) => {
+                assert_eq!(out_lim_gr_half_db, 7);
+                assert_eq!(block_peaks, Some([40u8; FX_NUM_BLOCKS]));
+            }
+            other => panic!("expected Meters, got {other:?}"),
+        }
+        assert!((crate::tonex_out::out_lim_ceil_db(117) - (-1.0)).abs() < 1e-4);
+        assert!((crate::tonex_out::out_lim_ceil_db(127) - 0.0).abs() < 1e-4);
+    }
+
+    fn pack_7bit_test(src: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in src.chunks(7) {
+            let mut hdr = 0u8;
+            for (i, &b) in chunk.iter().enumerate() {
+                if (b & 0x80) != 0 {
+                    hdr |= 1u8 << i;
+                }
+            }
+            out.push(hdr);
+            for &b in chunk {
+                out.push(b & 0x7F);
+            }
+        }
+        out
     }
 }

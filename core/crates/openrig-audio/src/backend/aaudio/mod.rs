@@ -19,7 +19,7 @@ use crate::types::{AudioEndpoint, EndpointSelector, Flow};
 
 pub use device::{
     open_app_settings, record_permission, record_permission_granted, request_record_permission, set_activity,
-    RecordPermission,
+    set_permission_handlers, RecordPermission,
 };
 pub use io::{boost_audio_thread, CaptureStream, RealtimeGuard, RenderStream, StreamStats};
 

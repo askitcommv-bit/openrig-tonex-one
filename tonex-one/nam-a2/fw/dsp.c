@@ -277,6 +277,12 @@ COLD_TEXT static void tempo_init_all(void) {
 }
 static float g_meter_in_hold  = 0.0f;
 static float g_meter_out_hold = 0.0f;
+static float g_meter_blk_hold[FX_NUM_BLOCKS] = { 0.0f };
+/* Global Output Limiter runtime state (v1.3.60, #46). */
+static float    g_out_lim_ceil    = 0.89125f; /* -1.0 dBFS default (CC 117) */
+static float    g_out_lim_g       = 1.0f;
+static uint16_t g_out_lim_hold    = 0u;
+static float    g_meter_lim_min_g = 1.0f;
 
 /* DSP -> USB Audio IN: 24-bit samples (right-justified in int32), 256 stereo frames (5.3 ms; UAC1
  * keeps at most 192, UAC2 about 1 ms). Single producer (the DSP) and single consumer (the UAC1
@@ -1448,14 +1454,13 @@ void dsp_set_input_trim_cc(uint8_t cc_val) {
     float db = (cc_val <= 64u)
         ? ((float)((int)cc_val - 64) * (15.0f / 64.0f))
         : ((float)((int)cc_val - 64) * (15.0f / 63.0f));
-    /* Nearest AK4619VN analog preamp 3 dB step in [-6, +9] dB -> steps 0..5 */
-    float shifted = db + 7.5f;
-    int step = (shifted < 0.0f) ? 0 : (int)(shifted * (1.0f / 3.0f));
-    if (step < 0) step = 0;
-    if (step > 5) step = 5;
-    float analog_db = (float)(step * 3 - 6);
-    codec_set_adc_gain_step((uint8_t)step);
-    g_dsp.in_trim_lin = db_to_lin_fast(db - analog_db);
+    /* Keep AK4619VN analog PGA (Reg 0x04/0x05) locked at 0 dB (step 2 = 0x22) in dual-ADC HDR
+     * mode: ADC2 already provides +21.54 dB low-noise analog gain and ADC1 provides ~+22 dBu
+     * headroom simultaneously (~123 dB float DR). Moving the PGA to +9 dB clips ADC2 early and
+     * robs ADC1 of headroom. Apply Input Trim + HDR_ADC_REF_DB (+10 dB -> ~+12 dBu 0 dBFS) in
+     * lossless 32-bit float after hdr_adc_step()! */
+    codec_set_adc_gain_step(2u);
+    g_dsp.in_trim_lin = db_to_lin_fast(db + HDR_ADC_REF_DB);
 }
 
 /* The NAM block `blk` plays in a chain: on, and the NAM model (not the amp sim). */
@@ -2423,6 +2428,138 @@ void dsp_take_peaks(float *in_peak_out, float *out_peak_out) {
     g_meter_out_hold = 0.0f;
 }
 
+COLD_TEXT void dsp_take_block_peaks(float blk_pk_out[FX_NUM_BLOCKS]) {
+    for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+        if (blk_pk_out) blk_pk_out[i] = g_meter_blk_hold[i];
+        g_meter_blk_hold[i] = 0.0f;
+    }
+}
+
+COLD_TEXT void dsp_set_out_limiter(uint8_t en, uint8_t ceil_cc) {
+    g_dsp.out_lim_en      = en ? 1u : 0u;
+    g_dsp.out_lim_ceil_cc = ceil_cc & 0x7Fu;
+    float db = -(float)(127u - g_dsp.out_lim_ceil_cc) * 0.1f;
+    float lin = db_to_lin_fast(db);
+    if (lin < 0.23f) lin = 0.23f;
+    if (lin > 0.99f) lin = 0.99f;
+    g_out_lim_ceil = lin;
+    if (!g_dsp.out_lim_en) {
+        g_out_lim_g = 1.0f;
+        g_out_lim_hold = 0u;
+        g_meter_lim_min_g = 1.0f;
+    }
+}
+
+COLD_TEXT float dsp_take_out_lim_min_g(void) {
+    float g = g_meter_lim_min_g;
+    g_meter_lim_min_g = 1.0f;
+    return g;
+}
+
+COLD_TEXT int dsp_get_slot_asset_info(int slot, uint8_t kind, uint8_t *flags_out,
+                                      uint32_t *len_out, float *scale_out, char name_out[24]) {
+    if (flags_out) *flags_out = 0u;
+    if (len_out)   *len_out   = 0u;
+    if (scale_out) *scale_out = 0.0f;
+    if (name_out)  memset(name_out, 0, 24u);
+    if (slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
+    const preset_slot_t *s = &SLOTS[slot];
+    if (s->valid != SLOT_VALID_MAGIC) return 0;
+
+    if (kind == 0u || kind == 1u) {
+        uint8_t idx = (kind == 0u) ? s->nam1_cap_idx : s->nam2_cap_idx;
+        if (idx >= DSP_CAP_POOL_SIZE || CAP_POOL[idx].valid != CAP_VALID_MAGIC) return 0;
+        if (flags_out) *flags_out = 0x01u;
+        if (len_out)   *len_out   = (uint32_t)(DSP_A2LITE_WEIGHTS * sizeof(float));
+        if (name_out)  { memcpy(name_out, CAP_POOL[idx].name, 23u); name_out[23] = '\0'; }
+        return 1;
+    }
+    if (kind == 2u) {
+        uint8_t idx = s->cab1_ir_idx;
+        if (idx >= CAB_IR_POOL_SIZE) return 0;
+        if (IR_POOL[idx].valid == IR_LONG_MAGIC) {
+            uint8_t tail = (uint8_t)IR_POOL[idx].name[23];
+            if (tail < CAB_IR_POOL_SIZE && IR_POOL[tail].valid == IR_TAIL_MAGIC) {
+                if (flags_out) *flags_out = 0x03u; /* present | long_ir (2048 samples) */
+                if (len_out)   *len_out   = (uint32_t)(CAB_LONG_SAMPLES * sizeof(int16_t));
+                if (scale_out) *scale_out = IR_POOL[idx].scale;
+                if (name_out)  { memcpy(name_out, IR_POOL[idx].name, 22u); name_out[22] = '\0'; }
+                return 1;
+            }
+        }
+        if (IR_POOL[idx].valid == IR_VALID_MAGIC) {
+            if (flags_out) *flags_out = 0x01u;
+            if (len_out)   *len_out   = (uint32_t)(CAB_IR_SAMPLES * sizeof(int16_t));
+            if (scale_out) *scale_out = IR_POOL[idx].scale;
+            if (name_out)  { memcpy(name_out, IR_POOL[idx].name, 23u); name_out[23] = '\0'; }
+            return 1;
+        }
+        return 0;
+    }
+    if (kind == 3u) {
+        uint8_t idx = s->cab2_ir_idx;
+        if (idx >= CAB_IR_POOL_SIZE || IR_POOL[idx].valid != IR_VALID_MAGIC) return 0;
+        if (flags_out) *flags_out = 0x01u;
+        if (len_out)   *len_out   = (uint32_t)(CAB_IR_SAMPLES * sizeof(int16_t));
+        if (scale_out) *scale_out = IR_POOL[idx].scale;
+        if (name_out)  { memcpy(name_out, IR_POOL[idx].name, 23u); name_out[23] = '\0'; }
+        return 1;
+    }
+    return 0;
+}
+
+COLD_TEXT int dsp_read_slot_asset_chunk(int slot, uint8_t kind, uint32_t off,
+                                        uint32_t len, uint8_t *dst) {
+    if (!dst || len == 0u || len > 256u || slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
+    const preset_slot_t *s = &SLOTS[slot];
+    if (s->valid != SLOT_VALID_MAGIC) return 0;
+
+    if (kind == 0u || kind == 1u) {
+        uint8_t idx = (kind == 0u) ? s->nam1_cap_idx : s->nam2_cap_idx;
+        uint32_t total = (uint32_t)(DSP_A2LITE_WEIGHTS * sizeof(float));
+        if (idx >= DSP_CAP_POOL_SIZE || CAP_POOL[idx].valid != CAP_VALID_MAGIC) return 0;
+        if (off >= total || len > total - off) return 0;
+        memcpy(dst, ((const uint8_t *)CAP_POOL[idx].weights) + off, len);
+        return 1;
+    }
+    if (kind == 2u) {
+        uint8_t idx = s->cab1_ir_idx;
+        if (idx >= CAB_IR_POOL_SIZE) return 0;
+        const uint32_t half = (uint32_t)(CAB_IR_SAMPLES * sizeof(int16_t));
+        if (IR_POOL[idx].valid == IR_LONG_MAGIC) {
+            uint8_t tail = (uint8_t)IR_POOL[idx].name[23];
+            if (tail >= CAB_IR_POOL_SIZE || IR_POOL[tail].valid != IR_TAIL_MAGIC) return 0;
+            uint32_t total = half * 2u;
+            if (off >= total || len > total - off) return 0;
+            uint32_t done = 0u;
+            if (off < half) {
+                uint32_t n1 = half - off;
+                if (n1 > len) n1 = len;
+                memcpy(dst, ((const uint8_t *)IR_POOL[idx].pcm) + off, n1);
+                done = n1;
+            }
+            if (done < len) {
+                uint32_t toff = (off + done) - half;
+                memcpy(dst + done, ((const uint8_t *)IR_POOL[tail].pcm) + toff, len - done);
+            }
+            return 1;
+        }
+        if (IR_POOL[idx].valid != IR_VALID_MAGIC) return 0;
+        if (off >= half || len > half - off) return 0;
+        memcpy(dst, ((const uint8_t *)IR_POOL[idx].pcm) + off, len);
+        return 1;
+    }
+    if (kind == 3u) {
+        uint8_t idx = s->cab2_ir_idx;
+        const uint32_t half = (uint32_t)(CAB_IR_SAMPLES * sizeof(int16_t));
+        if (idx >= CAB_IR_POOL_SIZE || IR_POOL[idx].valid != IR_VALID_MAGIC) return 0;
+        if (off >= half || len > half - off) return 0;
+        memcpy(dst, ((const uint8_t *)IR_POOL[idx].pcm) + off, len);
+        return 1;
+    }
+    return 0;
+}
+
 void dsp_init(void) {
     memset(&g_dsp, 0, sizeof(g_dsp));
     for (int i = 0; i < DSP_NUM_SLOTS; i++) {
@@ -2468,7 +2605,7 @@ void dsp_init(void) {
     g_dsp.vol_follow_knob = 1u; /* Default: keep live volume knob level across preset changes! */
     g_dsp.hp_boost_cc     = 0u; /* Default: 0.0 dB AK4619VN DAC (adjustable 0..+12 dB via CC 24) */
     g_dsp.input_trim_cc   = 64u; /* Default: 0.0 dB Global Input Trim (-15..+15 dB via CC 25) */
-    g_dsp.in_trim_lin     = 1.0f;
+    g_dsp.in_trim_lin     = db_to_lin_fast(HDR_ADC_REF_DB);
     g_dsp.stomp_mode      = 0u; /* Default: A/B Dual (Stock ToneX One behavior; hold ALT to toggle Stomp Bypass) */
     g_dsp.ab_slot_a       = 0u; /* Slot 1 */
     g_dsp.ab_slot_b       = 1u; /* Slot 2 */
@@ -2484,6 +2621,12 @@ void dsp_init(void) {
     g_dsp.out_usb_g          = OUT_AMP;
     g_dsp.out_hp_g           = OUT_AMP;
     g_dsp.hp_mix_usb         = 1u;
+    g_dsp.out_lim_en         = 0u;
+    g_dsp.out_lim_ceil_cc    = 117u; /* -1.0 dBFS */
+    g_out_lim_ceil           = 0.89125f;
+    g_out_lim_g              = 1.0f;
+    g_out_lim_hold           = 0u;
+    g_meter_lim_min_g        = 1.0f;
     g_dsp.trails_en          = 1u; /* Default ON: true Delay & Reverb spillover + gapless switching! */
     g_dsp.tuner_hold_en      = 1u; /* Default ON: hold Stomp 3.0s runs stomp_hold_action */
     g_dsp.tuner_mute         = 1u; /* Default ON: silent tuning (CC 32 = 0 to hear guitar while tuning) */
@@ -2760,17 +2903,28 @@ static void run_block_dsp(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BL
     }
 }
 
-/* One block of the chain; the block OpenRig's EQ graph shows (spectrum.h) is captured around it. */
-static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+/* One block of the chain; the block OpenRig's EQ graph shows (spectrum.h) is captured around it,
+ * and active blocks record their post-block output peak for live per-block chain meters (v1.3.59). */
+static __attribute__((noinline)) void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
                              const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
                              const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
     if (blk != g_spec_block || !ext_itcm_ready()) {
         run_block_dsp(blk, bl, br, fb, nam1_ok, nam2_ok, pre_env, pre_applied);
-        return;
+    } else {
+        spectrum_capture(0, bl, br, DSP_BLOCK_SIZE);
+        run_block_dsp(blk, bl, br, fb, nam1_ok, nam2_ok, pre_env, pre_applied);
+        spectrum_capture(1, bl, br, DSP_BLOCK_SIZE);
     }
-    spectrum_capture(0, bl, br, DSP_BLOCK_SIZE);
-    run_block_dsp(blk, bl, br, fb, nam1_ok, nam2_ok, pre_env, pre_applied);
-    spectrum_capture(1, bl, br, DSP_BLOCK_SIZE);
+    if (fb->enabled && blk < FX_NUM_BLOCKS) {
+        float pk = g_meter_blk_hold[blk];
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            float al = __builtin_fabsf(bl[i]);
+            float ar = __builtin_fabsf(br[i]);
+            if (al > pk) pk = al;
+            if (ar > pk) pk = ar;
+        }
+        g_meter_blk_hold[blk] = pk;
+    }
 }
 
 /* Output modes (v1.3.51, out_route.h): amp share of USB L/R and Headphones L/R, and the
@@ -3028,6 +3182,11 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     float pk_out = g_dsp.out_peak * 0.92f;
     float blk_out_max = 0.0f;
     int   bad_float = 0;
+    const uint8_t lim_en   = g_dsp.out_lim_en;
+    const float   lim_ceil = g_out_lim_ceil;
+    float         lim_g    = g_out_lim_g;
+    uint16_t      lim_hold = g_out_lim_hold;
+    float         lim_min  = 1.0f;
 
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         /* Rest of the volume, applied at the output (pre only reaches 0 at volume 0, where the
@@ -3054,6 +3213,21 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         float al = fast_abs(yl);
         float ar = fast_abs(yr);
         float am = (al > ar) ? al : ar;
+        if (lim_en) {
+            float g_tgt = (am > lim_ceil) ? (lim_ceil / am) : 1.0f;
+            if (g_tgt < lim_g) {
+                lim_g += 0.35f * (g_tgt - lim_g); /* ~0.10 ms fast transparent attack */
+                lim_hold = 96u;                   /* 2.0 ms peak hold avoids LF ripple */
+            } else if (lim_hold > 0u) {
+                lim_hold--;
+            } else {
+                lim_g += 0.00032f * (g_tgt - lim_g); /* ~65 ms smooth release */
+            }
+            yl *= lim_g;
+            yr *= lim_g;
+            am *= lim_g;
+            if (lim_g < lim_min) lim_min = lim_g;
+        }
         if (am > pk_out) pk_out = am;
         if (am > blk_out_max) blk_out_max = am;
 
@@ -3081,6 +3255,9 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         fx_reset_state();
         g_xo_lp1_l = g_xo_lp2_l = g_xo_lp1_r = g_xo_lp2_r = 0.0f;
     }
+    g_out_lim_g     = lim_g;
+    g_out_lim_hold  = lim_hold;
+    if (lim_min < g_meter_lim_min_g) g_meter_lim_min_g = lim_min;
     g_bypass_slew   = byp_s;
     g_dsp.out_peak = pk_out;
     if (blk_out_max > g_meter_out_hold) g_meter_out_hold = blk_out_max;

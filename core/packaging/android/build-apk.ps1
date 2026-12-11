@@ -10,12 +10,11 @@
 # .dex for local paths -> dist\<folder>\, versioned, with a .sha256 sidecar.
 #
 # Versions, as openrig-core's Android updater reads them: the version is the app crate's
-# Cargo.toml version; every build of it is <version>-android.<N>, N the next number not yet built
-# for that version (dist\<folder>\builds.tsv lists every build), file
-# <DistName>-v<version>-android.<N>.apk, versionCode MAJOR*10^7 + MINOR*10^5 + PATCH*10^3 + N (so
-# a rebuild of a version updates the one installed, and a new version updates any build of the
-# last). -Release refuses to sign with anything but the release key. An existing APK is never
-# overwritten.
+# Cargo.toml version; file is <DistName>-v<version>.apk (+ .sha256), matching the desktop .exe
+# 1-to-1. versionCode is MAJOR*10^7 + MINOR*10^5 + PATCH*10^3 (with -tNNN prereleases sitting
+# directly below at baseCode - 1000 + NNN*10 so 1.x -> 2.0.0-t005 -> 2.0.0-t006 -> 2.0.0 always
+# upgrades monotonically on Android). -Release refuses to sign with anything but the release key.
+# An existing APK is never overwritten: bump Cargo.toml version for every new build.
 #
 # Signing: the release key from OPENRIG_ANDROID_KEYSTORE / OPENRIG_ANDROID_KEYSTORE_PASS /
 # OPENRIG_ANDROID_KEY_ALIAS / OPENRIG_ANDROID_KEY_PASS, else from the git-ignored
@@ -128,23 +127,32 @@ if ($key) {
     Write-Host "No release key: signing with the SDK's debug key (development build, installable by adb)"
 }
 
-# --- Version and build number -------------------------------------------------------------------
+# --- Version ------------------------------------------------------------------------------------
 $cargoToml = if ($cfg.CargoToml) { AppPath $cfg.CargoToml } else { Join-Path $appDir "Cargo.toml" }
 $version = (Select-String -Path $cargoToml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
 if (-not $version) { throw "No version in $cargoToml" }
-$dist = Join-Path (Get-ReleaseDistDir -Root $workspace) $cfg.DistFolder
+$dist = if ($cfg.DistDir) { Join-Path $appDir $cfg.DistDir } else { Join-Path (Get-ReleaseDistDir -Root $workspace) $cfg.DistFolder }
 New-Item -ItemType Directory -Force $dist | Out-Null
 $ledger = Join-Path $dist "builds.tsv"
-$builds = @()
-if (Test-Path $ledger) { $builds = @(Get-Content $ledger | Where-Object { $_ -match '^\d+\t' } | ForEach-Object { $f = $_ -split "`t"; [pscustomobject]@{ N = [int]$f[0]; Name = $f[1]; File = $f[2] } }) }
-$build = 1 + (@($builds | Where-Object { $_.Name -like "$version-*" } | ForEach-Object { $_.N }) + @(0) | Measure-Object -Maximum).Maximum
-if ($version -notmatch '^(\d+)\.(\d+)\.(\d+)$') { throw "Version $version isn't MAJOR.MINOR.PATCH" }
-$major, $minor, $patch = [int]$Matches[1], [int]$Matches[2], [int]$Matches[3]
-if ($minor -gt 99 -or $patch -gt 99 -or $build -gt 999) { throw "The versionCode scheme holds MINOR and PATCH up to 99 and 999 builds a version ($version-android.$build)" }
-$versionCode = $major * 10000000 + $minor * 100000 + $patch * 1000 + $build
-$versionName = "$version-android.$build"
+$build = 0
+if ($version -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$') { throw "Version $version isn't MAJOR.MINOR.PATCH[-prerelease]" }
+$major, $minor, $patch, $prerelease = [int]$Matches[1], [int]$Matches[2], [int]$Matches[3], $Matches[4]
+if ($minor -gt 99 -or $patch -gt 99) { throw "The versionCode scheme holds MINOR and PATCH up to 99 ($version)" }
+$baseCode = $major * 10000000 + $minor * 100000 + $patch * 1000
+if ($prerelease) {
+    # Prerelease versions (e.g. 2.0.0-t006) sit immediately below X.Y.Z's release code so
+    # 1.x -> 2.0.0-t005 -> 2.0.0-t006 -> 2.0.0 always upgrade monotonically on Android.
+    if ($prerelease -match '^t(\d+)$' -and [int]$Matches[1] -lt 100) {
+        $versionCode = $baseCode - 1000 + ([int]$Matches[1] * 10)
+    } else {
+        $versionCode = $baseCode - 1
+    }
+} else {
+    $versionCode = $baseCode
+}
+$versionName = $version
 $out = Join-Path $dist "$($cfg.DistName)-v$versionName.apk"
-if (Test-Path $out) { throw "Refusing to overwrite existing $out" }
+if (Test-Path $out) { throw "Refusing to overwrite existing $out (bump version in $cargoToml first)" }
 $commit = ""
 try { $commit = (git -C $appDir rev-parse --short=10 HEAD 2>$null) } catch { }
 if ($LASTEXITCODE -eq 0 -and $commit) {

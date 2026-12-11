@@ -52,6 +52,13 @@ impl WindowState {
         prev: Option<&WindowState>,
         default_size: [f32; 2],
     ) -> Option<WindowState> {
+        // Read zoom_factor outside ctx.input(...) to avoid nested Context locks.
+        // egui reports outer_rect / inner_rect in zoomed egui points (`logical_px / zoom`),
+        // while ViewportBuilder::with_inner_size / with_position take unzoomed OS logical
+        // pixels. Multiply by zoom_factor so saving/restoring at 90% or 125% zoom never
+        // compounds window growth or shrinkage across restarts.
+        let zoom = ctx.zoom_factor();
+        let scale = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
         ctx.input(|i| {
             let vp = i.viewport();
             // Minimized or full screen (e.g. a stage view): keep the normal window's size and place.
@@ -61,10 +68,14 @@ impl WindowState {
             let maximized = vp.maximized.unwrap_or(false);
             let outer = vp.outer_rect?;
             let inner = vp.inner_rect?;
-            if !outer.min.x.is_finite()
-                || !outer.min.y.is_finite()
-                || outer.min.x <= -30_000.0
-                || outer.min.y <= -30_000.0
+            let outer_x = outer.min.x * scale;
+            let outer_y = outer.min.y * scale;
+            let inner_w = inner.width() * scale;
+            let inner_h = inner.height() * scale;
+            if !outer_x.is_finite()
+                || !outer_y.is_finite()
+                || outer_x <= -30_000.0
+                || outer_y <= -30_000.0
             {
                 return prev.cloned();
             }
@@ -73,18 +84,18 @@ impl WindowState {
                     .map(|p| (p.width, p.height))
                     .unwrap_or((default_size[0], default_size[1]));
                 Some(WindowState {
-                    x: (outer.min.x + 16.0).round(),
-                    y: (outer.min.y + 16.0).round(),
+                    x: (outer_x + 16.0).round(),
+                    y: (outer_y + 16.0).round(),
                     width: w,
                     height: h,
                     maximized: true,
                 })
-            } else if inner.width() >= 400.0 && inner.height() >= 300.0 {
+            } else if inner_w >= 400.0 && inner_h >= 300.0 {
                 Some(WindowState {
-                    x: outer.min.x.round(),
-                    y: outer.min.y.round(),
-                    width: inner.width().round(),
-                    height: inner.height().round(),
+                    x: outer_x.round(),
+                    y: outer_y.round(),
+                    width: inner_w.round(),
+                    height: inner_h.round(),
                     maximized: false,
                 })
             } else {
@@ -157,5 +168,34 @@ mod tests {
     #[test]
     fn minimized_keeps_the_normal_window_size_and_place() {
         assert_eq!(capture_as(false, true), Some(PREV));
+    }
+
+    #[test]
+    fn zoomed_capture_saves_unzoomed_logical_pixels() {
+        for zoom in [0.9_f32, 1.25_f32] {
+            let ctx = egui::Context::default();
+            ctx.set_zoom_factor(zoom);
+            let mut raw = egui::RawInput::default();
+            // Simulate egui-winit dividing OS logical 1280x800 at (100, 80) by zoom_factor.
+            let rect = Rect::from_min_size(
+                pos2(100.0 / zoom, 80.0 / zoom),
+                vec2(1280.0 / zoom, 800.0 / zoom),
+            );
+            raw.viewports.insert(
+                ViewportId::ROOT,
+                ViewportInfo {
+                    fullscreen: Some(false),
+                    minimized: Some(false),
+                    maximized: Some(false),
+                    outer_rect: Some(rect),
+                    inner_rect: Some(rect),
+                    ..Default::default()
+                },
+            );
+            ctx.begin_pass(raw);
+            let ws = WindowState::capture(&ctx, None, [1280.0, 800.0]).unwrap();
+            let _ = ctx.end_pass();
+            assert_eq!((ws.x, ws.y, ws.width, ws.height), (100.0, 80.0, 1280.0, 800.0));
+        }
     }
 }

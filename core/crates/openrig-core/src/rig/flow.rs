@@ -18,6 +18,155 @@ const BUS_PAD: f32 = 14.0;
 const ARROW_COL: Color32 = Color32::from_rgb(120, 128, 146);
 /// Side gutters of the PATH A / PATH B lanes, where the split and merge connectors run.
 const PATH_GUTTER: f32 = 22.0;
+/// Hold duration on touch screens before a chain tile arms for drag-reorder.
+/// Shorter than egui's ~500 ms long-touch context menu so holding and sliding reorders,
+/// while an immediate swipe scrolls the parent `ScrollArea` naturally.
+const TOUCH_HOLD_SECS: f64 = 0.32;
+/// Finger movement (in logical points) that cancels a pending hold (scroll) or starts moving an armed drag.
+const TOUCH_MOVE_SLOP: f32 = 8.0;
+
+#[derive(Clone, Debug)]
+enum TouchDragState {
+    Pending {
+        salt: &'static str,
+        block: BlockId,
+        origin: egui::Pos2,
+        since: f64,
+    },
+    Active {
+        salt: &'static str,
+        block: BlockId,
+        origin: egui::Pos2,
+        moved: bool,
+    },
+}
+
+#[derive(Clone, Copy, Default)]
+struct TouchDragFrame {
+    touch: bool,
+    /// `(block_id, moved_past_slop)` while touch-drag is armed for this flow.
+    active: Option<(BlockId, bool)>,
+    /// `(block_id, release_pos)` on the frame the finger lifts after moving an armed touch-drag.
+    released: Option<(BlockId, egui::Pos2)>,
+    /// Pointer position for hover feedback and floating drag ghost.
+    pointer_pos: Option<egui::Pos2>,
+}
+
+fn touch_drag_id() -> egui::Id {
+    egui::Id::new("openrig_flow_touch_drag")
+}
+
+/// True while a touch hold-to-drag reorder is armed on any signal flow in `ctx`.
+/// Parent `ScrollArea`s wrapping the chain should call `.enable_scrolling(!rig::touch_drag_active(ui.ctx()))`.
+pub fn touch_drag_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        matches!(
+            d.get_temp::<TouchDragState>(touch_drag_id()),
+            Some(TouchDragState::Active { .. })
+        )
+    })
+}
+
+fn clear_touch_drag(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<TouchDragState>(touch_drag_id()));
+}
+
+fn step_touch_drag(ctx: &egui::Context, salt: &'static str) -> TouchDragFrame {
+    let touch = crate::layout::get(ctx).touch;
+    if !touch {
+        clear_touch_drag(ctx);
+        return TouchDragFrame::default();
+    }
+    let (now, primary_down, primary_released, pos) = ctx.input(|i| {
+        (
+            i.time,
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+        )
+    });
+    let mut state: Option<TouchDragState> = ctx.data(|d| d.get_temp(touch_drag_id()));
+    let mut frame = TouchDragFrame {
+        touch: true,
+        active: None,
+        released: None,
+        pointer_pos: pos,
+    };
+
+    if let Some(st) = state.take() {
+        let same_salt = match &st {
+            TouchDragState::Pending { salt: s, .. } | TouchDragState::Active { salt: s, .. } => {
+                *s == salt
+            }
+        };
+        if !same_salt {
+            state = Some(st);
+        } else {
+            match st {
+                TouchDragState::Pending {
+                    salt,
+                    block,
+                    origin,
+                    since,
+                } => {
+                    if !primary_down {
+                        // Released before hold threshold -> quick tap or short swipe.
+                    } else if pos.is_some_and(|p| p.distance(origin) >= TOUCH_MOVE_SLOP) {
+                        // Finger swiped before hold threshold -> let parent ScrollArea scroll.
+                    } else if now - since >= TOUCH_HOLD_SECS {
+                        state = Some(TouchDragState::Active {
+                            salt,
+                            block,
+                            origin,
+                            moved: false,
+                        });
+                        frame.active = Some((block, false));
+                    } else {
+                        state = Some(TouchDragState::Pending {
+                            salt,
+                            block,
+                            origin,
+                            since,
+                        });
+                        ctx.request_repaint_after(std::time::Duration::from_millis(32));
+                    }
+                }
+                TouchDragState::Active {
+                    salt,
+                    block,
+                    origin,
+                    mut moved,
+                } => {
+                    if primary_down {
+                        if pos.is_some_and(|p| p.distance(origin) >= TOUCH_MOVE_SLOP) {
+                            moved = true;
+                        }
+                        state = Some(TouchDragState::Active {
+                            salt,
+                            block,
+                            origin,
+                            moved,
+                        });
+                        frame.active = Some((block, moved));
+                    } else if primary_released {
+                        if moved {
+                            if let Some(drop_pos) = pos {
+                                frame.released = Some((block, drop_pos));
+                            }
+                        }
+                        // Cleared on release.
+                    }
+                }
+            }
+        }
+    }
+
+    match state {
+        Some(st) => ctx.data_mut(|d| d.insert_temp(touch_drag_id(), st)),
+        None => clear_touch_drag(ctx),
+    }
+    frame
+}
 
 /// How tall the chain's tiles are drawn. Compact tiles keep the width (so the chain wraps into the
 /// same rows) but drop the drag grip and the spare space, to leave the inspector more room on
@@ -276,9 +425,10 @@ pub fn show_signal_flow_with(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn 
 }
 
 fn draw_flow(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, density: FlowDensity) -> FlowMetrics {
+    let tdrag = step_touch_drag(ui.ctx(), view.id_salt);
     match &view.layout {
-        FlowLayout::Serial => serial(ui, view, host, density),
-        FlowLayout::Parallel { lanes, split, merge } => parallel(ui, view, lanes, split, merge, host, density),
+        FlowLayout::Serial => serial(ui, view, host, density, tdrag),
+        FlowLayout::Parallel { lanes, split, merge } => parallel(ui, view, lanes, split, merge, host, density, tdrag),
     }
 }
 
@@ -300,7 +450,7 @@ fn serial_card_w(avail_w: f32, compact: bool) -> f32 {
     }
 }
 
-fn serial(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, d: FlowDensity) -> FlowMetrics {
+fn serial(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, d: FlowDensity, tdrag: TouchDragFrame) -> FlowMetrics {
     let (card_h, row_gap) = (d.card_h(), d.row_gap());
     let total_tiles = view.blocks.len() + 2;
     let avail_w = ui.available_width().max(CARD_W * 2.0 + ARROW_W + BUS_PAD * 2.0);
@@ -355,7 +505,7 @@ fn serial(ui: &mut egui::Ui, view: &FlowView, host: &mut dyn FlowHost, d: FlowDe
 
     io_tile(ui, tile_rect_for(0), view, NodeId::Input, &view.input, host, d);
     for (pos, b) in view.blocks.iter().enumerate() {
-        block_tile(ui, tile_rect_for(pos + 1), view, b, host, d);
+        block_tile(ui, tile_rect_for(pos + 1), view, b, host, d, tdrag);
     }
     io_tile(ui, tile_rect_for(total_tiles - 1), view, NodeId::Output, &view.output, host, d);
     FlowMetrics { density: d, height: total_h, tile_rows: num_rows as u32, row_gaps: num_rows.saturating_sub(1) as u32, lanes: 0 }
@@ -372,7 +522,7 @@ struct LaneRects {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parallel(ui: &mut egui::Ui, view: &FlowView, lanes: &[LaneSpec], split: &NodeTile, merge: &NodeTile, host: &mut dyn FlowHost, d: FlowDensity) -> FlowMetrics {
+fn parallel(ui: &mut egui::Ui, view: &FlowView, lanes: &[LaneSpec], split: &NodeTile, merge: &NodeTile, host: &mut dyn FlowHost, d: FlowDensity, tdrag: TouchDragFrame) -> FlowMetrics {
     let top = ui.cursor().top();
     let mut rects = [LaneRects::default(); 4];
     let (mut tile_rows, mut lane_count) = (0, 0);
@@ -380,7 +530,7 @@ fn parallel(ui: &mut egui::Ui, view: &FlowView, lanes: &[LaneSpec], split: &Node
         for lane in lanes.iter().filter(|l| l.role == role) {
             let path = matches!(role, LaneRole::PathA | LaneRole::PathB);
             let margin = egui::Margin { left: if path { PATH_GUTTER as i8 } else { 0 }, right: if path { PATH_GUTTER as i8 } else { 0 }, top: 0, bottom: 0 };
-            rects[i] = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| lane_row(ui, view, lane, split, merge, host, d)).inner;
+            rects[i] = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| lane_row(ui, view, lane, split, merge, host, d, tdrag)).inner;
             tile_rows += rects[i].rows;
             lane_count += 1;
             ui.add_space(d.lane_gap());
@@ -429,7 +579,7 @@ fn paint_connectors(ui: &egui::Ui, r: &[LaneRects; 4], split_col: Color32, merge
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lane_row(ui: &mut egui::Ui, view: &FlowView, lane: &LaneSpec, split: &NodeTile, merge: &NodeTile, host: &mut dyn FlowHost, d: FlowDensity) -> LaneRects {
+fn lane_row(ui: &mut egui::Ui, view: &FlowView, lane: &LaneSpec, split: &NodeTile, merge: &NodeTile, host: &mut dyn FlowHost, d: FlowDensity, tdrag: TouchDragFrame) -> LaneRects {
     let card_h = d.card_h();
     let mut out = LaneRects::default();
     let frame = egui::Frame::default()
@@ -464,7 +614,7 @@ fn lane_row(ui: &mut egui::Ui, view: &FlowView, lane: &LaneSpec, split: &NodeTil
                 } else {
                     for (i, b) in blocks.iter().enumerate() {
                         let (r, _) = ui.allocate_exact_size(vec2(LANE_CARD_W, card_h), Sense::hover());
-                        block_tile(ui, r, view, b, host, d);
+                        block_tile(ui, r, view, b, host, d, tdrag);
                         if i + 1 < blocks.len() {
                             arrow(ui, card_h);
                         }
@@ -490,13 +640,22 @@ fn lane_row(ui: &mut egui::Ui, view: &FlowView, lane: &LaneSpec, split: &NodeTil
     out.rows = row_resp.inner;
     let row_resp = row_resp.response;
 
-    // The whole lane accepts a dragged block.
+    // The whole lane accepts a dragged block (desktop DnD or touch hold-drag).
     if let Some(d) = row_resp.dnd_release_payload::<DraggedRigBlock>() {
         if view.block(d.0).is_some_and(|b| b.lane != lane.id) {
             host.event(RigEvent::MoveToLane { block: d.0, lane: lane.id });
         }
+    } else if let Some((drag_id, drop_pos)) = tdrag.released {
+        if row_resp.rect.contains(drop_pos) && view.block(drag_id).is_some_and(|b| b.lane != lane.id) {
+            host.event(RigEvent::MoveToLane { block: drag_id, lane: lane.id });
+        }
     }
-    if row_resp.dnd_hover_payload::<DraggedRigBlock>().is_some() {
+    let touch_lane_hover = tdrag.active.is_some_and(|(id, moved)| {
+        moved
+            && tdrag.pointer_pos.is_some_and(|p| row_resp.rect.contains(p))
+            && view.block(id).is_some_and(|b| b.lane != lane.id)
+    });
+    if row_resp.dnd_hover_payload::<DraggedRigBlock>().is_some() || touch_lane_hover {
         ui.painter().rect_stroke(row_resp.rect, CornerRadius::same(8), Stroke::new(2.0_f32, lane.color), egui::StrokeKind::Inside);
     }
     out.frame = Some(row_resp.rect);
@@ -554,43 +713,102 @@ fn io_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, node: NodeId, t
     host.decorate(node, &resp);
 }
 
-fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTile, host: &mut dyn FlowHost, d: FlowDensity) {
+fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTile, host: &mut dyn FlowHost, d: FlowDensity, tdrag: TouchDragFrame) {
     let compact = d == FlowDensity::Compact;
     let (head_y, title_y, power_y) = if compact { (5.0, 19.0, 12.0) } else { (8.0, 26.0, 15.0) };
     let node = NodeId::Block(b.id);
     let selected = view.selected == Some(node);
-    let sense = if b.draggable { Sense::click_and_drag() } else { Sense::click() };
+    // On touch screens, use Sense::click() so immediate finger swipes scroll the parent ScrollArea
+    // naturally instead of claiming the drag. Reordering arms after holding ~320 ms.
+    let sense = if b.draggable && !tdrag.touch { Sense::click_and_drag() } else { Sense::click() };
     let resp = ui.interact(rect, ui.make_persistent_id((view.id_salt, "blk", b.id)), sense);
-    if resp.clicked() {
+    let power_rect = egui::Rect::from_center_size(pos2(rect.right() - 14.0, rect.top() + power_y), vec2(18.0, 18.0));
+
+    if tdrag.touch && b.draggable {
+        let (pressed, pos, now) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+                i.time,
+            )
+        });
+        if pressed {
+            if let Some(p) = pos {
+                let on_power = b.toggleable && power_rect.contains(p);
+                if rect.contains(p) && !on_power {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            touch_drag_id(),
+                            TouchDragState::Pending {
+                                salt: view.id_salt,
+                                block: b.id,
+                                origin: p,
+                                since: now,
+                            },
+                        );
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(32));
+                }
+            }
+        }
+    }
+
+    let touch_dragged = matches!(tdrag.active, Some((id, _)) if id == b.id);
+    let touch_moving = matches!(tdrag.active, Some((_, true)));
+    let suppress_click = touch_dragged || tdrag.released.is_some();
+
+    if resp.clicked() && !suppress_click {
         host.event(RigEvent::Select(node));
     }
-    if b.draggable {
+    if b.draggable && !tdrag.touch {
         resp.dnd_set_drag_payload(DraggedRigBlock(b.id));
     }
     if let Some(d) = resp.dnd_release_payload::<DraggedRigBlock>() {
         if d.0 != b.id {
             host.event(RigEvent::MoveOnto { block: d.0, target: b.id });
         }
+    } else if let Some((drag_id, drop_pos)) = tdrag.released {
+        if drag_id != b.id && rect.contains(drop_pos) {
+            host.event(RigEvent::MoveOnto { block: drag_id, target: b.id });
+        }
     }
     let pos_of = |id: BlockId| view.blocks.iter().position(|x| x.id == id);
-    let hover_from = resp.dnd_hover_payload::<DraggedRigBlock>().filter(|d| d.0 != b.id).and_then(|d| pos_of(d.0));
+    let hover_from = resp
+        .dnd_hover_payload::<DraggedRigBlock>()
+        .filter(|d| d.0 != b.id)
+        .and_then(|d| pos_of(d.0))
+        .or_else(|| {
+            tdrag
+                .active
+                .filter(|&(id, moved)| moved && id != b.id && tdrag.pointer_pos.is_some_and(|p| rect.contains(p)))
+                .and_then(|(id, _)| pos_of(id))
+        });
 
-    // The shared right-click menu, on the tile and on its power dot.
+    // The shared right-click / long-press menu, on the tile and on its power dot.
+    // Skip attaching context_menu while a touch hold-drag is actively moving so dragging never
+    // collides with egui's ~500 ms touch long-press menu; if a stationary hold opens the menu,
+    // disarm touch-drag immediately so the menu owns the gesture cleanly.
     let actions = host.block_actions(b.id);
     let info = host.mapping(ui.ctx(), node);
     let chain_actions = host.chain_actions(b.id);
     let mut menu_events = Vec::new();
     let mut chain_events = Vec::new();
     let mut mapping_pick = None;
-    resp.context_menu(|ui| block_menu(ui, &actions, &chain_actions, info.as_ref(), b.id, &mut menu_events, &mut chain_events, &mut mapping_pick));
+    if !(tdrag.touch && touch_moving) {
+        resp.context_menu(|ui| block_menu(ui, &actions, &chain_actions, info.as_ref(), b.id, &mut menu_events, &mut chain_events, &mut mapping_pick));
+        if tdrag.touch && resp.context_menu_opened() {
+            clear_touch_drag(ui.ctx());
+        }
+    }
 
-    let power_rect = egui::Rect::from_center_size(pos2(rect.right() - 14.0, rect.top() + power_y), vec2(18.0, 18.0));
     if b.toggleable {
         let power_resp = ui.interact(power_rect, resp.id.with("pwr"), Sense::click());
-        if power_resp.clicked() {
+        if power_resp.clicked() && !suppress_click {
             host.event(RigEvent::Toggle(b.id));
         }
-        power_resp.context_menu(|ui| block_menu(ui, &actions, &chain_actions, info.as_ref(), b.id, &mut menu_events, &mut chain_events, &mut mapping_pick));
+        if !(tdrag.touch && touch_moving) {
+            power_resp.context_menu(|ui| block_menu(ui, &actions, &chain_actions, info.as_ref(), b.id, &mut menu_events, &mut chain_events, &mut mapping_pick));
+        }
     }
     for ev in menu_events {
         host.event(ev);
@@ -603,8 +821,8 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
     }
 
     let painter = ui.painter();
-    let dragged = resp.dragged();
-    let border = if hover_from.is_some() {
+    let dragged = resp.dragged() || touch_dragged;
+    let border = if hover_from.is_some() || touch_dragged {
         theme::TEXT
     } else if selected {
         b.color
@@ -615,7 +833,7 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
     };
     let fill = if dragged { theme::CARD.gamma_multiply(0.55) } else if resp.hovered() { theme::CARD_HOVER } else { theme::CARD };
     painter.rect_filled(rect, CornerRadius::same(8), fill);
-    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(if selected || hover_from.is_some() { 2.0_f32 } else { 1.0_f32 }, border), egui::StrokeKind::Inside);
+    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(if selected || hover_from.is_some() || touch_dragged { 2.0_f32 } else { 1.0_f32 }, border), egui::StrokeKind::Inside);
     if let (Some(from), Some(here)) = (hover_from, pos_of(b.id)) {
         let bar_x = if from < here { rect.right() + 2.0 } else { rect.left() - 2.0 };
         painter.line_segment([pos2(bar_x, rect.top() + 4.0), pos2(bar_x, rect.bottom() - 4.0)], Stroke::new(3.0_f32, b.color));
@@ -625,19 +843,18 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
     let changes = host.unsaved(ui.ctx(), node);
     paint_title(ui, painter, pos2(rect.left() + 10.0, rect.top() + title_y), &b.name, 12.5, if b.enabled { theme::TEXT } else { theme::MUTED }, rect.width() - 18.0, !changes.is_empty());
 
-    // Compact tiles have no room for the grip: the whole tile still drags.
-    if b.draggable && !compact {
-        painter.text(
-            pos2(rect.center().x, rect.bottom() - 10.0),
-            egui::Align2::CENTER_CENTER,
-            "⋮⋮",
-            egui::FontId::proportional(10.0),
-            if resp.hovered() { theme::TEXT.gamma_multiply(0.6) } else { Color32::from_rgb(70, 74, 84) },
-        );
+    let show_vu = b.enabled && b.peak.is_some();
+    if let Some(peak) = b.peak.filter(|_| b.enabled) {
+        let vu = if compact {
+            egui::Rect::from_min_max(pos2(rect.left() + 9.0, rect.bottom() - 8.0), pos2(rect.right() - 9.0, rect.bottom() - 4.0))
+        } else {
+            egui::Rect::from_min_max(pos2(rect.left() + 9.0, rect.bottom() - 17.0), pos2(rect.right() - 9.0, rect.bottom() - 8.0))
+        };
+        paint_inline_vu(painter, vu, peak, b.lit);
     }
     if let Some(m) = &info {
-        if compact {
-            // Top right, left of the power dot (the bottom row is taken by the name).
+        if compact || show_vu {
+            // Top right, left of the power dot (bottom band carries the name on compact or the VU meter).
             crate::widgets::paint_mapping_badges(painter, pos2(power_rect.left() - 2.0, rect.top() + head_y + 6.0), true, m.key.as_deref(), m.midi.as_deref());
         } else {
             crate::widgets::paint_mapping_badges(painter, pos2(rect.left() + 8.0, rect.bottom() - 11.5), false, m.key.as_deref(), m.midi.as_deref());
@@ -651,11 +868,13 @@ fn block_tile(ui: &mut egui::Ui, rect: egui::Rect, view: &FlowView, b: &BlockTil
     }
 
     if dragged {
-        if let Some(ptr) = ui.ctx().pointer_interact_pos() {
+        let ghost_ptr = ui.ctx().pointer_interact_pos().or(tdrag.pointer_pos);
+        if let Some(ptr) = ghost_ptr {
             let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new((view.id_salt, "drag_ghost")));
             let gp = ui.ctx().layer_painter(layer);
             let g = gp.layout_no_wrap(b.name.clone(), egui::FontId::proportional(12.0), theme::TEXT);
-            let grect = egui::Rect::from_min_size(ptr + vec2(12.0, 10.0), g.size() + vec2(18.0, 10.0));
+            let offset = if touch_dragged { vec2(-g.size().x * 0.5, -42.0) } else { vec2(12.0, 10.0) };
+            let grect = egui::Rect::from_min_size(ptr + offset, g.size() + vec2(18.0, 10.0));
             gp.rect_filled(grect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(30, 34, 44, 235));
             gp.rect_stroke(grect, CornerRadius::same(6), Stroke::new(1.5_f32, b.color), egui::StrokeKind::Inside);
             gp.galley(grect.min + vec2(9.0, 5.0), g, theme::TEXT);
@@ -730,5 +949,209 @@ mod card_width_tests {
         assert_eq!(serial_card_w(388.0, false), CARD_W, "a narrow desktop chain is unchanged");
         assert_eq!(serial_card_w(1200.0, true), CARD_W, "room for three already");
         assert_eq!(serial_card_w(300.0, true), CARD_W, "too narrow for three readable tiles: two a row");
+    }
+
+    #[test]
+    fn touch_swipe_scrolls_and_hold_then_drag_reorders() {
+        use crate::rig::model::{BlockTile, FlowLayout, FlowView, IoTile, NodeId, RigEvent};
+        use crate::layout::{Layout, SizeClass};
+
+        struct Collect(Vec<RigEvent>);
+        impl FlowHost for Collect {
+            fn event(&mut self, ev: RigEvent) {
+                self.0.push(ev);
+            }
+        }
+
+        let make_view = || FlowView {
+            id_salt: "touch_flow_test",
+            layout: FlowLayout::Serial,
+            input: IoTile {
+                tag: "INPUT".into(),
+                badge: "".into(),
+                title: "Guitar In".into(),
+                color: theme::CYAN,
+                fill: theme::CARD,
+                peak: 0.0,
+                active: true,
+                hover: String::new(),
+            },
+            output: IoTile {
+                tag: "OUTPUT".into(),
+                badge: "".into(),
+                title: "Out".into(),
+                color: theme::OK,
+                fill: theme::CARD,
+                peak: 0.0,
+                active: true,
+                hover: String::new(),
+            },
+            blocks: (0..12)
+                .map(|i| BlockTile {
+                    id: i,
+                    category: "FX".into(),
+                    name: format!("Block {i}"),
+                    color: theme::CYAN,
+                    enabled: true,
+                    lit: true,
+                    lane: 0,
+                    toggleable: true,
+                    draggable: true,
+                    peak: None,
+                    hover: String::new(),
+                })
+                .collect(),
+            selected: Some(NodeId::Block(0)),
+        };
+
+        let ctx = egui::Context::default();
+        let phone = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(390.0, 260.0));
+        let run_frame = |time: f64, events: Vec<egui::Event>| -> (Vec<RigEvent>, f32) {
+            let mut host = Collect(Vec::new());
+            let mut scroll_y = 0.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(phone),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new("openrig_layout"),
+                            Layout {
+                                class: SizeClass::Compact,
+                                touch: true,
+                                portrait: true,
+                                size: phone.size(),
+                            },
+                        );
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = egui::ScrollArea::vertical()
+                            .id_salt("touch_flow_scroll")
+                            .enable_scrolling(!touch_drag_active(ui.ctx()))
+                            .show(ui, |ui| {
+                                show_signal_flow(ui, &make_view(), &mut host);
+                            });
+                        scroll_y = out.state.offset.y;
+                    });
+                },
+            );
+            (host.0, scroll_y)
+        };
+
+        // Two initial layout passes: frame 0 measures content_is_too_large/interact_rect,
+        // frame 1 registers ScrollArea's background drag-to-scroll hit rect for frame 2+.
+        let _ = run_frame(0.0, vec![]);
+        let _ = run_frame(0.1, vec![]);
+
+        // 1. Immediate finger swipe starting directly on Block 0 (second tile in row 0) must scroll
+        // the ScrollArea and NOT arm touch-drag or reorder anything.
+        let tile0 = pos2(180.0, 40.0);
+        let _ = run_frame(
+            1.00,
+            vec![
+                egui::Event::PointerMoved(tile0),
+                egui::Event::PointerButton {
+                    pos: tile0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        let (ev1, y1) = run_frame(1.03, vec![egui::Event::PointerMoved(pos2(180.0, 10.0))]);
+        let (ev2, y2) = run_frame(
+            1.06,
+            vec![
+                egui::Event::PointerMoved(pos2(180.0, -40.0)),
+                egui::Event::PointerButton {
+                    pos: pos2(180.0, -40.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        assert!(!touch_drag_active(&ctx), "immediate swipe must not arm touch-drag");
+        assert!(ev1.is_empty() && ev2.is_empty(), "immediate swipe must not trigger reorder/select");
+        assert!(y1 > 0.0 || y2 > 0.0, "ScrollArea must scroll on touch swipe over chain tile (y1={y1}, y2={y2})");
+
+        // Reset scroll to top by creating a fresh context for hold-and-drag reorder test.
+        let ctx2 = egui::Context::default();
+        let run2 = |time: f64, events: Vec<egui::Event>| -> Vec<RigEvent> {
+            let mut host = Collect(Vec::new());
+            let _ = ctx2.run(
+                egui::RawInput {
+                    screen_rect: Some(phone),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new("openrig_layout"),
+                            Layout {
+                                class: SizeClass::Compact,
+                                touch: true,
+                                portrait: true,
+                                size: phone.size(),
+                            },
+                        );
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("touch_flow_scroll_2")
+                            .enable_scrolling(!touch_drag_active(ui.ctx()))
+                            .show(ui, |ui| {
+                                show_signal_flow(ui, &make_view(), &mut host);
+                            });
+                    });
+                },
+            );
+            host.0
+        };
+
+        let _ = run2(0.0, vec![]);
+        // Press on Block 0 (col 1, row 0) and hold for 0.36 s without moving.
+        let _ = run2(
+            2.00,
+            vec![
+                egui::Event::PointerMoved(tile0),
+                egui::Event::PointerButton {
+                    pos: tile0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        assert!(!touch_drag_active(&ctx2));
+        let _ = run2(2.36, vec![egui::Event::PointerMoved(tile0)]);
+        assert!(touch_drag_active(&ctx2), "holding >= 320 ms must arm touch-drag and pause ScrollArea");
+
+        // Drag onto Block 1 (col 2, row 0) and release.
+        let tile1 = pos2(300.0, 40.0);
+        let _ = run2(2.40, vec![egui::Event::PointerMoved(tile1)]);
+        let drop_events = run2(
+            2.45,
+            vec![
+                egui::Event::PointerMoved(tile1),
+                egui::Event::PointerButton {
+                    pos: tile1,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        assert!(!touch_drag_active(&ctx2), "touch-drag must disarm on release");
+        assert!(
+            drop_events.contains(&RigEvent::MoveOnto { block: 0, target: 1 }),
+            "hold-drag onto Block 1 must emit MoveOnto(0 -> 1), got {drop_events:?}"
+        );
     }
 }

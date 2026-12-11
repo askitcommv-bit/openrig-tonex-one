@@ -178,6 +178,14 @@ pub(crate) fn start<R: RigModule>(app: &AndroidApp) -> AppMeta {
     if let Err(e) = unsafe { openrig_midi::android::set_activity(activity) } {
         log::warn!("Android MIDI: no activity for permission prompts: {e}");
     }
+    // SAFETY: as above.
+    if let Err(e) = unsafe { openrig_audio::android::set_activity(activity) } {
+        log::warn!("Android audio: no activity for permission prompts: {e}");
+    }
+    openrig_audio::android::set_permission_handlers(
+        intents::request_record_permission,
+        intents::open_app_settings,
+    );
     app.set_window_flags(
         winit::platform::android::activity::WindowManagerFlags::KEEP_SCREEN_ON,
         winit::platform::android::activity::WindowManagerFlags::empty(),

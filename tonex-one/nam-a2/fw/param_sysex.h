@@ -58,7 +58,10 @@ enum {
     PARAM_OUT_USB_OWN = 39,     /* >= 64: this preset keeps its own USB mode (else Global) */
     PARAM_OUT_HP_OWN = 40,      /* >= 64: this preset keeps its own Headphones mode */
     PARAM_HP_MIX = 41,          /* >= 64: computer playback plays on the headphones (pedal setting) */
-    PARAM_FIRST = PARAM_GAIN, PARAM_LAST = PARAM_HP_MIX
+    /* v1.3.60 global Output Limiter (GitHub #46): stereo-linked peak limiter before output clip */
+    PARAM_OUT_LIM_EN = 42,      /* >= 64: enabled (global, persisted in header sector) */
+    PARAM_OUT_LIM_CEIL = 43,    /* 0..127 -> -12.7..0.0 dBFS in 0.1 dB steps (default 117 = -1.0 dB) */
+    PARAM_FIRST = PARAM_GAIN, PARAM_LAST = PARAM_OUT_LIM_CEIL
 };
 
 /* Footswitch mode 0..4 (A/B, Stomp, Extended Cycle, Looper, Pedalboard) <-> PARAM_STOMP_MODE value.

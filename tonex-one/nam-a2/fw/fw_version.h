@@ -6,6 +6,6 @@
 
 #define FW_VERSION_MAJOR 1u
 #define FW_VERSION_MINOR 3u
-#define FW_VERSION_PATCH 57u
+#define FW_VERSION_PATCH 60u
 
 #endif

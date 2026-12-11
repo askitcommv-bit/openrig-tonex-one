@@ -65,7 +65,7 @@ pub fn show_dual_rig_panel(
 
     // A form: labels in one column (as wide as the widest), every row's controls starting at the
     // same x, label and controls on one centre line.
-    let mirror_label = format!("Mirror {rig} to PC:");
+    let mirror_label = format!("Mirror {rig} to:");
     let reamp_label = format!("USB Re-Amp to {rig}:");
     let label_w = crate::widgets::form_label_width(
         ui,
@@ -77,11 +77,11 @@ pub fn show_dual_rig_panel(
             &reamp_label,
         ],
     ) + 12.0;
-    // 1. Monitor toggle + PC output selector + Refresh
+    // 1. Monitor toggle + output selector + Refresh
     crate::widgets::form_row(ui, label_w, &mirror_label, |ui| {
         if ui
             .checkbox(&mut cfg.listen_enabled, "")
-            .on_hover_text(format!("Play {rig}'s sound on the PC output picked here"))
+            .on_hover_text(format!("Play {rig}'s sound on the output picked here"))
             .changed()
         {
             resp.config_changed = true;
@@ -121,7 +121,7 @@ pub fn show_dual_rig_panel(
                 crate::rig::primary_slider(ui, &mut cfg.monitor_gain_db, -24.0..=24.0)
                     .show_value(false),
             )
-            .on_hover_text("Live PC mirror output volume (-24 to +24 dB with transparent soft safety limiter; scroll wheel: ±0.1 dB; double-click to reset to 0.0 dB). Affects the PC mirror output only.");
+            .on_hover_text("Live mirror output volume (-24 to +24 dB with transparent soft safety limiter; scroll wheel: ±0.1 dB; double-click to reset to 0.0 dB). Affects the mirror output only.");
         crate::widgets::apply_wheel_f32(
             ui,
             &mut slider_resp,
@@ -219,7 +219,7 @@ pub fn show_dual_rig_panel(
                     format!("Keep {rig} DAW-shareable"),
                 )
                 .on_hover_text(format!(
-                    "Leave unchecked for lowest possible latency (both {rig} USB capture and PC output in Exclusive DMA). Check this if you want a DAW to record {rig} simultaneously."
+                    "Leave unchecked for lowest possible latency (both {rig} USB capture and monitor output in Exclusive DMA). Check this if you want a DAW to record {rig} simultaneously."
                 ))
                 .changed()
             {
@@ -255,7 +255,7 @@ pub fn show_dual_rig_panel(
             if ui
                 .checkbox(&mut cfg.input_send_enabled, "")
                 .on_hover_text(format!(
-                    "Send this PC audio input to {rig} over USB (re-amp)"
+                    "Send this audio input to {rig} over USB (re-amp)"
                 ))
                 .changed()
             {
@@ -375,7 +375,7 @@ mod tests {
                 .1
         };
         let rows: &[&[&str]] = &[
-            &["Mirror ToneX to PC:", "(Select output device)", "Refresh"],
+            &["Mirror ToneX to:", "(Select output device)", "Refresh"],
             &["Monitor Vol:", "+6.0 dB"],
             &["Engine:", "Buffer:"],
             &["Monitor Mix:", "Stereo", "Left (Wet) Centered"],

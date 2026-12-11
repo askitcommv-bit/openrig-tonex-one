@@ -207,6 +207,9 @@ struct Request {
     channels: i32,
     exclusive: bool,
     low_latency: bool,
+    /// Use `AAUDIO_INPUT_PRESET_UNPROCESSED` even in low-latency mode (USB interfaces: keeps
+    /// raw digital capture and avoids triggering voice/call audio-policy routing).
+    unprocessed_input: bool,
 }
 
 /// An open AAudio stream plus its callback state; stops, closes and frees in order on drop.
@@ -282,7 +285,11 @@ impl<E> Handle<E> {
             if input {
                 AAudioStreamBuilder_setInputPreset(
                     builder,
-                    if req.low_latency { AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE } else { AAUDIO_INPUT_PRESET_UNPROCESSED },
+                    if req.unprocessed_input || !req.low_latency {
+                        AAUDIO_INPUT_PRESET_UNPROCESSED
+                    } else {
+                        AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE
+                    },
                 );
             } else {
                 AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_MEDIA);
@@ -473,8 +480,15 @@ pub struct StreamStats {
     pub error: i32,
 }
 
-/// Opens `dev` for `flow`, trying what was asked first and stepping down when Android refuses:
-/// the device's preferred rate, then any rate; exclusive, then shared (when fallback is allowed).
+/// Opens `dev` for `flow`, trying what was asked first and stepping down when Android refuses
+/// or silently routes a low-latency/exclusive stream onto a different device:
+/// - Bluetooth outputs always start in Shared Standard mode (`PerformanceMode::None`,
+///   `SharingMode::Shared`) because Bluetooth A2DP/LE does not support MMAP/low-latency paths.
+/// - USB capture uses `AAUDIO_INPUT_PRESET_UNPROCESSED` so Android AudioPolicy stays in normal
+///   media routing rather than voice/call mode.
+/// - If Android opens a stream on a different device id than `dev.aaudio_id` (common on tablets
+///   when a USB DAC is attached and a fast-track output ignores `setDeviceId`), close it and step
+///   down to Shared Standard so AudioFlinger honors the chosen output.
 fn open_device<E>(
     dev: &Device,
     flow: Flow,
@@ -485,20 +499,58 @@ fn open_device<E>(
 ) -> anyhow::Result<(Handle<E>, RingSide, StreamInfo)> {
     let exclusive = mode == LatencyMode::Exclusive;
     let low_latency = mode != LatencyMode::SharedStandard;
-    let mut sharing = vec![exclusive];
-    if exclusive && allow_fallback {
-        sharing.push(false);
-    }
+    let mut tiers: Vec<(bool, bool)> = if flow == Flow::Playback && dev.endpoint.likely_bluetooth {
+        vec![(false, false)]
+    } else {
+        let mut t = vec![(exclusive, low_latency)];
+        if allow_fallback {
+            if exclusive {
+                t.push((false, low_latency));
+            }
+            if low_latency {
+                t.push((false, false));
+            }
+        }
+        t
+    };
+    tiers.dedup();
+
     let rate = dev.preferred_rate();
     let rates: Vec<Option<i32>> = if rate.is_some() { vec![rate, None] } else { vec![None] };
+    let unprocessed_input = dev.is_usb();
     let mut last_err = AAUDIO_OK;
-    for &excl in &sharing {
+    let mut rerouted_retry = false;
+
+    for (tier_idx, &(excl, ll)) in tiers.iter().enumerate() {
+        let has_more_tiers = tier_idx + 1 < tiers.len();
         for &r in &rates {
-            let req = Request { flow, device_id: dev.aaudio_id, rate: r, channels: dev.preferred_channels(), exclusive: excl, low_latency };
+            let req = Request {
+                flow,
+                device_id: dev.aaudio_id,
+                rate: r,
+                channels: dev.preferred_channels(),
+                exclusive: excl,
+                low_latency: ll,
+                unprocessed_input,
+            };
             let (end, other) = make_end();
             match Handle::open(req, end, callback) {
                 Ok(h) => {
-                    let info = describe_opened(&h, mode, excl != exclusive);
+                    // SAFETY: getter on an open stream.
+                    let actual_id = unsafe { AAudioStream_getDeviceId(h.ptr()) };
+                    let wrong_device = dev.aaudio_id > 0 && actual_id != dev.aaudio_id;
+                    if wrong_device && has_more_tiers {
+                        drop(h);
+                        rerouted_retry = true;
+                        break;
+                    }
+                    let info = describe_opened(
+                        &h,
+                        mode,
+                        excl != exclusive,
+                        wrong_device,
+                        rerouted_retry,
+                    );
                     return Ok((h, other, info));
                 }
                 Err(e) => last_err = e,
@@ -516,7 +568,13 @@ fn flow_word(flow: Flow) -> &'static str {
 }
 
 /// Reads back what Android really granted and describes it as `StreamInfo`.
-fn describe_opened<E>(h: &Handle<E>, asked: LatencyMode, stepped_down: bool) -> StreamInfo {
+fn describe_opened<E>(
+    h: &Handle<E>,
+    asked: LatencyMode,
+    stepped_down: bool,
+    wrong_device: bool,
+    rerouted_retry: bool,
+) -> StreamInfo {
     let p = h.ptr();
     // SAFETY: getters on an open stream.
     let (rate, ch, sharing, perf, burst, capacity, size) = unsafe {
@@ -540,15 +598,21 @@ fn describe_opened<E>(h: &Handle<E>, asked: LatencyMode, stepped_down: bool) -> 
         LatencyMode::SharedStandard
     };
     let mut notes = Vec::new();
-    if asked == LatencyMode::Exclusive && !exclusive {
-        notes.push(if stepped_down {
-            "Android refused exclusive access to this device".to_string()
-        } else {
-            "Android shares this device (no exclusive MMAP path for it)".to_string()
-        });
-    }
-    if asked != LatencyMode::SharedStandard && !low_latency {
-        notes.push("Android didn't give this device its low-latency path".to_string());
+    if wrong_device {
+        notes.push("Android overrode output routing while USB audio is connected".to_string());
+    } else if rerouted_retry {
+        notes.push("Used standard shared audio so Android routes to this output".to_string());
+    } else {
+        if asked == LatencyMode::Exclusive && !exclusive {
+            notes.push(if stepped_down {
+                "Android refused exclusive access to this device".to_string()
+            } else {
+                "Android shares this device (no exclusive MMAP path for it)".to_string()
+            });
+        }
+        if asked != LatencyMode::SharedStandard && !low_latency {
+            notes.push("Android didn't give this device its low-latency path".to_string());
+        }
     }
     StreamInfo {
         format: StreamFormat { sample_rate: rate, channels: ch.min(2), sample_format: SampleFormat::F32 },

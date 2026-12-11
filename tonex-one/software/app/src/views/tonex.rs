@@ -434,10 +434,10 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
 
             // Row 1: right-to-left so the compact action buttons stay pinned flush to the right
             // edge and the ComboBox (or inline rename input) takes the exact remaining width.
-            const ROW_H: f32 = 24.0;
-            const BTN_SQ: f32 = 26.0;
+            let row_h = if layout.touch { layout.target().max(24.0) } else { 24.0 };
+            let btn_sq = if layout.touch { row_h } else { 26.0 };
             ui.allocate_ui_with_layout(
-                vec2(panel_w, ROW_H),
+                vec2(panel_w, row_h),
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -445,16 +445,16 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                     if let Some(mut draft) = renaming {
                         ui.spacing_mut().button_padding = vec2(4.0, 2.0);
                         let cancel = ui
-                            .add_sized(vec2(BTN_SQ, ROW_H), egui::Button::new("✕"))
+                            .add_sized(vec2(btn_sq, row_h), egui::Button::new("✕"))
                             .on_hover_text("Cancel rename")
                             .clicked();
                         let ok = ui
-                            .add_sized(vec2(BTN_SQ, ROW_H), egui::Button::new("✓"))
+                            .add_sized(vec2(btn_sq, row_h), egui::Button::new("✓"))
                             .on_hover_text("Save setlist name")
                             .clicked();
                         ui.spacing_mut().button_padding = saved_pad;
                         let edit_w = ui.available_width().max(60.0);
-                        let field = TextField::singleline(&mut draft).title("Setlist name").hint("Setlist name").show_sized(ui, vec2(edit_w, ROW_H));
+                        let field = TextField::singleline(&mut draft).title("Setlist name").hint("Setlist name").show_sized(ui, vec2(edit_w, row_h));
                         let resp = &field.response;
                         if ui.ctx().data_mut(|d| d.remove_temp::<bool>(rename_focus_id).unwrap_or(false)) {
                             resp.request_focus();
@@ -487,7 +487,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                     } else {
                         ui.spacing_mut().button_padding = vec2(4.0, 2.0);
                         let menu_btn = ui
-                            .add_sized(vec2(BTN_SQ, ROW_H), egui::Button::new("⋯"))
+                            .add_sized(vec2(btn_sq, row_h), egui::Button::new(RichText::new("...").size(13.0)))
                             .on_hover_text("Rename or delete this setlist");
                         let menu_id = ui.make_persistent_id("tonex_setlist_more_menu");
                         if menu_btn.clicked() {
@@ -511,7 +511,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                     let pulling = tonex.pedal_pull_progress().is_some();
                                     if ui
                                         .add_enabled(!pulling, egui::Button::new("Import all from pedal"))
-                                        .on_hover_text("Read all 16 stored presets, names, per-type settings, and MIDI mappings from ToneX One into a setlist")
+                                        .on_hover_text("Imports all 16 stored presets (captures, IRs, names, FX chains, per-type settings & MIDI map) into a new setlist without touching your existing setlists")
                                         .clicked()
                                     {
                                         out.push(Intent::Tonex(TonexIntent::PullAllFromPedal));
@@ -571,7 +571,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                         );
 
                         if ui
-                            .add_sized(vec2(BTN_SQ, ROW_H), egui::Button::new("+"))
+                            .add_sized(vec2(btn_sq, row_h), egui::Button::new(RichText::new("+").size(13.0)))
                             .on_hover_text("Create a new 16-slot setlist bank on PC")
                             .clicked()
                         {
@@ -579,7 +579,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                         }
 
                         ui.spacing_mut().button_padding = saved_pad;
-                        ui.spacing_mut().interact_size.y = ROW_H;
+                        ui.spacing_mut().interact_size.y = row_h;
                         let combo_w = ui.available_width().max(60.0);
                         egui::ComboBox::from_id_salt("tonex_setlist_pick")
                             .selected_text(&cur_name)
@@ -645,7 +645,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             }
                             if ui
                                 .add_enabled(!pulling, egui::Button::new(RichText::new("Pull from Pedal").size(11.5)))
-                                .on_hover_text("Import all 16 stored presets, names, per-type settings, and MIDI mappings from ToneX One")
+                                .on_hover_text("Imports all 16 stored presets (captures, IRs, names, FX chains, per-type settings & MIDI map) into a new setlist without touching your existing setlists")
                                 .clicked()
                             {
                                 out.push(Intent::Tonex(TonexIntent::PullAllFromPedal));
@@ -1045,6 +1045,81 @@ pub fn show_clear_slot_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mu
     }
 }
 
+/// Confirmation modal shown before pushing a browsed setlist onto the pedal when the pedal's
+/// currently loaded setlist still has unsaved in-session drafts.
+pub fn show_push_setlist_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    let Some(prompt) = tonex.push_setlist_prompt.as_ref() else { return };
+    let target_name = tonex
+        .setlists
+        .get(prompt.target_setlist)
+        .map_or("new setlist", |sl| sl.name.as_str());
+    let pedal_name = tonex
+        .setlists
+        .get(prompt.pedal_setlist)
+        .map_or("current setlist", |sl| sl.name.as_str());
+    let slots_label = prompt
+        .dirty_slots
+        .iter()
+        .map(|s| format!("Slot {}", s + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    enum Action {
+        SaveAndPush,
+        DiscardAndPush,
+        Cancel,
+    }
+    let mut action: Option<Action> = None;
+    let modal = egui::Modal::new(egui::Id::new("tonex-push-setlist-popup")).show(ctx, |ui| {
+        ui.set_width(adaptive::dialog_width(ui.ctx(), 460.0));
+        ui.heading(RichText::new(format!("Push \"{target_name}\" to ToneX One?")).color(theme::WARN));
+        ui.add_space(6.0);
+        ui.label(format!(
+            "\"{pedal_name}\" still has unsaved edits on {slots_label}."
+        ));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Pushing replaces all 16 slots on ToneX One. Save those edits to \"{pedal_name}\" first, or discard them?"
+            ))
+            .size(12.0)
+            .color(theme::MUTED),
+        );
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(RichText::new("Save & Push").strong().color(theme::OK))
+                .clicked()
+            {
+                action = Some(Action::SaveAndPush);
+            }
+            if ui
+                .button(RichText::new("Discard & Push").strong().color(theme::WARN))
+                .clicked()
+            {
+                action = Some(Action::DiscardAndPush);
+            }
+            if ui.button("Cancel").clicked() {
+                action = Some(Action::Cancel);
+            }
+        });
+    });
+    if modal.should_close() && action.is_none() {
+        action = Some(Action::Cancel);
+    }
+    match action {
+        Some(Action::SaveAndPush) => {
+            out.push(Intent::Tonex(TonexIntent::ConfirmPushSetlist { save_pedal_drafts: true }));
+        }
+        Some(Action::DiscardAndPush) => {
+            out.push(Intent::Tonex(TonexIntent::ConfirmPushSetlist { save_pedal_drafts: false }));
+        }
+        Some(Action::Cancel) => {
+            out.push(Intent::Tonex(TonexIntent::CancelPushSetlist));
+        }
+        None => {}
+    }
+}
+
 /// Modal editor for a preset's notes (`TonexManager::editing_notes`).
 pub fn show_notes_dialog(ctx: &egui::Context, tonex: &mut TonexManager, out: &mut Vec<Intent>) {
     let Some((setlist, slot, mut draft)) = tonex.editing_notes.clone() else { return };
@@ -1281,13 +1356,54 @@ pub fn show_workspace(
                     );
                     if ui
                         .small_button("Import all from pedal")
-                        .on_hover_text("Reads all 16 presets, names, per-type settings, and MIDI mappings from the pedal (captures & IRs stay on the pedal)")
+                        .on_hover_text("Imports all 16 presets (captures, IRs, names, FX chains, per-type settings & MIDI map) from ToneX One into OpenRig")
                         .clicked()
                     {
                         out.push(Intent::Tonex(TonexIntent::PullAllFromPedal));
                     }
                     if ui.small_button("Dismiss").clicked() {
                         out.push(Intent::Tonex(TonexIntent::DismissFreshPedalPrompt));
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
+
+    if !edit_only && tonex.is_browsing_other_setlist() {
+        let active_name = &tonex.setlists[tonex.active_setlist].name;
+        let other = tonex.other_pedal_setlist().map(|(i, n)| (i, n.to_string()));
+        let msg = if let Some((_, ref p_name)) = other {
+            format!("Browsing \"{active_name}\" - ToneX One is still playing \"{p_name}\"")
+        } else {
+            format!("Browsing \"{active_name}\" - not loaded on ToneX One yet")
+        };
+        let pulling = tonex.pedal_pull_progress().is_some();
+        egui::Frame::NONE
+            .fill(theme::WARN.gamma_multiply(0.14))
+            .stroke(Stroke::new(1.0_f32, theme::WARN.gamma_multiply(0.55)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(msg).size(11.5).strong().color(theme::WARN));
+                    if ui
+                        .add_enabled(
+                            !pulling,
+                            egui::Button::new(RichText::new("Push to Pedal").size(11.5).strong().color(theme::WARN)),
+                        )
+                        .on_hover_text("Upload all saved presets in this setlist to ToneX One")
+                        .clicked()
+                    {
+                        out.push(Intent::Tonex(TonexIntent::PushAllSaved));
+                    }
+                    if let Some((p_idx, _)) = other {
+                        if ui
+                            .small_button("Switch back")
+                            .on_hover_text("Return to the setlist currently loaded on ToneX One")
+                            .clicked()
+                        {
+                            out.push(Intent::Tonex(TonexIntent::SelectSetlist(p_idx)));
+                        }
                     }
                 });
             });
@@ -1399,24 +1515,27 @@ pub fn show_workspace(
                 }
                 midi_menu::attach(&tun_btn, Target::TonexTuner, midi, out);
 
-                // A/B Tone Compare (compact pill)
-                let (ab_lbl, ab_col) = match &tonex.ab_compare {
-                    None => ("A/B", theme::MUTED),
-                    Some(ab) if ab.listening_b => ("B · Ref", theme::WARN),
-                    Some(_) => ("A · Live", theme::OK),
-                };
-                let ab_btn = ui
-                    .add(egui::Button::new(RichText::new(ab_lbl).strong().size(11.5).color(ab_col)))
-                    .on_hover_text("A/B Tone Compare: click once to snapshot Reference B, then tweak your rig and click again to flip A ↔ B · right-click: Map Key / MIDI");
-                if ab_btn.clicked() {
-                    out.push(Intent::Tonex(TonexIntent::ToggleAbCompare));
-                }
-                midi_menu::attach(&ab_btn, Target::TonexAbCompare, midi, out);
-                if tonex.ab_compare.is_some()
-                    && ui.small_button("×").on_hover_text("Exit A/B Compare (keep current tone)").clicked()
-                {
-                    out.push(Intent::Tonex(TonexIntent::ClearAbCompare));
-                }
+                // A/B Tone Compare (kept together with its × exit button so they never split rows)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let (ab_lbl, ab_col) = match &tonex.ab_compare {
+                        None => ("A/B", theme::MUTED),
+                        Some(ab) if ab.listening_b => ("B · Ref", theme::WARN),
+                        Some(_) => ("A · Live", theme::OK),
+                    };
+                    let ab_btn = ui
+                        .add(egui::Button::new(RichText::new(ab_lbl).strong().size(11.5).color(ab_col)))
+                        .on_hover_text("A/B Tone Compare: click once to snapshot Reference B, then tweak your rig and click again to flip A ↔ B · right-click: Map Key / MIDI");
+                    if ab_btn.clicked() {
+                        out.push(Intent::Tonex(TonexIntent::ToggleAbCompare));
+                    }
+                    midi_menu::attach(&ab_btn, Target::TonexAbCompare, midi, out);
+                    if tonex.ab_compare.is_some()
+                        && ui.small_button("×").on_hover_text("Exit A/B Compare (keep current tone)").clicked()
+                    {
+                        out.push(Intent::Tonex(TonexIntent::ClearAbCompare));
+                    }
+                });
 
                 // Tap Tempo + editable BPM
                 let tap_btn = ui
@@ -1733,8 +1852,8 @@ pub fn show_workspace(
     let flow_title = match (tonex.split.enabled, layout.touch) {
         (true, false) => "Signal Flow · 2-Path Parallel Split (Drag Blocks Across PRE / Path A / Path B / POST)",
         (false, false) => "Signal Flow (Click IN / FX / OUT to Edit · Drag Blocks to Reorder)",
-        (true, true) => "Signal Flow · 2-Path Split (drag blocks across PRE / A / B / POST)",
-        (false, true) => "Signal Flow (tap a block to edit · drag to reorder)",
+        (true, true) => "Signal Flow · 2-Path Split (hold & drag blocks across PRE / A / B / POST)",
+        (false, true) => "Signal Flow (tap a block to edit · hold & drag to reorder)",
     };
     let in_active = connected || audio_st.input_active;
     let out_active = connected || audio_st.listen_active;
@@ -1792,6 +1911,57 @@ pub fn show_workspace(
             );
         }
         (false, true) => {
+            if layout.compact() {
+                // Phone Edit pane: quick Previous / Next block stepper so users can move between
+                // adjacent chain blocks (e.g. Amp <-> Cab) without bouncing back to the Chain tab.
+                let mut nodes: Vec<NodeId> = Vec::with_capacity(tonex.chain_order.len() + 2);
+                nodes.push(NodeId::Input);
+                for &b in &tonex.chain_order {
+                    nodes.push(NodeId::Block(b as usize));
+                }
+                nodes.push(NodeId::Output);
+                let cur_idx = view.selected.and_then(|sel| nodes.iter().position(|&n| n == sel)).unwrap_or(0);
+                let node_name = |n: NodeId| -> String {
+                    match n {
+                        NodeId::Input => "Input".into(),
+                        NodeId::Output => "Output".into(),
+                        NodeId::Split => "Split A/B".into(),
+                        NodeId::Merge => "Merge A+B".into(),
+                        NodeId::Block(blk) => block_subtitle(tonex, blk),
+                    }
+                };
+                let prev_node = (cur_idx > 0).then(|| nodes[cur_idx - 1]);
+                let next_node = (cur_idx + 1 < nodes.len()).then(|| nodes[cur_idx + 1]);
+                let step_h = if layout.touch { layout.target().min(36.0) } else { 26.0 };
+                ui.horizontal(|ui| {
+                    let prev_lbl = prev_node.map(|n| format!("< {}", node_name(n))).unwrap_or_else(|| "< Prev".into());
+                    let next_lbl = next_node.map(|n| format!("{} >", node_name(n))).unwrap_or_else(|| "Next >".into());
+                    let btn_w = ((ui.available_width() - 8.0) * 0.5).max(80.0);
+                    if ui
+                        .add_enabled(
+                            prev_node.is_some(),
+                            egui::Button::new(RichText::new(prev_lbl).size(11.5)).min_size(vec2(btn_w, step_h)).wrap_mode(egui::TextWrapMode::Truncate),
+                        )
+                        .clicked()
+                    {
+                        if let Some(n) = prev_node {
+                            out.push(Intent::Tonex(TonexIntent::SelectNode(n)));
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            next_node.is_some(),
+                            egui::Button::new(RichText::new(next_lbl).size(11.5)).min_size(vec2(btn_w, step_h)).wrap_mode(egui::TextWrapMode::Truncate),
+                        )
+                        .clicked()
+                    {
+                        if let Some(n) = next_node {
+                            out.push(Intent::Tonex(TonexIntent::SelectNode(n)));
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
             rig::inspector_view_bar(ui, &mut filter);
             tonex.inspector_filter = filter;
             ui.add_space(4.0);
@@ -1833,6 +2003,7 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
                 lit: fb.enabled && has_capture && !tonex.bypass,
                 toggleable: true,
                 draggable: true,
+                peak: tonex.block_peak(blk),
                 hover: if pb_focused {
                     "Pedalboard Mode 5 focused block (pedal knobs edit its 4 params) · Click to edit · Drag to reorder · Click dot to toggle".into()
                 } else {
@@ -2821,18 +2992,11 @@ fn input_inspector_card(
             ui.add_space(6.0);
             let mut trim_cc = tonex.input_trim_cc;
             let t_prev = trim_cc;
-            let trim_db = if trim_cc <= 64 {
-                (trim_cc as f32 - 64.0) * (15.0 / 64.0)
-            } else {
-                (trim_cc as f32 - 64.0) * (15.0 / 63.0)
-            };
-            let analog_step_db = ((trim_db / 3.0).round() * 3.0).clamp(-6.0, 9.0);
-            let fine_db = trim_db - analog_step_db;
             ui.horizontal_wrapped(|ui| {
                 left_label(ui, 128.0, RichText::new("Input Trim (CC 25)").size(12.0));
                 let mut trim_r = ui
                     .add(rig::primary_slider(ui, &mut trim_cc, 0..=127).show_value(false))
-                    .on_hover_text("Global Guitar Input Trim (-15.0 to +15.0 dB · uses AK4619VN analog preamp -6..+9 dB before ADC + fine digital trim · double-click: 0.0 dB)");
+                    .on_hover_text("Global Guitar Input Trim (-15.0 to +15.0 dB · Dual-ADC HDR calibrated to +12.0 dBu at 0.0 dB · double-click: 0.0 dB)");
                 rig::reset_on_double_click(ui, &mut trim_r, &mut trim_cc, 64);
                 apply_wheel_u8(ui, &mut trim_r, &mut trim_cc, 0..=127, 1);
                 let trim_fmt = |cc: u8| {
@@ -2846,7 +3010,7 @@ fn input_inspector_card(
                 }
                 inline_label(
                     ui,
-                    RichText::new(format!("(AK4619 Analog {analog_step_db:+.0} dB · Fine {fine_db:+.1} dB)"))
+                    RichText::new("(Dual-ADC HDR · +12 dBu @ 0 dB)")
                         .size(11.0)
                         .color(theme::MUTED),
                 );
@@ -2855,6 +3019,11 @@ fn input_inspector_card(
                 }
                 midi_menu::attach(&trim_r, Target::TonexParam { cc: CC_INPUT_TRIM }, midi, out);
             });
+            ui.label(
+                RichText::new("Tip: bypass all effects and strum hard, then raise or lower Input Trim until no crackling/clipping is heard.")
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
 
             // PC Dry DI Riff Looper (record your own guitar DI, loop it hands-free while tweaking amps/IRs/FX!)
             ui.add_space(8.0);
@@ -3208,6 +3377,75 @@ fn output_inspector_card(
                                 out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_HP_BOOST, value: boost_cc }));
                             }
                         });
+
+                        ui.add_space(6.0);
+                        let lim_supported = tonex.pedal_fw().out_limiter();
+                        ui.add_enabled_ui(lim_supported, |ui| {
+                            let mut lim_en = tonex.out_lim_en;
+                            let mut lim_cc = tonex.out_lim_ceil_cc;
+                            let lim_prev = lim_cc;
+                            let lim_fmt = |cc: u8| format!("{:.1} dB", tonex_out::out_lim_ceil_db(cc));
+                            adaptive::row(ui, |ui| {
+                                left_label(ui, 128.0, RichText::new("Output Limiter").size(12.0));
+                                if ui
+                                    .checkbox(&mut lim_en, "Global")
+                                    .on_hover_text("Transparent stereo-linked peak limiter after Master Volume (persisted globally across all 16 presets, without using an FX slot)")
+                                    .changed()
+                                {
+                                    out.push(Intent::Tonex(TonexIntent::SetCc {
+                                        cc: tonex_out::PARAM_OUT_LIM_EN,
+                                        value: if lim_en { 127 } else { 0 },
+                                    }));
+                                }
+                                ui.add_enabled_ui(lim_en, |ui| {
+                                    let mut lr = ui
+                                        .add(rig::primary_slider(ui, &mut lim_cc, 0..=127).show_value(false))
+                                        .on_hover_text("Output Limiter ceiling (-12.7 to 0.0 dBFS in 0.1 dB steps · double-click: -1.0 dB · CC 43)");
+                                    rig::reset_on_double_click(ui, &mut lr, &mut lim_cc, tonex_out::DEFAULT_OUT_LIM_CEIL_CC);
+                                    apply_wheel_u8_distinct(ui, &mut lr, &mut lim_cc, 0..=127, lim_fmt);
+                                    rig::typable_u8(ui, "out_lim_ceil", 64.0, &mut lim_cc, 0..=127, lim_fmt, |t: String| {
+                                        RichText::new(t).monospace().size(11.5).color(theme::MUTED)
+                                    });
+                                    if lim_cc != lim_prev {
+                                        out.push(Intent::Tonex(TonexIntent::SetCc {
+                                            cc: tonex_out::PARAM_OUT_LIM_CEIL,
+                                            value: lim_cc,
+                                        }));
+                                    }
+                                });
+                                if lim_en {
+                                    let gr = tonex.out_lim_gr_db;
+                                    let (slot, _) = ui.allocate_exact_size(egui::vec2(52.0, 14.0), egui::Sense::hover());
+                                    let mrect = egui::Rect::from_center_size(slot.center(), egui::vec2(slot.width(), 6.0));
+                                    let p = ui.painter();
+                                    p.rect_filled(mrect, 2.0, theme::BG);
+                                    let frac = (gr / 12.0).clamp(0.0, 1.0);
+                                    if frac > 0.01 {
+                                        let w = mrect.width() * frac;
+                                        let col = if gr >= 6.0 { theme::ERR } else { theme::WARN };
+                                        p.rect_filled(
+                                            egui::Rect::from_min_size(egui::pos2(mrect.max.x - w, mrect.min.y), egui::vec2(w, mrect.height())),
+                                            2.0,
+                                            col,
+                                        );
+                                    }
+                                    let gr_txt = if gr >= 0.2 { format!("GR -{gr:.1} dB") } else { "GR 0.0 dB".to_string() };
+                                    ui.label(
+                                        RichText::new(gr_txt)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(if gr >= 0.2 { theme::WARN } else { theme::MUTED }),
+                                    );
+                                }
+                            });
+                        });
+                        if !lim_supported {
+                            ui.label(
+                                RichText::new("Needs pedal firmware v1.3.60: update the firmware for the global Output Limiter.")
+                                    .size(11.0)
+                                    .color(theme::WARN),
+                            );
+                        }
                     });
             };
             let show_alt_col = |ui: &mut egui::Ui, out: &mut Vec<Intent>| {
@@ -3219,7 +3457,7 @@ fn output_inspector_card(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("ALTERNATIVE PC OUTPUTS (MIRROR & RE-AMP)")
+                            RichText::new("ALTERNATIVE OUTPUTS (MIRROR & RE-AMP)")
                                 .strong()
                                 .size(11.0)
                                 .color(theme::CYAN),
@@ -3423,7 +3661,14 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
                     .and_then(|cp| std::path::Path::new(cp).file_stem().and_then(|s| s.to_str()))
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .unwrap_or_else(|| "Factory A2-Lite".into())
+                    .or_else(|| (!p.nam1_name.is_empty()).then(|| p.nam1_name.clone()))
+                    .unwrap_or_else(|| {
+                        if tonex.is_connected() && tonex.nam1_ready {
+                            "Loaded on pedal".into()
+                        } else {
+                            "Factory A2-Lite".into()
+                        }
+                    })
             }
         }
         FX_NAM2 => {
@@ -3431,7 +3676,13 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
                 amp_short_name(fb.model).to_string()
             } else {
                 let p = tonex.current_preset();
-                if !p.nam2_name.is_empty() { p.nam2_name.clone() } else if tonex.nam2_ready { "NAM 2 Loaded".into() } else { "NAM 2 / Amp 2".into() }
+                if !p.nam2_name.is_empty() {
+                    p.nam2_name.clone()
+                } else if tonex.nam2_ready {
+                    "Loaded on pedal".into()
+                } else {
+                    "NAM 2 / Amp 2".into()
+                }
             }
         }
         FX_CAB1 | FX_CAB2 => {
@@ -4155,6 +4406,10 @@ Saved: {}", if on { "ON" } else { "Bypassed" }),
                                     let fname = std::path::Path::new(p).file_name().and_then(|s| s.to_str()).unwrap_or(p);
                                     inline_label(ui, RichText::new(format!("Capture: {fname}")).size(11.0).color(theme::MUTED))
                                         .on_hover_text(p);
+                                } else if !preset.nam1_name.is_empty() {
+                                    inline_label(ui, RichText::new(format!("Capture: {} (on pedal)", preset.nam1_name)).size(11.0).color(theme::OK));
+                                } else if tonex.is_connected() && tonex.nam1_ready {
+                                    inline_label(ui, RichText::new("Capture loaded on pedal").size(11.0).color(theme::OK));
                                 } else {
                                     inline_label(ui, RichText::new("Built-in Factory A2-Lite capture").size(11.0).color(theme::MUTED));
                                 }

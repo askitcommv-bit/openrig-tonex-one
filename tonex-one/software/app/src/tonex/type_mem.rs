@@ -172,7 +172,10 @@ impl TonexManager {
 
     /// The connected pedal switches types and keeps their memory.
     pub(super) fn pedal_types(&self) -> bool {
-        self.device.is_some() && self.fw_ver.is_some() && self.pedal_fw().type_switch()
+        self.device.is_some()
+            && !self.is_browsing_other_setlist()
+            && self.fw_ver.is_some()
+            && self.pedal_fw().type_switch()
     }
 
     /// Switches `block` to `model` on the pedal (`by_category`: the type of that category the block

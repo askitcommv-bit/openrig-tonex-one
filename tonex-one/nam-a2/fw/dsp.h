@@ -134,6 +134,8 @@ typedef struct {
     uint8_t    out_usb_g;       /* v1.3.51: Global USB mode (OUT_AMP..OUT_OFF) */
     uint8_t    out_hp_g;        /* v1.3.51: Global Headphones mode (OUT_AMP..OUT_OFF) */
     uint8_t    hp_mix_usb;      /* v1.3.51: 1 = computer playback plays on the headphones (default) */
+    uint8_t    out_lim_en;      /* v1.3.60 (#46): 1 = Global stereo-linked Output Limiter enabled */
+    uint8_t    out_lim_ceil_cc; /* v1.3.60 (#46): 0..127 -> -12.7..0.0 dBFS (default 117 = -1.0 dB) */
     uint8_t    test_riff;       /* v1.3.51: live-only internal test riff (was route_mode 2) */
     uint8_t    trails_en;       /* 1 = Delay & Reverb Spillover/Trails + Gapless switching (default ON) */
     uint8_t    tuner_hold_en;     /* 1 = Hold Stomp 3.0s runs stomp_hold_action (CC 31, default ON) */
@@ -311,6 +313,17 @@ dsp_state_t *dsp_state(void);
 
 /* Read and reset peak-hold meters since last call (for 25 fps USB MIDI meter telemetry) */
 void dsp_take_peaks(float *in_pk_out, float *out_pk_out);
+/* Read and reset post-block output peak-hold meters for each chain block (0..FX_NUM_BLOCKS-1). */
+void dsp_take_block_peaks(float blk_pk_out[FX_NUM_BLOCKS]);
+/* Global Output Limiter (v1.3.60, #46): configure and read/reset min gain (1.0 = no reduction). */
+COLD_TEXT void dsp_set_out_limiter(uint8_t en, uint8_t ceil_cc);
+COLD_TEXT float dsp_take_out_lim_min_g(void);
+
+/* Per-slot asset readback (v1.3.60, #45): kind 0=NAM1, 1=NAM2, 2=CAB1 IR, 3=CAB2 IR. */
+COLD_TEXT int dsp_get_slot_asset_info(int slot, uint8_t kind, uint8_t *flags_out,
+                                      uint32_t *len_out, float *scale_out, char name_out[24]);
+COLD_TEXT int dsp_read_slot_asset_chunk(int slot, uint8_t kind, uint32_t off,
+                                        uint32_t len, uint8_t *dst);
 
 /* USB Audio callbacks */
 void dsp_on_usb_audio_rx(const int16_t *stereo_in, int num_frames);

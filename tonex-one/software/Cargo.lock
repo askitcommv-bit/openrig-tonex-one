@@ -901,8 +901,6 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.31.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "910906e3f042ea6d2378ec12a6fd07698e14ddae68aed2d819ffe944a73aab9e"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2245,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "openrig-core"
-version = "1.31.0"
+version = "1.33.3"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -2265,6 +2263,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "openrig-device"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "openrig-driver-tonex-one"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "openrig-audio",
+ "openrig-device",
+ "openrig-fx",
+ "pod-midi",
+ "serde",
+ "serde_json",
+ "tonex-sdp",
+]
+
+[[package]]
 name = "openrig-fx"
 version = "0.2.0"
 dependencies = [
@@ -2278,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "openrig-midi"
-version = "0.7.0"
+version = "0.7.3"
 dependencies = [
  "dispatch2",
  "jni 0.21.1",
@@ -2303,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "openrig-tonex-android"
-version = "1.4.90"
+version = "1.4.96"
 dependencies = [
  "android_logger",
  "eframe",
@@ -2469,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "pod-device"
-version = "1.4.90"
+version = "1.4.96"
 dependencies = [
  "anyhow",
  "serde",
@@ -2479,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "pod-midi"
-version = "1.4.90"
+version = "1.4.96"
 dependencies = [
  "anyhow",
  "midir",
@@ -2491,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "pod-store"
-version = "1.4.90"
+version = "1.4.96"
 
 [[package]]
 name = "pod-tone3000"
@@ -3238,7 +3259,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonex-one-software"
-version = "1.4.90"
+version = "1.4.96"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3257,7 +3278,7 @@ dependencies = [
 
 [[package]]
 name = "tonex-sdp"
-version = "1.4.90"
+version = "1.4.96"
 dependencies = [
  "anyhow",
  "libc",

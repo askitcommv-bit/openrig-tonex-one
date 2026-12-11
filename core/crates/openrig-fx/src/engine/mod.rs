@@ -20,7 +20,9 @@
 #![allow(clippy::approx_constant)] // firmware literals (6.2831853f) kept as written
 
 pub mod effect;
+pub mod spectrum;
 mod update;
+pub use spectrum::{SpectrumCapture, SpectrumTap, SPECTRUM_BANDS};
 pub use update::Update;
 pub use crate::dsp::looper::{Looper, TunerMuteMode};
 use crate::dsp::tuner::{Tuner, TunerHandle};
@@ -285,6 +287,8 @@ pub struct EngineHandle {
     pub telemetry: Arc<Telemetry>,
     /// The tuner's reading (lock-free).
     pub tuner: TunerHandle,
+    /// Shared live 64-band EQ spectrum tap (lock-free target, non-blocking handoff).
+    spectrum: Arc<SpectrumTap>,
 }
 
 impl EngineHandle {
@@ -367,6 +371,16 @@ impl EngineHandle {
         self.send(Cmd::InputGain(10f32.powf(db / 20.0)));
     }
 
+    /// Select which block `uid` to tap for live 64-band In/Out EQ spectrum (`None` disables).
+    pub fn spectrum_block(&self, uid: Option<u32>) {
+        self.spectrum.set_target(uid);
+    }
+
+    /// Run the 2048-point Hann FFT off the audio thread and return `(uid, in_db, out_db)` when ready.
+    pub fn poll_spectrum(&self) -> Option<(u32, [f32; SPECTRUM_BANDS], [f32; SPECTRUM_BANDS])> {
+        self.spectrum.poll_bands()
+    }
+
     /// Drops what the audio thread handed back. Call every UI frame.
     pub fn collect(&self) -> usize {
         let mut n = 0;
@@ -431,6 +445,8 @@ pub struct ChainEngine {
     fifo_in: Vec<[f32; 2]>,
     fifo_out: Vec<[f32; 2]>,
     fifo_fill: usize,
+    spec_tap: Arc<SpectrumTap>,
+    spec_cap: SpectrumCapture,
     /// Device <-> 48 kHz (any device rate and block size), made when a stream starts.
     #[cfg(feature = "audio")]
     bridge: Option<Box<crate::resample::Bridge>>,
@@ -444,6 +460,7 @@ impl ChainEngine {
         let telemetry = Arc::new(Telemetry::default());
         let tuner = Tuner::new();
         let tuner_handle = tuner.handle();
+        let spec_tap = Arc::new(SpectrumTap::new());
         let empty = Box::new(Compiled { nodes: Vec::with_capacity(MAX_BLOCKS), split: SplitCfg::default(), volume: 64 });
         let e = Self {
             rx,
@@ -481,10 +498,12 @@ impl ChainEngine {
             fifo_in: vec![[0.0; 2]; BLOCK],
             fifo_out: vec![[0.0; 2]; BLOCK],
             fifo_fill: 0,
+            spec_tap: spec_tap.clone(),
+            spec_cap: SpectrumCapture::new(),
             #[cfg(feature = "audio")]
             bridge: None,
         };
-        (e, EngineHandle { tx, garbage: grx, telemetry, tuner: tuner_handle })
+        (e, EngineHandle { tx, garbage: grx, telemetry, tuner: tuner_handle, spectrum: spec_tap })
     }
 
     fn give_back(&self, g: Garbage) {
@@ -781,16 +800,32 @@ impl ChainEngine {
         let mut tracks = false;
         if run_rig {
             let split = self.chain.split;
-            let (buf_l, buf_r, pb_l, pb_r, tmp_l, tmp_r) =
-                (&mut self.buf_l, &mut self.buf_r, &mut self.pb_l, &mut self.pb_r, &mut self.tmp_l, &mut self.tmp_r);
+            let (buf_l, buf_r, pb_l, pb_r, tmp_l, tmp_r, spec_cap, spec_tap) = (
+                &mut self.buf_l,
+                &mut self.buf_r,
+                &mut self.pb_l,
+                &mut self.pb_r,
+                &mut self.tmp_l,
+                &mut self.tmp_r,
+                &mut self.spec_cap,
+                &self.spec_tap,
+            );
             let nodes = &mut self.chain.nodes;
             if !split.enabled {
                 for n in nodes.iter_mut() {
+                    let tapped = spec_cap.tap_in(n.uid, spec_tap, buf_l, buf_r);
                     tracks |= run_node(n, buf_l, buf_r, tmp_l, tmp_r, &pre_env, &mut pre_faded, &ctx, &tail_ctx, trails);
+                    if tapped {
+                        spec_cap.tap_out(n.uid, spec_tap, buf_l, buf_r);
+                    }
                 }
             } else {
                 for n in nodes.iter_mut().filter(|n| n.lane == Lane::Pre) {
+                    let tapped = spec_cap.tap_in(n.uid, spec_tap, buf_l, buf_r);
                     tracks |= run_node(n, buf_l, buf_r, tmp_l, tmp_r, &pre_env, &mut pre_faded, &ctx, &tail_ctx, trails);
+                    if tapped {
+                        spec_cap.tap_out(n.uid, spec_tap, buf_l, buf_r);
+                    }
                 }
                 // Split: Y (both paths get everything) or a complementary crossover (lows → A).
                 if !split.crossover {
@@ -816,11 +851,19 @@ impl ChainEngine {
                 }
                 let pf_split = pre_faded;
                 for n in nodes.iter_mut().filter(|n| n.lane == Lane::A) {
+                    let tapped = spec_cap.tap_in(n.uid, spec_tap, buf_l, buf_r);
                     tracks |= run_node(n, buf_l, buf_r, tmp_l, tmp_r, &pre_env, &mut pre_faded, &ctx, &tail_ctx, trails);
+                    if tapped {
+                        spec_cap.tap_out(n.uid, spec_tap, buf_l, buf_r);
+                    }
                 }
                 let mut pf_b = pf_split;
                 for n in nodes.iter_mut().filter(|n| n.lane == Lane::B) {
+                    let tapped = spec_cap.tap_in(n.uid, spec_tap, pb_l, pb_r);
                     tracks |= run_node(n, pb_l, pb_r, tmp_l, tmp_r, &pre_env, &mut pf_b, &ctx, &tail_ctx, trails);
+                    if tapped {
+                        spec_cap.tap_out(n.uid, spec_tap, pb_l, pb_r);
+                    }
                 }
                 if pre_faded && !pf_b {
                     apply_env(pb_l, pb_r, &pre_env);
@@ -853,7 +896,11 @@ impl ChainEngine {
                     buf_r[i] = ar * ar_g + br * br_g;
                 }
                 for n in nodes.iter_mut().filter(|n| n.lane == Lane::Post) {
+                    let tapped = spec_cap.tap_in(n.uid, spec_tap, buf_l, buf_r);
                     tracks |= run_node(n, buf_l, buf_r, tmp_l, tmp_r, &pre_env, &mut pre_faded, &ctx, &tail_ctx, trails);
+                    if tapped {
+                        spec_cap.tap_out(n.uid, spec_tap, buf_l, buf_r);
+                    }
                 }
             }
             if !pre_faded {

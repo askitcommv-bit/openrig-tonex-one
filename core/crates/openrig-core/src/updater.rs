@@ -104,6 +104,70 @@ pub fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Num(u32),
+    Text(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => a.cmp(b),
+            (Self::Num(_), Self::Text(_)) => std::cmp::Ordering::Less,
+            (Self::Text(_), Self::Num(_)) => std::cmp::Ordering::Greater,
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Full SemVer 2.0 comparison supporting prerelease/testing tags (`2.0.0-t000 < 2.0.0-t001 < 2.0.0`).
+/// A production release (no `-prerelease` suffix) always sorts strictly higher than any prerelease
+/// with the same `(major, minor, patch)`.
+pub fn compare_semver_str(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let parse_full = |s: &str| -> Option<((u32, u32, u32), Option<Vec<PreIdent>>)> {
+        let core = parse_semver(s)?;
+        let trimmed = s.trim();
+        let stripped = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        let without_build = stripped.split('+').next().unwrap_or("");
+        let pre = without_build.split_once('-').map(|(_, p)| {
+            p.split('.')
+                .map(|seg| match seg.parse::<u32>() {
+                    Ok(n) if !seg.starts_with('0') || seg == "0" => PreIdent::Num(n),
+                    _ => PreIdent::Text(seg.to_ascii_lowercase()),
+                })
+                .collect::<Vec<_>>()
+        });
+        Some((core, pre))
+    };
+
+    let (ca, pa) = parse_full(a)?;
+    let (cb, pb) = parse_full(b)?;
+    match ca.cmp(&cb) {
+        std::cmp::Ordering::Equal => match (pa, pb) {
+            (None, None) => Some(std::cmp::Ordering::Equal),
+            (None, Some(_)) => Some(std::cmp::Ordering::Greater),
+            (Some(_), None) => Some(std::cmp::Ordering::Less),
+            (Some(ia), Some(ib)) => Some(ia.cmp(&ib)),
+        },
+        ord => Some(ord),
+    }
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current` under SemVer 2.0 precedence.
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    compare_semver_str(candidate, current) == Some(std::cmp::Ordering::Greater)
+}
+
 /// Where a source-built copy of an app lives, so the Linux updater can rebuild it in place.
 /// Build it with [`source_build!`](crate::source_build) from the app crate and return it from
 /// [`RigModule::source_build`](crate::RigModule::source_build).
@@ -399,7 +463,7 @@ impl Updater {
         let busy = Arc::clone(&self.busy);
         let slug = self.config.repo_slug();
         let ua = self.config.user_agent.clone();
-        let cur_ver = self.config.current_version();
+        let cur_ver_str = self.config.current_version_str.clone();
 
         std::thread::spawn(move || {
             let outcome = fetch_latest_release(&slug, &ua);
@@ -410,7 +474,7 @@ impl Updater {
                     note: Some("No GitHub releases published yet.".into()),
                 },
                 Ok(LatestRelease::Found(info)) => {
-                    if info.version > cur_ver {
+                    if is_newer_version(&info.tag, &cur_ver_str) {
                         UpdateStatus::Available(info)
                     } else {
                         UpdateStatus::UpToDate {
@@ -1548,5 +1612,17 @@ mod tests {
             resolve_target_path(cur_custom, true, "OpenRig-v", "OpenRig-v1.2.1.exe");
         assert_eq!(dst2, cur_custom);
         assert!(!del2);
+    }
+
+    #[test]
+    fn prerelease_testing_builds_sort_strictly_below_production() {
+        assert!(is_newer_version("v2.0.0", "2.0.0-t000"));
+        assert!(is_newer_version("v2.0.0", "2.0.0-t999"));
+        assert!(is_newer_version("v2.0.0-t001", "2.0.0-t000"));
+        assert!(is_newer_version("v2.0.0-test.2", "2.0.0-test.1"));
+        assert!(is_newer_version("v2.0.0", "2.0.0-test.2"));
+        assert!(is_newer_version("v2.0.0-t000", "1.4.89"));
+        assert!(!is_newer_version("v2.0.0-t000", "2.0.0"));
+        assert!(!is_newer_version("v2.0.0", "2.0.0"));
     }
 }

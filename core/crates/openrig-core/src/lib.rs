@@ -31,10 +31,13 @@ pub mod meters;
 pub mod platform;
 pub mod press;
 pub mod rig;
+#[cfg(feature = "device")]
+pub mod rig_app;
 mod safe_area;
 pub mod shell;
 pub mod single_instance;
 mod shot;
+pub mod status_widgets;
 pub mod store;
 pub mod support;
 pub mod text_field;
@@ -48,6 +51,8 @@ pub mod window_state;
 
 pub use eframe;
 pub use openrig_audio;
+#[cfg(feature = "device")]
+pub use openrig_device;
 #[cfg(feature = "fx")]
 pub use openrig_fx;
 

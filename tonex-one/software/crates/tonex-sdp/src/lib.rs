@@ -23,8 +23,8 @@ pub const NAMB_ADDR: u32 = 0x2027_D000;
 /// OCRAM image must stay inside this window (fw link_fw.ld; v1.3.53+ uses its whole 136 KB flash
 /// slot). Past it is the USB DMA region.
 const OCRAM_IMAGE_MAX: usize = 0x2_2000;
-pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 3, 57);
-pub const BUNDLED_FW_VERSION: &str = "v1.3.57";
+pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 3, 60);
+pub const BUNDLED_FW_VERSION: &str = "v1.3.60";
 
 /// Compiled ToneX One Open Firmware binary (`nam-a2/fw/build/tonex_nam_a2.bin`) bundled in RAM.
 pub const BUNDLED_FW_BIN: &[u8] = include_bytes!("../../../assets/firmware/tonex_nam_a2.bin");

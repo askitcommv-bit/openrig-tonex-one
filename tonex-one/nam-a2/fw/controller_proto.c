@@ -50,6 +50,9 @@ COLD_RODATA static const uint8_t k_gate[128] = {
     [0x4F] = PRIV(1),  /* TEMPO (v1.3.52): BPM, tap, tempo sync */
     [0x51] = PRIV(0),  /* USB_AUDIO (v1.3.53): mode get / set, stream stats */
     [0x53] = PRIV(1),  /* SPECTRUM (v1.3.54): live spectrum of one block for the EQ graph */
+    [0x54] = PRIV(0),  /* FLUSH_PERSIST (v1.3.60): write RAM preset bank to QSPI flash once */
+    [0x55] = PRIV(1),  /* SLOT_ASSET_INFO (v1.3.60): names, lengths & scales of slot NAM1/2 & CAB1/2 */
+    [0x56] = PRIV(6),  /* SLOT_ASSET_READ (v1.3.60): stream compiled NAM weights / IR PCM off pedal */
     [0x7F] = PRIV(3),  /* "SDP" / "RUN" */
 };
 

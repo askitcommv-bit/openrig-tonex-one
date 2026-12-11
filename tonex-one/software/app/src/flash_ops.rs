@@ -545,28 +545,36 @@ fn wait_write_end(
     timeout: Duration,
     expected_sha: &[u8; 32],
     unlocked: &mut bool,
+    on_verify: Option<&mut dyn FnMut(u8)>,
 ) -> Result<[u8; 32], String> {
     while dev.poll().is_some() {}
     dev.flash_write_end(action)
         .map_err(|e| format!("Failed to finalize flash verification: {e}"))?;
     *unlocked = false;
 
+    let mut on_verify = on_verify;
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Some(TonexEvent::FlashWriteEndAck { ok, sha256 }) =
-            poll_flash(dev, Duration::from_millis(100))?
-        {
-            if !ok {
-                return Err("Pedal hardware SHA-256 verification failed.".into());
+        match poll_flash(dev, Duration::from_millis(100))? {
+            Some(TonexEvent::FlashVerifyProgress { pct, .. }) => {
+                if let Some(cb) = on_verify.as_mut() {
+                    cb(pct.min(100));
+                }
             }
-            if &sha256 != expected_sha {
-                return Err(format!(
-                    "Post-flash SHA-256 mismatch!\nExpected: {}\nReadback: {}",
-                    sha256_hex(expected_sha),
-                    sha256_hex(&sha256)
-                ));
+            Some(TonexEvent::FlashWriteEndAck { ok, sha256 }) => {
+                if !ok {
+                    return Err("Pedal hardware SHA-256 verification failed.".into());
+                }
+                if &sha256 != expected_sha {
+                    return Err(format!(
+                        "Post-flash SHA-256 mismatch!\nExpected: {}\nReadback: {}",
+                        sha256_hex(expected_sha),
+                        sha256_hex(&sha256)
+                    ));
+                }
+                return Ok(sha256);
             }
-            return Ok(sha256);
+            _ => {}
         }
     }
     Err("Timed out waiting for post-flash SHA-256 verification.".into())
@@ -617,7 +625,7 @@ fn run_install_worker(
         "Verifying SHA-256 & preserving presets…",
         "Checking firmware integrity on pedal flash",
     );
-    let verified_sha = wait_write_end(dev, 1, Duration::from_secs(15), &expected_sha, unlocked)?;
+    let verified_sha = wait_write_end(dev, 1, Duration::from_secs(15), &expected_sha, unlocked, None)?;
     let hex = sha256_hex(&verified_sha);
     let summary = format!(
         "Installed OpenRig {BUNDLED_FW_VERSION} ({:.1}s, {} written / {} skipped) — ready to play!",
@@ -769,7 +777,23 @@ fn run_restore_worker(
         "Verifying full-chip SHA-256…",
         "Confirming bit-exact factory restore before rebooting to stock",
     );
-    let verified_sha = wait_write_end(dev, 2, Duration::from_secs(25), &file_sha, unlocked)?;
+    let verify_started = Instant::now();
+    let mut on_verify_pct = |pct: u8| {
+        let secs = verify_started.elapsed().as_secs();
+        on_progress(
+            0.90 + 0.09 * (pct as f32 / 100.0),
+            &format!("Verifying full-chip SHA-256 ({pct}%)…"),
+            &format!("Confirming bit-exact factory restore ({secs}s)"),
+        );
+    };
+    let verified_sha = wait_write_end(
+        dev,
+        2,
+        Duration::from_secs(60),
+        &file_sha,
+        unlocked,
+        Some(&mut on_verify_pct),
+    )?;
     let hex = sha256_hex(&verified_sha);
     let summary = format!(
         "Factory stock firmware restored ({:.1}s, {} written / {} identical skipped) · Rebooting to stock IK firmware…",

@@ -63,6 +63,11 @@ impl Device {
             1
         }
     }
+
+    /// True for USB audio interfaces / headsets / accessories.
+    pub fn is_usb(&self) -> bool {
+        matches!(self.kind, ty::USB_DEVICE | ty::USB_HEADSET | ty::USB_ACCESSORY)
+    }
 }
 
 /// Raw facts read over JNI for one `AudioDeviceInfo`.

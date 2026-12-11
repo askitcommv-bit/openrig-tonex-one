@@ -1,0 +1,11 @@
+[package]
+name = "openrig-device"
+description = "Hardware-agnostic device driver boundary for OpenRig: Driver/Session traits, binary Capabilities, device-neutral RigState, commands/events, preset translation, device selection/fallback registry, and conformance testkit"
+edition.workspace = true
+version = "0.1.0"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

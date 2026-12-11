@@ -243,6 +243,8 @@ impl CoreShell {
         let touch = crate::layout::get(ctx).touch;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             self.footer_links_rtl(ui, ctx);
+            ui.separator();
+            crate::status_widgets::show_status_clock_and_battery(ui, None);
             if !touch {
                 ui.separator();
                 self.show_zoom_control(ui, ctx);
@@ -426,6 +428,57 @@ impl CoreShell {
             }
         }
         crate::layout::publish(ctx);
+        // Ctrl + scroll wheel zooms the UI in 10% steps (like browsers/IDEs), matching Ctrl +/-/0.
+        if !self.capturing {
+            let mut wheel_steps = 0i32;
+            let mut point_delta = 0.0f32;
+            ctx.input_mut(|i| {
+                let mut kept = Vec::with_capacity(i.events.len());
+                for ev in i.events.drain(..) {
+                    match ev {
+                        egui::Event::MouseWheel { unit, delta, modifiers }
+                            if modifiers.ctrl || modifiers.command =>
+                        {
+                            let d = if delta.y.abs() >= delta.x.abs() { delta.y } else { delta.x };
+                            if d != 0.0 {
+                                match unit {
+                                    egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                        wheel_steps += d.signum() as i32;
+                                    }
+                                    egui::MouseWheelUnit::Point => {
+                                        point_delta += d;
+                                    }
+                                }
+                            }
+                        }
+                        other => kept.push(other),
+                    }
+                }
+                i.events = kept;
+                if wheel_steps != 0 || point_delta != 0.0 {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                    i.raw_scroll_delta = egui::Vec2::ZERO;
+                }
+            });
+            if point_delta != 0.0 {
+                let acc_id = egui::Id::new("openrig_ctrl_wheel_zoom_acc");
+                let mut acc: f32 = ctx.data(|d| d.get_temp(acc_id).unwrap_or(0.0)) + point_delta;
+                const POINT_STEP: f32 = 40.0;
+                while acc >= POINT_STEP {
+                    wheel_steps += 1;
+                    acc -= POINT_STEP;
+                }
+                while acc <= -POINT_STEP {
+                    wheel_steps -= 1;
+                    acc += POINT_STEP;
+                }
+                ctx.data_mut(|d| d.insert_temp(acc_id, acc));
+            }
+            if wheel_steps != 0 {
+                let cur = ui_prefs::get(ctx).zoom;
+                ui_prefs::set_zoom(ctx, cur + wheel_steps as f32 * 0.1);
+            }
+        }
         // Ctrl − / + / 0 (egui's own zoom keys) change the zoom: keep it in range and remember it.
         let zoom = ctx.zoom_factor();
         if !self.capturing && (zoom - ui_prefs::get(ctx).zoom).abs() > 0.001 {
@@ -454,7 +507,7 @@ impl CoreShell {
         let col = if pct == 100 { theme::MUTED } else { theme::CYAN };
         let btn = ui
             .add(egui::Button::new(RichText::new(format!("Zoom {pct}%")).size(11.5).color(col)).frame(false))
-            .on_hover_text("Make everything smaller or larger (Ctrl − / Ctrl + / Ctrl 0). Remembered.");
+            .on_hover_text("Make everything smaller or larger (Ctrl + scroll / Ctrl - / Ctrl + / Ctrl 0). Remembered.");
         let popup = ui.make_persistent_id("openrig_zoom_popup");
         if btn.clicked() {
             ui.memory_mut(|m| m.toggle_popup(popup));
@@ -644,10 +697,13 @@ impl<R: RigModule> eframe::App for OpenRigHost<R> {
 /// update checks, and hosts the module's UI + shared modals.
 pub fn run_app<R: RigModule>(viewport_size_override: Option<[f32; 2]>) -> eframe::Result {
     let meta = R::meta();
-    let Some(_single_instance) =
-        single_instance::acquire(&meta.single_instance_mutex, &meta.window_title_match)
-    else {
-        return Ok(());
+    let _single_instance = if meta.single_instance_mutex.is_empty() {
+        None
+    } else {
+        match single_instance::acquire(&meta.single_instance_mutex, &meta.window_title_match) {
+            Some(g) => Some(g),
+            None => return Ok(()),
+        }
     };
 
     let mut base_vp = egui::ViewportBuilder::default()

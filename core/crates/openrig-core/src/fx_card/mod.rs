@@ -68,6 +68,9 @@ pub struct CardCtx<'a> {
     pub families: &'a [Family],
     /// Offer TONE3000 next to the NAM and IR loaders.
     pub tone3000: bool,
+    /// Optional live 64-band EQ spectrum feed (`Some(feed)` draws the live In / Out signal behind
+    /// the EQ curve and graphic faders; `None` hides the live-signal picker).
+    pub spectrum: Option<Option<crate::views::eq_spectrum::SpectrumFeed<'a>>>,
 }
 
 /// Live values from the engine.
@@ -356,7 +359,7 @@ impl<'a> Card<'a> {
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        crate::adaptive::row(ui, |ui| {
             ui.spacing_mut().interact_size.y = 26.0;
             let type_picker = self.ctx.families.len() > 1;
             let changes = self.ctx.saved.map(|s| changes::list(self.block, s, self.spec, self.ctx.lanes)).unwrap_or_default();

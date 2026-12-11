@@ -48,7 +48,7 @@ pub use backend::{realtime_status, RealtimeStatus};
 pub mod android {
     pub use crate::backend::aaudio::{
         open_app_settings, record_permission, record_permission_granted, request_record_permission,
-        set_activity, RecordPermission, StreamStats,
+        set_activity, set_permission_handlers, RecordPermission, StreamStats,
     };
 }
 pub use bridge::{DualRigBridge, DualRigConfig, DualRigTelemetry};

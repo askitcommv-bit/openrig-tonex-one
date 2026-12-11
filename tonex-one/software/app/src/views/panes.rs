@@ -50,13 +50,17 @@ pub struct Chrome {
     pub presets_drawer: bool,
     /// The "more" sheet (MIDI, firmware, updates, interface size, about) is open.
     pub more_open: bool,
+    /// The standalone Bluetooth LE MIDI modal is open.
+    pub bluetooth_open: bool,
 }
 
 impl Chrome {
-    /// Android's Back inside the editor: closes the sheet or the drawer, or goes from a block's
-    /// settings back to the chain. `false` when there's nothing to go back from.
+    /// Android's Back inside the editor: closes the Bluetooth modal, sheet, or drawer, or goes
+    /// from a block's settings back to the chain. `false` when there's nothing to go back from.
     pub fn back(&mut self, layout: Layout) -> bool {
-        if self.more_open {
+        if self.bluetooth_open {
+            self.bluetooth_open = false;
+        } else if self.more_open {
             self.more_open = false;
         } else if self.presets_drawer {
             self.presets_drawer = false;
@@ -128,9 +132,13 @@ pub fn show_editor(
                 Pane::Presets => tonex_view::library_body(ui, shell, layout, tonex, midi, out),
                 Pane::Chain => {
                     let from = out.len();
-                    egui::ScrollArea::vertical().id_salt("tonex_phone_chain").auto_shrink([false, false]).show(ui, |ui| {
-                        tonex_view::show_workspace(ui, ctx, layout, WorkspacePane::Chain, tonex, midi, out);
-                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("tonex_phone_chain")
+                        .enable_scrolling(!openrig_core::rig::touch_drag_active(ctx))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            tonex_view::show_workspace(ui, ctx, layout, WorkspacePane::Chain, tonex, midi, out);
+                        });
                     // A tapped block opens its settings.
                     if out[from..].iter().any(|i| matches!(i, Intent::Tonex(TonexIntent::SelectNode(_)))) {
                         chrome.pane = Pane::Edit;

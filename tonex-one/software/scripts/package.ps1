@@ -25,11 +25,11 @@ $dist = Get-ReleaseDistDir -Root $root
 $out = Join-Path $dist "OpenRig-for-ToneX-One-v$version.exe"
 if (Test-Path $out) { throw "Refusing to overwrite existing $out - bump version in Cargo.toml first." }
 
-$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
 $built = Join-Path $targetDir "release\tonex-one-software.exe"
 
 Set-ReleasePathRemap -Workspace $workspace
-cargo build --release -p tonex-one-software
+cargo build --release -p tonex-one-software --bin tonex-one-software
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 if (-not (Test-Path $built)) { throw "Expected built binary at $built" }
 Assert-NoLocalPaths -Binary $built -Workspace $workspace

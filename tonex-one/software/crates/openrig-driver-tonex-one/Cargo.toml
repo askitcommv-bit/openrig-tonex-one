@@ -1,0 +1,16 @@
+[package]
+name = "openrig-driver-tonex-one"
+description = "Headless openrig-device driver for ToneX One (Open NAM A2-Lite firmware + SDP loader)"
+edition.workspace = true
+version = "0.1.0"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+openrig-audio.workspace = true
+openrig-device.workspace = true
+openrig-fx.workspace = true
+pod-midi.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tonex-sdp.workspace = true

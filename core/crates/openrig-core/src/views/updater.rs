@@ -96,18 +96,67 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
     #[cfg(target_os = "android")]
     let needs_permission = updater.needs_install_permission();
 
+    let layout = crate::layout::get(ctx);
+    let touch = layout.touch;
+    let btn_h = if touch { 40.0 } else { 28.0 };
+
     let mut open = updater.open;
-    let mut close_clicked = false;
+    let mut close_clicked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let mut action = None;
 
-    crate::adaptive::sheet_window(crate::layout::get(ctx), ctx, egui::Window::new("OpenRig Updater — by askit.fun")
-        .open(&mut open)
+    // Dimmed clickable backdrop: tapping/clicking outside closes the updater easily on touch.
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("updater_modal_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+            );
+            if resp.clicked() {
+                close_clicked = true;
+            }
+        });
+
+    let mut win = egui::Window::new("OpenRig Updater - by askit.fun")
+        .id(egui::Id::new("openrig_updater_window"))
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(card_w + 24.0))
+        .default_width(card_w + 24.0);
+    if touch {
+        win = win.title_bar(false);
+    } else {
+        win = win.open(&mut open);
+    }
+
+    crate::adaptive::sheet_window(layout, ctx, win)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
+
+            if touch {
+                ui.horizontal(|ui| {
+                    ui.set_min_width(card_w);
+                    ui.label(
+                        RichText::new("OpenRig Updater")
+                            .strong()
+                            .size(16.0)
+                            .color(theme::TEXT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new("Close").min_size(Vec2::new(88.0, btn_h)))
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            }
 
             card(
                 ui,
@@ -538,7 +587,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
             ui.horizontal(|ui| {
                 ui.set_min_width(card_w);
                 if ui
-                    .add(egui::Button::new("View on GitHub").min_size(Vec2::new(112.0, 28.0)))
+                    .add(egui::Button::new("View on GitHub").min_size(Vec2::new(112.0, btn_h)))
                     .on_hover_text(&github_url)
                     .clicked()
                 {
@@ -547,7 +596,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add(egui::Button::new("Close").min_size(Vec2::new(72.0, 28.0)))
+                        .add(egui::Button::new("Close").min_size(Vec2::new(if touch { 88.0 } else { 72.0 }, btn_h)))
                         .clicked()
                     {
                         close_clicked = true;
@@ -561,7 +610,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                                     .color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(0x19, 0x6f, 0x8a))
-                            .min_size(Vec2::new(148.0, 28.0));
+                            .min_size(Vec2::new(148.0, btn_h));
                             if ui.add(dl_btn).clicked() {
                                 action = Some(UpdaterAction::DownloadAndInstall);
                             }
@@ -571,14 +620,14 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                                 RichText::new("Restart to update").strong().color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(0x1b, 0x6f, 0x4b))
-                            .min_size(Vec2::new(148.0, 28.0));
+                            .min_size(Vec2::new(148.0, btn_h));
                             if ui.add(restart_btn).clicked() {
                                 action = Some(UpdaterAction::RestartToUpdate);
                             }
                         }
                         UpdateStatus::Building { .. } => {
                             if ui
-                                .add(egui::Button::new("Cancel build").min_size(Vec2::new(104.0, 28.0)))
+                                .add(egui::Button::new("Cancel build").min_size(Vec2::new(104.0, btn_h)))
                                 .on_hover_text("Stop the build. The running app is untouched; you can update again later.")
                                 .clicked()
                             {
@@ -590,7 +639,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                                 RichText::new(&a.label).strong().color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(0x8a, 0x5c, 0x14))
-                            .min_size(Vec2::new(148.0, 28.0));
+                            .min_size(Vec2::new(148.0, btn_h));
                             if ui.add(anyway_btn).on_hover_text(&a.hint).clicked() {
                                 action = Some(UpdaterAction::UpdateAnyway);
                             }
@@ -603,7 +652,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                                 RichText::new("Check Now").strong().color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(0x28, 0x35, 0x42))
-                            .min_size(Vec2::new(96.0, 28.0));
+                            .min_size(Vec2::new(96.0, btn_h));
                             if ui.add(check_btn).clicked() {
                                 action = Some(UpdaterAction::CheckNow);
                             }
@@ -614,7 +663,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                         #[cfg(target_os = "android")]
                         UpdateStatus::Downloading { .. } => {
                             if ui
-                                .add(egui::Button::new("Cancel").min_size(Vec2::new(84.0, 28.0)))
+                                .add(egui::Button::new("Cancel").min_size(Vec2::new(84.0, btn_h)))
                                 .on_hover_text("Stop the download. Nothing is installed; you can update later.")
                                 .clicked()
                             {
@@ -630,13 +679,13 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                             };
                             let btn = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
                                 .fill(Color32::from_rgb(0x1b, 0x6f, 0x4b))
-                                .min_size(Vec2::new(120.0, 28.0));
+                                .min_size(Vec2::new(120.0, btn_h));
                             if ui.add(btn).clicked() {
                                 action = Some(act);
                             }
                             if needs_permission
                                 && ui
-                                    .add(egui::Button::new("Cancel").min_size(Vec2::new(72.0, 28.0)))
+                                    .add(egui::Button::new("Cancel").min_size(Vec2::new(72.0, btn_h)))
                                     .on_hover_text("Don't install now. You can update later.")
                                     .clicked()
                             {
@@ -654,7 +703,7 @@ pub fn show(ctx: &egui::Context, updater: &mut Updater) -> Option<UpdaterAction>
                             };
                             let btn = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
                                 .fill(Color32::from_rgb(0x28, 0x35, 0x42))
-                                .min_size(Vec2::new(96.0, 28.0));
+                                .min_size(Vec2::new(96.0, btn_h));
                             if ui.add(btn).clicked() {
                                 action = Some(act);
                             }

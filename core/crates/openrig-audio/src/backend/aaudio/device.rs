@@ -11,7 +11,7 @@ use crate::types::Flow;
 use jni::objects::{GlobalRef, JIntArray, JObject, JObjectArray, JString, JValue};
 use jni::{JNIEnv, JavaVM};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 const GET_DEVICES_INPUTS: i32 = 1;
 const GET_DEVICES_OUTPUTS: i32 = 2;
@@ -24,8 +24,15 @@ struct Java {
     audio: GlobalRef,
 }
 
+#[derive(Clone, Copy)]
+struct PermissionHandlers {
+    request: fn() -> anyhow::Result<()>,
+    open_settings: fn() -> anyhow::Result<()>,
+}
+
 static JAVA: OnceLock<Result<Java, String>> = OnceLock::new();
-static ACTIVITY: OnceLock<GlobalRef> = OnceLock::new();
+static ACTIVITY: RwLock<Option<GlobalRef>> = RwLock::new(None);
+static PERM_HANDLERS: RwLock<Option<PermissionHandlers>> = RwLock::new(None);
 /// Whether this run has shown Android's recording prompt.
 static ASKED: AtomicBool = AtomicBool::new(false);
 
@@ -87,8 +94,19 @@ pub unsafe fn set_activity(activity: *mut std::ffi::c_void) -> anyhow::Result<()
     let mut env = j.vm.attach_current_thread_permanently()?;
     let obj = JObject::from_raw(activity.cast());
     let global = env.new_global_ref(&obj).map_err(|e| anyhow::anyhow!(jerr(&mut env, e)))?;
-    let _ = ACTIVITY.set(global);
+    *ACTIVITY.write().unwrap_or_else(|e| e.into_inner()) = Some(global);
     Ok(())
+}
+
+/// Registers UI-thread-safe handlers for requesting `RECORD_AUDIO` and opening App Info settings
+/// (used by `openrig-core` so prompts always run on Android's main thread even when triggered from
+/// a Rust worker thread).
+pub fn set_permission_handlers(
+    request: fn() -> anyhow::Result<()>,
+    open_settings: fn() -> anyhow::Result<()>,
+) {
+    *PERM_HANDLERS.write().unwrap_or_else(|e| e.into_inner()) =
+        Some(PermissionHandlers { request, open_settings });
 }
 
 /// Whether the app may record (Android's "Microphone" permission, `RECORD_AUDIO`). Every capture
@@ -103,14 +121,21 @@ pub fn record_permission_granted() -> bool {
 }
 
 /// Shows Android's permission prompt for recording, if it isn't granted yet. Returns at once;
-/// poll [`record_permission_granted`] for the answer. Prompts through the activity from
-/// [`set_activity`], else the app context when that is an activity (android-activity's case).
+/// poll [`record_permission_granted`] for the answer. Prompts through the UI-thread bridge from
+/// [`set_permission_handlers`] when set, else the activity from [`set_activity`], else the app
+/// context when that is an activity.
 pub fn request_record_permission() -> anyhow::Result<()> {
     if record_permission_granted() {
         return Ok(());
     }
+    if let Some(h) = *PERM_HANDLERS.read().unwrap_or_else(|e| e.into_inner()) {
+        (h.request)()?;
+        ASKED.store(true, Ordering::Relaxed);
+        return Ok(());
+    }
+    let act_ref = ACTIVITY.read().unwrap_or_else(|e| e.into_inner()).clone();
     with_env(|env, j| {
-        let target = match ACTIVITY.get() {
+        let target = match act_ref.as_ref() {
             Some(a) => a.as_obj(),
             None if env.is_instance_of(j.context.as_obj(), "android/app/Activity")? => j.context.as_obj(),
             None => return Ok(false),
@@ -158,8 +183,12 @@ pub fn record_permission() -> RecordPermission {
 
 /// Opens Android's settings page for this app (Permissions is one tap from there). Returns at once.
 pub fn open_app_settings() -> anyhow::Result<()> {
+    if let Some(h) = *PERM_HANDLERS.read().unwrap_or_else(|e| e.into_inner()) {
+        return (h.open_settings)();
+    }
+    let act_ref = ACTIVITY.read().unwrap_or_else(|e| e.into_inner()).clone();
     with_env(|env, j| {
-        let ctx = match ACTIVITY.get() {
+        let ctx = match act_ref.as_ref() {
             Some(a) => a.as_obj(),
             None => j.context.as_obj(),
         };

@@ -144,6 +144,9 @@ pub fn drawer(ctx: &egui::Context, id: &str, open: &mut bool, width: f32, add_co
                     add_contents(ui);
                 });
         });
+    // Clicking the scrim to close promotes scrim's Area inside Order::Foreground; always keep
+    // the drawer panel strictly above the scrim so reopening never renders scrim on top.
+    ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, id.with("panel")));
 }
 
 /// A sheet that slides up from the bottom while `open` (at most 640 points wide, centred), over a
@@ -177,6 +180,9 @@ pub fn bottom_sheet(ctx: &egui::Context, id: &str, open: &mut bool, add_contents
                     egui::ScrollArea::vertical().max_height(max_h - 44.0).auto_shrink([false, true]).show(ui, add_contents);
                 });
         });
+    // Clicking the scrim to close promotes scrim's Area inside Order::Foreground; always keep
+    // the bottom sheet strictly above the scrim so reopening never renders scrim on top.
+    ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, id.with("panel")));
 }
 
 /// A dialog window as the layout wants it: on a compact window, a full-width sheet along the
@@ -251,10 +257,10 @@ pub fn fit_slider(ui: &mut egui::Ui, reserve: f32) {
     }
 }
 
-/// A row: wrapping on a phone (compact) so a line of choices never runs off the screen, a plain
-/// `ui.horizontal` elsewhere (unchanged).
+/// A row: wrapping on phones, tablets, foldables, and touch screens so a line of choices never
+/// runs off the screen; a plain `ui.horizontal` on expanded desktop windows (unchanged).
 pub fn row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
-    if crate::layout::get(ui.ctx()).compact() {
+    if !crate::layout::get(ui.ctx()).desktop() {
         ui.horizontal_wrapped(add)
     } else {
         ui.horizontal(add)

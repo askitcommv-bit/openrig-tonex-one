@@ -158,6 +158,9 @@ pub struct Chain {
     pub version: u32,
     #[serde(default)]
     pub name: String,
+    /// Optional player notes for this preset (song, capo, pickup, stage cues).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
     pub blocks: Vec<ChainBlock>,
     #[serde(default)]
     pub split: SplitCfg,
@@ -187,6 +190,7 @@ impl Default for Chain {
             format: FORMAT.into(),
             version: VERSION,
             name: String::new(),
+            notes: String::new(),
             blocks: Vec::new(),
             split: SplitCfg::default(),
             volume: 64,

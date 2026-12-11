@@ -2,7 +2,7 @@
 name = "openrig-core"
 description = "Hardware-agnostic OpenRig core: shell, theme, low-latency audio UI, GitHub auto-updater, askit.fun support wall, window state, single-instance guard, generic keyboard mapping, non-blocking file dialogs, and the Android runner"
 edition.workspace = true
-version = "1.31.0"
+version = "1.33.3"
 license.workspace = true
 
 [features]
@@ -11,10 +11,13 @@ fx = ["dep:openrig-fx"]
 # `files`: non-blocking file dialogs (`openrig_core::files`): rfd on desktop, the Storage Access
 # Framework on Android. Off by default so apps that don't use it don't build rfd.
 files = ["dep:rfd"]
+# `device`: unified hardware-agnostic RigApp shell over `openrig-device` drivers.
+device = ["dep:openrig-device"]
 
 [dependencies]
 openrig-audio.workspace = true
 openrig-midi.workspace = true
+openrig-device = { path = "../openrig-device", optional = true }
 openrig-fx = { path = "../openrig-fx", default-features = false, optional = true }
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 anyhow.workspace = true
@@ -34,6 +37,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",

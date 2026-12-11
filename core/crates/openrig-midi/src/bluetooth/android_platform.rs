@@ -3,8 +3,9 @@
 //! ports are [`AndroidMidi`](crate::android::AndroidMidi)'s `"<device id>:<port>"` ones.
 //!
 //! The Java helper is polled (it has no callbacks into Rust): links and sightings every
-//! [`POLL`]. Connecting works on a remembered address at any time, so no background scan is
-//! needed to reconnect: the worker retries with back-off instead.
+//! [`POLL`]. Phones rotate their BLE random address on restart, so [`Platform::connect_needs_sighting`]
+//! stays `true`: the worker runs a hardware-filtered BLE-MIDI background scan while a remembered
+//! controller is missing and reconnects by exact name whenever an address rotates.
 
 use super::platform::{Platform, PlatformEvent, PlatformTx};
 use super::{Adapter, Permission, Route};
@@ -24,6 +25,8 @@ pub(crate) struct AndroidBt {
     wanted: HashMap<String, Option<bt::LinkState>>,
     /// Connected but its ports weren't listed yet (Android lists them a moment later).
     pending_ports: HashSet<String>,
+    /// Last RSSI emitted per connected address.
+    last_rssi: HashMap<String, i16>,
     last_poll: Instant,
     /// A scan this platform started that Android hasn't ended.
     scan_started: bool,
@@ -31,7 +34,14 @@ pub(crate) struct AndroidBt {
 
 impl AndroidBt {
     pub fn new(tx: PlatformTx) -> Self {
-        AndroidBt { tx, wanted: HashMap::new(), pending_ports: HashSet::new(), last_poll: Instant::now() - POLL, scan_started: false }
+        AndroidBt {
+            tx,
+            wanted: HashMap::new(),
+            pending_ports: HashSet::new(),
+            last_rssi: HashMap::new(),
+            last_poll: Instant::now() - POLL,
+            scan_started: false,
+        }
     }
 
     fn ports_of(link: &bt::Link) -> Vec<String> {
@@ -83,12 +93,13 @@ impl Platform for AndroidBt {
     }
 
     fn connect_needs_sighting(&self) -> bool {
-        false
+        true
     }
 
     fn connect(&mut self, id: &str, name: &str, _low_latency: bool) {
         self.wanted.insert(id.to_string(), None);
         self.pending_ports.remove(id);
+        self.last_rssi.remove(id);
         if let Err(error) = bt::connect(id, name) {
             self.wanted.remove(id);
             (self.tx)(PlatformEvent::Failed { id: id.into(), error });
@@ -98,6 +109,7 @@ impl Platform for AndroidBt {
     fn disconnect(&mut self, id: &str) {
         self.wanted.remove(id);
         self.pending_ports.remove(id);
+        self.last_rssi.remove(id);
         bt::disconnect(id);
     }
 
@@ -137,13 +149,28 @@ impl Platform for AndroidBt {
                         self.pending_ports.remove(id);
                         crate::backend::ports_changed();
                         (self.tx)(PlatformEvent::Connected { id: id.clone(), name: link.name.clone(), route: Route::System, ports });
+                        if let Some(rssi) = link.rssi {
+                            self.last_rssi.insert(id.clone(), rssi);
+                            (self.tx)(PlatformEvent::Rssi { id: id.clone(), rssi });
+                        }
+                    }
+                }
+                bt::LinkState::Connected => {
+                    if let Some(rssi) = link.rssi {
+                        let emit = self.last_rssi.get(id).map_or(true, |&prev| (prev - rssi).abs() >= 2);
+                        if emit {
+                            self.last_rssi.insert(id.clone(), rssi);
+                            (self.tx)(PlatformEvent::Rssi { id: id.clone(), rssi });
+                        }
                     }
                 }
                 bt::LinkState::Lost if fresh && *last == Some(bt::LinkState::Connected) => {
+                    self.last_rssi.remove(id);
                     crate::backend::ports_changed();
                     (self.tx)(PlatformEvent::Dropped { id: id.clone(), why: "out of range or switched off".into() });
                 }
                 bt::LinkState::Failed if fresh => {
+                    self.last_rssi.remove(id);
                     (self.tx)(PlatformEvent::Failed { id: id.clone(), error: "Android couldn't open it".into() });
                 }
                 _ => {}
@@ -157,5 +184,6 @@ impl Platform for AndroidBt {
             bt::disconnect(id);
         }
         self.wanted.clear();
+        self.last_rssi.clear();
     }
 }

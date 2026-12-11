@@ -8,8 +8,10 @@ pub enum Intent {
     MidiReconnect,
     /// Show (and edit) this controller's map in the MIDI menu.
     MidiShowController(crate::midi_surface::Shown),
-    /// The Bluetooth section of the MIDI menu was opened: start Bluetooth.
+    /// The Bluetooth section / modal was opened: start Bluetooth.
     BluetoothStart,
+    /// Open the standalone Bluetooth LE MIDI modal (and start Bluetooth).
+    OpenBluetooth,
     MidiLearn(Target),
     /// "Learn MIDI for Hold…": the button learned runs this when held 0.6 s.
     MidiLearnHold(Target),

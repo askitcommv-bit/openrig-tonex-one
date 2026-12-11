@@ -6,7 +6,9 @@
 use super::Card;
 use crate::rig::{inline_label, unsaved};
 use crate::theme;
-use crate::views::eq_panel::{cut_sliders_saved, show_multiband_eq_panel_saved, EqBandCfg, EqPanelMode, MultiBandEqCfg};
+use crate::views::eq_panel::{
+    cut_sliders_saved, show_multiband_eq_panel_live, EqBandCfg, EqPanelMode, MultiBandEqCfg,
+};
 use eframe::egui::{self, RichText};
 use openrig_fx::block::{EqBand, EqCut, EqExtCfg, ToneCfg, EQ_FLAG_PARAM5, TONE_EQ_HI_SLOPE_SH, TONE_EQ_LO_SLOPE_SH};
 use openrig_fx::catalog::{settings, EqPanel, UiExtra};
@@ -124,7 +126,16 @@ pub(crate) fn panel(card: &mut Card, ui: &mut egui::Ui) {
     let mut cfg = to_cfg(card.block);
     let saved = card.saved().map(to_cfg);
     ui.add_space(4.0);
-    if show_multiband_eq_panel_saved(ui, "fx_eq", m, &mut cfg, card.style.color, saved.as_ref()) && write_back(card.block, &cfg) {
+    if show_multiband_eq_panel_live(
+        ui,
+        "fx_eq",
+        m,
+        &mut cfg,
+        card.style.color,
+        saved.as_ref(),
+        card.ctx.spectrum,
+    ) && write_back(card.block, &cfg)
+    {
         card.changed = true;
     }
 }

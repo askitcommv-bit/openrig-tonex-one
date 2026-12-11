@@ -356,6 +356,8 @@ pub mod bluetooth {
         pub device_id: i32,
         /// Since [`connect`] was called for it.
         pub age_ms: u64,
+        /// Last measured BLE RSSI in dBm while connected, if known.
+        pub rssi: Option<i16>,
     }
 
     impl Link {
@@ -530,7 +532,7 @@ pub mod bluetooth {
         rows.iter()
             .filter_map(|l| {
                 let f: Vec<&str> = l.split('\t').collect();
-                (f.len() == 5).then(|| Link {
+                (f.len() >= 5).then(|| Link {
                     address: f[0].to_string(),
                     name: f[1].to_string(),
                     state: match f[2] {
@@ -541,6 +543,7 @@ pub mod bluetooth {
                     },
                     device_id: f[3].parse().unwrap_or(-1),
                     age_ms: f[4].parse().unwrap_or(0),
+                    rssi: f.get(5).and_then(|s| s.parse::<i16>().ok()).filter(|&r| r < 0),
                 })
             })
             .collect()

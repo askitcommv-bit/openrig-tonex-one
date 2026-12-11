@@ -26,7 +26,30 @@ pub struct Draft {
 pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<Intent>) {
     let mut open = draft.open;
     let req = |r: Request| Intent::Tone3000(r);
-    openrig_core::adaptive::sheet_window(openrig_core::layout::get(ctx), ctx, egui::Window::new("TONE3000 — Neural Amp Modeler (NAM) A2").open(&mut open).default_width(480.0).default_height(560.0).collapsible(false)).show(ctx, |ui| {
+    let screen_layout = openrig_core::layout::get(ctx);
+    let narrow = screen_layout.compact() || screen_layout.touch;
+    if open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        open = false;
+    }
+    let mut close_clicked = false;
+    let title = if narrow { "TONE3000" } else { "TONE3000 — Neural Amp Modeler (NAM) A2" };
+    openrig_core::adaptive::sheet_window(
+        screen_layout,
+        ctx,
+        egui::Window::new(title).open(&mut open).default_width(480.0).default_height(560.0).collapsible(false),
+    )
+    .show(ctx, |ui| {
+        if narrow {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Neural Amp Modeler (NAM) A2").size(11.5).color(theme::MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(RichText::new("Close").strong()).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(RichText::new("Powered by").size(11.0).color(theme::MUTED));
@@ -42,7 +65,7 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
         ui.add_space(6.0);
         let mut slot = draft.tonex_target_slot.unwrap_or(0);
         let mut unit = draft.tonex_target_nam_unit & 1;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Upload target:").color(theme::OK).strong());
             egui::ComboBox::from_id_salt("tonex_t3k_slot")
                 .selected_text(format!("Slot {}", slot + 1))
@@ -69,7 +92,7 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
         }
 
         // What to look for.
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let mut f = t.filter;
             ui.selectable_value(&mut f.format, Format::Nam, "NAM captures").on_hover_text("Amps, pedals, full rigs");
             ui.selectable_value(&mut f.format, Format::Ir, "IRs").on_hover_text("Cabinets and spaces (impulse responses)");
@@ -93,7 +116,7 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
                     .color(theme::MUTED),
             );
         } else {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(t.busy.is_none(), egui::Button::new("Browse in the browser…")).on_hover_text("TONE3000's own picker, with previews").clicked() {
                     out.push(req(Request::Pick));
                 }
@@ -103,17 +126,16 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
                 if ui.add_enabled(t.busy.is_none(), egui::Button::new("Downloads")).on_hover_text("What you've downloaded on TONE3000").clicked() {
                     out.push(req(Request::List("downloaded")));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Sign out").clicked() {
-                        out.push(req(Request::SignOut));
-                    }
-                });
+                if ui.small_button("Sign out").clicked() {
+                    out.push(req(Request::SignOut));
+                }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                let input_w = (ui.available_width() - 96.0).clamp(120.0, 300.0);
                 let enter = TextField::singleline(&mut draft.query)
                     .title("Search TONE3000")
                     .hint("Search: plexi, tube screamer, 4x12 v30…")
-                    .with(|te| te.desired_width(300.0))
+                    .with(|te| te.desired_width(input_w))
                     .show(ui)
                     .submitted;
                 if (ui.add_enabled(t.busy.is_none(), egui::Button::new("Search")).clicked() || enter) && !draft.query.trim().is_empty() {
@@ -142,24 +164,22 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
                     ui.label(RichText::new("This tone has no files this editor can use.").color(theme::MUTED));
                 }
                 for m in models {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&m.name).strong());
                         ui.label(RichText::new(m.detail()).size(11.0).color(theme::MUTED));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let unit = (draft.tonex_target_nam_unit & 1) + 1;
-                            let (btn_lbl, tip) = if let Some(slot) = draft.tonex_target_slot {
-                                if pod_tone3000::api::is_ir(tone, m) {
-                                    (format!("Download -> S{} Cab{unit}", slot + 1), "Saves it on this computer and loads the IR into that cab on ToneX One")
-                                } else {
-                                    (format!("Download -> S{} NAM{unit}", slot + 1), "Saves it on this computer and uploads NAM A2-Lite weights straight to ToneX One")
-                                }
+                        let unit = (draft.tonex_target_nam_unit & 1) + 1;
+                        let (btn_lbl, tip) = if let Some(slot) = draft.tonex_target_slot {
+                            if pod_tone3000::api::is_ir(tone, m) {
+                                (format!("Download -> S{} Cab{unit}", slot + 1), "Saves it on this computer and loads the IR into that cab on ToneX One")
                             } else {
-                                ("Download & add".to_string(), "Saves it on this computer and adds it to the PC chain")
-                            };
-                            if ui.add_enabled(t.busy.is_none(), egui::Button::new(btn_lbl)).on_hover_text(tip).clicked() {
-                                out.push(req(Request::Download(Box::new(m.clone()))));
+                                (format!("Download -> S{} NAM{unit}", slot + 1), "Saves it on this computer and uploads NAM A2-Lite weights straight to ToneX One")
                             }
-                        });
+                        } else {
+                            ("Download & add".to_string(), "Saves it on this computer and adds it to the PC chain")
+                        };
+                        if ui.add_enabled(t.busy.is_none(), egui::Button::new(btn_lbl)).on_hover_text(tip).clicked() {
+                            out.push(req(Request::Download(Box::new(m.clone()))));
+                        }
                     });
                 }
                 ui.add_space(10.0);
@@ -188,27 +208,28 @@ pub fn show(ctx: &egui::Context, t: &Tone3000, draft: &mut Draft, out: &mut Vec<
                 ui.label(RichText::new("Nothing downloaded yet.").color(theme::MUTED));
             }
             for l in &t.local {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let name = l.path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
                     ui.label(RichText::new(name).strong());
                     ui.label(RichText::new(credit_line(&l.credit)).size(11.0).color(theme::MUTED)).on_hover_text(&l.credit.url);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let slot = draft.tonex_target_slot.unwrap_or(0);
-                        let unit = draft.tonex_target_nam_unit & 1;
-                        // An IR goes into a cab, a capture into a NAM block (#30).
-                        let (lbl, tip) = match l.kind {
-                            ChainKind::Ir => (format!("Load -> S{} Cab{}", slot + 1, unit + 1), "Loads this IR into that cab on ToneX One"),
-                            ChainKind::Nam => (format!("Load -> S{} NAM{}", slot + 1, unit + 1), "Extracts NAM A2-Lite weights and uploads live to ToneX One"),
-                        };
-                        if ui.button(lbl).on_hover_text(tip).clicked() {
-                            let path = l.path.to_string_lossy().into_owned();
-                            out.push(Intent::Tonex(crate::tone3000::load_intent(l.kind, slot, unit, path)));
-                        }
-                    });
+                    let slot = draft.tonex_target_slot.unwrap_or(0);
+                    let unit = draft.tonex_target_nam_unit & 1;
+                    // An IR goes into a cab, a capture into a NAM block (#30).
+                    let (lbl, tip) = match l.kind {
+                        ChainKind::Ir => (format!("Load -> S{} Cab{}", slot + 1, unit + 1), "Loads this IR into that cab on ToneX One"),
+                        ChainKind::Nam => (format!("Load -> S{} NAM{}", slot + 1, unit + 1), "Extracts NAM A2-Lite weights and uploads live to ToneX One"),
+                    };
+                    if ui.button(lbl).on_hover_text(tip).clicked() {
+                        let path = l.path.to_string_lossy().into_owned();
+                        out.push(Intent::Tonex(crate::tone3000::load_intent(l.kind, slot, unit, path)));
+                    }
                 });
             }
         });
     });
+    if close_clicked {
+        open = false;
+    }
     draft.open = open;
 }
 
@@ -219,8 +240,9 @@ fn key_setup(ui: &mut egui::Ui, draft: &mut Draft, out: &mut Vec<Intent>) {
     ui.label("1. Sign in (or create a free account: your email, then the code they send).");
     ui.label("2. Settings → API Keys → create a key, and copy the publishable one (t3k_pub_…).");
     ui.hyperlink_to("Open TONE3000 settings", "https://www.tone3000.com/settings");
-    ui.horizontal(|ui| {
-        TextField::singleline(&mut draft.key).title("TONE3000 publishable key").hint("t3k_pub_…").with(|te| te.desired_width(300.0)).show(ui);
+    ui.horizontal_wrapped(|ui| {
+        let key_w = (ui.available_width() - 80.0).clamp(120.0, 300.0);
+        TextField::singleline(&mut draft.key).title("TONE3000 publishable key").hint("t3k_pub_…").with(|te| te.desired_width(key_w)).show(ui);
         if ui.button("Save").clicked() {
             out.push(Intent::Tone3000(Request::SetKey(std::mem::take(&mut draft.key))));
         }

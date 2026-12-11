@@ -179,6 +179,8 @@ pub struct Link {
     /// [`OsBackend`](crate::OsBackend) port keys of this device while connected (as
     /// [`DeviceId::key`](crate::DeviceId::key) gives them).
     pub ports: Vec<String>,
+    /// Live BLE signal strength (dBm) while connected, if measured by the OS.
+    pub rssi: Option<i16>,
     /// Something the user should know ("two remembered controllers are named …").
     pub note: Option<String>,
 }
@@ -392,6 +394,7 @@ struct Entry {
     since: Instant,
     route: Route,
     ports: Vec<String>,
+    rssi: Option<i16>,
     /// When the current connect attempt began.
     attempt: Option<Instant>,
     next_try: Instant,
@@ -411,6 +414,7 @@ impl Entry {
             since: now,
             route: Route::Bridge,
             ports: Vec::new(),
+            rssi: None,
             attempt: None,
             next_try: now,
             failures: 0,
@@ -571,6 +575,7 @@ impl Worker {
                     since: e.since,
                     route: e.route,
                     ports: e.ports.clone(),
+                    rssi: e.rssi,
                     note: e.note.clone(),
                 })
                 .collect(),
@@ -607,12 +612,45 @@ impl Worker {
         match c {
             Command::Connect { id, name } => {
                 let now = Instant::now();
+                let resolved_name = if name.is_empty() {
+                    self.found.get(&id).map(|s| s.name.clone()).unwrap_or_default()
+                } else {
+                    name
+                };
                 let i = match self.entries.iter().position(|e| e.id == id) {
                     Some(i) => i,
                     None => {
-                        let name = if name.is_empty() { self.found.get(&id).map(|s| s.name.clone()).unwrap_or_default() } else { name };
-                        self.entries.push(Entry::new(&Remembered { id: id.clone(), name, enabled: true }, now));
-                        self.entries.len() - 1
+                        // Phones rotate BLE random addresses: reuse an existing non-connected
+                        // remembered entry with the same name whose old address isn't active.
+                        let rotated = (!resolved_name.is_empty())
+                            .then(|| {
+                                self.entries.iter().position(|e| {
+                                    e.name == resolved_name
+                                        && e.state != LinkState::Connected
+                                        && !self.found.get(&e.id).is_some_and(|s| {
+                                            now.duration_since(s.last_seen) < Duration::from_secs(5)
+                                        })
+                                })
+                            })
+                            .flatten();
+                        if let Some(idx) = rotated {
+                            let old_id = self.entries[idx].id.clone();
+                            if self.entries[idx].active() {
+                                self.platform.disconnect(&old_id);
+                            }
+                            self.entries[idx].id = id.clone();
+                            idx
+                        } else {
+                            self.entries.push(Entry::new(
+                                &Remembered {
+                                    id: id.clone(),
+                                    name: resolved_name,
+                                    enabled: true,
+                                },
+                                now,
+                            ));
+                            self.entries.len() - 1
+                        }
                     }
                 };
                 let e = &mut self.entries[i];
@@ -638,6 +676,7 @@ impl Worker {
                     e.enabled = false;
                     e.attempt = None;
                     e.ports.clear();
+                    e.rssi = None;
                     e.set(LinkState::Idle);
                     if was_active {
                         self.platform.disconnect(&id);
@@ -703,6 +742,7 @@ impl Worker {
         match ev {
             PlatformEvent::Seen { id, name, rssi } => self.seen(id, name, rssi),
             PlatformEvent::Connected { id, name, route, ports } => {
+                let seen_rssi = self.found.get(&id).map(|s| s.rssi);
                 let Some(e) = self.entries.iter_mut().find(|e| e.id == id) else {
                     self.platform.disconnect(&id); // forgotten meanwhile
                     return;
@@ -717,6 +757,7 @@ impl Worker {
                 }
                 e.route = route;
                 e.ports = ports;
+                e.rssi = seen_rssi;
                 e.attempt = None;
                 e.failures = 0;
                 e.reported = None;
@@ -735,6 +776,7 @@ impl Worker {
                 let Some(e) = self.entries.iter_mut().find(|e| e.id == id) else { return };
                 let was_connected = e.state == LinkState::Connected;
                 e.ports.clear();
+                e.rssi = None;
                 e.attempt = None;
                 if !e.enabled {
                     e.set(LinkState::Idle);
@@ -759,6 +801,7 @@ impl Worker {
                 }
                 e.attempt = None;
                 e.ports.clear();
+                e.rssi = None;
                 e.failures += 1;
                 e.next_try = Instant::now() + backoff(e.failures);
                 e.set(LinkState::Failed(error.clone()));
@@ -770,6 +813,15 @@ impl Worker {
                 if report {
                     self.publish(true);
                     self.emit(BluetoothEvent::Failed { id, name, error });
+                }
+            }
+            PlatformEvent::Rssi { id, rssi } => {
+                if let Some(e) = self.entries.iter_mut().find(|e| e.id == id && e.state == LinkState::Connected) {
+                    let changed = e.rssi.map_or(true, |prev| (prev - rssi).abs() >= 2);
+                    if changed {
+                        e.rssi = Some(rssi);
+                        self.dirty = true;
+                    }
                 }
             }
             PlatformEvent::ScanStopped(why) => {
@@ -787,6 +839,24 @@ impl Worker {
 
     fn seen(&mut self, id: String, name: String, rssi: i16) {
         let now = Instant::now();
+        // Drop stale entries for the same device name under an older rotated BLE address.
+        if !name.is_empty() {
+            let stale: Vec<String> = self
+                .found
+                .iter()
+                .filter(|(k, s)| {
+                    *k != &id
+                        && s.name == name
+                        && now.duration_since(s.last_seen) > Duration::from_secs(5)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for old_id in stale {
+                self.found.remove(&old_id);
+                self.found_order.retain(|k| k != &old_id);
+                self.dirty = true;
+            }
+        }
         match self.found.get_mut(&id) {
             Some(s) => {
                 if (!name.is_empty() && s.name != name) || (s.rssi - rssi).abs() >= 4 {
@@ -825,7 +895,12 @@ impl Worker {
                 let i = *i;
                 let e = &self.entries[i];
                 let own_id_seen = self.found.get(&e.id).is_some_and(|s| s.last_seen.elapsed() < SEEN_RECENTLY);
-                if e.wanting() && e.next_try <= now && !own_id_seen {
+                let pivot_connecting = e.enabled && e.state == LinkState::Connecting && !own_id_seen;
+                if ((e.wanting() && e.next_try <= now) || pivot_connecting) && !own_id_seen {
+                    if pivot_connecting {
+                        let old_id = self.entries[i].id.clone();
+                        self.platform.disconnect(&old_id);
+                    }
                     self.entries[i].id = id;
                     self.dirty = true;
                     self.save();

@@ -110,6 +110,13 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
 
                     ui.separator();
                     midi_pills(ui, midi, controllers, connected, out);
+                    let bt = controllers.and_then(|c| c.bluetooth);
+                    if openrig_core::bluetooth_panel::bluetooth_button(ui, bt, chrome.bluetooth_open) {
+                        chrome.bluetooth_open = !chrome.bluetooth_open;
+                        if chrome.bluetooth_open {
+                            out.push(Intent::BluetoothStart);
+                        }
+                    }
 
                     let fw_update_available =
                         connected && !tonex.is_fw_current() && !tonex.fw_newer_than_bundled();
@@ -160,17 +167,23 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                             out.push(Intent::OpenFirmware);
                         }
                         shell.show_update_button(ui, ctx);
-                        if ui
-                            .button("Stage")
-                            .on_hover_text("Stage view: full screen with the current preset, its notes and big previous / next buttons, for playing live (Esc to leave)")
-                            .clicked()
+                        // On narrow touch tablets / unfolded foldables (< 1080 pt), keep Stage,
+                        // Reconnect, and Panels in the ⋯ More sheet so the top bar never collides
+                        // with the MIDI controller section on the left.
+                        let tight_touch = layout.touch && layout.size.x < 1080.0;
+                        if !tight_touch
+                            && ui
+                                .button("Stage")
+                                .on_hover_text("Stage view: full screen with the current preset, its notes and big previous / next buttons, for playing live (Esc to leave)")
+                                .clicked()
                         {
                             out.push(Intent::StageView(true));
                         }
-                        if ui
-                            .button("Reconnect")
-                            .on_hover_text("Reconnect ToneX One USB MIDI")
-                            .clicked()
+                        if !tight_touch
+                            && ui
+                                .button("Reconnect")
+                                .on_hover_text("Reconnect ToneX One USB MIDI")
+                                .clicked()
                         {
                             out.push(Intent::Tonex(TonexIntent::Reconnect));
                         }
@@ -197,6 +210,7 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                             out.push(Intent::Tonex(TonexIntent::Undo));
                         }
                         let midi_router = midi.and_then(|(_, r, _)| r);
+                        if !tight_touch {
                         openrig_core::widgets::panels_menu_button_with(
                             ui,
                             "tonex_top_panels",
@@ -251,6 +265,7 @@ Over ~95% the pedal can crackle: bypass a block or use one amp.");
                                 midi_menu::attach(resp, target, midi_router, out);
                             },
                         );
+                        }
                     });
                 },
             );
@@ -294,7 +309,7 @@ fn app_bar(
     layout: Screen,
     shell: &mut CoreShell,
     _midi: MidiBar<'_>,
-    _controllers: Option<&crate::midi_surface::ControllersMenu>,
+    controllers: Option<&crate::midi_surface::ControllersMenu>,
     tonex: &TonexManager,
     chrome: &mut Chrome,
     out: &mut Vec<Intent>,
@@ -307,6 +322,20 @@ fn app_bar(
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if adaptive::more_button(ui, layout).clicked() {
                     chrome.more_open = true;
+                }
+                if layout.medium() {
+                    openrig_core::status_widgets::show_status_clock_and_battery(ui, None);
+                    if let Some((dbm, dev_name)) = controllers
+                        .and_then(|c| c.bluetooth)
+                        .and_then(|b| openrig_core::bluetooth_panel::worst_connected_signal(b.state()))
+                    {
+                        let (_, q, _) = openrig_core::bluetooth_panel::signal_quality(dbm);
+                        let (sr, sresp) = ui.allocate_exact_size(egui::vec2(18.0, 14.0), egui::Sense::click());
+                        openrig_core::bluetooth_panel::signal_bars(ui.painter(), sr, dbm);
+                        if sresp.on_hover_text(format!("{dev_name}: {q} signal ({dbm} dBm)")).clicked() {
+                            out.push(Intent::OpenBluetooth);
+                        }
+                    }
                 }
                 if layout.medium()
                     && ui

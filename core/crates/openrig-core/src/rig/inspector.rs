@@ -566,6 +566,7 @@ mod tests {
                 lit: en,
                 toggleable: true,
                 draggable: true,
+                peak: None,
                 hover: String::new(),
             })
             .collect();

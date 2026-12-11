@@ -9,12 +9,23 @@
 
 /// First firmware with output modes (SET_PARAM 37..41).
 pub const OUT_MODES_FW: (u8, u8, u8) = (1, 3, 51);
+/// First firmware with global Output Limiter (SET_PARAM 42..43, GitHub #46).
+pub const OUT_LIMITER_FW: (u8, u8, u8) = (1, 3, 60);
 
 pub const PARAM_OUT_USB: u8 = 37;
 pub const PARAM_OUT_HP: u8 = 38;
 pub const PARAM_OUT_USB_OWN: u8 = 39;
 pub const PARAM_OUT_HP_OWN: u8 = 40;
 pub const PARAM_HP_MIX: u8 = 41;
+pub const PARAM_OUT_LIM_EN: u8 = 42;
+pub const PARAM_OUT_LIM_CEIL: u8 = 43;
+/// Default Output Limiter ceiling: CC 117 = -1.0 dBFS.
+pub const DEFAULT_OUT_LIM_CEIL_CC: u8 = 117;
+
+/// Converts `PARAM_OUT_LIM_CEIL` (0..=127) to dBFS (-12.7..=0.0 dB in 0.1 dB steps).
+pub fn out_lim_ceil_db(cc: u8) -> f32 {
+    -((127u8.saturating_sub(cc.min(127))) as f32) * 0.1
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Output {

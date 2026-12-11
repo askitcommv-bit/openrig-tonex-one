@@ -2,7 +2,7 @@
 name = "openrig-midi"
 description = "Hardware-agnostic OpenRig MIDI controller support: input/output ports with stable ids, hot-plug on a background thread, message parsing (CC, notes, Program Change) and a generic MidiMap<T> with MIDI Learn; the OS port layer (midir, or Android's MIDI API); Bluetooth LE MIDI controllers on Windows, macOS, Linux and Android"
 edition.workspace = true
-version = "0.7.0"
+version = "0.7.3"
 license.workspace = true
 
 [features]

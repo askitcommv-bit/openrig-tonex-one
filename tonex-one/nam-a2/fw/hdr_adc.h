@@ -33,20 +33,27 @@
 
 #include <stdint.h>
 
-/* Measured hardware analog ratio G = ADC1L / ADC1R and relative polarity (+1.0f or -1.0f).
- * Both ADC1L and ADC1R share the AK4619VN Reg 0x04 gain step, so G is invariant across all
- * Input Trim analog preamp steps (-6..+9 dB). */
+/* Measured hardware analog ratio G = ADC2 (Slot 0) / ADC1 (Slot 2) and polarity (+1.0f).
+ * Laboratory 20 Hz - 20 kHz loopback verified on live ToneX One:
+ *   - Slot 0 = AK4619VN ADC2 (Reg 0x05 = 0x22, 0 dB PGA): +21.545 dB external gain, linear to +/-0.015 dB up to 0.97 FS
+ *   - Slot 2 = AK4619VN ADC1 (Reg 0x04 = 0x44, +6 dB PGA): +5.98 dB free SNR (-93.5 dBFS noise), ~+16 dBu unclippable headroom
+ *   - Exact ratio G = 5.9841 (+15.540 dB, flat to +/-0.003 dB across 200 Hz..20 kHz, coh=1.00000, phase +/-0.57 deg)
+ *   - ADC Digital Filter Reg 0x0A = 0x22 (Short-Delay Sharp Roll-off: -14 samples / -0.29 ms latency, zero pre-ringing)
+ *   - Input Trim + HDR_ADC_REF_DB (+3.3 dB digital + 6.0 dB ADC1 analog = +9.3 dB total -> exact +12.0 dBu 0 dBFS) applied in float! */
 #ifndef HDR_ADC_GAIN
-#define HDR_ADC_GAIN     11.944f        /* +21.543 dB measured on live ToneX One */
+#define HDR_ADC_GAIN     5.9841f        /* +15.540 dB measured on live ToneX One @ 04=44 / 05=22 */
 #endif
 #ifndef HDR_ADC_POLARITY
 #define HDR_ADC_POLARITY 1.0f           /* +1.0f in-phase */
 #endif
+#ifndef HDR_ADC_REF_DB
+#define HDR_ADC_REF_DB   3.3f           /* +6.0 dB ADC1 analog + 3.3 dB digital = +9.3 dB total (exact +12.0 dBu 0 dBFS) */
+#endif
 
 #define HDR_ADC_INV_GAIN (1.0f / HDR_ADC_GAIN)
-#define HDR_ADC_LO       0.40f          /* 100% normalized ADC1L below this peak level */
-#define HDR_ADC_HI       0.75f          /* 100% aligned ADC1R above this peak level (well below 0.95 clip) */
-#define HDR_ADC_ENV_CAP  1.50f          /* caps release hold to ~29 ms after a full-scale transient */
+#define HDR_ADC_LO       0.65f          /* 100% normalized ADC2 (L) below this peak level */
+#define HDR_ADC_HI       0.90f          /* 100% aligned ADC1 (R) above this peak level (below 0.97 linear ceiling) */
+#define HDR_ADC_ENV_CAP  1.65f          /* caps release hold to ~25 ms after a full-scale transient */
 #define HDR_ADC_RELEASE  0.9995f        /* exp(-1/(0.042*48000)) -> ~42 ms time constant */
 
 typedef struct {

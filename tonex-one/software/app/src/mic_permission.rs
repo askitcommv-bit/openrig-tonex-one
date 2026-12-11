@@ -27,6 +27,7 @@ mod android {
     /// The state is a JNI call: read it at most every half second, not every frame.
     const RECHECK: Duration = Duration::from_millis(500);
     static CACHE: Mutex<Option<(Instant, RecordPermission)>> = Mutex::new(None);
+    static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
     fn state() -> RecordPermission {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -34,6 +35,9 @@ mod android {
             Some((at, s)) if at.elapsed() < RECHECK => s,
             _ => {
                 let s = record_permission();
+                if s == RecordPermission::Granted {
+                    *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
                 *cache = Some((Instant::now(), s));
                 s
             }
@@ -44,10 +48,14 @@ mod android {
         *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Prompts and settings go through JNI: off the UI thread.
-    fn in_background(name: &str, f: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
+    /// Prompts and settings go through JNI (posted onto Android's UI thread by openrig-core).
+    fn in_background(name: &'static str, f: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
+        *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
-            let _ = f();
+            if let Err(e) = f() {
+                eprintln!("[OpenRig] Android {name} failed: {e:#}");
+                *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+            }
             recheck_soon();
         });
     }
@@ -70,7 +78,7 @@ mod android {
                 ui.label(
                     RichText::new(format!("Microphone not allowed: OpenRig needs it to {what}.")).size(12.0).color(theme::WARN),
                 );
-                if ui.small_button("Open Settings").on_hover_text("Android's page for this app: Permissions → Microphone").clicked() {
+                if ui.small_button("Open Settings").on_hover_text("Android's page for this app: Permissions -> Microphone").clicked() {
                     in_background("app-settings", open_app_settings);
                 }
                 if ui.small_button("Ask again").clicked() {
@@ -78,5 +86,8 @@ mod android {
                 }
             }
         });
+        if let Some(err) = LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            ui.label(RichText::new(format!("Permission prompt error: {err}")).size(11.0).color(theme::ERR));
+        }
     }
 }

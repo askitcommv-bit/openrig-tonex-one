@@ -163,9 +163,21 @@ static uint8_t g_led_rgb[4][3];
 
 void board_led_set_rgb15(int led, uint8_t r, uint8_t g, uint8_t b) {
     if (led < 0 || led > 3) return;
-    g_led_rgb[led][0] = (r > 63u) ? 63u : r;
-    g_led_rgb[led][1] = (g > 63u) ? 63u : g;
-    g_led_rgb[led][2] = (b > 63u) ? 63u : b;
+    /* 0 = always off, 1..63 = 6-bit PWM duty, 64 = 100% flat DC on (zero PWM switching). */
+    g_led_rgb[led][0] = (r > 64u) ? 64u : r;
+    g_led_rgb[led][1] = (g > 64u) ? 64u : g;
+    g_led_rgb[led][2] = (b > 64u) ? 64u : b;
+}
+
+void board_led_set_dc(int led, int r, int g, int b) {
+    if (led < 0 || led > 3) return;
+    g_led_rgb[led][0] = r ? 64u : 0u;
+    g_led_rgb[led][1] = g ? 64u : 0u;
+    g_led_rgb[led][2] = b ? 64u : 0u;
+    const led_pin_t *p = &LED_PINS[led * 3];
+    if (r) *p[0].dr |= p[0].mask; else *p[0].dr &= ~p[0].mask;
+    if (g) *p[1].dr |= p[1].mask; else *p[1].dr &= ~p[1].mask;
+    if (b) *p[2].dr |= p[2].mask; else *p[2].dr &= ~p[2].mask;
 }
 
 void board_led_pwm_tick(void) {

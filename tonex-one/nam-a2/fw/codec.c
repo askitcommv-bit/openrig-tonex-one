@@ -357,10 +357,11 @@ int codec_init(void) {
     ok &= i2c_write_reg(0x10, 0x01, 0xAC); /* TDM128 I2S compatible (TDM=1, DCF=010), 32-bit slot, BCKP=0 */
     ok &= i2c_write_reg(0x10, 0x02, 0x1C); /* SLOT=1 (slot-length basis for TDM128), 32-bit DAC, 24-bit ADC */
     ok &= i2c_write_reg(0x10, 0x03, 0x00); /* 256fs = 12.288 MHz @ 48 kHz */
-    ok &= i2c_write_reg(0x10, 0x04, 0x22); /* ADC1 L/R 0 dB analog gain */
-    ok &= i2c_write_reg(0x10, 0x05, 0x22); /* ADC2 L/R 0 dB analog gain */
+    ok &= i2c_write_reg(0x10, 0x04, 0x44); /* ADC1 (Slot 2, high-headroom) +6 dB analog PGA (+5.98 dB free SNR, ~+16 dBu FS) */
+    ok &= i2c_write_reg(0x10, 0x05, 0x22); /* ADC2 (Slot 0, high-gain +21.54 dB) 0 dB analog PGA (never clips early) */
     ok &= i2c_write_reg(0x10, 0x06, 0x30); /* ADC1L 0 dB digital vol */
     ok &= i2c_write_reg(0x10, 0x07, 0x30); /* ADC1R 0 dB digital vol */
+    ok &= i2c_write_reg(0x10, 0x0A, 0x22); /* ADC1 & ADC2 Short-Delay Sharp Roll-off (-14 samples / -0.29 ms latency, no pre-ring) */
     ok &= i2c_write_reg(0x10, 0x0B, 0x00); /* Differential analog input */
     ok &= i2c_write_reg(0x10, 0x0D, 0x00); /* ADC unmuted, HPF enabled */
     /* Start DAC digital volume at -60 dB (0x90) while muted; codec_unmute() soft-ramps to target. */
@@ -519,15 +520,15 @@ void codec_set_hp_boost_steps(uint8_t steps) {
 }
 
 void codec_set_adc_gain_step(uint8_t step) {
-    /* AK4619VN Reg 0x04 / 0x05 analog preamp gain (pre-ADC!):
-     *   0 = -6 dB (0x00), 1 = -3 dB (0x11), 2 = 0 dB (0x22),
-     *   3 = +3 dB (0x33), 4 = +6 dB (0x44), 5 = +9 dB (0x55) */
-    if (step > 5u) step = 5u;
-    uint8_t reg_val = (uint8_t)((step << 4) | step);
-    if (reg_val == g_last_adc_reg) return;
-    g_last_adc_reg = reg_val;
-    (void)i2c_write_reg(0x10u, 0x04u, reg_val);
-    (void)i2c_write_reg(0x10u, 0x05u, reg_val);
+    /* Dual-ADC HDR mode locks AK4619VN analog PGAs asymmetrically:
+     *   ADC1 (Reg 0x04, Slot 2) = +6 dB (0x44): ~+16 dBu unclippable headroom, +5.98 dB free SNR.
+     *   ADC2 (Reg 0x05, Slot 0) =  0 dB (0x22): +21.54 dB low-noise path, never clips early.
+     * Input Trim is applied purely in lossless 32-bit float after hdr_adc_step(). */
+    (void)step;
+    if (g_last_adc_reg == 0x42u) return;
+    g_last_adc_reg = 0x42u;
+    (void)i2c_write_reg(0x10u, 0x04u, 0x44u);
+    (void)i2c_write_reg(0x10u, 0x05u, 0x22u);
 }
 
 int codec_i2c_write(uint8_t reg, uint8_t val) {

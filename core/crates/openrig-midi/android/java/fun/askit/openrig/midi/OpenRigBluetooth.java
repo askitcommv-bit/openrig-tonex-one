@@ -4,7 +4,10 @@ import android.Manifest;
 import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothGatt;
+import android.bluetooth.BluetoothGattCallback;
 import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanFilter;
@@ -46,8 +49,11 @@ import java.util.UUID;
 public final class OpenRigBluetooth {
     /** The BLE MIDI service (MIDI over Bluetooth LE specification). */
     static final UUID MIDI_SERVICE = UUID.fromString("03B80E5A-EDE8-4B33-A751-6CE34EC4C700");
+    /** How often to sample live BLE RSSI for connected controllers. */
+    private static final long RSSI_POLL_MS = 2_000L;
 
     private static final class Found {
+        BluetoothDevice device;
         String name;
         int rssi;
         long seen;
@@ -55,17 +61,27 @@ public final class OpenRigBluetooth {
 
     private static final class Link {
         final String address;
+        final BluetoothDevice btDevice;
+        final Context appCtx;
         String name;
         MidiDevice device;
         int deviceId = -1;
-        /** connecting | connected | failed. "lost" is worked out when listed. */
+        /** connecting | connected | lost | failed. */
         String state = "connecting";
         boolean cancelled;
+        boolean stale;
+        BluetoothGatt rssiGatt;
+        boolean rssiConnected;
+        /** Last live BLE RSSI in dBm (0 = unknown). */
+        int rssi;
         final long since = SystemClock.elapsedRealtime();
 
-        Link(String address, String name) {
+        Link(Context appCtx, String address, BluetoothDevice btDevice, String name, int initialRssi) {
+            this.appCtx = appCtx;
             this.address = address;
+            this.btDevice = btDevice;
             this.name = name;
+            this.rssi = initialRssi;
         }
     }
 
@@ -77,6 +93,8 @@ public final class OpenRigBluetooth {
     private static String scanError = "";
 
     private static Handler handler;
+    private static final Runnable rssiPollTask = OpenRigBluetooth::pollRssi;
+    private static boolean rssiPollScheduled;
 
     private OpenRigBluetooth() {
     }
@@ -155,6 +173,7 @@ public final class OpenRigBluetooth {
             return false;
         }
         stopScan();
+        found.clear();
         scanner = a.getBluetoothLeScanner();
         if (scanner == null) {
             scanError = "no Bluetooth LE scanner";
@@ -225,19 +244,32 @@ public final class OpenRigBluetooth {
             } catch (SecurityException ignored) {
             }
         }
-        Found f = found.get(d.getAddress());
+        long now = SystemClock.elapsedRealtime();
+        String addr = d.getAddress();
+        if (name != null && !name.isEmpty()) {
+            // Prune stale advertisements of the same device under an older rotated BLE address.
+            final String devName = name;
+            found.entrySet().removeIf(e ->
+                !e.getKey().equals(addr)
+                    && devName.equals(e.getValue().name)
+                    && (now - e.getValue().seen) > 5_000L
+            );
+        }
+        Found f = found.get(addr);
         if (f == null) {
             f = new Found();
-            found.put(d.getAddress(), f);
+            found.put(addr, f);
         }
+        f.device = d;
         if (name != null && !name.isEmpty()) f.name = name;
         f.rssi = r.getRssi();
-        f.seen = SystemClock.elapsedRealtime();
+        f.seen = now;
     }
 
     /** Devices seen while scanning, one {@code "address\tname\trssi\tms since seen"} line each. */
     public static synchronized String[] found() {
         long now = SystemClock.elapsedRealtime();
+        found.entrySet().removeIf(e -> (now - e.getValue().seen) > 30_000L);
         List<String> out = new ArrayList<>();
         for (Map.Entry<String, Found> e : found.entrySet()) {
             Found f = e.getValue();
@@ -247,6 +279,19 @@ public final class OpenRigBluetooth {
         return out.toArray(new String[0]);
     }
 
+    /** True only when the OS BLE GATT link to {@code device} is actually connected. */
+    static boolean isGattConnected(Context ctx, BluetoothDevice device) {
+        if (device == null) return false;
+        BluetoothManager bm = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
+        if (bm == null) return false;
+        try {
+            return bm.getConnectionState(device, BluetoothProfile.GATT) == BluetoothProfile.STATE_CONNECTED
+                || bm.getConnectionState(device, BluetoothProfile.GATT_SERVER) == BluetoothProfile.STATE_CONNECTED;
+        } catch (SecurityException e) {
+            return false;
+        }
+    }
+
     /**
      * Starts connecting to the device at {@code address} (it needn't have been scanned this run:
      * a remembered address reconnects when the device is in range and advertising). {@code false}
@@ -254,18 +299,26 @@ public final class OpenRigBluetooth {
      */
     public static synchronized boolean connect(Context ctx, String address, String name) {
         Link existing = links.get(address);
-        if (existing != null && !existing.cancelled && !"failed".equals(existing.state) && !lost(ctx, existing)) return true;
+        if (existing != null && !existing.cancelled
+                && !"failed".equals(existing.state) && !"lost".equals(existing.state)
+                && !lost(ctx, existing)) return true;
         if (existing != null) drop(existing);
         BluetoothAdapter a = adapter(ctx);
         MidiManager m = OpenRigMidi.manager(ctx);
         if (a == null || !a.isEnabled() || m == null || missingPermissions(ctx).length > 0) return false;
         if (!BluetoothAdapter.checkBluetoothAddress(address)) return false;
-        BluetoothDevice device = a.getRemoteDevice(address);
         Found f = found.get(address);
-        final Link link = new Link(address, name != null && !name.isEmpty() ? name : (f != null && f.name != null ? f.name : address));
+        BluetoothDevice device = (f != null && f.device != null) ? f.device : a.getRemoteDevice(address);
+        final Context appCtx = ctx.getApplicationContext();
+        final Link link = new Link(
+                appCtx,
+                address,
+                device,
+                name != null && !name.isEmpty() ? name : (f != null && f.name != null ? f.name : address),
+                f != null ? f.rssi : 0);
         links.put(address, link);
         try {
-            m.openBluetoothDevice(device, d -> opened(link, d), handler());
+            m.openBluetoothDevice(device, d -> opened(appCtx, link, d), handler());
         } catch (SecurityException e) {
             links.remove(address);
             return false;
@@ -273,7 +326,7 @@ public final class OpenRigBluetooth {
         return true;
     }
 
-    private static synchronized void opened(Link link, MidiDevice d) {
+    private static synchronized void opened(Context ctx, Link link, MidiDevice d) {
         if (link.cancelled || links.get(link.address) != link) {
             if (d != null) try { d.close(); } catch (IOException ignored) { }
             return;
@@ -282,28 +335,148 @@ public final class OpenRigBluetooth {
             link.state = "failed";
             return;
         }
+        MidiDeviceInfo info = d.getInfo();
+        if (info == null) {
+            try { d.close(); } catch (IOException ignored) { }
+            link.state = "failed";
+            return;
+        }
         link.device = d;
-        link.deviceId = d.getInfo().getId();
-        String n = d.getInfo().getProperties().getString(MidiDeviceInfo.PROPERTY_NAME);
+        link.deviceId = info.getId();
+        android.os.Bundle props = info.getProperties();
+        String n = props != null ? props.getString(MidiDeviceInfo.PROPERTY_NAME) : null;
         if (n != null && !n.isEmpty()) link.name = n;
         OpenRigMidi.hold(d);
-        link.state = "connected";
+        // Android's MidiManager.openBluetoothDevice invokes this callback as soon as
+        // BluetoothMidiDevice binds, before BLE GATT actually connects. Stay "connecting"
+        // until the GATT connection reaches STATE_CONNECTED.
+        if (isGattConnected(ctx, link.btDevice)) {
+            link.state = "connected";
+            startRssiMonitor(link);
+        } else {
+            link.state = "connecting";
+        }
     }
 
-    /** A connected device Android no longer lists: out of range, switched off. */
+    private static void startRssiMonitor(final Link link) {
+        if (link.cancelled || link.rssiGatt != null || link.btDevice == null) return;
+        try {
+            BluetoothGattCallback cb = new BluetoothGattCallback() {
+                @Override
+                public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
+                    boolean alive;
+                    synchronized (OpenRigBluetooth.class) {
+                        alive = !link.cancelled && link.rssiGatt == g && "connected".equals(link.state);
+                        if (alive && newState == BluetoothProfile.STATE_CONNECTED) {
+                            link.rssiConnected = true;
+                            scheduleRssiPollLocked();
+                        } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                            link.rssiConnected = false;
+                            if (link.rssiGatt == g) {
+                                link.rssiGatt = null;
+                                if ("connected".equals(link.state)) link.stale = true;
+                            }
+                        }
+                    }
+                    if (alive && newState == BluetoothProfile.STATE_CONNECTED) {
+                        try { g.readRemoteRssi(); } catch (SecurityException ignored) { }
+                        try { g.discoverServices(); } catch (SecurityException ignored) { }
+                    } else if (!alive || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        try { g.close(); } catch (Exception ignored) { }
+                    }
+                }
+
+                @Override
+                public void onServiceChanged(BluetoothGatt g) {
+                    // Peripheral's GATT database changed (e.g. phone BLE-MIDI app restarted with new handles):
+                    // drop this stale MidiDevice so OpenRig auto-reconnects to the fresh MIDI service handles.
+                    synchronized (OpenRigBluetooth.class) {
+                        if (!link.cancelled && link.rssiGatt == g && "connected".equals(link.state)) {
+                            link.stale = true;
+                        }
+                    }
+                }
+
+                @Override
+                public void onServicesDiscovered(BluetoothGatt g, int status) {
+                    if (status != BluetoothGatt.GATT_SUCCESS) return;
+                    if (g.getService(MIDI_SERVICE) == null) {
+                        synchronized (OpenRigBluetooth.class) {
+                            if (!link.cancelled && link.rssiGatt == g && "connected".equals(link.state)) {
+                                link.stale = true;
+                            }
+                        }
+                    }
+                }
+
+                @Override
+                public void onReadRemoteRssi(BluetoothGatt g, int rssi, int status) {
+                    if (status == BluetoothGatt.GATT_SUCCESS && rssi < 0) {
+                        synchronized (OpenRigBluetooth.class) {
+                            if (!link.cancelled && link.rssiGatt == g) link.rssi = rssi;
+                        }
+                    }
+                }
+            };
+            link.rssiGatt = Build.VERSION.SDK_INT >= 23
+                    ? link.btDevice.connectGatt(link.appCtx, false, cb, BluetoothDevice.TRANSPORT_LE)
+                    : link.btDevice.connectGatt(link.appCtx, false, cb);
+        } catch (SecurityException | IllegalArgumentException ignored) {
+        }
+    }
+
+    private static void stopRssiMonitor(Link link) {
+        link.rssiConnected = false;
+        BluetoothGatt g = link.rssiGatt;
+        link.rssiGatt = null;
+        if (g != null) {
+            try { g.disconnect(); } catch (Exception ignored) { }
+            try { g.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    private static void scheduleRssiPollLocked() {
+        if (rssiPollScheduled) return;
+        rssiPollScheduled = true;
+        handler().postDelayed(rssiPollTask, RSSI_POLL_MS);
+    }
+
+    private static void pollRssi() {
+        List<BluetoothGatt> active = new ArrayList<>();
+        synchronized (OpenRigBluetooth.class) {
+            rssiPollScheduled = false;
+            for (Link l : links.values()) {
+                if (!l.cancelled && "connected".equals(l.state) && l.rssiGatt != null && l.rssiConnected) {
+                    active.add(l.rssiGatt);
+                }
+            }
+            if (!active.isEmpty()) scheduleRssiPollLocked();
+        }
+        for (BluetoothGatt g : active) {
+            try { g.readRemoteRssi(); } catch (SecurityException ignored) { }
+        }
+    }
+
+    private static boolean devicePresent(Context ctx, int deviceId) {
+        if (deviceId < 0) return false;
+        MidiManager m = OpenRigMidi.manager(ctx);
+        if (m == null) return false;
+        for (MidiDeviceInfo info : OpenRigMidi.infos(m)) {
+            if (info.getId() == deviceId) return true;
+        }
+        return false;
+    }
+
+    /** A connected device whose BLE GATT link dropped, whose GATT services changed, or that Android no longer lists. */
     private static boolean lost(Context ctx, Link link) {
         if (!"connected".equals(link.state)) return false;
-        MidiManager m = OpenRigMidi.manager(ctx);
-        if (m == null) return true;
-        for (MidiDeviceInfo info : OpenRigMidi.infos(m)) {
-            if (info.getId() == link.deviceId) return false;
-        }
-        return true;
+        return link.stale || !isGattConnected(ctx, link.btDevice) || !devicePresent(ctx, link.deviceId);
     }
 
     private static void drop(Link link) {
         link.cancelled = true;
         links.remove(link.address);
+        stopRssiMonitor(link);
         if (link.device != null) {
             OpenRigMidi.release(link.deviceId);
             link.device = null;
@@ -325,8 +498,24 @@ public final class OpenRigBluetooth {
         long now = SystemClock.elapsedRealtime();
         List<String> out = new ArrayList<>();
         for (Link l : links.values()) {
-            String state = lost(ctx, l) ? "lost" : l.state;
-            out.add(l.address + "\t" + l.name.replace('\t', ' ') + "\t" + state + "\t" + l.deviceId + "\t" + (now - l.since));
+            if ("connecting".equals(l.state) && l.device != null) {
+                if (!devicePresent(ctx, l.deviceId)) {
+                    OpenRigMidi.release(l.deviceId);
+                    l.device = null;
+                    l.state = "failed";
+                } else if (isGattConnected(ctx, l.btDevice)) {
+                    l.state = "connected";
+                    startRssiMonitor(l);
+                }
+            } else if ("connected".equals(l.state) && lost(ctx, l)) {
+                stopRssiMonitor(l);
+                if (l.device != null) {
+                    OpenRigMidi.release(l.deviceId);
+                    l.device = null;
+                }
+                l.state = "lost";
+            }
+            out.add(l.address + "\t" + l.name.replace('\t', ' ') + "\t" + l.state + "\t" + l.deviceId + "\t" + (now - l.since) + "\t" + l.rssi);
         }
         return out.toArray(new String[0]);
     }

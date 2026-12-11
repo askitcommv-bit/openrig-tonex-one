@@ -36,6 +36,9 @@ pub fn show(
         ui.horizontal(|ui| {
             ui.label(RichText::new("OpenRig").size(18.0).strong());
             ui.label(RichText::new(&shell.meta.target_subtitle).size(13.0).color(theme::MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                openrig_core::status_widgets::show_status_clock_and_battery(ui, None);
+            });
         });
         let pedal = tonex
             .fw_version_label()
@@ -45,6 +48,13 @@ pub fn show(
 
         adaptive::sheet_heading(ui, "MIDI controller");
         ui.horizontal_wrapped(|ui| top_bar::midi_pills(ui, midi, controllers, connected, out));
+        let bt_label = openrig_core::bluetooth_panel::header_text(
+            controllers.and_then(|c| c.bluetooth).map(|b| b.state()),
+        );
+        if adaptive::sheet_button(ui, layout, &bt_label).clicked() {
+            out.push(Intent::OpenBluetooth);
+            done = true;
+        }
 
         adaptive::sheet_heading(ui, "Pedal");
         if adaptive::sheet_button(ui, layout, "Stage view").clicked() {

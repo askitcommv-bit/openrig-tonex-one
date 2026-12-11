@@ -43,6 +43,9 @@ pub struct BlockTile {
     pub toggleable: bool,
     /// Can be dragged to reorder / move between lanes.
     pub draggable: bool,
+    /// Optional live post-block output peak (linear 0..1) drawn as the same inline VU meter as
+    /// IN / OUT whenever the block is active (`enabled`). `None` hides the meter.
+    pub peak: Option<f32>,
     /// Hover text for the tile.
     pub hover: String,
 }
@@ -280,7 +283,7 @@ mod tests {
     }
 
     fn blk(id: BlockId, lane: LaneId) -> BlockTile {
-        BlockTile { id, lane, category: String::new(), name: String::new(), color: Color32::WHITE, enabled: true, lit: true, toggleable: true, draggable: true, hover: String::new() }
+        BlockTile { id, lane, category: String::new(), name: String::new(), color: Color32::WHITE, enabled: true, lit: true, toggleable: true, draggable: true, peak: None, hover: String::new() }
     }
 
     fn node() -> NodeTile {

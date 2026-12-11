@@ -362,8 +362,7 @@ fn render_flash_op_status(
         FlashOpStatus::Running { kind, fraction, headline, detail } if matches_card(kind) => {
             ui.add(
                 egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
-                    .text(headline)
-                    .animate(true),
+                    .text(headline),
             );
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -426,11 +425,21 @@ pub fn show(
 
     let has_backup =
         fw.verified_backup_path.is_some() || matches!(backup_st, BackupStatus::Verified { .. });
+    let installed_same = tonex.fw_installed == Some(InstalledFirmware::Same);
+    let openrig_in_flash = tonex.fw_from_flash == Some(true)
+        || matches!(
+            tonex.fw_installed,
+            Some(InstalledFirmware::Same | InstalledFirmware::Different)
+        );
+    let already_installed = tonex.fw_from_flash == Some(true) || installed_same;
+    let install_unlocked = has_backup || openrig_in_flash;
 
     // "Upgrade": Step 1 is done once the bundled firmware runs; continue with Step 3's confirmation.
-    if fw.pending_upgrade && fw_ready_v24 && !busy {
+    // Wait for `fw_installed` if no local backup is present so an existing OpenRig flash install
+    // on a second device (e.g. tablet) unlocks Step 3 cleanly without a race.
+    if fw.pending_upgrade && fw_ready_v24 && !busy && (install_unlocked || tonex.fw_installed.is_some()) {
         fw.pending_upgrade = false;
-        if has_backup {
+        if install_unlocked {
             fw.confirm_install = true;
             fw.confirm_restore = false;
         } else {
@@ -454,8 +463,6 @@ pub fn show(
             ui.set_max_width(modal_w(ui.ctx()));
             ui.spacing_mut().item_spacing.y = 4.0;
 
-            let installed_same = tonex.fw_installed == Some(InstalledFirmware::Same);
-            let already_installed = tonex.fw_from_flash == Some(true) || installed_same;
             let install_running = matches!(
                 flash_st,
                 FlashOpStatus::Running { kind: FlashOpKind::InstallOpenRig, .. }
@@ -612,8 +619,7 @@ pub fn show(
                 if prog.running {
                     ui.add(
                         egui::ProgressBar::new(prog.fraction.clamp(0.0, 1.0))
-                            .text(&prog.message)
-                            .animate(true),
+                            .text(&prog.message),
                     );
                 } else if let Some(err) = &prog.last_err {
                     inline_callout(ui, theme::ERR, err);
@@ -644,6 +650,8 @@ pub fn show(
             // ── STEP 2: Stock Firmware Backup & Restore ───────────────────────
             let s2_tone = if has_backup {
                 CardTone::Done
+            } else if openrig_in_flash {
+                CardTone::Locked
             } else if fw_ready_v24 {
                 CardTone::ActiveWarn
             } else {
@@ -652,6 +660,8 @@ pub fn show(
             step_card(ui, s2_tone, |ui| {
                 let (badge, badge_col) = if has_backup {
                     ("VERIFIED", theme::OK)
+                } else if openrig_in_flash {
+                    ("OPTIONAL (UPGRADE)", theme::MUTED)
                 } else {
                     ("REQUIRED", theme::WARN)
                 };
@@ -679,8 +689,7 @@ pub fn show(
                     BackupStatus::Running { fraction, headline, detail } => {
                         ui.add(
                             egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
-                                .text(headline)
-                                .animate(true),
+                                .text(headline),
                         );
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -752,11 +761,16 @@ pub fn show(
                                 out,
                             );
                         } else {
+                            let empty_msg = if openrig_in_flash {
+                                "OpenRig already in flash · use Load... to import your stock backup."
+                            } else {
+                                "No local backup yet - run Backup Now or load a saved one."
+                            };
                             backup_file_strip(
                                 ui,
                                 busy,
                                 false,
-                                "No local backup yet — run Backup Now or load a saved one.",
+                                empty_msg,
                                 theme::MUTED,
                                 false,
                                 None,
@@ -774,13 +788,20 @@ pub fn show(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     let b_lbl = if backup_running { "Backing Up…" } else { "Backup Now" };
-                    let b_style = if !has_backup && connected {
+                    let b_enabled = connected && !busy && !openrig_in_flash;
+                    let b_style = if !has_backup && b_enabled {
                         BtnStyle::PrimaryWarn
                     } else {
                         BtnStyle::Secondary
                     };
-                    if action_button(ui, half_w, b_lbl, connected && !busy, b_style).clicked() {
+                    let b_resp = action_button(ui, half_w, b_lbl, b_enabled, b_style);
+                    if b_resp.clicked() {
                         out.push(Intent::FirmwareBackupStock);
+                    }
+                    if openrig_in_flash && connected {
+                        b_resp.on_disabled_hover_text(
+                            "OpenRig is already installed in flash (not factory stock). Use Load... to import your original stock backup.",
+                        );
                     }
 
                     let r_lbl = if restore_running { "Restoring…" } else { "Restore Stock" };
@@ -806,17 +827,17 @@ pub fn show(
                 }
             });
 
-            step_connector(ui, has_backup && (fw_ready_v24 || fw_newer));
+            let upgrade = connected && !fw_ready_v24 && tonex.fw_update_available();
+            step_connector(ui, install_unlocked && (fw_ready_v24 || fw_newer || upgrade));
 
             // ── STEP 3: Install OpenRig to Pedal (Reversible) ─────────────────
-            let upgrade = connected && !fw_ready_v24 && tonex.fw_update_available();
-            let rescue = !has_backup && fw_ready_v24 && ui.input(|i| i.modifiers.shift);
+            let rescue = !install_unlocked && fw_ready_v24 && ui.input(|i| i.modifiers.shift);
             let f_enabled =
-                (fw_ready_v24 || upgrade) && (has_backup || rescue) && !busy && !fw.pending_upgrade;
+                (fw_ready_v24 || upgrade) && (install_unlocked || rescue) && !busy && !fw.pending_upgrade;
 
             let s3_tone = if install_done || (already_installed && fw_ready_v24) {
                 CardTone::Done
-            } else if has_backup && (fw_ready_v24 || upgrade) {
+            } else if install_unlocked && (fw_ready_v24 || upgrade) {
                 CardTone::ActiveCyan
             } else {
                 CardTone::Locked
@@ -824,6 +845,8 @@ pub fn show(
             step_card(ui, s3_tone, |ui| {
                 let (badge, badge_col) = if install_done || (already_installed && fw_ready_v24) {
                     ("INSTALLED", theme::OK)
+                } else if !has_backup && openrig_in_flash {
+                    ("UPDATE READY", theme::CYAN)
                 } else if has_backup {
                     ("REVERSIBLE", theme::CYAN)
                 } else {
@@ -834,7 +857,7 @@ pub fn show(
                     "3",
                     s3_tone,
                     "Install OpenRig to Pedal",
-                    if has_backup || rescue { theme::TEXT } else { theme::MUTED },
+                    if install_unlocked || rescue { theme::TEXT } else { theme::MUTED },
                     badge,
                     badge_col,
                 );
@@ -855,7 +878,7 @@ pub fn show(
                     format!("Installing OpenRig {BUNDLED_FW_VERSION}…")
                 } else if rescue {
                     format!("Rescue Install {BUNDLED_FW_VERSION} (no backup)")
-                } else if !has_backup {
+                } else if !install_unlocked {
                     "Complete Step 2 Backup First".to_string()
                 } else if fw.pending_upgrade {
                     format!("Upgrading: loading {BUNDLED_FW_VERSION} in RAM…")
@@ -887,7 +910,7 @@ pub fn show(
                         fw.risk_accepted = false;
                     }
                 }
-                if !has_backup && !rescue {
+                if !install_unlocked && !rescue {
                     f_resp.on_disabled_hover_text("Complete Step 2 stock backup first to unlock.");
                 }
             });

@@ -116,6 +116,7 @@ impl FlowSplit {
             .id_salt(self.id.with("scroll"))
             .max_height(self.plan.max_top)
             .auto_shrink([false, !self.plan.fill])
+            .enable_scrolling(!super::flow::touch_drag_active(ui.ctx()))
             .show(ui, |ui| flow = add(ui, density));
         let m = Measured { top_h: out.content_size.y, flow };
         if self.measured != Some(m) {

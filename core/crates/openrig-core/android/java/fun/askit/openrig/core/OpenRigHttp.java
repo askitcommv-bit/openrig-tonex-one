@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.UnknownHostException;
 
 /**
  * HTTP for {@code openrig_core::platform::http} on Android, over {@code HttpURLConnection} (the
@@ -143,13 +144,36 @@ public final class OpenRigHttp {
         return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
     }
 
+    private static final int[] DNS_RETRY_MS = { 350, 750, 1250 };
+
     /**
      * Connects and sends {@code body}, following redirects when {@code follow} (a 301 / 302 / 303
      * after a request with a body goes on as a GET, as browsers do; 307 / 308 repeat it); sets
      * {@code r.finalUrl}. {@code Authorization} stays with the first host.
+     *
+     * <p>Retries transient {@link UnknownHostException} with short backoff: on Android 12+ (notably
+     * Samsung One UI), returning from an external browser via a deep link can deliver the intent a
+     * few hundred ms before the OS unfreezes the resumed process's network/DNS access.
      */
     private static HttpURLConnection open(String method, String url, String[] headers, byte[] body, boolean follow,
                                           int connectMs, int readMs, Response r) throws IOException {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return openOnce(method, url, headers, body, follow, connectMs, readMs, r);
+            } catch (UnknownHostException e) {
+                if (attempt >= DNS_RETRY_MS.length) throw e;
+                try {
+                    Thread.sleep(DNS_RETRY_MS[attempt]);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private static HttpURLConnection openOnce(String method, String url, String[] headers, byte[] body, boolean follow,
+                                              int connectMs, int readMs, Response r) throws IOException {
         URL u = new URL(url);
         final String firstHost = u.getHost();
         for (int hop = 0; ; hop++) {
