@@ -21,7 +21,7 @@ cd "$root"
 workspace=$(cd "$root/../.." && pwd)
 . "$workspace/core/packaging/release-hygiene.sh"
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -n 1)
 [ -n "$version" ] || { echo "No workspace version in Cargo.toml" >&2; exit 1; }
 build=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 
