@@ -42,7 +42,7 @@ jobs:
       - name: System deps (D-Bus / ALSA for zbus + midir)
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libasound2-dev pkg-config
 
-      - name: Test shared crates (incl. TONE3000's Linux crypto: core's pod-tone3000)
+      - name: "Test shared crates (incl. TONE3000 Linux crypto in core pod-tone3000)"
         working-directory: core
         run: cargo test -p openrig-audio -p openrig-core -p openrig-usb -p pod-tone3000
 
