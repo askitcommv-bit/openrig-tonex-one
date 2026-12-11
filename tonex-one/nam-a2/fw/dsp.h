@@ -217,10 +217,15 @@ COLD_TEXT int  dsp_set_slot_name(int slot, const char *name);
  * assignments; bypass and, with "volume follows the knob", volume don't count): unsaved edits. */
 COLD_TEXT int  dsp_live_differs_from_slot(int slot);
 
-/* Output hold: 1 fades everything the pedal plays to silence in 8 ms, 0 fades it back in. */
+/* Output hold: 1 fades everything the pedal plays (1/4" DAC AND USB Audio IN) to silence in 8 ms,
+ * 0 fades it back in. */
 void dsp_set_output_hold(int hold);
+/* 1 while output hold is requested (fading out or silent). */
+int  dsp_output_hold_active(void);
 /* 1 once the output is held and has reached silence. */
 int  dsp_output_silent(void);
+/* Resets USB audio TX/RX rings & playback priming while UAC2 is held during a flash write. */
+void dsp_usb_rings_clear_for_resume(void);
 
 /* Clone a full slot (NAM1/2 + CAB1/2 IRs + FX chain + split) on-device in <1 ms */
 COLD_TEXT int  dsp_clone_slot(int src_slot, int dst_slot);

@@ -16,6 +16,8 @@
 #include "nam_dcb.h"
 #include "sw_keep.h"
 #include "out_route.h"
+#include "hdr_adc.h"
+#include "out_hold.h"
 #include "usb_dev.h"
 #include "cold.h"
 #include "../deps/tone3000-embedded/engines/cortex-m7/a2lite/nam_a2lite.h"
@@ -43,7 +45,11 @@ static void nam_align_reset_all(void) {
     }
 }
 
-static void apply_output_hold(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]);
+static hdr_adc_t        g_hdr_adc;
+static volatile uint8_t g_out_hold_req = 0u;
+static float            g_out_hold_gain = 1.0f;
+static uint8_t          g_usb_primed = 0u;
+static float            g_usb_last_l = 0.0f, g_usb_last_r = 0.0f;
 
 #define SLOT_VALID_MAGIC 0x4E414D32u
 #define CAP_VALID_MAGIC  0x43415032u
@@ -2451,6 +2457,7 @@ void dsp_init(void) {
         g_nam_dly_slew[u] = 0.0f;
     }
     nam_align_reset_all();
+    hdr_adc_reset(&g_hdr_adc);
     g_xo_lp1_l = g_xo_lp2_l = g_xo_lp1_r = g_xo_lp2_r = 0.0f;
 
     g_dsp.gain   = 0.5f;
@@ -2779,7 +2786,7 @@ COLD_TEXT static void out_targets(float t[6]) {
 }
 
 static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float dry_mono[DSP_BLOCK_SIZE],
-                              float *dac_l, float *dac_r) {
+                              float *dac_l, float *dac_r, const float *hold_env) {
     uint32_t t0 = board_cycles();
 
     /* During SW_PREWARM / SW_FADEOUT, keep running the OLD preset smoothly until exact 0.0! */
@@ -3056,8 +3063,9 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         if (dac_l) dac_l[i] = limit_clean((d + g_out_w[2] * (yl - d)) * g_out_w[4]);
         if (dac_r) dac_r[i] = limit_clean((d + g_out_w[3] * (yr - d)) * g_out_w[4]);
 
-        int32_t s_l = (int32_t)(limit_clean(d + g_out_w[0] * (yl - d)) * (TX_FULL_SCALE * g_out_w[5]));
-        int32_t s_r = (int32_t)(limit_clean(d + g_out_w[1] * (yr - d)) * (TX_FULL_SCALE * g_out_w[5]));
+        float hg = hold_env ? hold_env[i] : g_out_hold_gain;
+        int32_t s_l = (int32_t)(limit_clean(d + g_out_w[0] * (yl - d)) * (TX_FULL_SCALE * g_out_w[5] * hg));
+        int32_t s_r = (int32_t)(limit_clean(d + g_out_w[1] * (yr - d)) * (TX_FULL_SCALE * g_out_w[5] * hg));
 
         if ((uint32_t)(g_ring_wr - g_ring_rd) < TX_RING_FRAMES) {
             uint32_t idx = g_ring_wr & TX_RING_MASK;
@@ -3108,11 +3116,11 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
     float in_blk[DSP_BLOCK_SIZE];
     float usb_l_blk[DSP_BLOCK_SIZE];
     float usb_r_blk[DSP_BLOCK_SIZE];
+    float hold_env[DSP_BLOCK_SIZE];
+    int hold_unity = out_hold_block(&g_out_hold_gain, g_out_hold_req, hold_env, DSP_BLOCK_SIZE);
 
     /* Maintain a smooth ~3 ms (144-frame) USB Audio OUT jitter buffer against USB SOF vs PLL4 drift:
      * only slip gently (1 sample/block if > 240, or recenter if runaway > 384) and decay cleanly on empty. */
-    static float g_usb_last_l = 0.0f, g_usb_last_r = 0.0f;
-    static uint8_t g_usb_primed = 0;
     uint32_t avail = g_usb_rx_wr - g_usb_rx_rd;
     if (!g_usb_primed) {
         if (avail >= 144u) g_usb_primed = 1u;
@@ -3151,22 +3159,23 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
         /* Internal Karplus-Strong guitar riff -> NAM A2-Lite -> 1/4" DAC + USB Line IN! */
         ks_generate_48(in_blk);
     } else if (g_dsp.usb_reamp) {
-        /* USB Re-Amp mode (CC 22 >= 64): sum trimmed 1/4" guitar + USB Speakers DI into NAM */
+        /* USB Re-Amp mode (CC 22 >= 64): sum HDR-stitched 1/4" guitar + USB Speakers DI into NAM */
         float trim = g_dsp.in_trim_lin;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float ul = usb_l_blk[i], ur = usb_r_blk[i];
             float usb_mono = (fast_abs(ur) > 1e-4f) ? (0.5f * (ul + ur)) : ul;
-            in_blk[i] = 0.5f * (hw_l[i] + hw_r[i]) * trim + usb_mono;
+            in_blk[i] = hdr_adc_step(&g_hdr_adc, hw_l[i], hw_r[i]) * trim + usb_mono;
         }
     } else {
-        /* Normal Guitar + Stereo Backing Track mode: average ADC L/R (fixes +6 dB doubling) + fine trim! */
+        /* Dual-ADC HDR stitching (v1.3.56, hdr_adc.h): ~123 dB noise floor on quiet passages via
+         * normalized ADC1L, seamless crossfade to full-headroom ADC1R on loud transients! */
         float trim = g_dsp.in_trim_lin;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-            in_blk[i] = 0.5f * (hw_l[i] + hw_r[i]) * trim;
+            in_blk[i] = hdr_adc_step(&g_hdr_adc, hw_l[i], hw_r[i]) * trim;
         }
     }
 
-    process_48_frames(in_blk, in_blk, out_l, out_r);
+    process_48_frames(in_blk, in_blk, out_l, out_r, hold_unity ? NULL : hold_env);
 
     /* In normal mode (usb_reamp == 0), mix Windows Speakers cleanly in TRUE STEREO directly
      * into the 1/4" stereo headphones post-amp using transparent top-5% limiting (0 dB loss below 0.95)! */
@@ -3176,36 +3185,28 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
             out_r[i] = limit_clean(out_r[i] + usb_r_blk[i]);
         }
     }
-    apply_output_hold(out_l, out_r);
-}
-
-/* Output hold (v1.3.6): a linear 8 ms fade of everything the pedal plays, so a flash write (which
- * stops audio while it runs) starts and ends in silence instead of with a click. */
-#define OUT_HOLD_STEP (1.0f / 384.0f) /* 8 ms @ 48 kHz */
-static volatile uint8_t g_out_hold_req = 0u;
-static float            g_out_hold_gain = 1.0f;
-
-static void apply_output_hold(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
-    float g = g_out_hold_gain;
-    float tgt = g_out_hold_req ? 0.0f : 1.0f;
-    if (g == tgt) {
-        if (g == 0.0f) {
-            for (int i = 0; i < DSP_BLOCK_SIZE; i++) { out_l[i] = 0.0f; out_r[i] = 0.0f; }
+    if (!hold_unity) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            out_l[i] *= hold_env[i];
+            out_r[i] *= hold_env[i];
         }
-        return;
     }
-    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        if (g < tgt) { g += OUT_HOLD_STEP; if (g > tgt) g = tgt; }
-        else         { g -= OUT_HOLD_STEP; if (g < tgt) g = tgt; }
-        out_l[i] *= g;
-        out_r[i] *= g;
-    }
-    g_out_hold_gain = g;
 }
 
 void dsp_set_output_hold(int hold) { g_out_hold_req = hold ? 1u : 0u; }
 
+int dsp_output_hold_active(void) { return g_out_hold_req != 0u; }
+
 int dsp_output_silent(void) { return g_out_hold_req && g_out_hold_gain == 0.0f; }
+
+void dsp_usb_rings_clear_for_resume(void) {
+    /* Called only while UAC2 is held (u2_isr does not touch g_ring / g_usb_rx). */
+    g_ring_rd = g_ring_wr;
+    g_usb_rx_rd = g_usb_rx_wr;
+    g_usb_primed = 0u;
+    g_usb_last_l = 0.0f;
+    g_usb_last_r = 0.0f;
+}
 
 void dsp_on_usb_audio_rx(const int16_t *stereo_in, int num_frames) {
     static const float I16_TO_F = 1.0f / 32768.0f;
@@ -3236,15 +3237,22 @@ void dsp_on_usb_audio_rx(const int16_t *stereo_in, int num_frames) {
             tmp[i] = 0.5f * (g_usb_rx_l[idx] + g_usb_rx_r[idx]);
             g_usb_rx_rd++;
         }
-        if (!g_dsp.test_riff) process_48_frames(tmp, tmp, NULL, NULL);
+        if (!g_dsp.test_riff) process_48_frames(tmp, tmp, NULL, NULL, NULL);
     }
 }
 
 void dsp_on_usb_audio_tx(int16_t *stereo_out, int num_frames) {
+    if (dsp_output_silent()) {
+        for (int i = 0; i < num_frames; i++) {
+            stereo_out[i * 2] = 0;
+            stereo_out[i * 2 + 1] = 0;
+        }
+        return;
+    }
     if (!g_hw_clock_seen && g_dsp.test_riff && (uint32_t)(g_ring_wr - g_ring_rd) < (uint32_t)num_frames) {
         float test_in[DSP_BLOCK_SIZE];
         ks_generate_48(test_in);
-        process_48_frames(test_in, test_in, NULL, NULL);
+        process_48_frames(test_in, test_in, NULL, NULL, NULL);
     }
 
     uint32_t avail = g_ring_wr - g_ring_rd;

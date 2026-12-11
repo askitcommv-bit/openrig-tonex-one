@@ -6,7 +6,6 @@ members = [
     "crates/openrig-midi",
     "crates/openrig-fx",
     "crates/openrig-nam",
-    "crates/openrig-usb",
 ]
 
 [workspace.package]
@@ -20,7 +19,6 @@ openrig-core = { path = "crates/openrig-core" }
 openrig-midi = { path = "crates/openrig-midi" }
 openrig-fx = { path = "crates/openrig-fx" }
 openrig-nam = { path = "crates/openrig-nam" }
-openrig-usb = { path = "crates/openrig-usb" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

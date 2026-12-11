@@ -44,6 +44,8 @@ COLD_CALL int qspi_ro_init(qspi_ro_info_t *out_info);
  * Updates the active FCB returned by qspi_get_fcb_512(). Returns 1 on success, 0 on failure. */
 COLD_CALL int qspi_ro_set_mode(uint8_t mode);
 COLD_CALL uint8_t qspi_ro_get_mode(void);
+/* Reclaims SD_B1_10/11 for FlexSPI after codec I2C borrowed them, without re-running api->init. */
+COLD_CALL void qspi_ro_reclaim_pins(void);
 
 /* Reads cached Winbond/GD status registers SR1 (0x05), SR2 (0x35), SR3 (0x15) captured at init. */
 COLD_CALL void qspi_ro_get_sr(uint8_t out_sr[3]);

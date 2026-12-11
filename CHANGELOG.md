@@ -2,6 +2,25 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.4.89] - 2026-12-11 (Bundled Firmware v1.3.57)
+
+### Improved
+- **Cleaner Studio Plate and Cloud reverbs with 32-bit float tank and anti-aliasing.** Upgraded the Dattorro figure-of-eight reverb tank (`Studio Plate` and `Cloud`) from 16-bit half-float (`fp16`) with boxcar/linear resampling to a 32-bit `float` tank with 2nd-order 8.5 kHz Butterworth anti-aliasing and reconstruction filters, cutting 48 kHz high-frequency quantization hiss and ultrasonic mirror images by 58 dB (`-61.5 dB` -> `-119.5 dB`). Lifted internal tank headroom to `+/-4.0` (+12 dB) so hot amp/NAM signals no longer clip inside the feedback loop, trimmed output gain, and refined input bandwidth, damping, and modulation depth.
+
+### Firmware v1.3.57
+- Hybrid zero-wait TCM + SDRAM 32-bit `float` Dattorro tank (`fx_plate.c`, `fx_plate.h`, `fx.c`, `test_plate_reverb.c`): keeps all short, high-touch lines (`in_ap[0..3]`, `ap1..4`, `d4`, 27.6 KB) inside existing `rev_tank_t` in zero-wait DTCM/OCRAM and places only the 3 long delays (`d1..d3`, 32.8 KB) in SDRAM (`~7-8%` CPU overhead, matching classic reverbs closely).
+- Matched bit-for-bit in `openrig-fx` (`dsp/plate.rs`).
+
+## [v1.4.88] - 2026-12-11 (Bundled Firmware v1.3.56)
+
+### Fixed
+- **Clean input headroom and proper NAM gain staging (dual-ADC HDR stitching).** The ToneX One digitizes its 1/4" guitar input through two parallel AK4619VN channels: a high-gain low-noise path (`ADC1L`, +21.54 dB hotter) and a high-headroom path (`ADC1R`, ~+12 dBu full scale). Earlier firmware averaged the two channels, which added ~+16 dB of unintended gain and passed `ADC1L` hard-clipping straight into the signal chain on hot bridge humbuckers even with all blocks off and Input Trim turned down. Firmware v1.3.56 stitches both ADCs onto the true `ADC1R` reference scale (with 1-sample TDM128 phase alignment): quiet passages and sustain tails use the low-noise `ADC1L` path (~123 dB dynamic range), while loud pick attacks crossfade seamlessly to `ADC1R` with full headroom and zero clipping, matching standard DAW / HX Stomp / NAM capture calibration at `0 dB` Input Trim. Install firmware v1.3.56 from the Firmware page.
+- **No USB audio glitches or noise artifacts when saving presets on macOS (GitHub #35).** Saving a preset or global setting now smoothly fades both the 1/4" output and USB Audio IN to digital silence over 8 ms, keeps the UAC2 High-Speed interrupt streaming exact constant-rate 48.000 kHz silence with frozen clock/feedback servos while flash writes run (`0` missed microframes, `0` short packets, `0` feedback swings), and fades cleanly back in over 8 ms when the save finishes.
+
+### Firmware v1.3.56
+- Dual-ADC HDR input stitcher (`hdr_adc.h`, host tests `test_hdr_adc.c`): aligns `ADC1R` by 1 sample to match SAI1 TDM128 `ADC1L` timing, normalizes `ADC1L` by measured ratio `11.944` (+21.543 dB, in-phase), and drives a C1 smoothstep crossfade (`0.40..0.75` FS, well below the `0.95` clip knee) from a zero-attack, ~42 ms-release peak envelope.
+- Glitch-free USB audio across flash writes (`out_hold.h`, `test_out_hold.c`, `dsp.c`, `usb_uac2.c`, `qspi_ro.c`, `main.c`): unifies the 8 ms hold fade across both 1/4" DAC and USB Audio IN, keeps ITCM `u2_isr` and `sai1_isr` enabled during QSPI sector erase/program (with mandatory 4096-byte read-back verification) and pin reclaim without re-running `qspi_ro_init()`, and freezes UAC2 IN/OUT clock servos while emitting nominal 48.000 kHz silence during saves.
+
 ## [v1.4.87] - 2026-12-10 (Bundled Firmware v1.3.55)
 
 ### New
@@ -50,7 +69,7 @@ All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lit
 ## [v1.4.84] - 2026-12-10 (Bundled Firmware v1.3.52)
 
 ### New
-- **Tap tempo works on the pedal alone.** Map a controller button to Tap (right-click Tap next to the BPM) and it sets the tempo with the controller plugged straight into the pedal, no computer needed. Every tap flashes the pedal's lights, and the pedal keeps the BPM after a power cycle. Install firmware v1.3.52 from the Firmware page to get it. (MIDI Captain user, YouTube)
+- **Tap tempo works on the pedal alone.** Map a controller button to Tap (right-click Tap next to the BPM) and it sets the tempo with the controller plugged straight into the pedal, no computer needed. Every tap flashes the pedal's lights (except in Looper mode and the tuner), a delay on Free jumps to one beat of the new tempo (an edit to the preset, like turning its Time knob), and the pedal keeps the BPM after a power cycle. Install firmware v1.3.52 from the Firmware page to get it. (MIDI Captain user, YouTube)
 - **Tempo Sync is saved with each preset, per block.** A preset can sync its delay to 1/8 dotted and leave its chorus free, and the next preset brings its own. Before, one setting covered every preset and was lost when the app closed.
 - A delay or modulation that follows the tempo no longer marks the preset as edited when the BPM changes.
 - On older firmware, OpenRig says next to Tempo Sync and on the Tap button that they work only while OpenRig runs.

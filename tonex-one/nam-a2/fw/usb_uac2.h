@@ -30,6 +30,10 @@ COLD_TEXT int usb_uac2_class_request(uint8_t bm, uint8_t req, uint16_t value, ui
 /* Bus reset, unplug or stop: both streams off, the interrupt off. Like everything here, only
  * call it when usb_dev_uac2_available() (it runs from SDRAM). */
 COLD_TEXT void usb_uac2_reset(void);
+/* Flash-write audio hold (v1.3.56, #35): while held, IN streams exact constant-rate 48 kHz
+ * silence and OUT discards host audio while keeping feedback steady, freezing both clock servos
+ * so macOS CoreAudio / Windows UAC2 never sees rate jumps or dropped microframes across Save. */
+COLD_TEXT void usb_uac2_set_hold(int hold);
 
 /* ---- Statistics (USB_AUDIO reply, bench tests) ---- */
 typedef struct {

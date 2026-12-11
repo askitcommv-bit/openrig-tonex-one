@@ -20,10 +20,14 @@ void *sdram_alloc(size_t n) { (void)n; return NULL; }
 static int g_failed;
 #define CHECK(cond) do { if (!(cond)) { printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); g_failed = 1; } } while (0)
 
+static float g_test_plate_mem[PLATE_SLOW_SAMPLES];
+
 static void setup(void) {
     memset(g_rev, 0, sizeof(g_rev));
     memset(&g_rev_ram, 0, sizeof(g_rev_ram));
+    memset(g_test_plate_mem, 0, sizeof(g_test_plate_mem));
     g_rev[0].t = &REVRAM->rev_a;
+    g_rev[0].plate_mem = g_test_plate_mem;
 }
 
 static fx_block_t rev(uint8_t model, uint8_t decay, uint8_t damp, uint8_t mix, uint8_t width) {
@@ -179,12 +183,45 @@ static void test_without_the_itcm_part_the_classic_types_play(void) {
     free(a); free(c);
 }
 
+static float sine440(int i) {
+    float t = (float)i / 48000.0f;
+    return (t < 1.5f) ? (0.40f * expf(-1.2f * t) * sinf(2.0f * 3.14159265f * 440.0f * t)) : 0.0f;
+}
+
+/* Regression test for v1.3.57: storing the 12-line high-feedback tank in 32-bit float instead of
+ * fp16 eliminates the +21 dB signal-dependent 6-12 kHz quantization hiss on Cloud tails. */
+static void test_cloud_has_low_quantization_hiss(void) {
+    printf("Cloud on a pure 440 Hz sine has negligible high-frequency quantization hiss\n");
+    setup();
+    const int blocks = 2500, n = blocks * 48; /* 2.5 s */
+    float *wl = calloc((size_t)n, sizeof(float));
+    int t = 0;
+    fx_block_t b = rev(6u, 108u, 25u, 127u, 127u);
+    run(&b, blocks, sine440, wl, NULL, &t);
+    /* Measure tail [1.5..2.5s] at full 48 kHz: 4th finite difference / 16 isolates > 6 kHz hiss
+     * and any ultrasonic aliasing / mirror image (24 kHz linear upsampling was -61.5 dB!). */
+    double sig_sq = 0.0, hf_sq = 0.0;
+    int a = 72000, end = n;
+    for (int i = a + 4; i < end; i++) {
+        double x = wl[i];
+        sig_sq += x * x;
+        double d4 = (wl[i] - 4.0 * wl[i - 1] + 6.0 * wl[i - 2] - 4.0 * wl[i - 3] + wl[i - 4]) * (1.0 / 16.0);
+        hf_sq += d4 * d4;
+    }
+    int cnt = end - (a + 4);
+    float rel_db = (float)(10.0 * log10((hf_sq / cnt + 1e-24) / (sig_sq / cnt + 1e-24)));
+    printf("  48 kHz HF hiss/aliasing (d4/16) relative to 440 Hz tail: %.1f dB (24 kHz fp16 was -61.5 dB)\n", rel_db);
+    CHECK(rel_db < -95.0f);
+    free(wl);
+}
+
 int main(void) {
     test_both_ring_in_stereo_and_cloud_is_longer();
     test_cloud_at_full_decay_stays_bounded();
     test_level_matches_the_classic_plate();
     test_changing_type_never_plays_the_other_layout();
     test_without_the_itcm_part_the_classic_types_play();
+    test_cloud_has_low_quantization_hiss();
     printf(g_failed ? "test_plate_reverb: FAILED\n" : "test_plate_reverb: all passed\n");
     return g_failed;
 }

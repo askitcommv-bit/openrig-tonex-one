@@ -47,8 +47,9 @@ extern void *memset(void *dst, int c, size_t n);
 #define RA1_R (RA1_L + 23u)
 
 /* One reverb's memory (~30 KB): shimmer pitch ring + 8 combs + 4 allpasses for the Freeverb
- * types, or the whole Studio Plate / Cloud tank (fx_plate.c) in the same bytes. A preset can hold
- * two reverbs (v1.3.3): tank A in DTCM (rev_dtcm_t), tank B in OCRAM (fx_ocram_t). */
+ * types, or the fast zero-wait half of the 32-bit float Studio Plate / Cloud tank (plate_fast,
+ * 27.6 KB, v1.3.57). A preset can hold two reverbs (v1.3.3): tank A in DTCM (rev_dtcm_t), tank B
+ * in OCRAM (fx_ocram_t). The three long delays (d1..d3, 32.8 KB) sit in SDRAM (g_plate_sdram). */
 typedef union {
     struct {
         int16_t shim_buf[SHIM_BUF_LEN];
@@ -57,7 +58,7 @@ typedef union {
         fxs_t   ra_l0[RA0_L], ra_l1[RA1_L];
         fxs_t   ra_r0[RA0_R], ra_r1[RA1_R];
     };
-    fxs_t plate[PLATE_MEM_SAMPLES];
+    float plate_fast[PLATE_FAST_SAMPLES];
 } rev_tank_t;
 typedef char rev_tank_fv_check[(sizeof(rev_tank_t) == 2u * SHIM_BUF_LEN + 2u * (RC0_L + RC1_L + RC2_L + RC3_L
     + RC0_R + RC1_R + RC2_R + RC3_R + RA0_L + RA1_L + RA0_R + RA1_R)) ? 1 : -1]; /* the plate adds nothing */
@@ -178,9 +179,12 @@ typedef struct {
 } dly_inst_t;
 static dly_inst_t g_dly[FX_TIME_INSTANCES];
 
-/* Reverb + Shimmer: each instance has its own tank */
+/* Reverb + Shimmer: each instance has its own Freeverb tank + SDRAM float plate/cloud tank */
+static float *g_plate_sdram[FX_TIME_INSTANCES];
+
 typedef struct {
     rev_tank_t   *t;
+    float        *plate_mem;   /* 32-bit float SDRAM tank for Studio Plate / Cloud (v1.3.57) */
     uint16_t      rc_i[8];
     float         rc_f[8];
     uint16_t      ra_i[4];
@@ -751,23 +755,33 @@ int fx_background_step(uint32_t max_samples) {
 }
 
 /* Region `r` of the memory fx_reset_state clears: the OCRAM FX block (OCRAM delay lines, Mod,
- * pitch A, reverb B), reverb A, pitch B, then the part of each SDRAM delay line that may hold
- * echoes (a line never used costs nothing). 0 past the last one. */
+ * pitch A, reverb B), reverb A, pitch B, the part of each SDRAM delay line that may hold echoes
+ * (a line never used costs nothing), and any active SDRAM float plate/cloud tanks. 0 past the last. */
 static int fx_reset_region(uint32_t r, uint8_t **p, uint32_t *n) {
     if (r == 0u) { *p = (uint8_t *)FXRAM;         *n = sizeof(fx_ocram_t);    return 1; }
     if (r == 1u) { *p = (uint8_t *)REVRAM;        *n = sizeof(rev_dtcm_t);    return 1; }
     if (r == 2u) { *p = (uint8_t *)g_pitch_buf_b; *n = sizeof(g_pitch_buf_b); return 1; }
     r -= 3u;
-    if (!g_dly_sdram_ok || r >= 2u * FX_TIME_INSTANCES) return 0;
-    *p = (uint8_t *)((r & 1u) ? g_dly_sdram_r[r >> 1] : g_dly_sdram_l[r >> 1]);
-    *n = g_dly[r >> 1].dirty * sizeof(fxs_t);
-    return 1;
+    if (r < 2u * FX_TIME_INSTANCES) {
+        if (!g_dly_sdram_ok) { *p = NULL; *n = 0u; return 1; }
+        *p = (uint8_t *)((r & 1u) ? g_dly_sdram_r[r >> 1] : g_dly_sdram_l[r >> 1]);
+        *n = g_dly[r >> 1].dirty * sizeof(fxs_t);
+        return 1;
+    }
+    r -= 2u * FX_TIME_INSTANCES;
+    if (r < FX_TIME_INSTANCES) {
+        *p = (uint8_t *)g_plate_sdram[r];
+        *n = (g_plate_sdram[r] && g_rev[r].pl.mode != 0u) ? (PLATE_SLOW_SAMPLES * sizeof(float)) : 0u;
+        return 1;
+    }
+    return 0;
 }
 
 int fx_reset_state_step(fx_reset_job_t *job, uint32_t max_bytes) {
     uint8_t *p;
     uint32_t n;
     if (fx_reset_region(job->region, &p, &n)) {
+        if (n == 0u || !p) { job->region++; job->off = 0u; return 0; }
         uint32_t c = n - job->off;
         if (c > max_bytes) c = max_bytes;
         memset(p + job->off, 0, c);
@@ -782,6 +796,8 @@ int fx_reset_state_step(fx_reset_job_t *job, uint32_t max_bytes) {
     g_pitch[1].buf = g_pitch_buf_b;
     g_rev[0].t = &REVRAM->rev_a;
     g_rev[1].t = &FXRAM->rev_b;
+    g_rev[0].plate_mem = g_plate_sdram[0];
+    g_rev[1].plate_mem = g_plate_sdram[1];
     fx_reset_pre_time_state();
     dly_layout_reset();
     return 1;
@@ -812,8 +828,19 @@ static int dly_sdram_claim(void) {
     return 1;
 }
 
+/* Claims the SDRAM half (d1..d3, 2 x 32.8 KB, v1.3.57) of the 32-bit float Studio Plate / Cloud tanks. */
+static void plate_sdram_claim(void) {
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        if (!g_plate_sdram[k]) {
+            g_plate_sdram[k] = (float *)sdram_alloc(PLATE_SLOW_SAMPLES * sizeof(float));
+            if (g_plate_sdram[k]) memset(g_plate_sdram[k], 0, PLATE_SLOW_SAMPLES * sizeof(float));
+        }
+    }
+}
+
 void fx_init(void) {
     if (!g_dly_sdram_ok && sdram_ok()) g_dly_sdram_ok = dly_sdram_claim() ? 1u : 0u;
+    if (sdram_ok()) plate_sdram_claim();
     fx_set_eq_ext(NULL);
     fx_set_tone_cfg(NULL);
     fx_reset_state();
@@ -2456,9 +2483,12 @@ void fx_reverb_request_clear(int inst) {
 
 static void rev_clear_inst(rev_inst_t *R) {
     rev_tank_t *t = R->t;
+    float *pm = R->plate_mem;
     if (t) memset(t, 0, sizeof(*t));
+    if (pm && R->pl.mode != 0u) memset(pm, 0, PLATE_SLOW_SAMPLES * sizeof(float));
     memset(R, 0, sizeof(*R));
     R->t = t;
+    R->plate_mem = pm;
 }
 
 /* What every reverb type does with its wet signal (mix already in): the Low / High Cuts, adding
@@ -2506,7 +2536,8 @@ static void rev_finish(rev_inst_t *R, float l[48], float r[48], float wbl[48], f
 EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[48], float r[48], const fx_block_t *b,
                                      int input_en, int cloud) {
     if (R->pl.mode != (cloud ? 2u : 1u)) {
-        memset(R->t, 0, sizeof(*R->t)); /* the other layout's samples mean nothing here */
+        memset(R->t->plate_fast, 0, PLATE_FAST_SAMPLES * sizeof(float));
+        memset(R->plate_mem, 0, PLATE_SLOW_SAMPLES * sizeof(float));
         plate_setup(&R->pl, cloud);
     }
     float in[48], wl[48], wr[48];
@@ -2517,7 +2548,7 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[48], float r[48], co
         float ax = f_abs(x);
         if (ax > in_pk) in_pk = ax;
     }
-    plate_block(&R->pl, R->t->plate, in, wl, wr,
+    plate_block(&R->pl, R->t->plate_fast, R->plate_mem, in, wl, wr,
                 (float)b->p[0] * (1.0f / 127.0f), (float)b->p[1] * (1.0f / 127.0f));
 
     const float mix_tgt = (float)b->p[2] * (0.78f / 127.0f);
@@ -2543,8 +2574,8 @@ void fx_process_reverb_trails(int inst, float l[48], float r[48], const fx_block
 
     uint8_t mode = fx_sub_model(b->model);
     if (mode == 5u || mode == 6u) { /* 7 is unnamed: the Hall settings below */
-        if (ext_itcm_ready()) { rev_plate_block(R, l, r, b, input_en, mode == 6u); return; }
-        mode = (mode == 5u) ? 1u : 0u; /* without the cold blob's ITCM part: the nearest classic type */
+        if (ext_itcm_ready() && R->plate_mem) { rev_plate_block(R, l, r, b, input_en, mode == 6u); return; }
+        mode = (mode == 5u) ? 1u : 0u; /* without SDRAM / cold ITCM: fall back to the nearest classic type */
     }
     if (R->pl.mode) rev_clear_inst(R); /* back from the plate / cloud tank: start the combs clean */
     /* Effective comb lengths & diffusion differ cleanly per reverb architecture */

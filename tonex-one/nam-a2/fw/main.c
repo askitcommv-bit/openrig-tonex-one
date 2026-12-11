@@ -751,14 +751,19 @@ static void qspi_save_pins(void) {
 }
 
 COLD_TEXT static int qspi_ensure_ready(void) {
-    if (!qspi_ro_get_info()->ready ||
-        (g_qspi_pins_saved &&
-         (IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 != g_qspi_mux10 ||
-          IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10 != g_qspi_pad10 ||
-          IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 != g_qspi_mux11 ||
-          IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 != g_qspi_pad11))) {
+    if (!qspi_ro_get_info()->ready) {
         if (!qspi_ro_init(NULL)) return 0;
         qspi_save_pins();
+    } else if (g_qspi_pins_saved &&
+               (IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 != g_qspi_mux10 ||
+                IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10 != g_qspi_pad10 ||
+                IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 != g_qspi_mux11 ||
+                IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 != g_qspi_pad11)) {
+        IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 = g_qspi_mux10;
+        IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10 = g_qspi_pad10;
+        IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 = g_qspi_mux11;
+        IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 = g_qspi_pad11;
+        qspi_ro_reclaim_pins();
     }
     return qspi_ro_get_info()->ready ? 1 : 0;
 }
@@ -1186,7 +1191,52 @@ static int persist_hdr_autosave_same(const openrig_persist_hdr_t *h) {
            want.autosave_saved[1] == h->autosave_saved[1];
 }
 
+/* Pumps one 48-frame (1 ms) audio block without re-entering USB MIDI polling. */
+COLD_TEXT static int flash_hold_pump_once(void) {
+    board_led_pwm_tick();
+    if (codec_rx_available() >= DSP_BLOCK_SIZE) {
+        float hw_l[DSP_BLOCK_SIZE], hw_r[DSP_BLOCK_SIZE];
+        float dac_l[DSP_BLOCK_SIZE], dac_r[DSP_BLOCK_SIZE];
+        codec_read_48(hw_l, hw_r);
+        dsp_process_hw_block(hw_l, hw_r, dac_l, dac_r);
+        codec_write_48(dac_l, dac_r);
+        return 1;
+    }
+    return 0;
+}
+
+/* Fades BOTH 1/4" DAC and USB Audio IN smoothly to digital silence (8 ms) and freezes UAC2 on
+ * constant-rate 48 kHz silence before a flash write, so macOS CoreAudio / Windows UAC2 never
+ * sees clicks, clock-servo swings, or dropped microframes on Save (fw v1.3.56, #35). */
+COLD_TEXT static int flash_audio_hold_enter(void) {
+    int was_held = dsp_output_hold_active();
+    dsp_set_output_hold(1);
+    uint32_t t0 = board_cycles();
+    while (!dsp_output_silent() && (uint32_t)(board_cycles() - t0) < (18u * 600000u)) {
+        (void)flash_hold_pump_once();
+    }
+    int extra = 0;
+    t0 = board_cycles();
+    while (extra < 2 && (uint32_t)(board_cycles() - t0) < (6u * 600000u)) {
+        if (flash_hold_pump_once()) extra++;
+    }
+    if (usb_dev_uac2_available()) usb_uac2_set_hold(1);
+    return was_held;
+}
+
+COLD_TEXT static void flash_audio_hold_leave(int was_held) {
+    dsp_usb_rings_clear_for_resume();
+    int pre = 0;
+    uint32_t t0 = board_cycles();
+    while (pre < 3 && (uint32_t)(board_cycles() - t0) < (8u * 600000u)) {
+        if (flash_hold_pump_once()) pre++;
+    }
+    if (usb_dev_uac2_available()) usb_uac2_set_hold(0);
+    if (!was_held) dsp_set_output_hold(0);
+}
+
 COLD_TEXT static int persist_save_to_flash(void) {
+    int was_held = flash_audio_hold_enter();
     codec_pins_t pins = codec_pins_save();
     int ok = 0;
     if (qspi_ensure_ready() && qspi_is_openrig_installed() == 1) {
@@ -1266,6 +1316,7 @@ COLD_TEXT static int persist_save_to_flash(void) {
     }
 
     codec_pins_restore(pins);
+    flash_audio_hold_leave(was_held);
     return ok;
 }
 
@@ -1297,6 +1348,7 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             persist_tmp_same(&sec.tmp)) {
             res = 1u;
         } else {
+            int was_held = flash_audio_hold_enter();
             hdr->stomp_mode = dsp_state()->stomp_mode;
             persist_hdr_autosave_fill(hdr);
             hdr->midi_map_count = mc;
@@ -1307,6 +1359,9 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             persist_out_fill(&sec.out);
             persist_tmp_fill(&sec.tmp);
             res = qspi_write_sector_verified(QSPI_PERSIST_HDR_OFF, (const uint8_t *)&sec, (uint32_t)sizeof(sec)) ? 0u : 3u;
+            codec_pins_restore(pins);
+            flash_audio_hold_leave(was_held);
+            return res;
         }
     }
     codec_pins_restore(pins);

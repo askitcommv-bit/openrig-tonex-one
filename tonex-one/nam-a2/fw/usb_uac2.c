@@ -157,7 +157,7 @@ typedef struct {
 } u2q_t;
 
 static const usb_uac2_dsp_t *s_dsp;
-static volatile uint8_t s_out_on, s_in_on;
+static volatile uint8_t s_out_on, s_in_on, s_hold;
 static uint8_t  s_alt_out, s_alt_in;
 static u2q_t    s_outq, s_inq;
 static uint8_t  s_fb_busy;
@@ -237,7 +237,7 @@ EXT_ITCM static void out_service(const usb_uac2_dsp_t *dsp) {
         if (tok & USB_DTD_ERRORS) {
             s_st.out_errs++;
         } else if (got >= U2_FRAME_BYTES) {
-            dsp->out_put((const int32_t *)s_out_buf[h], (int)(got / U2_FRAME_BYTES));
+            if (!s_hold) dsp->out_put((const int32_t *)s_out_buf[h], (int)(got / U2_FRAME_BYTES));
             s_st.out_pkts++;
         }
         s_outq.head = (uint8_t)((h + 1u) % U2_OUT_Q);
@@ -251,27 +251,29 @@ EXT_ITCM static void out_service(const usb_uac2_dsp_t *dsp) {
         s_outq.count++;
     }
 
-    /* Feedback servo, once per ms on the 1 ms average of the playback ring. */
-    s_out_sum += dsp->out_fill();
-    if (++s_out_n >= 8u) {
-        float avg = (float)s_out_sum * 0.125f;
-        s_out_sum = 0u;
-        s_out_n = 0u;
-        s_out_avg += 0.125f * (avg - s_out_avg);
-        float e = U2_OUT_TARGET - s_out_avg;          /* frames short of target */
-        s_fb_int += 3.0e-7f * e;                      /* ~2 s: the clocks' steady offset */
-        if (s_fb_int > 0.06f) s_fb_int = 0.06f;
-        if (s_fb_int < -0.06f) s_fb_int = -0.06f;
-        float f = (float)U2_NOM_FRAMES + s_fb_int + 6.25e-4f * e; /* ~200 ms back to target */
-        if (f > 6.5f) f = 6.5f;
-        if (f < 5.5f) f = 5.5f;
-        s_st.fb_value = (uint32_t)(f * 65536.0f + 0.5f);
-        s_st.out_fill_q8 = (uint32_t)(s_out_avg * 256.0f);
-        if (s_fb_ms < 200u) {
-            s_fb_ms++;
-        } else {
-            if (s_st.fb_value < s_st.fb_min) s_st.fb_min = s_st.fb_value;
-            if (s_st.fb_value > s_st.fb_max) s_st.fb_max = s_st.fb_value;
+    /* Feedback servo, once per ms on the 1 ms average of the playback ring (frozen while held). */
+    if (!s_hold) {
+        s_out_sum += dsp->out_fill();
+        if (++s_out_n >= 8u) {
+            float avg = (float)s_out_sum * 0.125f;
+            s_out_sum = 0u;
+            s_out_n = 0u;
+            s_out_avg += 0.125f * (avg - s_out_avg);
+            float e = U2_OUT_TARGET - s_out_avg;          /* frames short of target */
+            s_fb_int += 3.0e-7f * e;                      /* ~2 s: the clocks' steady offset */
+            if (s_fb_int > 0.06f) s_fb_int = 0.06f;
+            if (s_fb_int < -0.06f) s_fb_int = -0.06f;
+            float f = (float)U2_NOM_FRAMES + s_fb_int + 6.25e-4f * e; /* ~200 ms back to target */
+            if (f > 6.5f) f = 6.5f;
+            if (f < 5.5f) f = 5.5f;
+            s_st.fb_value = (uint32_t)(f * 65536.0f + 0.5f);
+            s_st.out_fill_q8 = (uint32_t)(s_out_avg * 256.0f);
+            if (s_fb_ms < 200u) {
+                s_fb_ms++;
+            } else {
+                if (s_st.fb_value < s_st.fb_min) s_st.fb_min = s_st.fb_value;
+                if (s_st.fb_value > s_st.fb_max) s_st.fb_max = s_st.fb_value;
+            }
         }
     }
     if (s_fb_busy && !(s_fb_dtd.token & USB_DTD_ACTIVE)) s_fb_busy = 0u;
@@ -296,6 +298,21 @@ EXT_ITCM static void in_service(const usb_uac2_dsp_t *dsp) {
         s_inq.count--;
     }
     if (s_inq.count == 0u && s_st.in_pkts) s_st.in_q_empty++;
+
+    if (s_hold) {
+        /* Flash write in progress: stream unbroken constant-rate 48.000 kHz digital silence and
+         * keep IN pacing / target frozen so the host's async clock PLL never sees a disturbance. */
+        while (s_inq.count < U2_IN_Q) {
+            uint32_t i = (s_inq.head + s_inq.count) % U2_IN_Q;
+            usb_dtd_t *prev = s_inq.count ? &s_in_dtd[(i + U2_IN_Q - 1u) % U2_IN_Q] : 0;
+            for (uint32_t k = 0u; k < U2_NOM_FRAMES * 2u; k++) s_in_buf[i][k] = 0u;
+            dtd_set(&s_in_dtd[i], s_in_buf[i], U2_NOM_FRAMES * U2_FRAME_BYTES);
+            q_link(U2_QH_IN, U2_BIT_IN, prev, &s_in_dtd[i]);
+            s_inq.count++;
+            s_st.in_pkts++;
+        }
+        return;
+    }
 
     uint32_t fill = dsp->in_fill();
     s_in_sum += fill;
@@ -356,6 +373,7 @@ COLD_TEXT void usb_uac2_reset(void) {
     USB1_USBINTR &= ~USBINTR_SRE;
     s_out_on = 0u;
     s_in_on = 0u;
+    s_hold = 0u;
     s_alt_out = 0u;
     s_alt_in = 0u;
     s_outq.head = 0u; s_outq.count = 0u;
@@ -465,6 +483,28 @@ COLD_TEXT int usb_uac2_class_request(uint8_t bm, uint8_t req, uint16_t value, ui
         return 1;
     }
     return 0;
+}
+
+COLD_TEXT void usb_uac2_set_hold(int hold) {
+    irq_off();
+    if (hold) {
+        s_hold = 1u;
+        float f = (float)U2_NOM_FRAMES + s_fb_int;
+        if (f > 6.5f) f = 6.5f;
+        if (f < 5.5f) f = 5.5f;
+        s_st.fb_value = (uint32_t)(f * 65536.0f + 0.5f);
+    } else {
+        if (s_dsp && s_in_on) s_dsp->in_align(s_st.in_target);
+        s_in_sum = 0u;
+        s_in_n = 0u;
+        s_in_adj = 0;
+        s_in_avg_q8 = (int32_t)(s_st.in_target << 8);
+        s_out_sum = 0u;
+        s_out_n = 0u;
+        s_out_avg = U2_OUT_TARGET;
+        s_hold = 0u;
+    }
+    if (s_out_on || s_in_on) irq_on();
 }
 
 COLD_TEXT const usb_uac2_stats_t *usb_uac2_stats(void) {

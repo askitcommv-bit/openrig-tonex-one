@@ -320,6 +320,12 @@ uint8_t qspi_ro_get_mode(void) {
     return g_read_mode;
 }
 
+void qspi_ro_reclaim_pins(void) {
+    if (g_read_mode != QSPI_MODE_QUAD) {
+        qspi_pin_wp_hold_high();
+    }
+}
+
 void qspi_ro_get_sr(uint8_t out_sr[3]) {
     out_sr[0] = g_sr[0];
     out_sr[1] = g_sr[1];
@@ -513,13 +519,14 @@ int qspi_write_sector_verified(uint32_t offset, const uint8_t *data, uint32_t le
         }
     }
 
-    /* Erase 4 KB sector with IRQs masked so SAI1 audio ISR cannot stall FlexSPI command */
-    __asm__ volatile("cpsid i" ::: "memory");
+    /* Erase 4 KB sector (~45 ms) with IRQs ENABLED (fw v1.3.56, #35): zero code executes from
+     * QSPI (all ISRs live in ITCM/DTCM/OCRAM2 and never touch FlexSPI or SD_B1_10/11), so USB
+     * UAC2 SOFs (125 us) and SAI1 keep streaming constant-rate silence with zero dropped packets.
+     * Mandatory 4096-byte read-back verification below guarantees write integrity. */
     int32_t rc = api->erase(0u, &g_nor_cfg, offset, 4096u);
-    __asm__ volatile("cpsie i" ::: "memory");
     if (rc != 0) return 0;
 
-    /* Program 16 x 256-byte pages */
+    /* Program 16 x 256-byte pages (~0.7 ms/page) with IRQs ENABLED. */
     for (uint32_t p = 0u; p < 4096u; p += 256u) {
         /* Skip all-0xFF pages (already erased!) for speed & flash longevity */
         const uint32_t *pw = (const uint32_t *)(g_pad_sec + p);
@@ -529,9 +536,7 @@ int qspi_write_sector_verified(uint32_t offset, const uint8_t *data, uint32_t le
         }
         if (all_ff) continue;
 
-        __asm__ volatile("cpsid i" ::: "memory");
         rc = api->program(0u, &g_nor_cfg, offset + p, pw);
-        __asm__ volatile("cpsie i" ::: "memory");
         if (rc != 0) return 0;
     }
 
