@@ -178,6 +178,19 @@ fn slot_title(tonex: &TonexManager, slot: u8) -> String {
     }
 }
 
+/// The remembered show / hide choice for the notes panel (`openrig_core::ui_prefs` folded panel).
+const NOTES_PANEL: &str = "stage_notes";
+
+/// Whether Stage view shows the preset's notes (the user's choice, remembered between runs).
+fn notes_shown(ctx: &egui::Context) -> bool {
+    !openrig_core::ui_prefs::panel_folded(ctx, NOTES_PANEL)
+}
+
+/// N in Stage view, and its Notes button: show or hide the notes panel.
+pub fn toggle_notes(ctx: &egui::Context) {
+    openrig_core::ui_prefs::set_panel_folded(ctx, NOTES_PANEL, notes_shown(ctx));
+}
+
 const STAGE_BG: Color32 = Color32::from_rgb(8, 9, 12);
 const CARD_BG: Color32 = Color32::from_rgb(17, 19, 25);
 const CARD_EDGE: Color32 = Color32::from_rgb(36, 40, 50);
@@ -201,6 +214,56 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
             ui.horizontal(setlist_row);
             ui.add_space(6.0);
         }
+        // The status pills, most important first. Those that don't fit beside the buttons go on a
+        // line of their own below: a row wider than the screen would push the whole view sideways.
+        let mut pills: Vec<(String, Color32, Option<&str>)> = Vec::new();
+        if tonex.is_slot_dirty(slot) {
+            pills.push((
+                "UNSAVED".into(),
+                theme::ERR,
+                Some(
+                    "Effects switched here (or edits made in the editor) aren't saved: they stay for this session. \
+                         Save in the editor to keep them.",
+                ),
+            ));
+        }
+        if !connected {
+            pills.push(("OFFLINE".into(), theme::WARN, None));
+        }
+        if tonex.bypass {
+            pills.push(("BYPASS".into(), theme::WARN, None));
+        }
+        if unknown {
+            pills.push((
+                "PEDAL SETLIST UNKNOWN".into(),
+                theme::WARN,
+                Some(
+                    "The pedal holds a setlist the app can't match, so the names and notes here may not be the ones \
+                         playing. Push to Pedal in the editor.",
+                ),
+            ));
+        }
+        let (looper, looper_col) = looper_fold_label(tonex, "");
+        if looper_col != theme::TEXT {
+            pills.push((looper.trim().to_uppercase(), looper_col, None));
+        }
+        let mode = match footswitch(tonex) {
+            Footswitch::AB => "FOOTSWITCH: A/B".to_owned(),
+            Footswitch::Stomp => "FOOTSWITCH: STOMP BYPASS".to_owned(),
+            Footswitch::Cycle => format!("FOOTSWITCH: CYCLE ({})", cycle_slots(tonex).len()),
+            Footswitch::Looper => "FOOTSWITCH: LOOPER".to_owned(),
+            Footswitch::Pedalboard => "FOOTSWITCH: PEDALBOARD".to_owned(),
+        };
+        pills.push((
+            mode,
+            theme::MUTED,
+            Some(
+                "The big buttons at the bottom do what the pedal's footswitch does in this mode. \
+                     Space = a tap, ← / → step, B = bypass, N = notes. Change the mode in the editor (Footswitch).",
+            ),
+        ));
+        let mut below: Vec<(String, Color32, Option<&str>)> = Vec::new();
+        let notes_on = notes_shown(ctx);
         ui.horizontal(|ui| {
             if !stacked {
                 setlist_row(ui);
@@ -208,9 +271,10 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 openrig_core::status_widgets::show_status_clock_and_battery(ui, None);
+                let exit = if layout.compact() { "Exit" } else { "Exit Stage view" };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Exit Stage view").size(15.0))
+                        egui::Button::new(RichText::new(exit).size(15.0))
                             .min_size(vec2(0.0, 34.0))
                             .corner_radius(CornerRadius::same(17)),
                     )
@@ -221,7 +285,7 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
                 }
                 let tun_on = tonex.tuner_active;
                 let tun_btn =
-                    egui::Button::new(RichText::new(if tun_on { "Tuner: ON" } else { "Tuner" }).size(15.0).strong().color(if tun_on {
+                    egui::Button::new(RichText::new(if tun_on && !layout.compact() { "Tuner: ON" } else { "Tuner" }).size(15.0).strong().color(if tun_on {
                         TUNER_COL
                     } else {
                         theme::TEXT
@@ -231,48 +295,47 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
                 if ui.add_enabled(connected, tun_btn).on_hover_text("Onboard tuner (T)").clicked() {
                     out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_TUNER, value: if tun_on { 0 } else { 127 } }));
                 }
-                if !connected {
-                    pill(ui, "OFFLINE", theme::WARN);
+                let notes_btn = egui::Button::new(RichText::new("Notes").size(15.0).color(if notes_on { theme::TEXT } else { theme::MUTED }))
+                    .selected(notes_on)
+                    .min_size(vec2(0.0, 34.0))
+                    .corner_radius(CornerRadius::same(17));
+                let notes_tip = if notes_on { "Hide the preset's notes (N)" } else { "Show the preset's notes (N)" };
+                if ui.add(notes_btn).on_hover_text(notes_tip).clicked() {
+                    toggle_notes(ui.ctx());
                 }
-                if unknown {
-                    pill(ui, "PEDAL SETLIST UNKNOWN", theme::WARN).on_hover_text(
-                        "The pedal holds a setlist the app can't match, so the names and notes here may not be the ones \
-                             playing. Push to Pedal in the editor.",
-                    );
-                }
-                if tonex.bypass {
-                    pill(ui, "BYPASS", theme::WARN);
-                }
-                let mode = match footswitch(tonex) {
-                    Footswitch::AB => "FOOTSWITCH: A/B".to_owned(),
-                    Footswitch::Stomp => "FOOTSWITCH: STOMP BYPASS".to_owned(),
-                    Footswitch::Cycle => format!("FOOTSWITCH: CYCLE ({})", cycle_slots(tonex).len()),
-                    Footswitch::Looper => "FOOTSWITCH: LOOPER".to_owned(),
-                    Footswitch::Pedalboard => "FOOTSWITCH: PEDALBOARD".to_owned(),
-                };
-                pill(ui, &mode, theme::MUTED).on_hover_text(
-                    "The big buttons at the bottom do what the pedal's footswitch does in this mode. \
-                         Space = a tap, ← / → step, B = bypass. Change the mode in the editor (Footswitch).",
-                );
-                if tonex.is_slot_dirty(slot) {
-                    pill(ui, "UNSAVED", theme::ERR).on_hover_text(
-                        "Effects switched here (or edits made in the editor) aren't saved: they stay for this session. \
-                             Save in the editor to keep them.",
-                    );
-                }
-                let (looper, col) = looper_fold_label(tonex, "");
-                if col != theme::TEXT {
-                    pill(ui, &looper.trim().to_uppercase(), col);
+                for (i, (text, col, tip)) in pills.iter().enumerate() {
+                    if ui.available_width() < pill_width(ui, text) + 10.0 {
+                        below = pills[i..].to_vec();
+                        break;
+                    }
+                    let r = pill(ui, text, *col);
+                    if let Some(tip) = tip {
+                        r.on_hover_text(*tip);
+                    }
                 }
             });
         });
+        if !below.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+                for (text, col, tip) in &below {
+                    let r = pill(ui, text, *col);
+                    if let Some(tip) = tip {
+                        r.on_hover_text(*tip);
+                    }
+                }
+            });
+        }
 
         // Fixed regions so nothing is pushed off screen: the footswitch buttons along the
         // bottom, the preset card in two thirds of what's above them, the notes in the rest.
         ui.add_space(14.0);
         let rest = ui.available_rect_before_wrap();
         ui.allocate_rect(rest, Sense::hover());
-        let nav_h = 124.0;
+        // The footswitch buttons give up height on a short screen (a phone on its side) so the
+        // preset card keeps room.
+        let nav_h = (rest.height() * 0.24).clamp(76.0, 124.0);
         let gap = 14.0;
         let nav_rect = egui::Rect::from_min_max(pos2(rest.left(), rest.bottom() - nav_h), rest.max);
         let mid_rect = egui::Rect::from_min_max(rest.min, pos2(rest.right(), nav_rect.top() - gap));
@@ -281,7 +344,7 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
             child.set_clip_rect(rect.intersect(ui.clip_rect()));
             child
         };
-        footswitch_bar(&mut region(ui, nav_rect), tonex, out);
+        footswitch_bar(&mut region(ui, nav_rect), tonex, nav_h, out);
 
         // The tuner's state is the pedal's: without the pedal there's nothing to tune with.
         if tonex.tuner_active && connected {
@@ -290,16 +353,52 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
         }
 
         let notes = shown_presets(tonex).get(slot as usize).map_or("", |p| p.notes.trim());
-        // A phone with no notes for this preset: the hint gets one small box (none at all on a
-        // phone on its side) and the card the rest.
-        let notes_h = match (layout.compact() && notes.is_empty(), mid_rect.height() < 240.0) {
-            (true, true) => 0.0,
-            (true, false) => 120.0,
-            _ => (mid_rect.height() / 3.0).max(90.0),
+        let hint = layout.hint(
+            "No notes yet. In the editor, right-click the preset and pick Notes…",
+            "No notes yet. In the editor, long-press the preset (or tap its ⋯) and pick Notes…",
+        );
+        // A phone on its side has width to spare and little height: the notes go in a column
+        // beside the card instead of a strip under it.
+        let beside = layout.compact() && !layout.portrait && notes_on && !notes.is_empty();
+        let notes_w = if beside { (mid_rect.width() * 0.38).clamp(200.0, 420.0) } else { mid_rect.width() };
+        // As the preset name scales (the card usually gets two thirds of the height), a bit over a third of it.
+        let notes_size =
+            if beside { 22.0 } else { ((mid_rect.width() / 12.0).min(mid_rect.height() * 2.0 / 3.0 / 5.0).clamp(34.0, 92.0) * 0.38).max(22.0) };
+        let (notes_text, notes_font, notes_col) = if notes.is_empty() {
+            (hint, egui::FontId::proportional(18.0), theme::MUTED)
+        } else {
+            (notes, egui::FontId::proportional(notes_size), Color32::from_rgb(225, 228, 235))
         };
-        let card_gap = if notes_h > 0.0 { gap } else { 0.0 };
-        let card_rect = egui::Rect::from_min_max(mid_rect.min, pos2(mid_rect.right(), mid_rect.bottom() - notes_h - card_gap));
-        let notes_rect = egui::Rect::from_min_max(pos2(mid_rect.left(), mid_rect.bottom() - notes_h), mid_rect.max);
+        // Under the card, the notes panel is as tall as its text (the card's margins and NOTES
+        // heading around it), up to 40 % of the space; longer notes scroll. None when hidden, nor
+        // on a phone on its side for a preset without notes. The card always keeps 120 points.
+        let notes_h = if beside {
+            mid_rect.height()
+        } else if !notes_on || (layout.compact() && !layout.portrait && notes.is_empty()) {
+            0.0
+        } else {
+            let wrap_w = notes_w - 48.0 - ui.spacing().scroll.bar_width - 4.0;
+            let text_h = ui.fonts(|f| f.layout(notes_text.to_owned(), notes_font.clone(), notes_col, wrap_w.max(50.0))).size().y;
+            // Frame margins and edge, the NOTES heading, the spacing after it, and a little slack.
+            let head_h = ui.fonts(|f| f.row_height(&egui::FontId::proportional(20.0))) + ui.spacing().item_spacing.y * 2.0 + 6.0;
+            let fit = text_h + 38.0 + head_h + 4.0;
+            let h = fit.min((mid_rect.height() * 0.4).max(90.0)).min(mid_rect.height() - gap - 120.0);
+            // Too little room for even the heading and a line: no panel.
+            if h < 60.0 { 0.0 } else { h }
+        };
+        let (card_rect, notes_rect) = if beside {
+            let split = mid_rect.right() - notes_w;
+            (
+                egui::Rect::from_min_max(mid_rect.min, pos2(split - gap, mid_rect.bottom())),
+                egui::Rect::from_min_max(pos2(split, mid_rect.top()), mid_rect.max),
+            )
+        } else {
+            let card_gap = if notes_h > 0.0 { gap } else { 0.0 };
+            (
+                egui::Rect::from_min_max(mid_rect.min, pos2(mid_rect.right(), mid_rect.bottom() - notes_h - card_gap)),
+                egui::Rect::from_min_max(pos2(mid_rect.left(), mid_rect.bottom() - notes_h), mid_rect.max),
+            )
+        };
         let (led, _) = slot_pedal_led_color(tonex, slot);
         let name_size = (card_rect.width() / 12.0).min(card_rect.height() / 5.0).clamp(34.0, 92.0);
         {
@@ -317,27 +416,20 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
         let mut ui = region(ui, notes_rect);
         card().show(&mut ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height((notes_h - 38.0).max(40.0));
+            ui.set_min_height((notes_h - 38.0).max(30.0));
             bold_label(ui, "NOTES", 20.0, theme::MUTED);
             ui.add_space(6.0);
-            if notes.is_empty() {
-                ui.label(
-                    RichText::new(layout.hint(
-                        "No notes yet. In the editor, right-click the preset and pick Notes…",
-                        "No notes yet. In the editor, long-press the preset (or tap its ⋯) and pick Notes…",
-                    ))
-                        .size(18.0)
-                        .italics()
-                        .color(theme::MUTED),
-                );
-            } else {
-                egui::ScrollArea::vertical().id_salt("stage_notes").auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(notes).size((name_size * 0.38).max(22.0)).color(Color32::from_rgb(225, 228, 235)))
-                            .wrap(),
-                    );
+            let text = RichText::new(notes_text).font(notes_font).color(notes_col);
+            let text = if notes.is_empty() { text.italics() } else { text };
+            // Fills what the panel leaves below the heading (no taller: the panel is sized to fit).
+            egui::ScrollArea::vertical()
+                .id_salt("stage_notes")
+                .auto_shrink([false, true])
+                .max_height(ui.available_height())
+                .min_scrolled_height(0.0)
+                .show(ui, |ui| {
+                        ui.add(egui::Label::new(text).wrap());
                 });
-            }
         });
     });
 }
@@ -350,6 +442,12 @@ fn card() -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(24, 18))
 }
 
+/// How wide [`pill`] draws `text`, spacing not included.
+fn pill_width(ui: &egui::Ui, text: &str) -> f32 {
+    let g = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(15.0), Color32::WHITE);
+    g.size().x + 28.0 + 2.0
+}
+
 /// A rounded status label in the top strip.
 fn pill(ui: &mut egui::Ui, text: &str, col: Color32) -> egui::Response {
     egui::Frame::NONE
@@ -357,7 +455,7 @@ fn pill(ui: &mut egui::Ui, text: &str, col: Color32) -> egui::Response {
         .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.7)))
         .corner_radius(CornerRadius::same(17))
         .inner_margin(egui::Margin::symmetric(14, 6))
-        .show(ui, |ui| ui.label(RichText::new(text).size(15.0).strong().color(col)))
+        .show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).size(15.0).strong().color(col)).extend()))
         .response
 }
 
@@ -470,7 +568,8 @@ fn amp_knobs(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
         ("VOLUME", CC_VOLUME, tonex.volume),
     ];
     let gap = 22.0;
-    let w = ((ui.available_width() - gap * 4.0) / 5.0).max(90.0);
+    // A point under the exact share, so rounding never wraps the fifth knob onto its own line.
+    let w = ((ui.available_width() - gap * 4.0) / 5.0 - 1.0).max(90.0);
     let col = block_meta(FX_NAM1).2;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(gap, 10.0);
@@ -508,7 +607,7 @@ fn fx_settings(ui: &mut egui::Ui, tonex: &TonexManager, block: usize, out: &mut 
             });
             ui.add_space(6.0);
             let gap = 22.0;
-            let w = ((ui.available_width() - gap * 3.0) / 4.0).max(90.0);
+            let w = ((ui.available_width() - gap * 3.0) / 4.0 - 1.0).max(90.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(gap, 8.0);
                 let is_delay = fx_effective_block(block, fb.model) == FX_DELAY;
@@ -647,7 +746,7 @@ fn stat(ui: &mut egui::Ui, label: &str, value: &str, col: Color32) {
 }
 
 /// The big buttons along the bottom: what the footswitch does in its current mode.
-fn footswitch_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
+fn footswitch_bar(ui: &mut egui::Ui, tonex: &TonexManager, h: f32, out: &mut Vec<Intent>) {
     let gap = 16.0;
     let full = ui.available_width();
     let split = |n: f32| ((full - gap * (n - 1.0)) / n).max(80.0);
@@ -655,7 +754,7 @@ fn footswitch_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
         let num = slot.map(|s| (format!("{:02}  ", s + 1), slot_pedal_led_color(tonex, s).0));
         let title = slot.map_or("—".to_owned(), |s| slot_title(tonex, s));
         let lit = (lit && slot.is_some()).then(|| num.as_ref().map_or(theme::OK, |n| n.1));
-        big_button(ui, w, caption, num, &title, lit, slot.is_some())
+        big_button(ui, w, h, caption, num, &title, lit, slot.is_some())
     };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -704,7 +803,7 @@ fn footswitch_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
                 map_step_button(&resp, false, out);
                 let title = if tonex.bypass { "Bypassed" } else { "Rig active" };
                 let lit = tonex.bypass.then_some(theme::WARN);
-                if big_button(ui, mid, "TAP: BYPASS", None, title, lit, true).on_hover_text("Space / B").clicked() {
+                if big_button(ui, mid, h, "TAP: BYPASS", None, title, lit, true).on_hover_text("Space / B").clicked() {
                     out.push(Intent::Tonex(TonexIntent::ToggleBypass));
                 }
                 let next = neighbour_slot(tonex, true);
@@ -730,7 +829,7 @@ fn footswitch_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
                     let caption = if sel { format!("LOOP {}   ·   SELECTED", i + 1) } else { format!("LOOP {}", i + 1) };
                     let lit = (state != 0 || sel).then_some(if state == 0 { theme::TEXT } else { col });
                     let hover = if sel { "Tap: record / play / mute (Space)" } else { "Tap: record / play / mute this loop" };
-                    if big_button(ui, w, &caption, None, word, lit, true).on_hover_text(hover).clicked() {
+                    if big_button(ui, w, h, &caption, None, word, lit, true).on_hover_text(hover).clicked() {
                         out.push(Intent::ControlAction(TonexAction::LooperTap(i)));
                     }
                 }
@@ -748,7 +847,7 @@ fn footswitch_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
                         let on = tonex.fx[f].enabled;
                         let (title, col) = block_title(f);
                         let caption = if on { "FOCUSED   ·   HOLD: SWITCH OFF" } else { "FOCUSED   ·   HOLD: SWITCH ON" };
-                        if big_button(ui, mid, caption, None, &title, on.then_some(col), true).clicked() {
+                        if big_button(ui, mid, h, caption, None, &title, on.then_some(col), true).clicked() {
                             out.push(Intent::Tonex(TonexIntent::SetFxEnable { block: f, enabled: !on }));
                         }
                     }
@@ -756,7 +855,7 @@ fn footswitch_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
                     let (title, _) = block_title(b);
                     let caption = if forward { "FOCUS NEXT  ▶   ·   TAP" } else { "◀  FOCUS PREVIOUS" };
                     let hover = if forward { "Space / →" } else { "←" };
-                    if big_button(ui, side, caption, None, &title, None, true).on_hover_text(hover).clicked() {
+                    if big_button(ui, side, h, caption, None, &title, None, true).on_hover_text(hover).clicked() {
                         out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_PB_FOCUS, value: b as u8 }));
                     }
                 }
@@ -766,19 +865,23 @@ fn footswitch_bar(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>
 }
 
 /// A big card button: a bold caption on top, then an optional number (in its own colour) and a
-/// title, all centred. `lit` fills it in that colour (the active preset, bypass on, a playing loop…).
+/// title, all centred, `h` tall. `lit` fills it in that colour (the active preset, bypass on, a
+/// playing loop…).
+#[allow(clippy::too_many_arguments)]
 fn big_button(
     ui: &mut egui::Ui,
     w: f32,
+    h: f32,
     caption: &str,
     num: Option<(String, Color32)>,
     title: &str,
     lit: Option<Color32>,
     enabled: bool,
 ) -> egui::Response {
-    let h = 124.0;
-    // A phone: the text scales down with a narrow button so the names still fit (desktop: 1).
-    let k = if openrig_core::layout::get(ui.ctx()).compact() { (w / 300.0).clamp(0.55, 1.0) } else { 1.0 };
+    // A phone: the text scales down with a narrow button so the names still fit (desktop: 1), and
+    // everything with a button lower than the full 124.
+    let s = (h / 124.0).min(1.0);
+    let k = if openrig_core::layout::get(ui.ctx()).compact() { (w / 300.0).clamp(0.55, 1.0) } else { 1.0 } * s.max(0.7);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), if enabled { Sense::click() } else { Sense::hover() });
     let hovered = enabled && resp.hovered();
     let p = ui.painter();
@@ -794,7 +897,7 @@ fn big_button(
     let pad = 20.0 * k;
     let cap_col = lit.unwrap_or(Color32::from_rgb(170, 176, 190));
     let cap = fit_galley(ui, caption, 28.0 * k, cap_col, w - pad * 2.0);
-    bold_galley(p, pos2(rect.center().x - cap.size().x / 2.0, rect.top() + 16.0), &cap, cap_col);
+    bold_galley(p, pos2(rect.center().x - cap.size().x / 2.0, rect.top() + 16.0 * s), &cap, cap_col);
     let mut job = egui::text::LayoutJob::default();
     if let Some((n, c)) = &num {
         job.append(n, 0.0, egui::TextFormat::simple(egui::FontId::monospace(26.0 * k), *c));
@@ -803,7 +906,7 @@ fn big_button(
     job.append(title, 0.0, egui::TextFormat::simple(egui::FontId::proportional(30.0 * k), title_col));
     job.wrap = egui::text::TextWrapping::truncate_at_width(w - pad * 2.0);
     let galley = ui.fonts(|f| f.layout_job(job));
-    ui.painter().galley(pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 66.0), galley, Color32::WHITE);
+    ui.painter().galley(pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 66.0 * s), galley, Color32::WHITE);
     resp
 }
 

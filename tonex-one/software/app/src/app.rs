@@ -345,6 +345,9 @@ impl RigModule for TonexOneRig {
                 if once(egui::Key::B) {
                     out.push(Intent::Tonex(crate::tonex::TonexIntent::ToggleBypass));
                 }
+                if once(egui::Key::N) {
+                    views::stage::toggle_notes(ctx);
+                }
                 if tuner && self.tonex.is_connected() {
                     let value = if self.tonex.tuner_active { 0 } else { 127 };
                     out.push(Intent::Tonex(crate::tonex::TonexIntent::SetCc { cc: pod_midi::tonex::CC_TUNER, value }));
