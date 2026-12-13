@@ -1356,6 +1356,8 @@ pub struct TonexManager {
     /// (surviving preset switches, cleared when unplugging/reconnecting so the pedal's saved
     /// presets take over). Never written to ToneX One flash or disk until Save.
     unsaved_drafts: [Option<SavedSnapshot>; NUM_SLOTS],
+    /// Whether the last `UploadCaptureFile` reached the slot (InstaTone names the preset only then).
+    pub last_upload_ok: bool,
     /// Unsaved drafts belonging to other setlists while browsing (keyed by setlist index) so
     /// switching the dropdown to preview another setlist never loses the pedal setlist's drafts.
     setlist_drafts: std::collections::HashMap<usize, [Option<SavedSnapshot>; NUM_SLOTS]>,
@@ -1648,6 +1650,7 @@ impl TonexManager {
             suppress_hw_readback_until: None,
             baseline: None,
             unsaved_drafts: [const { None }; NUM_SLOTS],
+            last_upload_ok: false,
             setlist_drafts: std::collections::HashMap::new(),
             undo: Default::default(),
             undo_nesting: 0,
@@ -5666,7 +5669,7 @@ impl TonexManager {
                     .then(move |path| Intent::Tonex(TonexIntent::FilePicked(PickedFile::Capture { slot, nam_unit, path })));
             }
             TonexIntent::UploadCaptureFile { slot, nam_unit, path } => {
-                self.upload_file_unit(slot, nam_unit, &path);
+                self.last_upload_ok = self.upload_file_unit(slot, nam_unit, &path);
             }
             TonexIntent::LoadIrFile { slot, cab_unit, path } => {
                 self.request_ir_load(slot, cab_unit, path);

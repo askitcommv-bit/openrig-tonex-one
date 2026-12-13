@@ -239,6 +239,13 @@ impl Client {
         self.get_json(&q)
     }
 
+    /// NAM A2 tones for `query`: only `gears` ("amp-cab"; several joined by "_"; None = any),
+    /// in `sort` order ("best-match", "downloads-all-time", "trending", "newest"), the first
+    /// `page_size` (1..=25).
+    pub fn search_a2(&mut self, query: &str, gears: Option<&str>, sort: &str, page_size: u32) -> Result<Page<Tone>, Error> {
+        self.get_json(&search_a2_path(query, gears, sort, page_size))
+    }
+
     /// The user's favorites or downloads on TONE3000 (`list`: "favorited", "downloaded").
     pub fn list(&mut self, list: &str, page: u32) -> Result<Page<Tone>, Error> {
         self.get_json(&format!("/tones/{list}?page={page}&page_size=50"))
@@ -263,6 +270,30 @@ impl Client {
         };
         let _ = std::fs::write(provenance_path(&file), serde_json::to_vec_pretty(&note).expect("note serializes"));
         Ok(file)
+    }
+}
+
+/// The request [`Client::search_a2`] sends.
+fn search_a2_path(query: &str, gears: Option<&str>, sort: &str, page_size: u32) -> String {
+    let mut q = format!(
+        "/tones/search?query={}&format=nam&architecture=2&sort={}&page=1&page_size={}",
+        crypto::url_encode(query),
+        crypto::url_encode(sort),
+        page_size.clamp(1, 25)
+    );
+    if let Some(g) = gears {
+        q.push_str(&format!("&gears={}", crypto::url_encode(g)));
+    }
+    q
+}
+
+/// Whether `model` is a NAM A2 file (A2 files are slimmable: one file serves every size).
+/// TONE3000 sends the architecture as `2`; `2.0`, `"2"` and `"A2"` are taken too.
+pub fn is_a2(model: &Model) -> bool {
+    match &model.architecture_version {
+        serde_json::Value::Number(n) => n.as_f64() == Some(2.0),
+        serde_json::Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "2" | "a2"),
+        _ => false,
     }
 }
 
@@ -326,6 +357,27 @@ mod tests {
         assert!(!is_ir(&ir_tone, &m("Crunch.nam", "https://x/abc")));
         assert!(!is_ir(&nam_tone, &m("Crunch", "https://x/abc")));
         assert!(!is_ir(&Tone::default(), &m("Crunch", "https://x/abc")));
+    }
+
+    #[test]
+    fn a2_search_asks_for_a2_nam_in_the_given_order() {
+        assert_eq!(
+            search_a2_path("back in black", Some("amp-cab"), "best-match", 5),
+            "/tones/search?query=back%20in%20black&format=nam&architecture=2&sort=best-match&page=1&page_size=5&gears=amp-cab"
+        );
+        // Any gear; the page size stays within what TONE3000 allows.
+        assert_eq!(
+            search_a2_path("plexi", None, "downloads-all-time", 99),
+            "/tones/search?query=plexi&format=nam&architecture=2&sort=downloads-all-time&page=1&page_size=25"
+        );
+    }
+
+    #[test]
+    fn a2_is_told_from_the_architecture_version() {
+        let m = |v: serde_json::Value| Model { architecture_version: v, ..Model::default() };
+        assert!(is_a2(&m(serde_json::json!(2))) && is_a2(&m(serde_json::json!("2"))));
+        assert!(is_a2(&m(serde_json::json!(2.0))) && is_a2(&m(serde_json::json!("A2"))));
+        assert!(!is_a2(&m(serde_json::json!(1))) && !is_a2(&m(serde_json::json!("custom"))) && !is_a2(&Model::default()));
     }
 
     #[test]

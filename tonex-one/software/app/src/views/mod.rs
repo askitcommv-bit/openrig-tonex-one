@@ -1,6 +1,7 @@
 pub mod comp_card;
 pub mod controllers_menu;
 pub mod firmware;
+pub mod instatone;
 pub mod knob_menu;
 pub mod midi_menu;
 pub mod more_sheet;

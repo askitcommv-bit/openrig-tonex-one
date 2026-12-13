@@ -33,6 +33,10 @@ pub enum Request {
     List(&'static str),
     Open(u64),
     Download(Box<Model>),
+    /// InstaTone: find `query` and load the top pick into NAM block `unit` of `slot`.
+    Insta { query: String, slot: u8, unit: u8 },
+    /// InstaTone: load the next pick of the last search.
+    InstaNext,
     /// Stop waiting for the browser.
     Cancel,
     SignOut,
@@ -45,6 +49,9 @@ enum Job {
     List(&'static str),
     Open(u64),
     Download(Box<(Tone, Model)>),
+    InstaSearch(String),
+    /// Load the first usable pick from this index on.
+    InstaLoad(Vec<Tone>, usize),
 }
 
 enum Event {
@@ -57,6 +64,13 @@ enum Event {
     Results(String, Vec<Tone>),
     Opened(Box<(Tone, Vec<Model>)>),
     Downloaded(PathBuf),
+    /// InstaTone's picks, best first.
+    InstaFound(Vec<Tone>),
+    /// InstaTone loaded pick `.0`: its capture's name and the file. A first search that had
+    /// to widen past amp + cab captures sends its picks again first ([`Event::InstaFound`]).
+    InstaLoaded(usize, String, PathBuf),
+    /// No pick from the asked one on has an A2 capture.
+    InstaNone,
     Failed(Error),
     Done,
 }
@@ -66,6 +80,28 @@ pub struct Local {
     pub path: PathBuf,
     pub kind: ChainKind,
     pub credit: Provenance,
+}
+
+/// InstaTone: a search and which of its picks is loaded.
+pub struct Insta {
+    pub query: String,
+    /// Best first (see [`insta_rank`]); empty until the search answers.
+    pub picks: Vec<Tone>,
+    /// The pick that's loaded, and its capture's name.
+    pub loaded: Option<(usize, String)>,
+    /// No pick after the loaded one has a capture to load: Next has nothing left.
+    pub exhausted: bool,
+    pub slot: u8,
+    pub unit: u8,
+}
+
+/// A finished download and where it goes: `target` is (slot, unit) for InstaTone, else the
+/// TONE3000 window's target. `note`: InstaTone's note for the preset (see [`merge_insta_note`]).
+pub struct Fetched {
+    pub kind: ChainKind,
+    pub path: String,
+    pub target: Option<(u8, u8)>,
+    pub note: Option<String>,
 }
 
 pub struct Tone3000 {
@@ -82,6 +118,7 @@ pub struct Tone3000 {
     pub results: Option<(String, Vec<Tone>)>,
     pub opened: Option<(Tone, Vec<Model>)>,
     pub local: Vec<Local>,
+    pub insta: Option<Insta>,
     jobs: Option<Sender<Job>>,
     events: Option<Receiver<Event>>,
     cancel: Arc<AtomicBool>,
@@ -123,6 +160,7 @@ impl Tone3000 {
             results: None,
             opened: None,
             local: Vec::new(),
+            insta: None,
             jobs: None,
             events: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -193,6 +231,12 @@ impl Tone3000 {
                     self.key = Some(k);
                     self.jobs = None; // a new worker with the new key
                     self.events = None;
+                    // The old worker's `Done` won't arrive any more: nothing is running now. It
+                    // keeps its own cancel flag (set), the new worker gets a fresh one.
+                    self.cancel.store(true, Ordering::Relaxed);
+                    self.cancel = Arc::new(AtomicBool::new(false));
+                    self.busy = None;
+                    self.waiting = None;
                     self.error = None;
                 }
                 Err(e) => self.error = Some(e),
@@ -213,19 +257,36 @@ impl Tone3000 {
                     self.start("Downloading…", Job::Download(Box::new((tone, *model))));
                 }
             }
+            Request::Insta { query, slot, unit } => {
+                if self.busy.is_none() {
+                    self.insta = Some(Insta { query: query.clone(), picks: Vec::new(), loaded: None, exhausted: false, slot, unit: unit & 1 });
+                }
+                self.start("Finding a tone…", Job::InstaSearch(query));
+            }
+            Request::InstaNext => {
+                let next = self.insta.as_ref().filter(|i| !i.exhausted).map(|i| (i.picks.clone(), i.loaded.as_ref().map_or(0, |(n, _)| n + 1)));
+                match next {
+                    Some((picks, from)) if from < picks.len() => self.start("Loading the next pick…", Job::InstaLoad(picks, from)),
+                    _ => {
+                        self.error = None;
+                        self.info = Some("No more picks: try other words, or browse TONE3000.".into());
+                    }
+                }
+            }
             Request::Cancel => self.cancel.store(true, Ordering::Relaxed),
             Request::SignOut => {
                 store(&self.app).clear();
                 self.signed_in = false;
                 self.results = None;
                 self.opened = None;
+                self.insta = None;
             }
             Request::SetFilter(f) => self.filter = f,
         }
     }
 
     /// Takes in what the worker finished; returns downloaded files to add to the chain.
-    pub fn poll(&mut self) -> Vec<(ChainKind, String)> {
+    pub fn poll(&mut self) -> Vec<Fetched> {
         let mut added = Vec::new();
         let Some(events) = &self.events else {
             return added;
@@ -243,8 +304,35 @@ impl Tone3000 {
                 Event::Opened(o) => self.opened = Some(*o),
                 Event::Downloaded(path) => {
                     let kind = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) { ChainKind::Ir } else { ChainKind::Nam };
-                    added.push((kind, path.to_string_lossy().into_owned()));
+                    added.push(Fetched { kind, path: path.to_string_lossy().into_owned(), target: None, note: None });
                     self.rescan();
+                }
+                Event::InstaFound(picks) => {
+                    if let Some(i) = &mut self.insta {
+                        i.picks = picks;
+                    }
+                }
+                Event::InstaLoaded(n, capture, path) => {
+                    if let Some(i) = &mut self.insta {
+                        let note = i.picks.get(n).map(|tone| insta_note(tone, &capture));
+                        i.loaded = Some((n, capture));
+                        added.push(Fetched { kind: ChainKind::Nam, path: path.to_string_lossy().into_owned(), target: Some((i.slot, i.unit)), note });
+                    }
+                    self.rescan();
+                }
+                Event::InstaNone => {
+                    if let Some(i) = &mut self.insta {
+                        i.exhausted = true;
+                        let q = &i.query;
+                        if i.loaded.is_some() {
+                            // The loaded pick still plays: a note, not a failure.
+                            self.info = Some(format!("No other pick for “{q}” has a capture to load. Try other words, or browse TONE3000."));
+                        } else if i.picks.is_empty() {
+                            self.error = Some(format!("Nothing on TONE3000 for “{q}”. Try fewer or other words."));
+                        } else {
+                            self.error = Some(format!("No A2 capture to load for “{q}”. Try other words, or browse TONE3000."));
+                        }
+                    }
                 }
                 Event::Failed(Error::Canceled) => {}
                 Event::Failed(e) => self.error = Some(e.to_string()),
@@ -300,6 +388,36 @@ fn run(app: AppInfo, key: String, jobs: Receiver<Job>, events: Sender<Event>, ca
                 }
                 Job::Open(id) => send(Event::Opened(Box::new((c.tone(id)?, c.models(id)?)))),
                 Job::Download(d) => send(Event::Downloaded(c.download(&d.0, &d.1, &downloads_dir())?)),
+                Job::InstaSearch(q) => {
+                    // A full rig (amp + cab) first: it sounds right without a cab IR. Else any A2 capture.
+                    let rigs = insta_rank(&q, c.search_a2(&q, Some("amp-cab"), "best-match", INSTA_POOL as u32)?.data);
+                    send(Event::InstaFound(rigs.clone()));
+                    // None of them loaded (no A2 capture, or their files failed): try the wider
+                    // search before giving up; a failure is the answer only if that loads nothing.
+                    let failed = match insta_load(c, &rigs, 0, &cancel, &send) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => None,
+                        Err(e @ (Error::SignedOut | Error::Canceled)) => return Err(e),
+                        Err(e) => Some(e),
+                    };
+                    let any = insta_rank(&q, c.search_a2(&q, None, "best-match", INSTA_POOL as u32)?.data);
+                    let any: Vec<Tone> = any.into_iter().filter(|t| !rigs.iter().any(|r| r.id == t.id)).collect();
+                    if !any.is_empty() {
+                        send(Event::InstaFound(any.clone()));
+                        if insta_load(c, &any, 0, &cancel, &send)? {
+                            return Ok(());
+                        }
+                    }
+                    match failed {
+                        Some(e) => return Err(e),
+                        None => send(Event::InstaNone),
+                    }
+                }
+                Job::InstaLoad(picks, from) => {
+                    if !insta_load(c, &picks, from, &cancel, &send)? {
+                        send(Event::InstaNone);
+                    }
+                }
             }
             Ok(())
         }))
@@ -322,6 +440,133 @@ fn run(app: AppInfo, key: String, jobs: Receiver<Job>, events: Sender<Event>, ca
         }
         send(Event::Done);
     }
+}
+
+/// How many best matches InstaTone weighs: the most downloaded of them is the first pick.
+const INSTA_POOL: usize = 5;
+
+/// InstaTone loads the first of `picks` from `from` on that has an A2 capture; false if none has.
+/// A pick that fails (gone, a broken file link) is skipped; if none loads, the last failure is
+/// the answer. Signing out or Cancel stops at once.
+fn insta_load(c: &mut Client, picks: &[Tone], from: usize, cancel: &AtomicBool, send: &dyn Fn(Event)) -> Result<bool, Error> {
+    let mut failed = None;
+    for (n, tone) in picks.iter().enumerate().skip(from) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Canceled);
+        }
+        let fetched = c.models(tone.id).and_then(|models| match insta_model(tone, &models) {
+            Some(model) => c.download(tone, &model, &downloads_dir()).map(|path| Some((model, path))),
+            None => Ok(None),
+        });
+        match fetched {
+            // Only a .nam goes to a NAM block: the file's contents decide its extension (an
+            // IR with no name or URL extension still saves as .wav). Kept on disk, skipped here.
+            // Cancel during the download: the file stays on disk, nothing loads.
+            _ if cancel.load(Ordering::Relaxed) => return Err(Error::Canceled),
+            Ok(Some((model, path))) if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("nam")) => {
+                send(Event::InstaLoaded(n, model.name.clone(), path));
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(e @ (Error::SignedOut | Error::Canceled)) => return Err(e),
+            Err(e) => failed = Some(e),
+        }
+    }
+    failed.map_or(Ok(false), Err)
+}
+
+/// How InstaTone's part of a preset's notes starts and ends.
+const INSTA_MARK: &str = "⚡ InstaTone: ";
+const INSTA_END: &str = "(InstaTone note ends)";
+
+/// InstaTone's note for a preset: what plays and where it's from, then the creator's
+/// description of the tone (kept short).
+pub fn insta_note(tone: &Tone, capture: &str) -> String {
+    let mut s = format!("{INSTA_MARK}{}", tone.title.trim());
+    if !tone.creator().is_empty() {
+        s.push_str(&format!(" by {}", tone.creator()));
+    }
+    s.push_str(&format!("\nCapture: {}\n{}", capture.trim(), tone.page()));
+    if let Some(d) = tone.description.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        s.push_str(&format!("\n\n{}", clip_words(d, 1500)));
+    }
+    s.push_str(&format!("\n{INSTA_END}"));
+    s
+}
+
+/// `s` cut to at most `max` characters at a word break, with "…" when cut.
+pub fn clip_words(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    let at_break = cut.rfind(char::is_whitespace).filter(|&i| i > cut.len() / 2).unwrap_or(cut.len());
+    format!("{}…", cut[..at_break].trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == '-'))
+}
+
+/// The preset's notes with InstaTone's `note`: the user's own notes, before and after it, stay;
+/// an earlier InstaTone note is replaced, so Next pick doesn't pile them up. (A note without its
+/// end line, from before it had one, runs to the end of the notes.)
+pub fn merge_insta_note(existing: &str, note: &str) -> String {
+    let (before, after) = match existing.find(INSTA_MARK) {
+        Some(at) => {
+            let rest = &existing[at..];
+            let after = rest.find(INSTA_END).map_or("", |end| &rest[end + INSTA_END.len()..]);
+            (&existing[..at], after)
+        }
+        None => (existing, ""),
+    };
+    [before.trim(), note, after.trim()].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join("\n\n")
+}
+
+/// InstaTone's order for TONE3000's best name matches (at most [`INSTA_POOL`]): titles holding
+/// more of the typed words first, the most downloaded first among those. Downloads alone pick
+/// a popular tone that barely matches ("Back in Black" -> a Blackstar amp, not the AC/DC rig).
+pub fn insta_rank(query: &str, mut best_matches: Vec<Tone>) -> Vec<Tone> {
+    best_matches.truncate(INSTA_POOL);
+    let asked = words(query);
+    let hits = |t: &Tone| {
+        let title = words(&t.title);
+        asked.iter().filter(|w| title.contains(w)).count()
+    };
+    // Stable: ties keep TONE3000's match order.
+    best_matches.sort_by_key(|t| (std::cmp::Reverse(hits(t)), std::cmp::Reverse(t.downloads_count.unwrap_or(0))));
+    best_matches
+}
+
+/// The words of `s`, lower case: "AC/DC back-in-black" -> ac, dc, back, in, black.
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// The capture InstaTone loads from a tone: an A2 NAM file (never an IR). When every one names
+/// a gain or drive level, the middle level (the tone without its clean or its maxed version);
+/// else the creator's first.
+pub fn insta_model(tone: &Tone, models: &[Model]) -> Option<Model> {
+    let usable: Vec<&Model> = models.iter().filter(|m| pod_tone3000::api::is_a2(m) && !pod_tone3000::api::is_ir(tone, m)).collect();
+    let mut levels: Vec<(f32, &Model)> = usable.iter().filter_map(|m| gain_level(&m.name).map(|g| (g, *m))).collect();
+    if levels.len() >= 3 && levels.len() == usable.len() {
+        levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+        return Some(levels[(levels.len() - 1) / 2].1.clone());
+    }
+    usable.first().map(|m| (*m).clone())
+}
+
+/// The level in a capture's name: "Gain 5", "gain_7.5", "Drive-3" -> 5, 7.5, 3. The word must
+/// start a word ("Pregain" and "Again" don't count) and have a number after it.
+fn gain_level(name: &str) -> Option<f32> {
+    let lower = name.to_lowercase();
+    ["gain", "drive"].iter().find_map(|word| {
+        lower.match_indices(word).find_map(|(at, _)| {
+            if lower[..at].chars().next_back().is_some_and(char::is_alphanumeric) {
+                return None;
+            }
+            let rest = lower[at + word.len()..].trim_start_matches([' ', '_', '-', '=', '@', ':']);
+            let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            num.trim_end_matches('.').parse().ok()
+        })
+    })
 }
 
 /// What loading a TONE3000 file into a ToneX One preset does: a NAM capture goes into NAM block
@@ -390,6 +635,106 @@ mod tests {
         assert!(matches!(nam, TonexIntent::UploadCaptureFile { slot: 4, nam_unit: 0, ref path } if path == "a/crunch.nam"));
         // Only units 0 and 1 exist.
         assert!(matches!(load_intent(ChainKind::Ir, 0, 3, String::new()), TonexIntent::LoadIrFile { cab_unit: 1, .. }));
+    }
+
+    fn tone(id: u64, downloads: u64) -> Tone {
+        Tone { id, downloads_count: Some(downloads), ..Tone::default() }
+    }
+
+    fn titled(id: u64, title: &str, downloads: u64) -> Tone {
+        Tone { id, title: title.into(), downloads_count: Some(downloads), ..Tone::default() }
+    }
+
+    fn model(name: &str, arch: u64) -> Model {
+        Model { id: 1, name: name.into(), model_url: "https://x/m".into(), architecture_version: arch.into(), ..Model::default() }
+    }
+
+    /// InstaTone: of the best 5 name matches, the most downloaded comes first when the titles
+    /// match equally; ties keep the match order; matches past the 5th are never picked.
+    #[test]
+    fn insta_picks_the_most_downloaded_of_the_best_matches() {
+        let found = vec![tone(1, 10), tone(2, 900), tone(3, 10), tone(4, 50), tone(5, 0), tone(6, 99_999)];
+        let ids: Vec<u64> = insta_rank("plexi", found).iter().map(|t| t.id).collect();
+        assert_eq!(ids, [2, 4, 1, 3, 5]);
+        assert!(insta_rank("plexi", Vec::new()).is_empty());
+    }
+
+    /// TONE3000's real top 5 for "Back in Black" (amp-cab, best match): the AC/DC rig names every
+    /// word, so it wins over the far more downloaded Blackstar ("Blackstar" isn't "black").
+    #[test]
+    fn insta_prefers_titles_that_name_the_typed_words() {
+        let found = vec![
+            titled(1, "Marshall JTM45+cab acdc back in black", 300),
+            titled(2, "Bogner Ecstasy 101B — Archive", 900),
+            titled(3, "JCM800-2204-FULL-RIGS", 2_000),
+            titled(4, "Matchless SuperChief 120 (1994), Edge of breakup", 500),
+            titled(5, "Blackstar Series One 100 MK II with Series One 412 Pro B MK II Cab", 14_105),
+        ];
+        assert_eq!(insta_rank("Back in Black", found.clone())[0].id, 1);
+        // No title names a word: downloads decide.
+        assert_eq!(insta_rank("warm jazz", found)[0].id, 5);
+        assert_eq!(words("AC/DC back-in-black"), ["ac", "dc", "back", "in", "black"]);
+    }
+
+    /// InstaTone loads an A2 capture: never an A1 file or an IR; the middle of a gain ladder;
+    /// else the creator's first.
+    #[test]
+    fn insta_picks_an_a2_capture_from_the_middle_of_a_gain_ladder() {
+        let t = Tone::default();
+        let ladder = [model("Plexi Gain 10.nam", 2), model("Plexi Gain 2.nam", 2), model("Plexi Gain 6.nam", 2), model("Plexi Gain 8.nam", 2)];
+        assert_eq!(insta_model(&t, &ladder).unwrap().name, "Plexi Gain 6.nam");
+        let named = [model("Clean.nam", 2), model("Crunch.nam", 2), model("Lead.nam", 2)];
+        assert_eq!(insta_model(&t, &named).unwrap().name, "Clean.nam");
+        let mixed = [model("Lead A1.nam", 1), model("4x12.wav", 2), model("Lead.nam", 2)];
+        assert_eq!(insta_model(&t, &mixed).unwrap().name, "Lead.nam");
+        assert!(insta_model(&t, &[model("Old.nam", 1)]).is_none());
+        // Only some name a level: the creator's first.
+        let some = [model("Rhythm.nam", 2), model("Gain 3.nam", 2), model("Gain 9.nam", 2)];
+        assert_eq!(insta_model(&t, &some).unwrap().name, "Rhythm.nam");
+    }
+
+    /// InstaTone writes what plays, its source and the creator's description into the preset's
+    /// notes; the user's own notes stay, and a later pick replaces the earlier note.
+    #[test]
+    fn insta_notes_keep_the_users_notes_and_replace_the_last_pick() {
+        let user = pod_tone3000::api::User { username: "amp_guy".into(), ..Default::default() };
+        let t = Tone { id: 7, title: "Plexi Lead".into(), user: Some(user), description: Some(" Dimed 1968 Plexi. \n".into()), ..Tone::default() };
+        let note = insta_note(&t, "Plexi Gain 6.nam");
+        assert_eq!(
+            note,
+            "⚡ InstaTone: Plexi Lead by amp_guy\nCapture: Plexi Gain 6.nam\nhttps://www.tone3000.com/tones/7\n\nDimed 1968 Plexi.\n(InstaTone note ends)"
+        );
+        assert_eq!(merge_insta_note("", &note), note);
+        let mine = merge_insta_note("Capo 2, use the neck pickup", &note);
+        assert_eq!(mine, format!("Capo 2, use the neck pickup\n\n{note}"));
+        let next = insta_note(&Tone { id: 8, title: "JCM800".into(), ..Tone::default() }, "Crunch.nam");
+        assert_eq!(merge_insta_note(&mine, &next), format!("Capo 2, use the neck pickup\n\n{next}"));
+        assert_eq!(merge_insta_note(&note, &next), next);
+        // What the user wrote below an earlier InstaTone note stays too.
+        let below = format!("Capo 2\n\n{note}\n\nUse the bridge pickup");
+        assert_eq!(merge_insta_note(&below, &next), format!("Capo 2\n\n{next}\n\nUse the bridge pickup"));
+    }
+
+    #[test]
+    fn long_titles_are_cut_at_a_word_break() {
+        assert_eq!(clip_words("Plexi Lead", 48), "Plexi Lead");
+        assert_eq!(
+            clip_words("Blackstar Series One 100 MK II with Series One 412 Pro B MK II Cab", 48),
+            "Blackstar Series One 100 MK II with Series One…"
+        );
+        // One long word: cut inside it.
+        assert_eq!(clip_words("abcdefghij", 5), "abcd…");
+    }
+
+    #[test]
+    fn gain_levels_are_read_from_capture_names() {
+        assert_eq!(gain_level("JCM800 Gain 7"), Some(7.0));
+        assert_eq!(gain_level("tweed_gain_7.5.nam"), Some(7.5));
+        assert_eq!(gain_level("TS Drive-3 Tone 5"), Some(3.0));
+        assert_eq!(gain_level("Crunch.nam"), None);
+        assert_eq!(gain_level("Gainsborough"), None);
+        assert_eq!(gain_level("Pregain Off Gain 5"), Some(5.0));
+        assert_eq!(gain_level("Again Gain 2"), Some(2.0));
     }
 
     /// #30: a download finishing while a cab-IR question is open waits for the answer, and

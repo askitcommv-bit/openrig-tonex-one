@@ -27,6 +27,8 @@ pub struct TonexOneRig {
     tone3000: Tone3000,
     /// TONE3000 downloads waiting to load into the pedal (they wait while a cab-IR question is open).
     tone3000_loads: crate::tone3000::PendingLoads,
+    /// An InstaTone capture waiting to load (after any other TONE3000 load or IR question).
+    insta_pending: Option<InstaLoad>,
     tonex: crate::tonex::TonexManager,
     fw_boot: crate::sdp::FirmwareBootState,
     ui: UiState,
@@ -127,6 +129,7 @@ impl RigModule for TonexOneRig {
             },
             tone3000: Tone3000::new(cc.egui_ctx.clone(), crate::tone3000::app_info(&Self::meta())),
             tone3000_loads: Default::default(),
+            insta_pending: None,
             tonex: crate::tonex::TonexManager::new(cc.egui_ctx.clone()),
             fw_boot: crate::sdp::FirmwareBootState::new(),
             ui: UiState::default(),
@@ -268,17 +271,34 @@ impl RigModule for TonexOneRig {
                 self.ui.tone3000.open = true;
             }
         }
-        for (kind, path) in self.tone3000.poll() {
-            let slot = self
-                .ui
-                .tone3000
-                .tonex_target_slot
-                .unwrap_or(self.tonex.selected_slot);
-            let unit = self.ui.tone3000.tonex_target_nam_unit;
-            self.tone3000_loads.push(crate::tone3000::load_intent(kind, slot, unit, path));
+        for f in self.tone3000.poll() {
+            match f.target {
+                // InstaTone: loads once nothing else is waiting (see `finish_insta`).
+                Some((slot, unit)) => {
+                    let loaded = self.tone3000.insta.as_ref().and_then(|i| i.loaded.as_ref().and_then(|(n, _)| i.picks.get(*n)));
+                    if let Some(tone) = loaded.cloned() {
+                        self.insta_pending = Some(InstaLoad { slot, unit, path: f.path, tone, note: f.note.unwrap_or_default() });
+                    }
+                    // The window was for this preset: done with it. Its search box had the
+                    // keyboard: give it back, or the next shortcut goes to a box that's gone.
+                    if self.ui.instatone.open && (self.ui.instatone.slot, self.ui.instatone.unit) == (slot, unit) {
+                        self.ui.instatone.open = false;
+                        self.ctx.memory_mut(|m| m.stop_text_input());
+                    }
+                }
+                None => {
+                    let slot = self.ui.tone3000.tonex_target_slot.unwrap_or(self.tonex.selected_slot);
+                    let unit = self.ui.tone3000.tonex_target_nam_unit;
+                    self.tone3000_loads.push(crate::tone3000::load_intent(f.kind, slot, unit, f.path));
+                }
+            }
         }
         if let Some(load) = self.tone3000_loads.next(self.tonex.ir_prompt.is_some()) {
             self.tonex.apply(load);
+        } else if self.tonex.ir_prompt.is_none() {
+            if let Some(load) = self.insta_pending.take() {
+                self.finish_insta(load);
+            }
         }
 
         let mut out = Vec::new();
@@ -380,6 +400,10 @@ impl RigModule for TonexOneRig {
                 let y = i.modifiers.command && i.key_pressed(egui::Key::Y);
                 (z && !i.modifiers.shift, (z && i.modifiers.shift) || y)
             });
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::I)) {
+                // NAM 1 of the playing preset, as the preset menu's "⚡ InstaTone…".
+                out.push(Intent::OpenInstaTone { slot: self.tonex.active_slot, unit: 0 });
+            }
             if undo {
                 out.push(Intent::Tonex(crate::tonex::TonexIntent::Undo));
             } else if redo {
@@ -485,6 +509,10 @@ impl RigModule for TonexOneRig {
             }
         }
 
+        // InstaTone first: it sits on top, so Escape closes it before the TONE3000 window.
+        if self.ui.instatone.open {
+            views::instatone::show(ctx, &self.tone3000, &mut self.ui.instatone, &mut out);
+        }
         if self.ui.tone3000.open {
             views::tone3000::show(ctx, &self.tone3000, &mut self.ui.tone3000, &mut out);
         }
@@ -509,6 +537,10 @@ impl RigModule for TonexOneRig {
             self.tonex.push_setlist_prompt = None;
             return true;
         }
+        if self.ui.instatone.open {
+            self.ui.instatone.open = false;
+            return true;
+        }
         if self.ui.tone3000.open {
             self.ui.tone3000.open = false;
             return true;
@@ -526,6 +558,45 @@ impl RigModule for TonexOneRig {
 }
 
 impl TonexOneRig {
+    /// InstaTone's capture goes into the preset that's playing, which then is the tone: its name
+    /// and notes say so (title, creator, capture, link and description). Only once the capture
+    /// is on the pedal; a preset that stopped playing during the search gets nothing.
+    fn finish_insta(&mut self, load: InstaLoad) {
+        use crate::tonex::TonexIntent;
+        let InstaLoad { slot, unit, path, tone, note } = load;
+        // Not loaded after all: the window must not show it as loaded.
+        let not_loaded = |rig: &mut Self| {
+            if let Some(i) = &mut rig.tone3000.insta {
+                i.loaded = None;
+            }
+        };
+        if slot != self.tonex.active_slot {
+            self.tonex.status = Some(format!("InstaTone: Slot {} isn't playing any more, so nothing was loaded.", slot + 1));
+            return not_loaded(self);
+        }
+        // A block playing a built-in amp would not play the capture.
+        let block = if unit & 1 == 0 { pod_midi::tonex::FX_NAM1 } else { pod_midi::tonex::FX_NAM2 };
+        if self.tonex.fx[block].model != 0 {
+            self.tonex.apply(TonexIntent::SetFxModel { block, model: 0 });
+        }
+        self.tonex.apply(TonexIntent::UploadCaptureFile { slot, nam_unit: unit & 1, path });
+        if !self.tonex.last_upload_ok {
+            return not_loaded(self); // the upload said why
+        }
+        let setlist = self.tonex.active_setlist;
+        if let Some(preset) = self.tonex.presets().get(slot as usize) {
+            let notes = crate::tone3000::merge_insta_note(&preset.notes, &note);
+            let name = crate::tone3000::clip_words(&tone.title, 48);
+            if !name.is_empty() && name != preset.name {
+                self.tonex.apply(TonexIntent::RenameSlot { slot, name });
+            }
+            self.tonex.apply(TonexIntent::SetSlotNotes { setlist, slot, notes });
+        }
+        let again = self.ctx.format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::I));
+        let short = crate::tone3000::clip_words(&tone.title, 40);
+        self.tonex.status = Some(format!("⚡ {short} plays in Slot {} · {again}: next pick", slot + 1));
+    }
+
     fn connect_midi(&mut self) {
         self.midi = None;
         let ctx = self.ctx.clone();
@@ -679,6 +750,24 @@ impl TonexOneRig {
     fn apply(&mut self, intent: Intent, shell: &mut CoreShell) {
         match intent {
             Intent::Tone3000(r) => self.tone3000.request(r),
+            Intent::OpenInstaTone { slot, unit } => {
+                let d = &mut self.ui.instatone;
+                // A result for another block: its Next would load there, not here.
+                if self.tone3000.busy.is_none() && self.tone3000.insta.as_ref().is_some_and(|i| (i.slot, i.unit) != (slot, unit & 1)) {
+                    self.tone3000.insta = None;
+                }
+                d.open = true;
+                d.focus = true;
+                // A fresh box: typing must not add to the last search.
+                d.query.clear();
+                d.slot = slot;
+                d.unit = unit & 1;
+                // A note from an earlier search would read as this one's.
+                if self.tone3000.busy.is_none() {
+                    self.tone3000.error = None;
+                    self.tone3000.info = None;
+                }
+            }
             Intent::MidiReconnect => match self.midi.as_mut() {
                 Some(m) => m.rescan(),
                 None => self.connect_midi(),
@@ -911,4 +1000,14 @@ fn run_control_action(tonex: &mut crate::tonex::TonexManager, action: pod_midi::
         }
         a => tonex.apply_midi_action(a),
     }
+}
+
+/// A downloaded InstaTone capture and where it goes.
+struct InstaLoad {
+    slot: u8,
+    unit: u8,
+    path: String,
+    tone: pod_tone3000::Tone,
+    /// Its note for the preset ([`crate::tone3000::insta_note`]).
+    note: String,
 }

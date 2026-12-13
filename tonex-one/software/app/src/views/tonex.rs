@@ -953,6 +953,23 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                 out.push(Intent::Tonex(TonexIntent::SaveSlot(s_u8)));
                                 ui.close_menu();
                             }
+                            let insta_tip = format!(
+                                "Type a song, an artist or an amp: the top TONE3000 pick plays in this preset's NAM 1 ({})",
+                                ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::I))
+                            );
+                            // A preset on the pedal: InstaTone plays it (an empty slot can't be selected).
+                            let insta = ui
+                                .add_enabled(loaded_hw, egui::Button::new("⚡ InstaTone…"))
+                                .on_hover_text(insta_tip)
+                                .on_disabled_hover_text("Only for a preset on the pedal: save a rig here first");
+                            if insta.clicked() {
+                                // Play the preset first, so what loads is heard (and shown) at once.
+                                if tonex.active_slot != s_u8 {
+                                    out.push(Intent::Tonex(TonexIntent::SelectSlot(s_u8)));
+                                }
+                                out.push(Intent::OpenInstaTone { slot: s_u8, unit: 0 });
+                                ui.close_menu();
+                            }
                             let clear = ui.add_enabled(can_clear, egui::Button::new("Clear Preset…"));
                             let clear = if s_u8 == 0 {
                                 clear.on_disabled_hover_text("Slot 1 stays: OpenRig copies it into the slots it fills")

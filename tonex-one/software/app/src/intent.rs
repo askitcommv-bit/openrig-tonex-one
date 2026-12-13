@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 pub enum Intent {
     Tone3000(crate::tone3000::Request),
+    /// Open InstaTone for NAM block `unit` (0 = NAM 1) of `slot`.
+    OpenInstaTone { slot: u8, unit: u8 },
     MidiReconnect,
     /// Show (and edit) this controller's map in the MIDI menu.
     MidiShowController(crate::midi_surface::Shown),
@@ -81,6 +83,7 @@ pub enum PickedFile {
 #[derive(Default)]
 pub struct UiState {
     pub tone3000: crate::views::tone3000::Draft,
+    pub instatone: crate::views::instatone::Draft,
     /// A MIDI learn waiting on "the pedal's MIDI memory is full".
     pub midi_full_prompt: Option<Target>,
     /// The "Assign MIDI manually" dialog, while open.
