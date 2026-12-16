@@ -6,6 +6,6 @@
 /* Body-resonance model. One runtime state per assignable slot. Not saved. */
 void acoustic_reset_slot(int slot_idx);
 void acoustic_set_ext_p(int slot_idx, uint8_t depth_cc);
-void acoustic_process(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void acoustic_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
 
 #endif /* TONEX_ACOUSTIC_H */

@@ -2,6 +2,7 @@
 #define TONEX_CODEC_H
 
 #include <stdint.h>
+#include "dsp_block.h"
 
 typedef struct {
     uint32_t pll_locked;
@@ -35,10 +36,10 @@ void codec_unmute(void);
 uint32_t codec_rx_available(void);
 
 /* Pop 48 stereo frames (normalized float -1.0 .. +1.0, DC-blocked) from AK4619VN ADC */
-void codec_read_48(float out_l[48], float out_r[48]);
+void codec_read_48(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]);
 
 /* Push 48 stereo frames (normalized float -1.0 .. +1.0) to AK4619VN DAC1 + DAC2 */
-void codec_write_48(const float in_l[48], const float in_r[48]);
+void codec_write_48(const float in_l[DSP_BLOCK_SIZE], const float in_r[DSP_BLOCK_SIZE]);
 
 /* Cleanly stop SAI1 IRQ and restore SD_B1_10/11 to ALT1 before rebooting to SDP */
 void codec_shutdown(void);

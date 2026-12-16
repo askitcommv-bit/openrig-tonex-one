@@ -155,28 +155,28 @@ static void finish_yin_result(void) {
             g_ts.cents     = (int8_t)(g_cents_smooth + (g_cents_smooth >= 0.0f ? 0.5f : -0.5f));
             g_ts.freq_hz   = freq;
             g_ts.seq++;
-            g_hold_blocks  = 350u; /* hold visual reading 350 ms as note decays */
+            g_hold_blocks  = (uint16_t)(350u * DSP_BLK_PER_MS); /* hold visual reading 350 ms as note decays */
             return;
         }
     }
 }
 
 void tuner_track(void) {
-    g_track = 3u;
+    g_track = (uint8_t)(3u * DSP_BLK_PER_MS);
 }
 
-void tuner_process_48(const float in_di[48]) {
+void tuner_process_48(const float in_di[DSP_BLOCK_SIZE]) {
     if (!g_ts.active) {
         if (!g_track) { g_ts.level = 0.0f; return; }
         g_track--;
     }
 
-    /* 1. Low-pass (~1.1 kHz @ 48 kHz) and decimate 4x -> 12 samples @ 12 kHz */
+    /* 1. Low-pass (~1.1 kHz @ 48 kHz) and decimate 4x */
     float lp1 = g_lp1, lp2 = g_lp2;
     uint32_t wr = g_wr;
     uint32_t dc = g_decim_cnt;
     float pk = 0.0f;
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float a = in_di[i] < 0.0f ? -in_di[i] : in_di[i];
         if (a > pk) pk = a;
         lp1 += 0.14f * (in_di[i] - lp1);
@@ -199,7 +199,7 @@ void tuner_process_48(const float in_di[48]) {
     }
 
     /* 2. Kick off a new YIN analysis periodically (when idle) if signal energy is above noise floor */
-    uint32_t period = g_ts.active ? TUNER_PERIOD_ACTIVE : TUNER_PERIOD_TRACK;
+    uint32_t period = (g_ts.active ? TUNER_PERIOD_ACTIVE : TUNER_PERIOD_TRACK) * DSP_BLK_PER_MS;
     g_since_start++;
     if (!g_yin_busy && g_since_start >= period) {
         g_since_start = 0u;
@@ -227,6 +227,7 @@ void tuner_process_48(const float in_di[48]) {
         uint16_t tau = g_yin_tau;
         float rsum = g_yin_run_sum;
         uint16_t lags = g_ts.active ? TUNER_LAGS_PER_BLOCK : TUNER_LAGS_TRACK;
+        lags = (uint16_t)((lags + DSP_BLK_PER_MS - 1u) / DSP_BLK_PER_MS);
         uint16_t end_tau = (uint16_t)(tau + lags);
         if (end_tau > (uint16_t)(TUNER_TAU_MAX + 1u)) end_tau = (uint16_t)(TUNER_TAU_MAX + 1u);
 

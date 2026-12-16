@@ -78,8 +78,8 @@ COLD_TEXT void spring_reset(spring_state_t *s, float *mem) {
 #define SP_RES_A1 (-1.821882f)
 #define SP_RES_A2   0.892954f
 
-EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[48],
-                           float out_l[48], float out_r[48],
+EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLOCK_SIZE],
+                           float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
                            float decay_n, float tone_n, float dwell_n) {
     if (!s || !mem) return;
     if (decay_n < 0.0f) decay_n = 0.0f;
@@ -100,7 +100,7 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[48],
     /* Transducer drive (subtle asymmetric splash). */
     float drv = 1.0f + 0.75f * dwell_n;
 
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         /* Asymmetric soft-clip transducer drive for authentic pick splash. */
         float xd = in[i] * drv;
         float x = fast_tanh(xd + 0.14f * xd * xd * (xd >= 0.0f ? 1.0f : -0.5f));

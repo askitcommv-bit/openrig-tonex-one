@@ -105,7 +105,7 @@ static inline void spillover_assign_time_fx(const fx_block_t *fx, const mtap_cfg
 }
 
 static inline void spillover_finish_tails(uint8_t trails_en, uint8_t dly_ran_mask, uint8_t rev_ran_mask,
-                                          float bl[48], float br[48],
+                                          float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
                                           const fx_block_t last_dly[FX_TIME_INSTANCES],
                                           const fx_block_t last_rev[FX_TIME_INSTANCES]) {
     if (!trails_en) return;

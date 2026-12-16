@@ -2,6 +2,7 @@
 #define TONEX_TUNER_H
 
 #include <stdint.h>
+#include "dsp_block.h"
 
 typedef struct {
     uint8_t active;      /* 1 when tuner mode is ON (mutes guitar output) */
@@ -18,7 +19,7 @@ void tuner_set_active(int on);
 
 /* Feed 48 samples of trimmed guitar DI @ 48 kHz and run one lightweight background YIN slice (~5% CPU).
  * Zero CPU when the tuner is off and nothing tracks (tuner_track). */
-void tuner_process_48(const float in_di[48]);
+void tuner_process_48(const float in_di[DSP_BLOCK_SIZE]);
 
 const tuner_state_t *tuner_state(void);
 

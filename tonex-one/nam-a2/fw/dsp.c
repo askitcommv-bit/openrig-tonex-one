@@ -138,10 +138,17 @@ enum {
 /* One background slice: work starts only while the slice is under this many cycles (0.15 ms);
  * no commit step takes more than ~0.3 ms, so a slice stays under ~0.45 ms. With the heaviest
  * block (~0.55 ms) and a program change in the USB poll (~0.35 ms) a main-loop pass stays < 1 ms. */
+#if DSP_BLOCK_SIZE == 24
+#define SW_SLICE_CYC 45000u
+#define SW_COMMIT_CLEAR_BYTES 6144u
+#define SW_PREWARM_MIN_SAMPLES 8u
+#define SW_PREWARM_MAX_SAMPLES 12u
+#else
 #define SW_SLICE_CYC 90000u
 #define SW_COMMIT_CLEAR_BYTES 12288u /* effect memory cleared per step (OCRAM ~0.2 ms) */
 #define SW_PREWARM_MIN_SAMPLES 8u /* per slice, so the warm-up always moves on */
 #define SW_PREWARM_MAX_SAMPLES 24u /* per engine call (~0.15 ms) */
+#endif
 #define SW_DLY_TIDY_SAMPLES 4096u /* unused SDRAM delay memory cleared per idle slice (16 KB, ~50 us) */
 #define SW_HOLDZERO_SAMPLES 384u /* 8.0 ms @ 48 kHz (fade lengths: sw_fade.h) */
 
@@ -225,9 +232,10 @@ static fx_block_t g_blk_cfg[FX_NUM_BLOCKS]   __attribute__((section(".dtcm")));
 static uint8_t    g_blk_prime[FX_NUM_BLOCKS] __attribute__((section(".dtcm")));
 
 static uint8_t blk_prime_blocks(uint8_t blk, uint8_t cat) {
-    if (blk == FX_CAB1 || blk == FX_CAB2) return 22u;            /* the IR's first ~1000 taps */
-    if (cat == FXCAT_MOD || cat == FXCAT_MOD2) return 22u;       /* MOD_BUF_LEN, 1024 samples */
-    if (cat == FXCAT_PITCH || cat == FXCAT_ACOUSTIC) return 43u; /* half of PITCH_BUF_LEN */
+    const uint8_t scale = (uint8_t)DSP_BLK_PER_MS;
+    if (blk == FX_CAB1 || blk == FX_CAB2) return (uint8_t)(22u * scale);            /* the IR's first ~1000 taps */
+    if (cat == FXCAT_MOD || cat == FXCAT_MOD2) return (uint8_t)(22u * scale);       /* MOD_BUF_LEN, 1024 samples */
+    if (cat == FXCAT_PITCH || cat == FXCAT_ACOUSTIC) return (uint8_t)(43u * scale); /* half of PITCH_BUF_LEN */
     return 0u;
 }
 
@@ -3980,7 +3988,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         fx_set_time_fx_level(pre_gain[DSP_BLOCK_SIZE - 1]);
     }
 
-    float pk_in = g_dsp.in_peak * 0.92f;
+    float pk_in = g_dsp.in_peak * ((DSP_BLOCK_SIZE == 24) ? 0.9592f : 0.92f);
     float blk_in_max = 0.0f;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float x = in_mono[i];
@@ -4013,10 +4021,10 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                     g_ring_wr++;
                 }
             }
-            g_dsp.out_peak *= 0.85f;
+            g_dsp.out_peak *= (DSP_BLOCK_SIZE == 24) ? 0.922f : 0.85f;
             uint32_t cyc = board_cycles() - t0;
             g_dsp.last_block_cycles = cyc;
-            g_dsp.cpu_pct_x10 = cyc / 600u;
+            g_dsp.cpu_pct_x10 = cyc / (((uint32_t)DSP_BLOCK_SIZE * 125u) / 10u);
             return;
         }
     }
@@ -4172,7 +4180,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         }
     }
 
-    float pk_out = g_dsp.out_peak * 0.92f;
+    float pk_out = g_dsp.out_peak * ((DSP_BLOCK_SIZE == 24) ? 0.9592f : 0.92f);
     float blk_out_max = 0.0f;
     int   bad_float = 0;
     const uint8_t lim_en   = g_dsp.out_lim_en;
@@ -4271,8 +4279,8 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
 
     uint32_t cyc = board_cycles() - t0;
     g_dsp.last_block_cycles = cyc;
-    /* 1 ms @ 600 MHz = 600,000 cycles -> pct_x10 = cyc / 600 */
-    g_dsp.cpu_pct_x10 = cyc / 600u;
+    /* 1 ms @ 600 MHz = 600,000 cycles (48 smp -> /600, 24 smp -> /300) */
+    g_dsp.cpu_pct_x10 = cyc / (((uint32_t)DSP_BLOCK_SIZE * 125u) / 10u);
 }
 
 /* USB playback ring events since the last clear (usb_uac2_stats_t out_dry / out_drop). */

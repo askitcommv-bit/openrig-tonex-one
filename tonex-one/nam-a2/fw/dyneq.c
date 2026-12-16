@@ -163,7 +163,7 @@ EXT_ITCM static void dq_update_coeffs(int slot_idx) {
     }
 }
 
-EXT_ITCM void dyneq_process(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+EXT_ITCM void dyneq_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
     if (!g_dq_co || slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     if (g_dq_dirty & (1u << slot_idx)) dq_update_coeffs(slot_idx);
 
@@ -173,9 +173,9 @@ EXT_ITCM void dyneq_process(int slot_idx, float l[48], float r[48], const fx_blo
     const float trim_db = dq_cc_db12(b->p[1]);
     const float lvl_new = (f_abs(trim_db) < 0.05f) ? 1.0f : db_to_lin_approx(trim_db);
 
-    float dl[48], dr[48];
+    float dl[DSP_BLOCK_SIZE], dr[DSP_BLOCK_SIZE];
     int any = 0;
-    for (int i = 0; i < 48; i++) { dl[i] = 0.0f; dr[i] = 0.0f; }
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) { dl[i] = 0.0f; dr[i] = 0.0f; }
 
     for (unsigned k = 0; k < DYNEQ_BANDS; k++) {
         const dq_coef_t *c = &g_dq_co[slot_idx * DYNEQ_BANDS + k];
@@ -203,8 +203,8 @@ EXT_ITCM void dyneq_process(int slot_idx, float l[48], float r[48], const fx_blo
         float z1l = bs->z1l, z2l = bs->z2l, z1r = bs->z1r, z2r = bs->z2r;
         float env = bs->env;
         float g = bs->g;
-        const float gs = (g_new - g) * (1.0f / 48.0f);
-        for (int i = 0; i < 48; i++) {
+        const float gs = (g_new - g) * (1.0f / (float)DSP_BLOCK_SIZE);
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float xl = l[i], xr = r[i];
             float yl = b0 * xl + z1l;           /* band-pass: b1 = 0 */
             z1l = -a1 * yl + z2l;
@@ -230,9 +230,9 @@ EXT_ITCM void dyneq_process(int slot_idx, float l[48], float r[48], const fx_blo
 
     if (!any && lvl_new == 1.0f && st->lvl == 1.0f) return;
 
-    const float ls = (lvl_new - st->lvl) * (1.0f / 48.0f);
+    const float ls = (lvl_new - st->lvl) * (1.0f / (float)DSP_BLOCK_SIZE);
     float lv = st->lvl;
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         l[i] = (l[i] + dl[i]) * lv;
         r[i] = (r[i] + dr[i]) * lv;
         lv += ls;

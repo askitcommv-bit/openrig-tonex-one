@@ -3,6 +3,7 @@
 
 #include "pool_keep.h"
 #include <stdint.h>
+#include "dsp_block.h"
 #include "cold.h"
 #include "fx.h"
 #include "dyneq.h"
@@ -13,7 +14,6 @@
 #define DSP_CAP_POOL_SIZE   160
 #define DSP_SLOT_MASK_WORDS 5u
 #define DSP_A2LITE_WEIGHTS  1871
-#define DSP_BLOCK_SIZE      48
 #define DSP_CAP_NONE        0xFFu
 
 /* OCRAM2 address where boot loader places default a2lite.namb for Slot 0 */

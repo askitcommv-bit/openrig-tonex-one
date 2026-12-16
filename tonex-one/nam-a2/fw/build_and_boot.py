@@ -137,11 +137,11 @@ def ik129_sources():
             continue
         if src_name in IK129_HAL_OVERRIDES:
             src_name, src_path, flags = IK129_HAL_OVERRIDES[src_name]
-        out.append((src_name, src_path, ["-DTONEX_PEDAL_IK129"] + list(flags)))
+        out.append((src_name, src_path, ["-DTONEX_PEDAL_IK129", "-DDSP_BLOCK_SIZE=24"] + list(flags)))
     out.append((
         "ik125_panel_ik129.c",
         os.path.join(SCRIPT_DIR, "ik125_panel_ik129.c"),
-        ["-DTONEX_PEDAL_IK129", "-Os", "-mlong-calls", "-fno-tree-switch-conversion"],
+        ["-DTONEX_PEDAL_IK129", "-DDSP_BLOCK_SIZE=24", "-Os", "-mlong-calls", "-fno-tree-switch-conversion"],
     ))
     return out
 

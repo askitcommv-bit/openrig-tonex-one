@@ -14,7 +14,11 @@ extern void *memset(void *dst, int c, size_t n);
 
 #define HW_RING_FRAMES       256u
 #define HW_RING_MASK         (HW_RING_FRAMES - 1u)
+#if DSP_BLOCK_SIZE == 24
+#define HW_TX_TARGET_FRAMES  48u
+#else
 #define HW_TX_TARGET_FRAMES  88u
+#endif
 #define HW_TX_FIFO_MAX_WORDS 6u
 
 #define IK129_PCM186X_ADDR 0x4Au
@@ -424,17 +428,17 @@ uint32_t codec_rx_available(void) {
     return g_hw_rx_wr - g_hw_rx_rd;
 }
 
-void codec_read_48(float out_l[48], float out_r[48]) {
+void codec_read_48(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
     static const float SCALE = 1.0f / 2147483648.0f;
     uint32_t avail = g_hw_rx_wr - g_hw_rx_rd;
     uint32_t tx_used = g_hw_tx_wr - g_hw_tx_rd;
-    if (codec_rx_should_trim(avail, tx_used, 48u, HW_TX_TARGET_FRAMES)) {
-        g_hw_rx_rd = g_hw_rx_wr - 48u;
+    if (codec_rx_should_trim(avail, tx_used, (uint32_t)DSP_BLOCK_SIZE, HW_TX_TARGET_FRAMES)) {
+        g_hw_rx_rd = g_hw_rx_wr - (uint32_t)DSP_BLOCK_SIZE;
     }
 
     float xl1 = g_dc_xl1, yl1 = g_dc_yl1;
     float xr1 = g_dc_xr1, yr1 = g_dc_yr1;
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         uint32_t rd = g_hw_rx_rd;
         float fl = 0.0f, fr = 0.0f;
         if (g_hw_rx_wr != rd) {
@@ -459,19 +463,19 @@ static inline int32_t float_to_i32_dac(float x) {
     return (int32_t)(x * 2147000000.0f);
 }
 
-void codec_write_48(const float in_l[48], const float in_r[48]) {
+void codec_write_48(const float in_l[DSP_BLOCK_SIZE], const float in_r[DSP_BLOCK_SIZE]) {
     uint32_t rd = g_hw_tx_rd;
     uint32_t wr = g_hw_tx_wr;
     uint32_t used = wr - rd;
     uint32_t rx_avail = g_hw_rx_wr - g_hw_rx_rd;
 
-    uint32_t excess = codec_rx_underrun_excess(rx_avail, used, 48u, HW_TX_TARGET_FRAMES);
+    uint32_t excess = codec_rx_underrun_excess(rx_avail, used, (uint32_t)DSP_BLOCK_SIZE, HW_TX_TARGET_FRAMES);
     if (excess > 0u) {
         g_hw_rx_rd += excess;
         rx_avail = g_hw_rx_wr - g_hw_rx_rd;
     }
 
-    uint32_t pad = codec_tx_reprime_frames(rx_avail, used, 48u, HW_TX_TARGET_FRAMES);
+    uint32_t pad = codec_tx_reprime_frames(rx_avail, used, (uint32_t)DSP_BLOCK_SIZE, HW_TX_TARGET_FRAMES);
     if (pad > 0u) {
         for (uint32_t k = 0; k < pad; k++) {
             uint32_t idx = wr & HW_RING_MASK;
@@ -484,9 +488,9 @@ void codec_write_48(const float in_l[48], const float in_r[48]) {
         used = wr - g_hw_tx_rd;
     }
 
-    if (used + 48u >= HW_RING_FRAMES) return;
+    if (used + (uint32_t)DSP_BLOCK_SIZE >= HW_RING_FRAMES) return;
 
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         uint32_t idx = wr & HW_RING_MASK;
         if (g_test_tone_mode == 1u || g_test_tone_mode == 2u) {
             int32_t tri = next_tri_440(&g_wr_phase);

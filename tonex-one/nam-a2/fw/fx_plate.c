@@ -255,7 +255,7 @@ COLD_TEXT void plate_setup(plate_t *P, int kind) {
 }
 
 EXT_ITCM void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
-                          const float in[48], float out_l[48], float out_r[48],
+                          const float in[DSP_BLOCK_SIZE], float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
                           float decay, float damping, float shimmer, uint8_t interval) {
     const float dec   = P->dec_lo + decay * P->dec_span;
     const float damp  = P->damp_lo + damping * P->damp_span;
@@ -280,7 +280,7 @@ EXT_ITCM void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
     float gx0 = P->shim_hx2[0], gy0 = P->shim_hy2[0], gx1 = P->shim_hx2[1], gy1 = P->shim_hy2[1];
     float la0 = P->shim_lp[0][0], lb0 = P->shim_lp[0][1], la1 = P->shim_lp[1][0], lb1 = P->shim_lp[1][1];
 
-    for (int j = 0; j < 24; j++) {
+    for (int j = 0; j < (DSP_BLOCK_SIZE / 2); j++) {
         /* Anti-aliased 48 -> 24 kHz decimation (2nd-order 8.5 kHz Butterworth) + natural pre-delay */
         (void)aa_step(in[2 * j], &iz1, &iz2);
         float x = aa_step(in[2 * j + 1], &iz1, &iz2);

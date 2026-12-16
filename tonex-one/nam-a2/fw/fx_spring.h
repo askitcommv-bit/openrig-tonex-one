@@ -13,6 +13,7 @@
 
 #include <stdint.h>
 #include "cold.h"
+#include "dsp_block.h"
 
 #define SPRING_N_DISP   6u
 #define SPRING_N_LINES  3u
@@ -36,8 +37,8 @@ COLD_TEXT void spring_reset(spring_state_t *s, float *mem);
 
 /* Process 48 mono input samples into stereo wet output buffers (before mix/width).
  * decay_n, tone_n, dwell_n are normalized 0..1. */
-EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[48],
-                           float out_l[48], float out_r[48],
+EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLOCK_SIZE],
+                           float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
                            float decay_n, float tone_n, float dwell_n);
 
 #endif /* FX_SPRING_H */

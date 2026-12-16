@@ -27,8 +27,9 @@
  * around -12..-20 dBFS). */
 
 #include <stdint.h>
+#include "dsp_block.h"
 
-#define COMP_BLOCK      48u
+#define COMP_BLOCK      ((uint32_t)DSP_BLOCK_SIZE)
 #define COMP_NUM_MODELS 8u
 
 enum {

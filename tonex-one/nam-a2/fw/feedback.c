@@ -62,7 +62,7 @@ static inline int near_ratio(float a, float b, float tol) {
     return a > 0.0f && b > 0.0f && a < b * (1.0f + tol) && b < a * (1.0f + tol);
 }
 
-void feedback_process(int slot_idx, float l[48], float r[48], const fx_block_t *b, int on) {
+void feedback_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int on) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     fb_state_t *st = &g_fb[slot_idx];
     const tuner_state_t *ts = tuner_state();
@@ -86,15 +86,17 @@ void feedback_process(int slot_idx, float l[48], float r[48], const fx_block_t *
         st->loc_pk = 0.0f;
         if (st->amp < 0.05f) st->steady_ms = 0u;
     }
-    st->dry_env  = (lv > st->dry_env)  ? lv : st->dry_env * 0.94f;
-    st->dry_slow = (lv > st->dry_slow) ? lv : st->dry_slow * 0.995f;
+    const float dry_dec  = (DSP_BLOCK_SIZE == 24) ? 0.9695f : 0.94f;
+    const float slow_dec = (DSP_BLOCK_SIZE == 24) ? 0.9975f : 0.995f;
+    st->dry_env  = (lv > st->dry_env)  ? lv : st->dry_env * dry_dec;
+    st->dry_slow = (lv > st->dry_slow) ? lv : st->dry_slow * slow_dec;
     float pk = 0.0f;
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float a = f_abs(l[i]) + f_abs(r[i]);
         if (a > pk) pk = a;
     }
     pk *= 0.5f;
-    st->loc_env = (pk > st->loc_env) ? pk : st->loc_env * 0.995f;
+    st->loc_env = (pk > st->loc_env) ? pk : st->loc_env * slow_dec;
     if (st->dry_env > st->dry_pk) st->dry_pk = st->dry_env;
     if (st->loc_env > st->loc_pk) st->loc_pk = st->loc_env;
 
@@ -126,7 +128,7 @@ void feedback_process(int slot_idx, float l[48], float r[48], const fx_block_t *
     /* Bloom target and rate */
     int want = 0;
     if (on && st->f0 > 0.0f) {
-        want = held || (!hold_mode && st->armed && (float)st->steady_ms >= onset);
+        want = held || (!hold_mode && st->armed && (float)st->steady_ms * DSP_BLK_MS_SCALE >= onset);
     }
     float rate;
     if (!on) {
@@ -141,6 +143,7 @@ void feedback_process(int slot_idx, float l[48], float r[48], const fx_block_t *
     } else {
         rate = FB_RELEASE;
     }
+    rate *= DSP_BLK_MS_SCALE;
     if (want) {
         st->amp += rate;
         if (st->amp > 1.0f) st->amp = 1.0f;
@@ -154,23 +157,23 @@ void feedback_process(int slot_idx, float l[48], float r[48], const fx_block_t *
     float ft = st->f0 * harm;
     while (ft > FB_F_MAX) ft *= 0.5f;
     if (st->f <= 0.0f) st->f = ft;
-    if (!st->fading) st->f += (hold_mode ? 0.08f : 0.25f) * (ft - st->f);
+    if (!st->fading) st->f += (hold_mode ? 0.08f : 0.25f) * DSP_BLK_MS_SCALE * (ft - st->f);
 
     /* Drift: vibrato, a slow random wander and breathing */
-    st->lfo += 4.8f / 1000.0f;
+    st->lfo += (4.8f / 1000.0f) * DSP_BLK_MS_SCALE;
     if (st->lfo >= 1.0f) st->lfo -= 1.0f;
-    st->lfo2 += 0.7f / 1000.0f;
+    st->lfo2 += (0.7f / 1000.0f) * DSP_BLK_MS_SCALE;
     if (st->lfo2 >= 1.0f) st->lfo2 -= 1.0f;
     st->rnd ^= st->rnd << 13; st->rnd ^= st->rnd >> 17; st->rnd ^= st->rnd << 5;
     float n = (float)(st->rnd >> 8) * (1.0f / 16777216.0f) - 0.5f;
-    st->wander += 0.01f * (n * 0.4f * drift - st->wander);
+    st->wander += (0.01f * DSP_BLK_MS_SCALE) * (n * 0.4f * drift - st->wander);
     float fp = st->f * (1.0f + drift * (0.007f * lfo_wave(st->lfo) + 0.1f * st->wander));
     float breath = 1.0f - drift * 0.15f * (0.5f + 0.5f * lfo_wave(st->lfo2));
 
     /* Output gain: a share of the note's level here, capped well below clipping */
     float g = lvl * lvl * 1.6f * st->loc_pk * st->amp * st->amp * breath;
     if (g > 0.9f) g = 0.9f;
-    float g0 = st->g, dg = (g - g0) * (1.0f / 48.0f);
+    float g0 = st->g, dg = (g - g0) * (1.0f / (float)DSP_BLOCK_SIZE);
     st->g = g;
     if (g0 < 1e-6f && g < 1e-6f) return;
 
@@ -180,7 +183,7 @@ void feedback_process(int slot_idx, float l[48], float r[48], const fx_block_t *
     float cw = 1.0f - w2 * 0.5f * (1.0f - w2 * (1.0f / 12.0f));
     float h2 = 0.12f + 0.2f * drift, norm = 1.0f / (1.0f + h2);
     float c = st->c, s = st->s;
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float c1 = c * cw - s * sw;
         s = s * cw + c * sw;
         c = c1;

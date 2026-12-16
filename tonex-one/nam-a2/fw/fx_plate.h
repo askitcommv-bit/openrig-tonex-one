@@ -10,6 +10,7 @@
  * Cortex-M7 CPU around ~7-8% even with D-cache off. */
 
 #include <stdint.h>
+#include "dsp_block.h"
 
 #include "cold.h"
 
@@ -65,7 +66,7 @@ COLD_TEXT void plate_setup(plate_t *P, int kind);
  * decay, damping and shimmer are the knob positions, 0..1; shimmer (how much of the feedback is
  * pitch-shifted) and interval (REV_SHIM_*) only count for the Shimmer Plate. */
 void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
-                 const float in[48], float out_l[48], float out_r[48],
+                 const float in[DSP_BLOCK_SIZE], float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
                  float decay, float damping, float shimmer, uint8_t interval);
 
 #endif /* TONEX_FX_PLATE_H */

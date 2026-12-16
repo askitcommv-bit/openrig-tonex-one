@@ -5,14 +5,28 @@ extern void *memset(void *dst, int c, size_t n);
 extern void *memcpy(void *dst, const void *src, size_t n);
 extern int   memcmp(const void *a, const void *b, size_t n);
 
-#define CAB_FFT_N      128u
-#define CAB_FFT_HALF   64u
-#define CAB_PART_LEN   48u
-#define CAB_NUM_PARTS  22u  /* 22 * 48 = 1056 >= 1024 samples (one unit, normal layout) */
-#define CAB_POOL_PARTS (CAB_NUM_PARTS * CAB_NUM_UNITS) /* both units' partitions: 44 */
-#define CAB_BUILD_PARTS 6u  /* partition spectra per cab_ir_switch_step slice */
-#define CAB_LONG_PARTS 43u  /* 43 * 48 = 2064 >= 2048: a long IR on CAB 1 uses both units' partitions */
-#define CAB_BINS       65u  /* N/2 + 1 = 65 complex frequency bins */
+#if DSP_BLOCK_SIZE == 24
+#define CAB_FFT_N         64u
+#define CAB_FFT_HALF      32u
+#define CAB_FFT_Q         16u
+#define CAB_FFT_LOG2_HALF 5u
+#define CAB_PART_LEN      24u
+#define CAB_NUM_PARTS     43u /* 43 * 24 = 1032 >= 1024 samples (one unit, normal layout) */
+#define CAB_BUILD_PARTS   12u /* partition spectra per cab_ir_switch_step slice */
+#define CAB_LONG_PARTS    86u /* 86 * 24 = 2064 >= 2048: a long IR on CAB 1 uses both units' partitions */
+#define CAB_BINS          33u /* N/2 + 1 = 33 complex frequency bins */
+#else
+#define CAB_FFT_N         128u
+#define CAB_FFT_HALF      64u
+#define CAB_FFT_Q         32u
+#define CAB_FFT_LOG2_HALF 6u
+#define CAB_PART_LEN      48u
+#define CAB_NUM_PARTS     22u /* 22 * 48 = 1056 >= 1024 samples (one unit, normal layout) */
+#define CAB_BUILD_PARTS   6u  /* partition spectra per cab_ir_switch_step slice */
+#define CAB_LONG_PARTS    43u /* 43 * 48 = 2064 >= 2048: a long IR on CAB 1 uses both units' partitions */
+#define CAB_BINS          65u /* N/2 + 1 = 65 complex frequency bins */
+#endif
+#define CAB_POOL_PARTS (CAB_NUM_PARTS * CAB_NUM_UNITS)
 #define CAB_ALIGN_MAX  256u /* up to 5.33 ms @ 48 kHz */
 #define CAB_ALIGN_MASK (CAB_ALIGN_MAX - 1u)
 
@@ -48,12 +62,12 @@ static inline float cab_pow2(float x) {
     return cab_exp(x * 0.6931471805599453f);
 }
 
-/* Precomputed tables for 64-pt complex FFT + 128-pt real-FFT unpack */
-static float   g_tw64_re[32]  __attribute__((section(".dtcm")));
-static float   g_tw64_im[32]  __attribute__((section(".dtcm")));
-static float   g_tw128_re[64] __attribute__((section(".dtcm")));
-static float   g_tw128_im[64] __attribute__((section(".dtcm")));
-static uint8_t g_bitrev64[64] __attribute__((section(".dtcm")));
+/* Precomputed tables for CAB_FFT_HALF-pt complex FFT + CAB_FFT_N-pt real-FFT unpack */
+static float   g_tw64_re[CAB_FFT_Q]    __attribute__((section(".dtcm")));
+static float   g_tw64_im[CAB_FFT_Q]    __attribute__((section(".dtcm")));
+static float   g_tw128_re[CAB_FFT_HALF] __attribute__((section(".dtcm")));
+static float   g_tw128_im[CAB_FFT_HALF] __attribute__((section(".dtcm")));
+static uint8_t g_bitrev64[CAB_FFT_HALF] __attribute__((section(".dtcm")));
 static uint8_t g_tables_ready = 0u;
 
 /* IR spectra and input delay lines for both units, as one pool of partitions: normally unit 0
@@ -103,8 +117,8 @@ static float g_mic_ir1[CAB_IR_SAMPLES]  __attribute__((section(".dtcm")));
 static float g_mic_ir2[CAB_IR_SAMPLES]  __attribute__((section(".dtcm")));
 
 __attribute__((section(".itcm")))
-static void fft64_complex(float re[64], float im[64], int inv) {
-    for (uint32_t i = 0u; i < 64u; i++) {
+static void fft64_complex(float re[CAB_FFT_HALF], float im[CAB_FFT_HALF], int inv) {
+    for (uint32_t i = 0u; i < CAB_FFT_HALF; i++) {
         uint32_t j = g_bitrev64[i];
         if (i < j) {
             float tr = re[i]; re[i] = re[j]; re[j] = tr;
@@ -112,10 +126,10 @@ static void fft64_complex(float re[64], float im[64], int inv) {
         }
     }
     const float sign = inv ? 1.0f : -1.0f;
-    for (uint32_t len = 2u; len <= 64u; len <<= 1u) {
+    for (uint32_t len = 2u; len <= CAB_FFT_HALF; len <<= 1u) {
         uint32_t half = len >> 1u;
-        uint32_t step = 64u / len;
-        for (uint32_t i = 0u; i < 64u; i += len) {
+        uint32_t step = CAB_FFT_HALF / len;
+        for (uint32_t i = 0u; i < CAB_FFT_HALF; i += len) {
             uint32_t tw = 0u;
             for (uint32_t k = 0u; k < half; k++) {
                 float wr = g_tw64_re[tw];
@@ -137,20 +151,20 @@ static void fft64_complex(float re[64], float im[64], int inv) {
 }
 
 __attribute__((section(".itcm")))
-static void rfft128_fwd(const float x[128], float out_re[65], float out_im[65]) {
-    for (uint32_t k = 0u; k < 64u; k++) {
+static void rfft128_fwd(const float x[CAB_FFT_N], float out_re[CAB_BINS], float out_im[CAB_BINS]) {
+    for (uint32_t k = 0u; k < CAB_FFT_HALF; k++) {
         g_fft_re[k] = x[2u * k];
         g_fft_im[k] = x[2u * k + 1u];
     }
     fft64_complex(g_fft_re, g_fft_im, 0);
 
-    out_re[0]  = g_fft_re[0] + g_fft_im[0];
-    out_im[0]  = 0.0f;
-    out_re[64] = g_fft_re[0] - g_fft_im[0];
-    out_im[64] = 0.0f;
+    out_re[0]            = g_fft_re[0] + g_fft_im[0];
+    out_im[0]            = 0.0f;
+    out_re[CAB_FFT_HALF] = g_fft_re[0] - g_fft_im[0];
+    out_im[CAB_FFT_HALF] = 0.0f;
 
-    for (uint32_t k = 1u; k < 32u; k++) {
-        uint32_t nk = 64u - k;
+    for (uint32_t k = 1u; k < CAB_FFT_Q; k++) {
+        uint32_t nk = CAB_FFT_HALF - k;
         float xr_k = g_fft_re[k],  xi_k = g_fft_im[k];
         float xr_n = g_fft_re[nk], xi_n = g_fft_im[nk];
 
@@ -169,17 +183,17 @@ static void rfft128_fwd(const float x[128], float out_re[65], float out_im[65]) 
         out_re[nk] = er - tr;
         out_im[nk] = -(ei - ti);
     }
-    out_re[32] = g_fft_re[32];
-    out_im[32] = -g_fft_im[32];
+    out_re[CAB_FFT_Q] = g_fft_re[CAB_FFT_Q];
+    out_im[CAB_FFT_Q] = -g_fft_im[CAB_FFT_Q];
 }
 
 __attribute__((section(".itcm")))
-static void rfft128_inv(const float in_re[65], const float in_im[65], float y[128]) {
-    g_fft_re[0] = 0.5f * (in_re[0] + in_re[64]);
-    g_fft_im[0] = 0.5f * (in_re[0] - in_re[64]);
+static void rfft128_inv(const float in_re[CAB_BINS], const float in_im[CAB_BINS], float y[CAB_FFT_N]) {
+    g_fft_re[0] = 0.5f * (in_re[0] + in_re[CAB_FFT_HALF]);
+    g_fft_im[0] = 0.5f * (in_re[0] - in_re[CAB_FFT_HALF]);
 
-    for (uint32_t k = 1u; k < 32u; k++) {
-        uint32_t nk = 64u - k;
+    for (uint32_t k = 1u; k < CAB_FFT_Q; k++) {
+        uint32_t nk = CAB_FFT_HALF - k;
         float ar = in_re[k],  ai = in_im[k];
         float br = in_re[nk], bi = -in_im[nk];
 
@@ -200,13 +214,13 @@ static void rfft128_inv(const float in_re[65], const float in_im[65], float y[12
         g_fft_re[nk] = er - tr;
         g_fft_im[nk] = -(ei - ti);
     }
-    g_fft_re[32] = in_re[32];
-    g_fft_im[32] = -in_im[32];
+    g_fft_re[CAB_FFT_Q] = in_re[CAB_FFT_Q];
+    g_fft_im[CAB_FFT_Q] = -in_im[CAB_FFT_Q];
 
     fft64_complex(g_fft_re, g_fft_im, 1);
 
-    const float inv_n = 1.0f / 64.0f;
-    for (uint32_t k = 0u; k < 64u; k++) {
+    const float inv_n = 1.0f / (float)CAB_FFT_HALF;
+    for (uint32_t k = 0u; k < CAB_FFT_HALF; k++) {
         y[2u * k]      = g_fft_re[k] * inv_n;
         y[2u * k + 1u] = g_fft_im[k] * inv_n;
     }
@@ -535,19 +549,19 @@ void cab_ir_default_mic(cab_mic_cfg_t *m, int unit) {
 
 void cab_ir_init(void) {
     if (!g_tables_ready) {
-        for (uint32_t k = 0u; k < 32u; k++) {
-            float ang = TWO_PI * (float)k * (1.0f / 64.0f);
+        for (uint32_t k = 0u; k < CAB_FFT_Q; k++) {
+            float ang = TWO_PI * (float)k * (1.0f / (float)CAB_FFT_HALF);
             g_tw64_re[k] = cab_cos(ang);
             g_tw64_im[k] = cab_sin(ang);
         }
-        for (uint32_t k = 0u; k < 64u; k++) {
-            float ang = TWO_PI * (float)k * (1.0f / 128.0f);
+        for (uint32_t k = 0u; k < CAB_FFT_HALF; k++) {
+            float ang = TWO_PI * (float)k * (1.0f / (float)CAB_FFT_N);
             g_tw128_re[k] = cab_cos(ang);
             g_tw128_im[k] = cab_sin(ang);
         }
-        for (uint32_t i = 0u; i < 64u; i++) {
+        for (uint32_t i = 0u; i < CAB_FFT_HALF; i++) {
             uint32_t r = 0u;
-            for (uint32_t b = 0u; b < 6u; b++) r = (r << 1u) | ((i >> b) & 1u);
+            for (uint32_t b = 0u; b < CAB_FFT_LOG2_HALF; b++) r = (r << 1u) | ((i >> b) & 1u);
             g_bitrev64[i] = (uint8_t)r;
         }
         g_tables_ready = 1u;
@@ -851,7 +865,7 @@ void cab_ir_get_mic_cfg(int unit, cab_mic_cfg_t *out) {
 }
 
 __attribute__((section(".itcm")))
-void cab_ir_process(int unit, float l[48], float r[48], const fx_block_t *b) {
+void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
     cab_engine_t *e = &g_cab[unit];
     if (e->nparts == 0u) return; /* unit 1 while unit 0 runs a long IR: audio passes through */

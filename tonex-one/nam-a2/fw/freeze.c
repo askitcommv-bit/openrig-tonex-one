@@ -118,6 +118,7 @@ static frz_voice_t g_v[2][FRZ_MAXV]     __attribute__((section(".noinit_itcm")))
 static frz_chan_t g_ch[2]       __attribute__((section(".dtcm")));
 static frz_job_t  g_job         __attribute__((section(".dtcm")));
 static uint64_t g_lvl_word      __attribute__((section(".dtcm"))); /* levels not stored yet */
+static float    g_rms_sq        __attribute__((section(".dtcm"))); /* 1 ms (48-sample) RMS accumulator */
 static uint32_t g_wr            __attribute__((section(".dtcm"))); /* samples written (48 per block) */
 static uint32_t g_fill          __attribute__((section(".dtcm"))); /* valid samples in the live ring */
 static uint32_t g_snap_end      __attribute__((section(".dtcm"))); /* sample count at the trigger */
@@ -351,10 +352,12 @@ EXT_ITCM FRZ_SMALL static void capture_snapshot(void) {
     g_job.stage = JOB_IDLE;
     g_snap_idx  = g_live_idx;
     g_live_idx  = fresh;
-    g_snap_end  = g_wr;
-    g_snap_fill = g_fill;
+    uint32_t rem = g_wr % 48u;
+    g_snap_end  = g_wr - rem;
+    g_snap_fill = (g_fill > rem) ? (g_fill - rem) : 0u;
     g_fill      = 0u;
     g_lvl_word  = 0u;
+    g_rms_sq    = 0.0f;
     g_has_snap  = 1u;
     g_prep_step = FRZ_PREP_LOAD;
 }
@@ -546,6 +549,7 @@ void freeze_reset(void) {
     g_segn         = 1u;
     g_rng          = 0x9E3779B9u;
     g_lvl_word     = 0u;
+    g_rms_sq       = 0.0f;
     g_env          = 0.0f;
     g_lp_l         = 0.0f;
     g_lp_r         = 0.0f;
@@ -575,12 +579,12 @@ int freeze_is_active(void) {
 }
 
 /* Adds one channel's grains for this block into acc (window x gain x fade stepped linearly). */
-EXT_ITCM static void frz_render_channel(uint32_t ch, float acc[48]) {
+EXT_ITCM static void frz_render_channel(uint32_t ch, float acc[DSP_BLOCK_SIZE]) {
     for (uint32_t i = 0u; i < FRZ_MAXV; i++) {
         frz_voice_t *v = &g_v[ch][i];
         uint32_t left = v->left;
         if (left == 0u) continue;
-        uint32_t m = left < 48u ? left : 48u;
+        uint32_t m = left < (uint32_t)DSP_BLOCK_SIZE ? left : (uint32_t)DSP_BLOCK_SIZE;
         float f0 = v->fade, f1 = f0;
         if (v->dfade > 0.0f) {
             f1 = f0 - v->dfade * (float)m;
@@ -617,7 +621,7 @@ EXT_ITCM static void frz_render_channel(uint32_t ch, float acc[48]) {
 /* Starts the channel's planned grain when it is due, then plans the one after. */
 EXT_ITCM FRZ_SMALL static void frz_schedule(uint32_t ch, const frz_shape_t *s) {
     frz_chan_t *c = &g_ch[ch];
-    c->due -= 48;
+    c->due -= DSP_BLOCK_SIZE;
     if (c->due > 0) return;
     if (g_job.stage != JOB_IDLE && g_job.ch == ch) { g_job.stage = JOB_IDLE; g_frz_late++; }
     else if (c->want_job) { c->want_job = 0u; g_frz_late++; }
@@ -637,7 +641,7 @@ EXT_ITCM FRZ_SMALL static void frz_silence(void) {
     g_lp_l = g_lp_r = 0.0f;
 }
 
-EXT_ITCM static void freeze_process_core(float l[48], float r[48], const fx_block_t *b, uint8_t motion_cc) {
+EXT_ITCM static void freeze_process_core(float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, uint8_t motion_cc) {
     motion_cc &= 0x7Fu;
     g_motion = (motion_cc == 0u) ? 0.25f : (float)(motion_cc - 1u) * (1.0f / 126.0f);
     uint8_t mode = fx_sub_model(b->model) & 1u; /* 0 = Latch, 1 = Momentary */
@@ -702,12 +706,12 @@ EXT_ITCM static void freeze_process_core(float l[48], float r[48], const fx_bloc
         frz_silence();  /* nothing leaks into the next pad */
     }
 
-    /* capture: mono int16, 4 samples per 64-bit store (g_wr is a multiple of 48 here) */
+    /* capture: mono int16, 4 samples per 64-bit store (DSP_BLOCK_SIZE is a multiple of 4) */
     uint64_t *live = g_ring[g_live_idx];
     uint32_t wr = g_wr;
     uint64_t word = 0u;
-    float sq = 0.0f;
-    for (int i = 0; i < 48; i++) {
+    float sq = g_rms_sq;
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float mo = 0.5f * (l[i] + r[i]);
         sq += mo * mo;
         word |= (uint64_t)(uint16_t)frz_f_to_q15(mo) << ((i & 3) * 16);
@@ -717,22 +721,28 @@ EXT_ITCM static void freeze_process_core(float l[48], float r[48], const fx_bloc
             word = 0u;
         }
     }
-    /* this block's RMS level, 4 per 64-bit store */
-    uint32_t blk = wr / 48u;
-    float rms = frz_sqrt(sq * (1.0f / 48.0f)) * 65535.0f;
-    g_lvl_word |= (uint64_t)(uint16_t)(rms > 65535.0f ? 65535.0f : rms) << ((blk & 3u) * 16u);
-    if ((blk & 3u) == 3u) {
-        g_lvl[g_live_idx][(blk & FRZ_LMASK) >> 2] = g_lvl_word;
-        FRZ_SD(1);
-        g_lvl_word = 0u;
+    uint32_t wr_next = wr + (uint32_t)DSP_BLOCK_SIZE;
+    if ((wr_next % 48u) == 0u) {
+        /* 1 ms (48-sample) RMS level, 4 per 64-bit store */
+        uint32_t blk = wr / 48u;
+        float rms = frz_sqrt(sq * (1.0f / 48.0f)) * 65535.0f;
+        g_lvl_word |= (uint64_t)(uint16_t)(rms > 65535.0f ? 65535.0f : rms) << ((blk & 3u) * 16u);
+        if ((blk & 3u) == 3u) {
+            g_lvl[g_live_idx][(blk & FRZ_LMASK) >> 2] = g_lvl_word;
+            FRZ_SD(1);
+            g_lvl_word = 0u;
+        }
+        g_rms_sq = 0.0f;
+    } else {
+        g_rms_sq = sq;
     }
-    g_wr   = wr + 48u;
-    g_fill = (g_fill + 48u < FRZ_RING) ? g_fill + 48u : FRZ_RING;
+    g_wr   = wr_next;
+    g_fill = (g_fill + (uint32_t)DSP_BLOCK_SIZE < FRZ_RING) ? g_fill + (uint32_t)DSP_BLOCK_SIZE : FRZ_RING;
 
     if (!sounding) return;
 
-    float accl[48], accr[48];
-    for (int i = 0; i < 48; i++) { accl[i] = 0.0f; accr[i] = 0.0f; }
+    float accl[DSP_BLOCK_SIZE], accr[DSP_BLOCK_SIZE];
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) { accl[i] = 0.0f; accr[i] = 0.0f; }
     frz_render_channel(0u, accl);
     if (st > 0.0f) frz_render_channel(1u, accr);
 
@@ -748,7 +758,7 @@ EXT_ITCM static void freeze_process_core(float l[48], float r[48], const fx_bloc
 
     float env = g_env, lpl = g_lp_l, lpr = g_lp_r;
     float tgt = (g_frozen && ready) ? 1.0f : 0.0f;
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float c = (tgt > env) ? rise_c : (ready ? fall_c : 0.015f);
         env += c * (tgt - env);
         float sl = accl[i];
@@ -764,7 +774,7 @@ EXT_ITCM static void freeze_process_core(float l[48], float r[48], const fx_bloc
     g_lp_r = lpr;
 }
 
-void freeze_process(float l[48], float r[48], const fx_block_t *b, uint8_t motion_cc) {
+void freeze_process(float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, uint8_t motion_cc) {
     if (!g_ring[0] || !g_ring[1] || !g_ring[2] || !g_lvl[2] || !ext_itcm_ready()) return;
     freeze_process_core(l, r, b, motion_cc);
 }

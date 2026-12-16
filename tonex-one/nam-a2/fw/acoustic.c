@@ -319,7 +319,7 @@ static inline float ac_soft_limit(float x) {
 }
 
 __attribute__((section(".itcm")))
-void acoustic_process(int slot_idx, float l[48], float r[48], const fx_block_t *b) {
+void acoustic_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS || !b) return;
     acoustic_slot_t *s = &g_ac[slot_idx];
     uint8_t voice = fx_sub_model(b->model);
@@ -396,7 +396,7 @@ void acoustic_process(int slot_idx, float l[48], float r[48], const fx_block_t *
     float ohx = s->oct_hp_x, ohy = s->oct_hp_y, oair = s->oct_air_lp;
     float uhx = s->uni_hp_x, uhy = s->uni_hp_y;
 
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float in_l = l[i];
         float in_r = r[i];
         float mono = 0.5f * (in_l + in_r);

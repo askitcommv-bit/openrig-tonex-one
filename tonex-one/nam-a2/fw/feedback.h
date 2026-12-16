@@ -24,7 +24,7 @@
 
 void feedback_reset_slot(int slot_idx);
 /* on = 0: the block is bypassed; call it while feedback_ringing() so it fades out, no click. */
-void feedback_process(int slot_idx, float l[48], float r[48], const fx_block_t *b, int on);
+void feedback_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int on);
 int  feedback_ringing(int slot_idx);
 
 #endif /* TONEX_FEEDBACK_H */

@@ -63,7 +63,7 @@ COLD_TEXT void dyneq_get_block_cfg(int slot_idx, dyneq_cfg_t *out);
 /* The same settings for every block. */
 COLD_TEXT void dyneq_set_cfg(const dyneq_cfg_t *c);
 void  dyneq_reset_slot(int slot_idx);
-void  dyneq_process(int slot_idx, float l[48], float r[48], const fx_block_t *b);
+void  dyneq_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
 /* Gain of band `band` (dB) at the start of the last block of slot `slot_idx`, for meters / tests. */
 float dyneq_band_gain_db(int slot_idx, int band);
 
