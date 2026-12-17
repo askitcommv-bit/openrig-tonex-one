@@ -28,6 +28,8 @@ pub struct TonexOneRig {
     tone3000: openrig_tone3000::Browser,
     /// TONE3000 downloads waiting to load into the pedal (they wait while a cab-IR question is open).
     tone3000_loads: crate::tone3000::PendingLoads,
+    /// The starter pack being downloaded (or the last one, for its results).
+    starter_pack: Option<crate::starter_pack::Install>,
     tonex: crate::tonex::TonexManager,
     fw_boot: crate::sdp::FirmwareBootState,
     ui: UiState,
@@ -131,6 +133,7 @@ impl RigModule for TonexOneRig {
             },
             tone3000: openrig_tone3000::Browser::new(cc.egui_ctx.clone(), openrig_tone3000::app_info(&Self::meta()), crate::tone3000::dirs(), Some(crate::tone3000::playable)),
             tone3000_loads: Default::default(),
+            starter_pack: None,
             tonex: crate::tonex::TonexManager::new(cc.egui_ctx.clone()),
             fw_boot: crate::sdp::FirmwareBootState::new(),
             ui: UiState::default(),
@@ -286,6 +289,50 @@ impl RigModule for TonexOneRig {
             self.tone3000_loaded(l);
         }
         self.tone3000.publish(ctx);
+        // The pack's list, read off the UI thread when the window opened.
+        self.ui.starter_pack.poll_items();
+        // "Sign in and download" is for this window only: closed, nothing is left armed (a sign-in
+        // finished later must not start a download nobody sees).
+        if !self.ui.starter_pack.open {
+            self.ui.starter_pack.download_after_sign_in = false;
+        }
+        // The download starts when the sign-in comes back; a sign-in that ended without it
+        // (cancelled, failed) leaves nothing waiting.
+        if self.ui.starter_pack.download_after_sign_in && self.tone3000.busy.is_none() {
+            self.ui.starter_pack.download_after_sign_in = false;
+            if self.tone3000.signed_in {
+                self.apply_starter_pack_install();
+            }
+        }
+        // Starter pack: when the downloads run to the end, a worker reads the captures; a stopped
+        // or broken-off download changes nothing.
+        for ev in self.tone3000.take_pack() {
+            if let Some(inst) = self.starter_pack.as_mut().filter(|i| matches!(i.phase, crate::starter_pack::Phase::Downloading)) {
+                match ev {
+                    openrig_tone3000::PackEvent::Item(i, r) => inst.downloaded(i, r),
+                    openrig_tone3000::PackEvent::Over(openrig_tone3000::PackEnd::Complete) => {
+                        inst.read_in_background(Some(ctx.clone()), self.tonex.nam_cal_supported(), self.tonex.level_ref());
+                    }
+                    openrig_tone3000::PackEvent::Over(openrig_tone3000::PackEnd::Stopped) => inst.stopped("Stopped"),
+                    openrig_tone3000::PackEvent::Over(openrig_tone3000::PackEnd::Failed(e)) => inst.stopped(&format!("The download broke off ({e})")),
+                }
+            }
+        }
+        if let Some(inst) = self.starter_pack.as_mut() {
+            match inst.poll() {
+                Some(crate::starter_pack::Decision::Commit(setlist)) => {
+                    let name = self.tonex.commit_starter_pack(setlist, inst.target.as_ref());
+                    inst.installed(name.clone());
+                    self.tonex.status = Some(format!(
+                        "Starter pack: {} of {} presets in the \"{name}\" setlist - click \"Push to Pedal\" to load it",
+                        inst.done_count(),
+                        inst.items.len(),
+                    ));
+                }
+                Some(crate::starter_pack::Decision::Keep(why)) => self.tonex.status = Some(format!("Starter pack: {why}")),
+                None => {}
+            }
+        }
         if let Some(load) = self.tone3000_loads.next(self.tonex.ir_prompt.is_some()) {
             self.tonex.apply(load);
         }
@@ -519,6 +566,9 @@ impl RigModule for TonexOneRig {
         if self.ui.tone3000.open {
             views::tone3000::show(ctx, &self.tone3000, &mut self.ui.tone3000, &self.tonex, &mut out);
         }
+        if self.ui.starter_pack.open {
+            views::starter_pack::show(ctx, &self.tonex, &self.tone3000, self.starter_pack.as_ref(), &mut self.ui.starter_pack, &mut out);
+        }
 
         for intent in out {
             self.apply(intent, shell);
@@ -535,6 +585,12 @@ impl RigModule for TonexOneRig {
 
     /// Android's Back: leaves Stage view, closes the "more" sheet or the setlist drawer, or goes
     /// from a block's settings back to the chain (phone); else the app goes to the background.
+    /// The bank is written on a thread of its own: it is on disk before the window goes, whether
+    /// or not the manager is dropped after this.
+    fn on_exit(&mut self, _shell: &mut CoreShell) {
+        self.tonex.flush_bank();
+    }
+
     fn on_back(&mut self, ctx: &egui::Context, shell: &mut CoreShell) -> bool {
         if self.tonex.push_setlist_prompt.is_some() {
             self.tonex.push_setlist_prompt = None;
@@ -736,6 +792,20 @@ impl TonexOneRig {
     /// A TONE3000 file to load (a finished download, or one on this computer): queue it (it waits
     /// while a cab-IR question is open), note it in the window, and select the next slot when the
     /// window's "then the next slot" is on.
+    /// Starts the starter pack's downloads (one at a time: not while TONE3000 is busy).
+    /// The setlist it replaces is taken now, as the user confirmed it (see
+    /// [`crate::starter_pack::Target`]).
+    fn apply_starter_pack_install(&mut self) {
+        let items = self.ui.starter_pack.items.clone();
+        if self.tone3000.busy.is_none() && !items.is_empty() {
+            let inst = crate::starter_pack::Install::new(items, self.tonex.starter_pack_target(), crate::tone3000::dirs());
+            self.tone3000.request(openrig_tone3000::Request::DownloadPack(inst.jobs()));
+            if self.tone3000.busy.is_some() {
+                self.starter_pack = Some(inst);
+            }
+        }
+    }
+
     fn tone3000_loaded(&mut self, l: openrig_tone3000::Loaded) {
         let names: Vec<String> = self.tonex.presets().iter().map(|p| p.name.clone()).collect();
         if let Some(next) = self.ui.tone3000.loaded(&l, &crate::tone3000::target(self.tonex.pedal_name(), &names, [None, None], false)) {
@@ -748,6 +818,11 @@ impl TonexOneRig {
         match intent {
             Intent::Tone3000(r) => self.tone3000.request(r),
             Intent::Tone3000Load(l) => self.tone3000_loaded(l),
+            Intent::StarterPackOpen => {
+                self.ui.starter_pack.read_items(self.ctx.clone());
+                self.ui.starter_pack.open = true;
+            }
+            Intent::StarterPackInstall => self.apply_starter_pack_install(),
             Intent::MidiReconnect => match self.midi.as_mut() {
                 Some(m) => m.rescan(),
                 None => self.connect_midi(),

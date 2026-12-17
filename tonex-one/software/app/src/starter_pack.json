@@ -1,0 +1,18 @@
+[
+  {"tone_id": 65227,  "name": "Deluxe Reverb",     "style": "Clean",           "gear": "Fender Deluxe Reverb",               "creator": "sdatkinson"},
+  {"tone_id": 89797,  "name": "Twin Reverb",       "style": "Clean",           "gear": "Fender '65 Twin Reverb Reissue",     "creator": "Auto Guitar Rig", "model": "_CLEAN_"},
+  {"tone_id": 10912,  "name": "JC-120 Clean",      "style": "Clean",           "gear": "Roland JC-120B Jazz Chorus",         "creator": "TONE3000",        "model": "Bright On, SM", "level_trim_db": -8},
+  {"tone_id": 104093, "name": "Two-Rock Clean",    "style": "Clean",           "gear": "Two-Rock SSS",                       "creator": "AmalgamAudio"},
+  {"tone_id": 88775,  "name": "Super Reverb Edge", "style": "Edge of breakup", "gear": "Fender Super Reverb 1965",           "creator": "AmalgamAudio"},
+  {"tone_id": 82521,  "name": "AC30 Edge",         "style": "Edge of breakup", "gear": "Vox AC30 Top Boost 1964",            "creator": "AmalgamAudio"},
+  {"tone_id": 77706,  "name": "JTM45 Crunch",      "style": "Crunch",          "gear": "Marshall 1962 Bluesbreaker (JTM45)", "creator": "AmalgamAudio"},
+  {"tone_id": 65578,  "name": "Plexi 1969",        "style": "Crunch",          "gear": "Marshall JMP-50 Lead 1969",          "creator": "AmalgamAudio"},
+  {"tone_id": 87735,  "name": "JCM800",            "style": "Rock",            "gear": "Marshall JCM800 + V30 1960",         "creator": "flaviospanker"},
+  {"tone_id": 117833, "name": "Friedman BE100",    "style": "Modern rock",     "gear": "Friedman BE-100 Deluxe",             "creator": "AmalgamAudio"},
+  {"tone_id": 108393, "name": "Soldano SLO",       "style": "Lead",            "gear": "Soldano SLO-100",                    "creator": "AmalgamAudio"},
+  {"tone_id": 28956,  "name": "Rockerverb 50",     "style": "High gain",       "gear": "Orange Rockerverb 50",               "creator": "alphagazer",      "model": "Full Rig - L"},
+  {"tone_id": 32868,  "name": "5150 Mesa",         "style": "High gain",       "gear": "Peavey 5150 + Mesa 4x12",            "creator": "jpisoutoftune",   "model": "Maxon Mesa OS SM57"},
+  {"tone_id": 106343, "name": "Recto Red + OD",    "style": "High gain",       "gear": "Mesa Dual Rectifier Rev F",          "creator": "AmalgamAudio"},
+  {"tone_id": 87919,  "name": "Satan 50",          "style": "Metal",           "gear": "Randall Satan 50 (Ola Englund)",     "creator": "olaenglund",      "model": "Mic Center"},
+  {"tone_id": 28202,  "name": "Ampeg SVT",         "style": "Bass",            "gear": "Ampeg SVT Classic 6x10",             "creator": "TONE3000",        "model": "SVT - MD", "level_trim_db": -6}
+]

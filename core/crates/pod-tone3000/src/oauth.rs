@@ -121,6 +121,16 @@ pub fn authorize_url(key: &str, redirect: &str, challenge: &str, state: &str, fi
     url
 }
 
+/// The address for signing in only (TONE3000's "standard authorization": no `prompt`, so no tone
+/// picker; the browser comes back as soon as the user is signed in).
+pub fn sign_in_url(key: &str, redirect: &str, challenge: &str, state: &str) -> String {
+    format!(
+        "{API}/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&code_challenge={challenge}&code_challenge_method=S256&state={state}&menubar=true",
+        url_encode(key),
+        url_encode(redirect),
+    )
+}
+
 /// The outcome of the browser round trip.
 pub struct Selected {
     pub tokens: Tokens,
@@ -144,12 +154,25 @@ pub fn select_tone_as(app_name: &str, key: &str, filter: Filter, cancel: &Atomic
 /// the page's address (to open it again if the tab is lost). The page the browser lands on
 /// afterwards says "Back to <app name>"; requests carry the app's user agent.
 pub fn select_tone_for(app: &AppInfo, key: &str, filter: Filter, cancel: &AtomicBool, opened: impl FnOnce(&str)) -> Result<Selected, Error> {
+    round_trip(app, key, Some(filter), cancel, opened)
+}
+
+/// Opens TONE3000's sign-in in the browser, with no tone picker after it, and waits as
+/// [`select_tone_for`] does. For work that needs the account only (a list of known tones).
+pub fn sign_in_for(app: &AppInfo, key: &str, cancel: &AtomicBool, opened: impl FnOnce(&str)) -> Result<Tokens, Error> {
+    round_trip(app, key, None, cancel, opened).map(|s| s.tokens)
+}
+
+fn round_trip(app: &AppInfo, key: &str, pick: Option<Filter>, cancel: &AtomicBool, opened: impl FnOnce(&str)) -> Result<Selected, Error> {
     let key = key::check(key).map_err(|e| Error::Other(e.to_string()))?;
     let pkce = Pkce::new();
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| Error::Other(format!("couldn't listen for the sign-in: {e}")))?;
     let port = listener.local_addr().map_err(|e| Error::Other(e.to_string()))?.port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
-    let url = authorize_url(key, &redirect, &pkce.challenge, &pkce.state, filter);
+    let url = match pick {
+        Some(filter) => authorize_url(key, &redirect, &pkce.challenge, &pkce.state, filter),
+        None => sign_in_url(key, &redirect, &pkce.challenge, &pkce.state),
+    };
     open_browser(&url)?;
     opened(&url);
     let cb = wait_for_callback(&listener, &done_page(&app.name, app.return_link.as_deref()), cancel, Duration::from_secs(600))?;
@@ -365,6 +388,15 @@ mod tests {
         }
         let ir = authorize_url("k", "r", "c", "s", Filter { format: Format::Ir, a2: true });
         assert!(ir.contains("format=ir") && !ir.contains("architecture"));
+    }
+
+    #[test]
+    fn sign_in_url_has_pkce_and_no_picker() {
+        let u = sign_in_url("t3k_pub_x", "http://127.0.0.1:9/callback", "CH", "ST");
+        for part in ["client_id=t3k_pub_x", "response_type=code", "code_challenge=CH", "code_challenge_method=S256", "state=ST"] {
+            assert!(u.contains(part), "{part} missing from {u}");
+        }
+        assert!(!u.contains("prompt") && !u.contains("format="), "no picker: {u}");
     }
 
     #[test]

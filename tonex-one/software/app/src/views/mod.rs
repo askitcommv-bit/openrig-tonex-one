@@ -8,6 +8,7 @@ pub mod more_sheet;
 pub mod mtap_editor;
 pub mod panes;
 pub mod stage;
+pub mod starter_pack;
 pub mod status_bar;
 pub mod tone3000;
 pub mod tonex;

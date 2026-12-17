@@ -12,7 +12,7 @@ pub mod pick;
 pub mod trash;
 pub mod window;
 
-pub use browser::{app_info, is_return_link, starred, Browser, Check, Dirs, FileKind, Listing, Loaded, Local, Placement, Request, Source, Tab};
+pub use browser::{app_info, is_return_link, starred, Browser, Check, Dirs, FileKind, Listing, Loaded, Local, PackEnd, PackEvent, Placement, Request, Source, Tab, unstage};
 pub use pod_tone3000::{Format, Gear, Provenance, Search, Sort};
 pub use window::{Action, BrowserUi, TargetSpec};
 

@@ -578,6 +578,14 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                     out.push(Intent::Tonex(TonexIntent::LoadArtistSetlist));
                                     ui.memory_mut(|m| m.close_popup());
                                 }
+                                if ui
+                                    .button("Starter pack… (TONE3000)")
+                                    .on_hover_text("Sixteen well-known amp captures from TONE3000 as a setlist of their own, downloaded with your TONE3000 sign-in")
+                                    .clicked()
+                                {
+                                    out.push(Intent::StarterPackOpen);
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
                             },
                         );
 

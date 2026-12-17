@@ -48,6 +48,14 @@ impl Dirs {
         self.data.join("tone3000")
     }
 
+    /// Where a [`Request::DownloadPack`] puts its files: beside the downloads, not in them, so a
+    /// download again never replaces a file something already uses until the app takes the
+    /// pack (it moves the files to [`Dirs::downloads`], see [`unstage`]). Emptied when a pack
+    /// starts.
+    pub fn pack_staging(&self) -> PathBuf {
+        self.data.join("tone3000-pack-staging")
+    }
+
     /// The files starred on this computer, by their path under [`Dirs::downloads`].
     fn stars_file(&self) -> PathBuf {
         self.data.join("tone3000-stars.json")
@@ -186,6 +194,8 @@ impl Listing {
 #[derive(Debug, Clone)]
 pub enum Request {
     SetKey(String),
+    /// Sign in (or up) in the browser, nothing else.
+    SignIn,
     /// Sign in (or up) in the browser, and pick a tone there (TONE3000's own picker, with previews).
     Pick(Filter),
     /// A new search (replaces the results).
@@ -200,6 +210,9 @@ pub enum Request {
     /// Search, open the first result with a file this app loads, take its suggested file
     /// ([`crate::pick::best`]) and load it there.
     TopMatch { search: Search, into: Placement },
+    /// Download a list of files (tone, part of the model's name), in order; their answers come from
+    /// [`Browser::take_pack`], and nothing loads by itself.
+    DownloadPack(Vec<(u64, Option<String>)>),
     /// Stop waiting for the browser.
     Cancel,
     SignOut,
@@ -209,7 +222,50 @@ pub enum Request {
     Remove(PathBuf),
 }
 
+/// Moves a file a pack downloaded (under `staging`, [`Dirs::pack_staging`]) and its credit note
+/// to the same place under `downloads`, replacing what is there. Returns its new path.
+pub fn unstage(file: &Path, staging: &Path, downloads: &Path) -> std::io::Result<PathBuf> {
+    let rel = file.strip_prefix(staging).map_err(|_| std::io::Error::other("not a staged file"))?;
+    let to = downloads.join(rel);
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let note = pod_tone3000::api::provenance_path(file);
+    let note_to = pod_tone3000::api::provenance_path(&to);
+    // A rename onto an existing file fails on Windows: the old one goes first.
+    let _ = std::fs::remove_file(&to);
+    std::fs::rename(file, &to).or_else(|_| std::fs::copy(file, &to).map(|_| ()))?;
+    if note.exists() {
+        let _ = std::fs::remove_file(&note_to);
+        let _ = std::fs::rename(&note, &note_to).or_else(|_| std::fs::copy(&note, &note_to).map(|_| ()));
+    }
+    Ok(to)
+}
+
+/// What a [`Request::DownloadPack`] reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackEvent {
+    /// One file: its index in the list, and the file or why not.
+    Item(usize, Result<PathBuf, String>),
+    /// The downloads ended, and how.
+    Over(PackEnd),
+}
+
+/// How a [`Request::DownloadPack`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackEnd {
+    /// Every file has an answer (some may be errors).
+    Complete,
+    /// Stop was clicked: the files after it have no answer.
+    Stopped,
+    /// The run broke off (signed out, an internal error): the files after it have no answer.
+    Failed(String),
+}
+
 enum Job {
+    /// Sign in only: no tone picker (a pack needs the account, not a pick).
+    SignIn,
+    Pack(Vec<(u64, Option<String>)>),
     Pick(Filter),
     Page { source: Source, page: u32, append: bool },
     Open(u64),
@@ -228,6 +284,7 @@ enum Event {
     Opened(Box<(Tone, Vec<Model>)>),
     Loaded(Loaded),
     Info(String),
+    Pack(PackEvent),
     Failed(Error),
     Done,
 }
@@ -245,6 +302,8 @@ pub struct Browser {
     pub downloading: Option<u64>,
     /// Waiting on TONE3000's page in the browser: its address.
     pub waiting: Option<String>,
+    /// That page is TONE3000's tone picker (it comes back with a tone), not a sign-in alone.
+    pub picking: bool,
     pub error: Option<String>,
     /// A note that isn't an error ("signed in, nothing picked").
     pub info: Option<String>,
@@ -268,6 +327,8 @@ pub struct Browser {
     removals: (Sender<Removal>, Receiver<Removal>),
     /// Orders the stars' writes: a write runs only if it is still the newest.
     stars_seq: Arc<std::sync::Mutex<u64>>,
+    /// Pack answers not taken yet ([`Browser::take_pack`]).
+    pack: Vec<PackEvent>,
     jobs: Option<Sender<Job>>,
     events: Option<Receiver<Event>>,
     cancel: Arc<AtomicBool>,
@@ -342,6 +403,7 @@ impl Browser {
             busy: None,
             downloading: None,
             waiting: None,
+            picking: false,
             error: None,
             info: None,
             search: None,
@@ -356,6 +418,7 @@ impl Browser {
             scan: None,
             removals: channel(),
             stars_seq: Arc::new(std::sync::Mutex::new(0)),
+            pack: Vec::new(),
             jobs: None,
             events: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -547,7 +610,15 @@ impl Browser {
                 }
                 Err(e) => self.error = Some(e),
             },
-            Request::Pick(filter) => self.start("Opening TONE3000 in your browser…", Job::Pick(filter)),
+            Request::SignIn => {
+                self.picking = false;
+                self.start("Waiting for the TONE3000 sign-in in your browser…", Job::SignIn)
+            }
+            Request::DownloadPack(items) => self.start("Downloading the pack…", Job::Pack(items)),
+            Request::Pick(filter) => {
+                self.picking = true;
+                self.start("Opening TONE3000 in your browser…", Job::Pick(filter))
+            }
             Request::Search(s) => {
                 let page = s.page.max(1);
                 self.start("Searching…", Job::Page { source: Source::Search(s), page, append: false });
@@ -591,6 +662,11 @@ impl Browser {
                 self.opened = None;
             }
         }
+    }
+
+    /// Pack answers since the last call.
+    pub fn take_pack(&mut self) -> Vec<PackEvent> {
+        std::mem::take(&mut self.pack)
     }
 
     /// Takes in what the worker and the file listing finished; returns the files to load now.
@@ -648,6 +724,12 @@ impl Browser {
                     self.rescan();
                 }
                 Event::Info(i) => self.info = Some(i),
+                Event::Pack(p) => {
+                    if matches!(p, PackEvent::Over(_)) {
+                        self.rescan();
+                    }
+                    self.pack.push(p);
+                }
                 Event::Failed(Error::Canceled) => {}
                 Event::Failed(e) => self.error = Some(e.to_string()),
                 Event::Done => {
@@ -669,8 +751,18 @@ fn run(app: AppInfo, dirs: Dirs, key: String, jobs: Receiver<Job>, events: Sende
         ctx.request_repaint();
     };
     for job in jobs {
+        let is_pack = matches!(job, Job::Pack(_));
         // A panic in a job must not leave the window "busy" for good: report it, then `Done`.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), Error> {
+            if let Job::SignIn = job {
+                let tokens = pod_tone3000::oauth::sign_in_for(&app, &key, &cancel, |url| send(Event::Waiting(url.to_string())))?;
+                if let Err(e) = dirs.store(&app).save(&tokens) {
+                    send(Event::Failed(Error::Other(format!("Signed in for this session only ({e}). You'll be asked to sign in again next time."))));
+                }
+                client = Some(Client::with_app(app.clone(), key.clone(), tokens, dirs.store(&app)));
+                send(Event::SignedIn);
+                return Ok(());
+            }
             if let Job::Pick(filter) = job {
                 let picked = pod_tone3000::oauth::select_tone_for(&app, &key, filter, &cancel, |url| send(Event::Waiting(url.to_string())))?;
                 if let Err(e) = dirs.store(&app).save(&picked.tokens) {
@@ -690,7 +782,28 @@ fn run(app: AppInfo, dirs: Dirs, key: String, jobs: Receiver<Job>, events: Sende
             }
             let c = client.as_mut().ok_or(Error::SignedOut)?;
             match job {
-                Job::Pick(_) => unreachable!(),
+                Job::Pick(_) | Job::SignIn => unreachable!(),
+                Job::Pack(items) => {
+                    let staging = dirs.pack_staging();
+                    let _ = std::fs::remove_dir_all(&staging);
+                    // A failed file doesn't stop the rest; a lost sign-in does.
+                    for (i, (tone_id, wanted)) in items.iter().enumerate() {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let one = (|| -> Result<PathBuf, Error> {
+                            let tone = c.tone(*tone_id)?;
+                            let models = c.models(*tone_id)?;
+                            let m = crate::pick::named_a2(&models, wanted.as_deref())
+                                .ok_or_else(|| Error::Other(format!("no matching A2 model in “{}”", tone.title)))?;
+                            c.download(&tone, m, &staging)
+                        })();
+                        match one {
+                            Err(Error::SignedOut) => return Err(Error::SignedOut),
+                            r => send(Event::Pack(PackEvent::Item(i, r.map_err(|e| e.to_string())))),
+                        }
+                    }
+                }
                 Job::Page { source, page, append } => {
                     let p = match &source {
                         Source::Search(s) => c.search_with(&Search { page, ..s.clone() })?,
@@ -739,6 +852,16 @@ fn run(app: AppInfo, dirs: Dirs, key: String, jobs: Receiver<Job>, events: Sende
             let what = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown error".into());
             Err(Error::Other(format!("TONE3000 stopped with an internal error: {what}")))
         });
+        if is_pack {
+            // Whatever happened, the app must not wait for good, and must know whether the list
+            // ran to its end: a stopped or broken-off pack is not a whole one.
+            let end = match &result {
+                _ if cancel.load(Ordering::Relaxed) => PackEnd::Stopped,
+                Ok(()) => PackEnd::Complete,
+                Err(e) => PackEnd::Failed(e.to_string()),
+            };
+            send(Event::Pack(PackEvent::Over(end)));
+        }
         if let Err(e) = result {
             if e == Error::SignedOut {
                 dirs.store(&app).clear();

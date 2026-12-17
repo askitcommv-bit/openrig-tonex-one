@@ -18,6 +18,7 @@ mod mic_permission;
 mod midi_surface;
 mod pedal_session;
 mod sdp;
+mod starter_pack;
 mod tone3000;
 mod tonex;
 mod tonex_artists;

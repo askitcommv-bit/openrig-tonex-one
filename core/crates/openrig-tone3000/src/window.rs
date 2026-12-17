@@ -364,7 +364,7 @@ fn tabs(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut Vec<Action
 
 fn status(ui: &mut egui::Ui, b: &Browser, target: &TargetSpec, out: &mut Vec<Action>) {
     if let Some(url) = &b.waiting {
-        waiting(ui, url, target, out);
+        waiting(ui, url, b.picking, target, out);
     } else if let Some(busy) = &b.busy {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -388,7 +388,7 @@ fn two_panes(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Target
         return;
     }
     if !b.signed_in {
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| sign_in(ui, b, st, target, out));
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| sign_in(ui, b, target, out));
         return;
     }
     if st.tab == Tab::Search {
@@ -423,7 +423,7 @@ fn phone_body(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Targe
     if st.tab == Tab::Local {
         local_list(ui, b, st, target, out);
     } else if !b.signed_in {
-        sign_in(ui, b, st, target, out);
+        sign_in(ui, b, target, out);
     } else {
         // One pane at a time: Right opens the tone, Left goes back to the list.
         match st.hop.signum() {
@@ -448,7 +448,7 @@ fn phone_body(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Targe
     }
 }
 
-fn sign_in(ui: &mut egui::Ui, b: &Browser, st: &BrowserUi, target: &TargetSpec, out: &mut Vec<Action>) {
+fn sign_in(ui: &mut egui::Ui, b: &Browser, target: &TargetSpec, out: &mut Vec<Action>) {
     ui.add_space(8.0);
     card(ui, |ui| {
         ui.label(RichText::new("Sign in to TONE3000").size(16.0).strong());
@@ -458,8 +458,11 @@ fn sign_in(ui: &mut egui::Ui, b: &Browser, st: &BrowserUi, target: &TargetSpec, 
             target.device
         ));
         ui.add_space(8.0);
+        // Sign in only: it comes back as soon as the user is in, and the search is here (TONE3000's
+        // own picker is "Browse on tone3000.com…" after it). The picker as the sign-in waited
+        // for a tone to be downloaded there, and being signed in on the page looked stuck.
         if ui.add_enabled(b.busy.is_none(), egui::Button::new(RichText::new("Sign in or create a free account…").strong()).min_size(egui::vec2(0.0, 30.0))).clicked() {
-            out.push(Action::Request(Request::Pick(st.filter())));
+            out.push(Action::Request(Request::SignIn));
         }
         ui.label(RichText::new("Opens TONE3000 in your browser. Your password never passes through this app.").size(11.0).color(theme::MUTED));
     });
@@ -1170,17 +1173,22 @@ fn key_setup(ui: &mut egui::Ui, st: &mut BrowserUi, out: &mut Vec<Action>) {
 }
 
 /// While TONE3000's page is open in the browser: what to do there, step by step.
-fn waiting(ui: &mut egui::Ui, url: &str, target: &TargetSpec, out: &mut Vec<Action>) {
+fn waiting(ui: &mut egui::Ui, url: &str, picking: bool, target: &TargetSpec, out: &mut Vec<Action>) {
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(RichText::new("TONE3000 is open in your browser").strong());
         });
         ui.add_space(4.0);
-        ui.label("1. Sign in, or create an account: your email, then the code they send.");
-        ui.label("2. Find a tone. Its Sample player lets you hear it.");
-        ui.label("3. Click its picture or title to open its page.");
-        ui.label(RichText::new(format!("4. Click Download Tone: it comes back here, ready to load into your {}.", target.device)).strong());
+        if picking {
+            ui.label("1. Sign in, or create an account: your email, then the code they send.");
+            ui.label("2. Find a tone. Its Sample player lets you hear it.");
+            ui.label("3. Click its picture or title to open its page.");
+            ui.label(RichText::new(format!("4. Click Download Tone: it comes back here, ready to load into your {}.", target.device)).strong());
+        } else {
+            ui.label("Sign in there, or create a free account: your email, then the code they send.");
+            ui.label(RichText::new("Then allow this app: it comes back here by itself, signed in.").strong());
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.hyperlink_to("Open the page again", url).on_hover_text("If the tab was closed or didn't open");

@@ -925,6 +925,9 @@ struct PresetBank {
     /// Which setlist index was last pushed/synced to the connected ToneX One pedal (`None` if unknown).
     #[serde(default)]
     pedal_setlist: Option<usize>,
+    /// See `TonexManager::pedal_setlist_replaced`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pedal_setlist_replaced: bool,
     #[serde(default)]
     audio: AudioMonitorConfig,
     #[serde(default = "default_vol_follow")]
@@ -980,6 +983,7 @@ impl PresetBank {
             ],
             active_setlist: 0,
             pedal_setlist: None,
+            pedal_setlist_replaced: false,
             audio: AudioMonitorConfig::default(),
             vol_follow_knob: default_vol_follow(),
             hp_boost_cc: default_hp_boost_cc(),
@@ -1724,6 +1728,7 @@ pub struct TonexManager {
     fw_boot_active: bool,
     last_ping: Instant,
     bank_path: PathBuf,
+    bank_writer: BankWriter,
     audio_bridge: TonexAudioBridge,
     pub audio: AudioMonitorConfig,
     pub output_devices: Vec<AudioEndpoint>,
@@ -1732,6 +1737,10 @@ pub struct TonexManager {
     pub active_setlist: usize,
     /// Which setlist index is currently loaded on the connected pedal (`None` if unknown).
     pub pedal_setlist: Option<usize>,
+    /// The setlist the pedal plays was replaced in the app (a starter-pack install again): the
+    /// pedal holds presets no setlist has, so every setlist is browsed (no live writes) until
+    /// Push to Pedal. Unlike `pedal_setlist == None` ("not known yet"), nothing is inferred.
+    pub pedal_setlist_replaced: bool,
     /// Slot selected in the UI (0..15) for editing / loading captures.
     pub selected_slot: u8,
     /// Slot currently playing on the ToneX One hardware DSP (0..15).
@@ -2157,6 +2166,7 @@ impl TonexManager {
             fw_boot_active: false,
             last_ping: Instant::now(),
             bank_path,
+            bank_writer: BankWriter::default(),
             audio_bridge,
             audio: bank.audio,
             output_devices,
@@ -2164,6 +2174,7 @@ impl TonexManager {
             setlists: bank.setlists,
             active_setlist: bank.active_setlist,
             pedal_setlist: bank.pedal_setlist,
+            pedal_setlist_replaced: bank.pedal_setlist_replaced,
             selected_slot: 0,
             active_slot: 0,
             valid_mask: 0,
@@ -2343,6 +2354,7 @@ impl TonexManager {
             mgr.drafts_store = Some(store);
             mgr.restore_drafts(file);
         }
+        mgr.show_shown_slot_when_replaced();
         if !offline {
             // Automatic pre-upgrade full backup on first launch of a new app version, BEFORE
             // any migration or save can touch `tonex_presets.json`.
@@ -2379,7 +2391,13 @@ impl TonexManager {
     /// "Push to Pedal" is clicked). When `pedal_setlist` is `None` (fresh connect), the app still
     /// reads and reflects the pedal's live state cleanly.
     pub fn is_browsing_other_setlist(&self) -> bool {
-        self.is_connected() && self.pedal_setlist.is_some_and(|p| p != self.active_setlist)
+        self.is_connected() && self.pedal_plays_another_setlist()
+    }
+
+    /// The pedal is known not to play the setlist shown: another one, or presets no setlist holds
+    /// now (`pedal_setlist_replaced`).
+    fn pedal_plays_another_setlist(&self) -> bool {
+        self.pedal_setlist_replaced || self.pedal_setlist.is_some_and(|p| p != self.active_setlist)
     }
 
     /// Returns the connected pedal handle only when live preset edits belong to the pedal's
@@ -2451,6 +2469,12 @@ impl TonexManager {
     /// pedal automatically). Preserves unsaved drafts per setlist so browsing another setlist and
     /// switching back keeps any unsaved edits on the pedal's active setlist intact.
     fn switch_setlist(&mut self, idx: usize) {
+        self.switch_setlist_to(idx, None);
+    }
+
+    /// [`Self::switch_setlist`], opening it on `slot` (else on the slot shown now). The outgoing
+    /// setlist's edits are stashed under the slot they belong to before the slot changes.
+    fn switch_setlist_to(&mut self, idx: usize, slot: Option<u8>) {
         let pedal = self.pedal_name();
         let old_idx = self.active_setlist;
         if old_idx != idx {
@@ -2465,6 +2489,10 @@ impl TonexManager {
                 .setlist_drafts
                 .remove(&idx)
                 .unwrap_or([const { None }; NUM_SLOTS]);
+        }
+        if let Some(slot) = slot {
+            self.active_slot = slot.min(NUM_SLOTS as u8 - 1);
+            self.selected_slot = self.active_slot;
         }
         self.active_setlist = idx;
         self.undo = Default::default();
@@ -2606,7 +2634,8 @@ impl TonexManager {
         if let Some(b) = self.baseline.as_ref().filter(|b| b.slot == slot) {
             return b.clone();
         }
-        if let Some(hw) = self.pedal_stored[idx].as_ref() {
+        // The pedal's stored copy is the saved one only for the setlist it plays.
+        if let Some(hw) = self.pedal_stored[idx].as_ref().filter(|_| !self.pedal_plays_another_setlist()) {
             return hw.clone();
         }
         self.preset_snapshot(slot)
@@ -4391,10 +4420,12 @@ impl TonexManager {
             if let Some(dev) = self.device.as_mut() {
                 let _ = dev.request_slot_state(new_slot);
             }
+            // A replaced setlist isn't looked for: its new presets could match the old ones the
+            // pedal plays, and taking them for the same would let edits go live without a Push.
             let known_on_pedal = self
                 .pedal_setlist
                 .filter(|&i| i < self.setlists.len())
-                .or_else(|| self.infer_pedal_setlist(&t));
+                .or_else(|| if self.pedal_setlist_replaced { None } else { self.infer_pedal_setlist(&t) });
             if let Some(p_idx) = known_on_pedal {
                 self.pedal_setlist = Some(p_idx);
                 if p_idx != self.active_setlist {
@@ -4431,7 +4462,10 @@ impl TonexManager {
     fn on_autosave_state(&mut self, a: tonex::AutosaveState) {
         self.autosave = Some(a);
         let new = a.saved_mask & !self.autosave_reading;
-        if new == 0 {
+        // The shown setlist isn't the one the pedal plays (its setlist was replaced here): a preset
+        // it saved belongs to that one, not to this. Left unread and unacknowledged, so nothing
+        // of it lands in the wrong setlist.
+        if new == 0 || self.pedal_plays_another_setlist() {
             return;
         }
         self.autosave_reading |= new;
@@ -4455,7 +4489,9 @@ impl TonexManager {
             // Its per-type memory: the app's copy takes it too when this read takes the preset in.
             self.request_slot_type_mem(slot, self.autosave_reading & bit != 0);
         }
-        if slot == self.active_slot {
+        // While browsing, the pedal's stored slot is another setlist's preset: it is neither the
+        // shown slot's saved copy nor what it plays.
+        if slot == self.active_slot && !self.pedal_plays_another_setlist() {
             if let Some(s) = snap {
                 // First stored-preset readback on a freshly entered clean slot (#50): align live
                 // scalars that `0x73` doesn't carry (and that v1.3.51+ `ping()` skips for
@@ -4906,6 +4942,7 @@ impl TonexManager {
         }
         self.active_setlist = target;
         self.pedal_setlist = Some(target);
+        self.pedal_setlist_replaced = false;
         self.unsaved_drafts = [const { None }; NUM_SLOTS];
         let active = (self.active_slot as usize).min(NUM_SLOTS - 1);
         if let Some(snap) = self.pedal_stored[active].clone() {
@@ -8263,6 +8300,91 @@ impl TonexManager {
         }
     }
 
+    /// The setlist a starter-pack install would replace now (the one of its name), as it is: the
+    /// install keeps it to find it again at the end ([`Self::commit_starter_pack`]).
+    pub fn starter_pack_target(&self) -> Option<crate::starter_pack::Target> {
+        let name = crate::starter_pack::SETLIST_NAME;
+        let index = self.setlists.iter().position(|s| s.name.eq_ignore_ascii_case(name))?;
+        Some(crate::starter_pack::Target { index, before: self.setlists[index].clone() })
+    }
+
+    /// The starter pack's setlist, selected and open on its first preset. With a target it replaces
+    /// that setlist, found by its contents as they were when the download started; when it has
+    /// changed or gone meanwhile (an edit, a rename, a delete), the pack comes as a new setlist
+    /// beside it instead, so nothing the user did is overwritten. Nothing goes to the pedal: Push
+    /// to Pedal sends it, as any setlist. Returns the setlist's name.
+    pub fn commit_starter_pack(&mut self, mut setlist: TonexSetlist, target: Option<&crate::starter_pack::Target>) -> String {
+        let same = |a: &TonexSetlist, b: &TonexSetlist| serde_json::to_value(a).ok() == serde_json::to_value(b).ok();
+        let found = target.and_then(|t| {
+            if self.setlists.get(t.index).is_some_and(|s| same(s, &t.before)) {
+                Some(t.index)
+            } else {
+                self.setlists.iter().position(|s| same(s, &t.before))
+            }
+        });
+        let idx = match found {
+            Some(i) => {
+                if i == self.active_setlist {
+                    // Its unsaved edits belong to the presets being replaced.
+                    self.unsaved_drafts = [const { None }; NUM_SLOTS];
+                }
+                self.setlist_drafts.remove(&i);
+                if self.pedal_setlist == Some(i) {
+                    // The pedal still plays the replaced presets, which no setlist holds now:
+                    // every setlist is browsed until Push to Pedal (no live writes).
+                    self.pedal_setlist = None;
+                    self.pedal_setlist_replaced = true;
+                }
+                setlist.name = self.setlists[i].name.clone();
+                self.setlists[i] = setlist;
+                i
+            }
+            None => {
+                setlist.name = self.unique_setlist_name(&setlist.name);
+                self.setlists.push(setlist);
+                self.setlists.len() - 1
+            }
+        };
+        let name = self.setlists[idx].name.clone();
+        // The outgoing setlist's edits are stashed under its own slot first; then the pack opens
+        // on its first preset, so Push to Pedal starts there too. On the same setlist this
+        // reloads the slot shown from the new presets.
+        self.switch_setlist_to(idx, Some(0));
+        self.error = None;
+        name
+    }
+
+    /// With `pedal_setlist_replaced` the app browses from the start: no pedal report will fill the
+    /// live preset, so it is the shown slot's (its draft, else its saved copy) at once. Else the
+    /// live state stays the start-up defaults, which would read as unsaved edits.
+    fn show_shown_slot_when_replaced(&mut self) {
+        if !self.pedal_setlist_replaced {
+            return;
+        }
+        let slot = self.active_slot.min(NUM_SLOTS as u8 - 1);
+        let base = self.preset_snapshot(slot);
+        match self.unsaved_drafts[slot as usize].clone() {
+            Some(draft) => self.set_from_snapshot(&draft),
+            None => self.set_from_snapshot(&base),
+        }
+        self.baseline = Some(base);
+        self.sync_live_ir_from_preset(slot);
+    }
+
+    /// Waits for the bank write queued, if any (closing).
+    pub fn flush_bank(&self) {
+        self.bank_writer.flush();
+    }
+
+    /// `base`, or `base (2)`, `base (3)`… : a setlist name not in use.
+    fn unique_setlist_name(&self, base: &str) -> String {
+        let free = |n: &str| !self.setlists.iter().any(|s| s.name.eq_ignore_ascii_case(n));
+        if free(base) {
+            return base.to_string();
+        }
+        (2..).map(|n| format!("{base} ({n})")).find(|c| free(c)).unwrap_or_else(|| base.to_string())
+    }
+
     fn push_active_setlist_to_pedal(&mut self) {
         let pedal = self.pedal_name();
         let presets = self.presets().to_vec();
@@ -8287,6 +8409,7 @@ impl TonexManager {
         self.arm_readback_suppression(500);
         if self.device.is_some() {
             self.pedal_setlist = Some(self.active_setlist);
+            self.pedal_setlist_replaced = false;
             self.save_bank();
         }
         let flush_persist = self.supports_flush_persist();
@@ -9220,6 +9343,7 @@ impl TonexManager {
             setlists: self.setlists.clone(),
             active_setlist: self.active_setlist,
             pedal_setlist: self.pedal_setlist,
+            pedal_setlist_replaced: self.pedal_setlist_replaced,
             audio: self.audio.clone(),
             vol_follow_knob: self.vol_follow_knob,
             hp_boost_cc: self.hp_boost_cc,
@@ -9243,13 +9367,62 @@ impl TonexManager {
             ir_history: self.ir_history.clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&bank) {
-            if self.bank_path.exists() {
-                let bak = self.bank_path.with_extension("json.bak");
-                let _ = std::fs::copy(&self.bank_path, &bak);
-            }
-            let _ = pod_store::write_atomic(&self.bank_path, json.as_bytes());
+            self.bank_writer.write(&self.bank_path, json.into_bytes());
         }
     }
+}
+
+/// Writes the bank on a thread of its own, so a slow disk never holds up the window: the newest
+/// bank wins, each write after a copy of the one before (`.json.bak`). `flush` waits for it
+/// (closing).
+#[derive(Default)]
+struct BankWriter(std::sync::Mutex<Option<BankThread>>);
+
+/// The writer thread: where to send each bank (path, bytes), and its handle.
+type BankThread = (std::sync::mpsc::Sender<(PathBuf, Vec<u8>)>, std::thread::JoinHandle<()>);
+
+impl BankWriter {
+    fn write(&self, path: &Path, bytes: Vec<u8>) {
+        let Ok(mut w) = self.0.lock() else {
+            return write_bank_file(path, &bytes);
+        };
+        if w.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, Vec<u8>)>();
+            let spawned = std::thread::Builder::new().name("openrig-bank-writer".into()).spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    write_bank_file(&job.0, &job.1);
+                }
+            });
+            match spawned {
+                Ok(h) => *w = Some((tx, h)),
+                Err(_) => return write_bank_file(path, &bytes),
+            }
+        }
+        if let Some((tx, _)) = w.as_ref() {
+            if let Err(e) = tx.send((path.to_path_buf(), bytes)) {
+                write_bank_file(&e.0 .0, &e.0 .1);
+            }
+        }
+    }
+
+    /// Waits for the queued write.
+    fn flush(&self) {
+        let taken = self.0.lock().ok().and_then(|mut w| w.take());
+        if let Some((tx, h)) = taken {
+            drop(tx);
+            let _ = h.join();
+        }
+    }
+}
+
+fn write_bank_file(path: &Path, bytes: &[u8]) {
+    if path.exists() {
+        let _ = std::fs::copy(path, path.with_extension("json.bak"));
+    }
+    let _ = pod_store::write_atomic(path, bytes);
 }
 
 impl Drop for TonexManager {
@@ -9271,6 +9444,8 @@ impl Drop for TonexManager {
             self.route_mode = restore;
             self.push_route_live();
         }
+        // Last: whatever was saved above is on disk before the app is gone.
+        self.bank_writer.flush();
     }
 }
 
@@ -10476,6 +10651,209 @@ mod undo_tests {
 
     fn set(m: &mut TonexManager, block: usize, pidx: usize, value: u8) {
         m.apply(TonexIntent::SetFxParam { block, pidx, value });
+    }
+
+    /// The bank goes to disk off the UI thread: the newest bank wins, the one before it becomes
+    /// the `.bak`, and a flush (the manager dropping) waits for the write.
+    #[test]
+    fn the_bank_writer_keeps_the_newest_bank_and_the_one_before() {
+        let dir = std::env::temp_dir().join(format!("openrig-bank-writer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tonex_presets.json");
+        let w = BankWriter::default();
+        w.write(&path, b"first".to_vec());
+        w.flush();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        for i in 0..50 {
+            w.write(&path, format!("edit {i}").into_bytes());
+        }
+        w.flush();
+        assert_eq!(std::fs::read(&path).unwrap(), b"edit 49", "the newest wins");
+        let bak = std::fs::read(path.with_extension("json.bak")).unwrap();
+        assert!(bak.starts_with(b"first") || bak.starts_with(b"edit "), "the one before is the .bak");
+        w.write(&path, b"after a flush".to_vec());
+        drop(w); // no flush: the thread still finishes the queued write when the sender goes
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(std::fs::read(&path).unwrap(), b"after a flush");
+
+        // Through the manager: a save, then the manager dropped, is on disk.
+        let mut m = TonexManager::new(egui::Context::default());
+        m.keep_bank_files = false;
+        m.bank_path = path.clone();
+        m.setlists[0].name = "Saved by the writer".into();
+        m.save_bank();
+        drop(m);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Saved by the writer"), "flushed when the manager drops");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pack(name: &str) -> TonexSetlist {
+        let mut sl = TonexSetlist::empty(crate::starter_pack::SETLIST_NAME);
+        sl.slots[0].name = name.into();
+        sl
+    }
+
+    /// The starter pack comes as a setlist of its own and is selected; nothing goes to the pedal.
+    /// Downloading it again replaces that setlist.
+    #[test]
+    fn the_starter_pack_is_a_setlist_that_an_install_again_replaces() {
+        let mut m = mgr();
+        let before = m.setlists.len();
+        m.active_slot = 5;
+        m.selected_slot = 5;
+        assert!(m.starter_pack_target().is_none());
+        let name = m.commit_starter_pack(pack("Deluxe Reverb"), None);
+        assert_eq!(name, crate::starter_pack::SETLIST_NAME);
+        assert_eq!(m.setlists.len(), before + 1);
+        assert_eq!(m.active_setlist, before);
+        assert_eq!(m.presets()[0].name, "Deluxe Reverb");
+        assert_eq!((m.active_slot, m.selected_slot), (0, 0), "the pack opens on its first preset, and Push starts there");
+
+        m.switch_setlist(0);
+        let target = m.starter_pack_target().expect("the pack's setlist");
+        assert_eq!(target.index, before);
+        m.commit_starter_pack(pack("Twin Reverb"), Some(&target));
+        assert_eq!(m.setlists.len(), before + 1, "replaced, not added");
+        assert_eq!((m.active_setlist, m.presets()[0].name.as_str()), (before, "Twin Reverb"));
+        assert_ne!(m.setlists[0].name, crate::starter_pack::SETLIST_NAME, "other setlists stay");
+    }
+
+    /// The setlist replaced is the one confirmed when the download started, found by its
+    /// contents: another setlist renamed "Starter pack" meanwhile stays as it is, and so does the
+    /// confirmed one when it was edited (the pack comes beside it).
+    #[test]
+    fn the_starter_pack_replaces_only_the_setlist_confirmed_at_the_start() {
+        let mut m = mgr();
+        m.commit_starter_pack(pack("Old pack"), None);
+        let pack_idx = m.active_setlist;
+        let target = m.starter_pack_target().unwrap();
+
+        // During the download: Main Setlist renamed "Starter pack", and a setlist before the
+        // pack deleted (the pack's index moves).
+        m.setlists[0].name = crate::starter_pack::SETLIST_NAME.into();
+        m.setlists[0].slots[0].name = "Mine".into();
+        m.setlists.insert(0, TonexSetlist::empty("Gone soon"));
+        m.setlists.remove(0);
+        m.setlists.insert(1, TonexSetlist::empty("Moves the pack"));
+        m.commit_starter_pack(pack("New pack"), Some(&target));
+        assert_eq!(m.setlists[0].slots[0].name, "Mine", "the renamed setlist is not overwritten");
+        assert_eq!(m.setlists[pack_idx + 1].slots[0].name, "New pack", "found where it moved to");
+
+        // The confirmed setlist edited meanwhile: kept, and the pack comes as a new one.
+        let target = Some(crate::starter_pack::Target { index: pack_idx + 1, before: m.setlists[pack_idx + 1].clone() });
+        m.setlists[pack_idx + 1].slots[3].name = "Edited".into();
+        let n = m.setlists.len();
+        let name = m.commit_starter_pack(pack("Newer pack"), target.as_ref());
+        assert_eq!(m.setlists.len(), n + 1);
+        assert_eq!(m.setlists[pack_idx + 1].slots[3].name, "Edited");
+        assert_eq!(name, format!("{} (2)", crate::starter_pack::SETLIST_NAME), "a name not in use");
+        assert_eq!(m.setlists[n].slots[0].name, "Newer pack");
+    }
+
+    /// Installing while preset 06 of another setlist has unsaved edits: they stay with 06 of that
+    /// setlist, not with 01 (the slot the pack opens on).
+    #[test]
+    fn an_install_keeps_the_open_presets_edits_under_their_own_slot() {
+        let mut m = mgr();
+        let base = m.preset_snapshot(5);
+        m.active_slot = 5;
+        m.selected_slot = 5;
+        m.set_from_snapshot(&base);
+        m.baseline = Some(base.clone());
+        let edited = (base.gain + 25).min(127);
+        m.apply(TonexIntent::SetFxParam { block: FX_NAM1, pidx: 0, value: edited });
+        assert!(m.is_dirty());
+
+        m.commit_starter_pack(pack("Deluxe Reverb"), None);
+        assert_eq!(m.setlist_dirty_slots(0), vec![5], "the edit stays on 06");
+        m.switch_setlist(0);
+        assert_eq!(m.unsaved_drafts[5].as_ref().map(|d| d.gain), Some(edited));
+        assert!(m.unsaved_drafts[0].is_none(), "nothing lands in 01's draft");
+    }
+
+    /// Reinstalling the pack the pedal plays: the pedal still has the old presets, so the app
+    /// browses (slot clicks and edits stay in the app) until Push to Pedal, and doesn't take
+    /// the new presets for the ones on the pedal at the next connect either.
+    #[test]
+    fn reinstalling_the_pack_on_the_pedal_browses_until_push() {
+        let mut m = mgr();
+        m.commit_starter_pack(pack("Deluxe Reverb"), None);
+        let idx = m.active_setlist;
+        m.pedal_setlist = Some(idx);
+        assert!(!m.pedal_setlist_replaced);
+        let target = m.starter_pack_target().unwrap();
+        m.commit_starter_pack(pack("Twin Reverb"), Some(&target));
+        assert_eq!(m.pedal_setlist, None);
+        assert!(m.pedal_setlist_replaced);
+        assert!(m.pedal_plays_another_setlist(), "the browsing guard holds with no setlist on the pedal");
+
+        // A restart with the flag: the live preset starts as defaults, and nothing from the pedal
+        // fills it while browsing. The shown slot is loaded, so no unsaved edit appears.
+        m.fx = default_fx_blocks();
+        m.nam_cal = Default::default();
+        m.baseline = None;
+        m.unsaved_drafts = [const { None }; NUM_SLOTS];
+        m.setlists[m.active_setlist].slots[0].fx[FX_REVERB].enabled = true;
+        m.setlists[m.active_setlist].slots[0].fx[FX_EQ].enabled = false;
+        assert!(!m.snapshots_equal(&m.effective_baseline(0), &m.live_snapshot()), "defaults differ from the preset");
+        m.show_shown_slot_when_replaced();
+        assert!(m.snapshots_equal(&m.effective_baseline(0), &m.live_snapshot()), "no false unsaved edit after a restart");
+        // Then the pedal reads back its own slot 01 (the old setlist's preset): it isn't the
+        // shown slot's saved copy, so it neither shows nor leaves a draft.
+        let p0 = m.presets()[0].clone();
+        let stored = pod_midi::tonex::StoredPreset {
+            gain: p0.gain,
+            bass: p0.bass.wrapping_add(9) & 0x7F,
+            mid: p0.mid,
+            treble: p0.treble,
+            volume: p0.volume.wrapping_add(7) & 0x7F,
+            color_idx: p0.color_idx,
+            route_mode: 128,
+            fx: pod_midi::tonex::TonexFxState {
+                slot: 0,
+                nam1_ready: true,
+                nam2_ready: false,
+                cab1_ir_ready: false,
+                cab2_ir_ready: false,
+                order: p0.chain_order,
+                lanes: p0.block_lane,
+                split: p0.split,
+                cab_mics: p0.cab_mics,
+                eq_ext: None,
+                knobs: None,
+                eq_cuts: None,
+                fx_tone: None,
+                mtap: None,
+                tempo: None,
+                dyneq: None,
+                nam_cal: None,
+                eq_cut_ext: None,
+                blocks: {
+                    let mut b = p0.fx;
+                    b[FX_EQ].p[0] = b[FX_EQ].p[0].wrapping_add(9) & 0x7F;
+                    b
+                },
+            },
+        };
+        m.baseline = None; // as a connect leaves it
+        m.on_stored_preset(0, Some(&stored));
+        assert_ne!(m.route_mode, 128, "the pedal's slot doesn't show");
+        m.stash_active_if_dirty();
+        assert!(m.unsaved_drafts[0].is_none(), "the pedal's own slot leaves no draft on the shown one");
+        // A preset the pedal saved on its own isn't taken into the shown setlist either.
+        let before = serde_json::to_value(&m.setlists[m.active_setlist]).unwrap();
+        m.on_autosave_state(pod_midi::tonex::AutosaveState { enabled: true, saved_mask: 1, writable: true });
+        m.on_stored_preset(0, Some(&stored));
+        assert_eq!(serde_json::to_value(&m.setlists[m.active_setlist]).unwrap(), before);
+        let bank: PresetBank = serde_json::from_str(&serde_json::to_string(&PresetBank {
+            pedal_setlist_replaced: m.pedal_setlist_replaced,
+            ..PresetBank::default_bank()
+        })
+        .unwrap())
+        .unwrap();
+        assert!(bank.pedal_setlist_replaced, "kept across a restart");
     }
 
     #[test]

@@ -7,6 +7,10 @@ pub enum Intent {
     Tone3000(openrig_tone3000::Request),
     /// A TONE3000 file to load (already on this computer: the window's Load).
     Tone3000Load(openrig_tone3000::Loaded),
+    /// Open the starter-pack window.
+    StarterPackOpen,
+    /// Download the starter pack and make it a setlist.
+    StarterPackInstall,
     MidiReconnect,
     /// Show (and edit) this controller's map in the MIDI menu.
     MidiShowController(crate::midi_surface::Shown),
@@ -90,6 +94,7 @@ pub enum PickedFile {
 #[derive(Default)]
 pub struct UiState {
     pub tone3000: openrig_tone3000::BrowserUi,
+    pub starter_pack: crate::views::starter_pack::Draft,
     /// A MIDI learn waiting on "the pedal's MIDI memory is full".
     pub midi_full_prompt: Option<Target>,
     /// The "Assign MIDI manually" dialog, while open.

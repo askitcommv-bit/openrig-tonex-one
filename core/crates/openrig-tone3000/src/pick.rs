@@ -32,6 +32,15 @@ pub fn best<'m>(tone: &Tone, models: &'m [Model], format: Format, a2: bool) -> O
     v.get(v.len().saturating_sub(1) / 2).copied()
 }
 
+/// The A2 model whose name holds `wanted` (any case), else the first A2 model.
+pub fn named_a2<'m>(models: &'m [Model], wanted: Option<&str>) -> Option<&'m Model> {
+    let mut a2 = models.iter().filter(|m| is_a2(m));
+    match wanted.map(str::to_lowercase) {
+        Some(w) => a2.find(|m| m.name.to_lowercase().contains(&w)),
+        None => a2.next(),
+    }
+}
+
 /// Sorts "Gain 2" before "Gain 10": digit runs compare as numbers.
 fn natural_key(s: &str) -> Vec<(u8, u64, String)> {
     let mut out = Vec::new();
