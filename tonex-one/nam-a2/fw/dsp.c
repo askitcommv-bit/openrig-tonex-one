@@ -26,6 +26,7 @@
 #include "hdr_adc.h"
 #include "out_hold.h"
 #include "usb_dev.h"
+#include "usb_uac2.h"
 #include "cold.h"
 #include "../deps/tone3000-embedded/engines/cortex-m7/a2lite/nam_a2lite.h"
 #include "namb_guard.h"
@@ -4296,16 +4297,19 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
     float hold_env[DSP_BLOCK_SIZE];
     int hold_unity = out_hold_block(&g_out_hold_gain, g_out_hold_req, hold_env, DSP_BLOCK_SIZE);
 
-    /* Maintain a smooth ~3 ms (144-frame) USB Audio OUT jitter buffer against USB SOF vs PLL4 drift:
-     * only slip gently (1 sample/block if > 240, or recenter if runaway > 384) and decay cleanly on empty. */
+    /* USB Audio OUT jitter buffer: UAC2 primes half a DSP block above its async feedback target;
+     * UAC1 (1 ms Full-Speed packets, no feedback) keeps the 144-frame (3 ms) cushion. */
+    uint32_t out_prime = (usb_dev_stats()->link == USB_LINK_UAC2)
+        ? (USB_UAC2_OUT_TARGET_FRAMES + ((uint32_t)DSP_BLOCK_SIZE / 2u))
+        : 144u;
     uint32_t avail = g_usb_rx_wr - g_usb_rx_rd;
     if (!g_usb_primed) {
-        if (avail >= 144u) g_usb_primed = 1u;
-        else avail = 0u; /* wait for 3 ms cushion before starting playback */
+        if (avail >= out_prime) g_usb_primed = 1u;
+        else avail = 0u;
     }
     if (avail > 384u) {
-        g_usb_rx_rd = g_usb_rx_wr - 144u;
-        avail = 144u;
+        g_usb_rx_rd = g_usb_rx_wr - out_prime;
+        avail = out_prime;
         g_usb_out_recentres++;
     } else if (avail > 240u) {
         /* Drop 1 single sample gently to absorb clock drift without audible click */

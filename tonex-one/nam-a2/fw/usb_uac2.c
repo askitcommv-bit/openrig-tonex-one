@@ -46,7 +46,7 @@
 #define U2_IN_TARGET0    72u          /* frames (1.5 ms): a preset switch delays a DSP block ~1.3 ms */
 #define U2_IN_TARGET_MAX 144u
 #define U2_IN_TRIM_FILL  224u         /* realign only near the 256-frame ring's end (host stalled) */
-#define U2_OUT_TARGET    120.0f       /* frames: the DSP waits for 144, then reads 48 per ms */
+#define U2_OUT_TARGET    ((float)USB_UAC2_OUT_TARGET_FRAMES) /* frames (1.25 ms); DSP primes half a block higher */
 #define U2_FB_NOM        (U2_NOM_FRAMES << 16)
 #define U2_IRQ_PRIO      0x30u        /* below SAI1 (0x20): the codec FIFO always comes first */
 #define USBSTS_SRI       (1u << 7)
