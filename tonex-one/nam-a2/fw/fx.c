@@ -407,6 +407,32 @@ static inline float read_q15_catmull(const int16_t *buf, uint32_t mask, uint32_t
     return ((a0 * t + a1) * t + a2) * t + y1;
 }
 
+#ifdef FX_PITCH_SOLA_COPY
+static int g_sola_copy = 1; /* host tests compare both paths */
+/* The search reads the ring 2 x 24 times per candidate, up to ~145 candidates, all in one block. Pitch
+ * A's ring is in OCRAM (no D-cache): that one block reached about 36 % of a TONEX Pedal's 1 ms budget.
+ * Here the whole searched span and the reference are copied once (32-bit reads) and the same sums run
+ * on the copy, so the splice point found is the same. */
+static void sola_ring_copy(const int16_t *buf, uint32_t mask, uint32_t from, uint32_t n, int16_t *out) {
+    uint32_t p = from & mask;
+    while (n > 0u) {
+        uint32_t run = mask + 1u - p;
+        if (run > n) run = n;
+        const int16_t *q = buf + p;
+        uint32_t i = 0u;
+        if (((uintptr_t)q & 2u) != 0u) { out[0] = q[0]; i = 1u; }
+        for (; i + 1u < run; i += 2u) {
+            uint32_t v;
+            __builtin_memcpy(&v, q + i, 4u); /* q + i is 4-byte aligned */
+            out[i]      = (int16_t)(v & 0xFFFFu);
+            out[i + 1u] = (int16_t)(v >> 16);
+        }
+        if (i < run) out[i] = q[i];
+        out += run; n -= run; p = 0u;
+    }
+}
+#endif
+
 /* Waveform-matched SOLA splice finder: searches +/- 288 samples (~12 ms, covering every guitar
  * fundamental from E2=82 Hz up!) around `target_d` for the exact phase/slope match to `ref_d`. */
 static float sola_find_best_delay(const int16_t *buf, uint32_t mask, uint32_t wr,
@@ -424,6 +450,46 @@ static float sola_find_best_delay(const int16_t *buf, uint32_t mask, uint32_t wr
     if (best_c < lo) best_c = lo;
     if (best_c > hi) best_c = hi;
 
+#ifdef FX_PITCH_SOLA_COPY
+    if (g_sola_copy) {
+        /* span[k] = buf[wr - (hi + 46) + k]: candidate c, step j reads span[hi + 46 - c - 2j] */
+        int16_t span[2 * 288 + 1 + 46], ref[24];
+        const int top = hi + 46;
+        sola_ring_copy(buf, mask, wr - (uint32_t)top, (uint32_t)(top - lo + 1), span);
+        for (int j = 0; j < 24; j++) ref[j] = buf[(wr - (uint32_t)(ref_i + j * 2)) & mask];
+        uint32_t best_sad = 0u;
+        for (int j = 0; j < 24; j++) {
+            int32_t diff = (int32_t)span[top - best_c - j * 2] - (int32_t)ref[j];
+            best_sad += (uint32_t)(diff < 0 ? -diff : diff);
+        }
+        for (int c = lo; c <= hi; c += 4) {
+            const int16_t *w = &span[top - c];
+            uint32_t sad = 0u;
+            for (int j = 0; j < 24; j++) {
+                int32_t diff = (int32_t)w[-j * 2] - (int32_t)ref[j];
+                sad += (uint32_t)(diff < 0 ? -diff : diff);
+                if (sad >= best_sad) break;
+            }
+            if (sad < best_sad) { best_sad = sad; best_c = c; }
+        }
+        int flo = best_c - 3; if (flo < lo) flo = lo;
+        int fhi = best_c + 3; if (fhi > hi) fhi = hi;
+        for (int c = flo; c <= fhi; c++) {
+            const int16_t *w = &span[top - c];
+            uint32_t sad = 0u;
+            for (int j = 0; j < 24; j++) {
+                int32_t diff = (int32_t)w[-j * 2] - (int32_t)ref[j];
+                sad += (uint32_t)(diff < 0 ? -diff : diff);
+                if (sad >= best_sad) break;
+            }
+            if (sad < best_sad) { best_sad = sad; best_c = c; }
+        }
+        float res = (float)best_c + frac;
+        if (res < min_d) res = min_d;
+        if (res > max_d) res = max_d;
+        return res;
+    }
+#endif
     /* Evaluate reference SAD at default target first so silence never drifts */
     uint32_t best_sad = 0u;
     for (int j = 0; j < 24; j++) {
@@ -1081,6 +1147,36 @@ static const uint8_t k_harm_scales[6][7] = {
 static const int8_t k_harm_steps7[8] = { -5, -4, -3, -2, 2, 3, 4, 5 };
 static const int8_t k_harm_steps5[8] = { -4, -3, -2, -1, 1, 2, 3, 4 };
 
+#ifdef FX_HARM_TAU4
+/* Four lags per pass over the window: each lag's sum keeps its own order (the same floats as one lag
+ * at a time), but the four chains don't wait for each other. One lag at a time, every add waited for
+ * the one before: the tracker took 245 000 cycles (41 % of a block) every 8th block on a TONEX Pedal,
+ * about 117 000 this way (both with a note playing). */
+static int g_harm_tau4 = 1; /* host tests compare both paths */
+__attribute__((optimize("Os")))  /* like the tracker: small, not unrolled */
+static void harm_diff_lags(int tau, int n, float *out) {
+    const float *w = g_harm_win;
+    if (n == 4) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int i = 0; i < HARM_W; i++) {
+            const float x = w[i];
+            const float d0 = x - w[i + tau], d1 = x - w[i + tau + 1], d2 = x - w[i + tau + 2], d3 = x - w[i + tau + 3];
+            a0 += d0 * d0; a1 += d1 * d1; a2 += d2 * d2; a3 += d3 * d3;
+        }
+        out[0] = a0; out[1] = a1; out[2] = a2; out[3] = a3;
+        return;
+    }
+    for (int k = 0; k < n; k++) {
+        float a = 0.0f;
+        for (int i = 0; i < HARM_W; i++) {
+            const float d = w[i] - w[i + tau + k];
+            a += d * d;
+        }
+        out[k] = a;
+    }
+}
+#endif
+
 __attribute__((optimize("Os")))
 static void harm_track_update(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t scale, uint8_t iv) {
     const int n_win = HARM_W + HARM_MAX_LAG + 2;
@@ -1105,11 +1201,28 @@ static void harm_track_update(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t
     float prev_cmndf = 1.0f;
     g_harm_d[0] = 0.0f;
 
+#ifdef FX_HARM_TAU4
+    int lag_done = 0; /* g_harm_d[1..lag_done] are worked out */
+#endif
     for (int tau = 1; tau <= HARM_MAX_LAG + 1; tau++) {
-        float diff_sum = 0.0f;
-        for (int i = 0; i < HARM_W; i++) {
-            float d = g_harm_win[i] - g_harm_win[i + tau];
-            diff_sum += d * d;
+        float diff_sum;
+#ifdef FX_HARM_TAU4
+        if (g_harm_tau4) {
+            if (tau > lag_done) {
+                int n = HARM_MAX_LAG + 2 - tau; /* the window holds lags up to HARM_MAX_LAG + 1 */
+                if (n > 4) n = 4;
+                harm_diff_lags(tau, n, &g_harm_d[tau]);
+                lag_done = tau + n - 1;
+            }
+            diff_sum = g_harm_d[tau];
+        } else
+#endif
+        {
+            diff_sum = 0.0f;
+            for (int i = 0; i < HARM_W; i++) {
+                float d = g_harm_win[i] - g_harm_win[i + tau];
+                diff_sum += d * d;
+            }
         }
         g_harm_d[tau] = diff_sum;
         run_sum += diff_sum;
