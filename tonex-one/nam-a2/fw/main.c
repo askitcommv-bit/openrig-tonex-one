@@ -144,6 +144,8 @@ static volatile uint8_t  g_led_override_active = 0; /* 1 = override on, 0 = norm
 
 /* The main loop's 100 Hz tick, for handlers outside it (looper double taps). */
 static volatile uint32_t g_ui_tick;
+static uint32_t g_audio_blocks;
+static uint32_t g_bg_last_blk;
 
 static inline uint8_t f_to_cc(float v) {
     if (v <= 0.0f) return 0u;
@@ -4834,6 +4836,15 @@ void _start(void) {
     );
 }
 
+static __attribute__((noinline)) int pump_audio_if_ready(void) {
+    if (codec_rx_available() < DSP_BLOCK_SIZE) return 0;
+    codec_read_48(g_audio_hw_l, g_audio_hw_r);
+    dsp_process_hw_block(g_audio_hw_l, g_audio_hw_r, g_audio_dac_l, g_audio_dac_r);
+    codec_write_48(g_audio_dac_l, g_audio_dac_r);
+    g_audio_blocks++;
+    return 1;
+}
+
 void fw_main(void) {
     /* Copy .itcm (NAM A2-Lite engine!) and .data from OCRAM load image into ITCM/DTCM, zero .bss */
     uint32_t *dst = &__itcm_start, *src = &__itcm_lma;
@@ -4935,21 +4946,24 @@ void fw_main(void) {
     uint32_t tick_count = 0;
 
     for (;;) {
-        /* Pump USB continuously (0-latency Audio Isochronous + MIDI Bulk) + ~2.3 kHz RGB LED PWM */
+        /* Audio-first scheduling: pump any ready audio block before and between non-audio work */
+        (void)pump_audio_if_ready();
         usb_role_poll();
+        (void)pump_audio_if_ready();
         board_din_midi_poll(on_controller_midi);
         ik125_panel_poll();
         board_led_pwm_tick();
         fw_compare_step();
 
-        /* Pump 48-frame (1 ms) hardware 1/4" Guitar ADC -> NAM A2-Lite DSP -> 1/4" Headphone DAC + USB IN */
-        if (codec_rx_available() >= DSP_BLOCK_SIZE) {
-            codec_read_48(g_audio_hw_l, g_audio_hw_r);
-            dsp_process_hw_block(g_audio_hw_l, g_audio_hw_r, g_audio_dac_l, g_audio_dac_r);
-            codec_write_48(g_audio_dac_l, g_audio_dac_r);
-        } else {
-            /* Preset-switch work, a short slice per pass, so USB is polled in between */
-            dsp_background_step();
+        if (!pump_audio_if_ready()) {
+            /* Run a preset-switch background slice only when ample runway remains before the next
+             * audio block, or after 4 blocks so switching never starves on heavy rigs. */
+            const uint32_t bg_max_rx = (DSP_BLOCK_SIZE <= 24) ? 14u : 30u;
+            if (codec_rx_available() <= bg_max_rx || (uint32_t)(g_audio_blocks - g_bg_last_blk) >= 4u) {
+                g_bg_last_blk = g_audio_blocks;
+                dsp_background_step();
+                (void)pump_audio_if_ready();
+            }
         }
 
         /* 100 Hz (every 10 ms = 6,000,000 cycles @ 600 MHz) control & LED update */
@@ -4967,6 +4981,7 @@ void fw_main(void) {
                 tempo_tick();
                 if (!g_pending_reboot && !g_usb_reattach) spectrum_tick(tick_count);
             }
+            (void)pump_audio_if_ready();
             {
                 uint32_t cur_psr[5] = { GPIO1_PSR, GPIO2_PSR, GPIO3_PSR, GPIO4_PSR, GPIO5_PSR };
                 if (!g_gpio_latch_init) {
@@ -5013,6 +5028,7 @@ void fw_main(void) {
                     proto_tick(tick_count); /* any other host: block reports, the streams it asked for */
                 }
             }
+            (void)pump_audio_if_ready();
             /* Steady DC progress / done LED override during QSPI backup or install */
             if (g_backup_led_mode != 0u) {
                 if (g_backup_led_ticks > 0u) {

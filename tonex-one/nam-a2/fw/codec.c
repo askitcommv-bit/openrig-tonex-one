@@ -1,4 +1,5 @@
 #include "codec.h"
+#include "codec_ring_guard.h"
 #include "cold.h"
 #include "board.h"
 #include "../deps/imxrt.h"
@@ -13,8 +14,9 @@ extern void *memset(void *dst, int c, size_t n);
 #define NVIC_ICPR1_REG (*(volatile uint32_t *)0xE000E284u)
 #define NVIC_IPR_BASE  ((volatile uint8_t  *)0xE000E400u)
 
-#define HW_RING_FRAMES 256u
-#define HW_RING_MASK   (HW_RING_FRAMES - 1u)
+#define HW_RING_FRAMES      256u
+#define HW_RING_MASK        (HW_RING_FRAMES - 1u)
+#define HW_TX_TARGET_FRAMES 96u
 
 /* Lock-free SPSC hardware audio rings in DTCM */
 static int32_t  g_hw_rx_l[HW_RING_FRAMES] __attribute__((section(".dtcm")));
@@ -249,6 +251,19 @@ static void sai1_isr(void) {
     }
 }
 
+static __attribute__((noinline)) void codec_reset_rings(void) {
+    __asm__ volatile("cpsid i" ::: "memory");
+    memset(g_hw_tx_l, 0, sizeof(g_hw_tx_l));
+    memset(g_hw_tx_r, 0, sizeof(g_hw_tx_r));
+    g_hw_rx_rd = g_hw_rx_wr;
+    g_hw_tx_wr = g_hw_tx_rd + HW_TX_TARGET_FRAMES;
+    g_cstats.rx_overruns = 0;
+    g_cstats.tx_underruns = 0;
+    g_cstats.last_adc_l_pk = 0;
+    g_cstats.last_adc_r_pk = 0;
+    __asm__ volatile("cpsie i" ::: "memory");
+}
+
 static uint8_t g_last_dac_reg  = 0x18u; /* default 0.0 dB */
 static uint8_t g_last_adc_reg  = 0x22u; /* default 0.0 dB (step 2) */
 static uint8_t g_codec_unmuted = 0u;    /* 0 while muted during boot so HP boost ramps in */
@@ -408,16 +423,7 @@ int codec_init(void) {
     /* 5. Wait for DAC VCOM/DC settling while muted, then cleanly reset software ring indices & stats! */
     board_delay_ms(50);
 
-    __asm__ volatile("cpsid i" ::: "memory");
-    memset(g_hw_tx_l, 0, sizeof(g_hw_tx_l));
-    memset(g_hw_tx_r, 0, sizeof(g_hw_tx_r));
-    g_hw_rx_rd = g_hw_rx_wr;
-    g_hw_tx_wr = g_hw_tx_rd + 96u; /* 2.0 ms silence cushion, zero SAI1 clock stoppage! */
-    g_cstats.rx_overruns = 0;
-    g_cstats.tx_underruns = 0;
-    g_cstats.last_adc_l_pk = 0;
-    g_cstats.last_adc_r_pk = 0;
-    __asm__ volatile("cpsie i" ::: "memory");
+    codec_reset_rings();
 
     /* Stay muted: the caller applies HP Boost / Input Trim, then codec_unmute(). */
     return ok;
@@ -450,6 +456,8 @@ void codec_unmute(void) {
         v = (v > (uint8_t)(target + 6u)) ? (uint8_t)(v - 6u) : target;
     }
     codec_write_dac_vol(target);
+    /* Reset RX/TX ring indices after ~40 ms blocking soft-ramp so audio starts at exact target cushion. */
+    codec_reset_rings();
     g_codec_unmuted = 1u;
 }
 
@@ -461,7 +469,8 @@ void codec_read_48(float out_l[48], float out_r[48]) {
     static const float SCALE = 1.0f / 2147483648.0f; /* 32-bit MSB-aligned 24-bit sample -> [-1, +1) */
     /* Keep latency tightly bounded if main loop ever fell behind */
     uint32_t avail = g_hw_rx_wr - g_hw_rx_rd;
-    if (avail > 144u) {
+    uint32_t tx_used = g_hw_tx_wr - g_hw_tx_rd;
+    if (codec_rx_should_trim(avail, tx_used, 48u, HW_TX_TARGET_FRAMES)) {
         g_hw_rx_rd = g_hw_rx_wr - 48u;
     }
 
@@ -499,10 +508,17 @@ void codec_write_48(const float in_l[48], const float in_r[48]) {
     uint32_t rd = g_hw_tx_rd;
     uint32_t wr = g_hw_tx_wr;
     uint32_t used = wr - rd;
+    uint32_t rx_avail = g_hw_rx_wr - g_hw_rx_rd;
 
-    /* If TX cushion ever dipped low (e.g. after a SysEx upload), pad 48 silence frames to restore cushion */
-    if (used < 16u) {
-        for (int k = 0; k < 48; k++) {
+    uint32_t excess = codec_rx_underrun_excess(rx_avail, used, 48u, HW_TX_TARGET_FRAMES);
+    if (excess > 0u) {
+        g_hw_rx_rd += excess;
+        rx_avail = g_hw_rx_wr - g_hw_rx_rd;
+    }
+
+    uint32_t pad = codec_tx_reprime_frames(rx_avail, used, 48u, HW_TX_TARGET_FRAMES);
+    if (pad > 0u) {
+        for (uint32_t k = 0u; k < pad; k++) {
             uint32_t idx = wr & HW_RING_MASK;
             g_hw_tx_l[idx] = 0;
             g_hw_tx_r[idx] = 0;
@@ -531,8 +547,17 @@ void codec_write_48(const float in_l[48], const float in_r[48]) {
         }
         wr++;
     }
-    __asm__ volatile("dmb" ::: "memory");
+    /* Publish TX and clamp RX+TX atomically so an underrun during sample conversion cannot leave drift. */
+    __asm__ volatile("cpsid i" ::: "memory");
     g_hw_tx_wr = wr;
+    uint32_t rx_a = g_hw_rx_wr - g_hw_rx_rd;
+    uint32_t tx_u = g_hw_tx_wr - g_hw_tx_rd;
+    if (rx_a + tx_u > HW_TX_TARGET_FRAMES) {
+        uint32_t drop = (rx_a + tx_u) - HW_TX_TARGET_FRAMES;
+        if (drop > rx_a) drop = rx_a;
+        g_hw_rx_rd += drop;
+    }
+    __asm__ volatile("cpsie i" ::: "memory");
 }
 
 uint32_t codec_tx_buffered(void) {

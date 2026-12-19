@@ -1,4 +1,5 @@
 #include "codec.h"
+#include "codec_ring_guard.h"
 #include "cold.h"
 #include "board.h"
 #include "ik129_dualgain.h"
@@ -11,8 +12,10 @@ extern void *memset(void *dst, int c, size_t n);
 #define NVIC_ICER1_REG (*(volatile uint32_t *)0xE000E184u)
 #define NVIC_ICPR1_REG (*(volatile uint32_t *)0xE000E284u)
 
-#define HW_RING_FRAMES 256u
-#define HW_RING_MASK   (HW_RING_FRAMES - 1u)
+#define HW_RING_FRAMES       256u
+#define HW_RING_MASK         (HW_RING_FRAMES - 1u)
+#define HW_TX_TARGET_FRAMES  88u
+#define HW_TX_FIFO_MAX_WORDS 6u
 
 #define IK129_PCM186X_ADDR 0x4Au
 #define IK129_MCP4451_ADDR 0x2Cu
@@ -212,7 +215,7 @@ static void sai1_isr(void) {
     for (int iter = 0; iter < 12; iter++) {
         uint32_t tfr = I2S1_TFR1;
         uint32_t used = ((tfr >> 16) - tfr) & 0x3Fu;
-        if (used > 24u) break;
+        if (used > HW_TX_FIFO_MAX_WORDS) break;
         int32_t sl = 0, sr = 0;
         if (g_test_tone_mode >= 3u && g_test_tone_mode <= 8u) {
             int32_t tri = tx_scale(next_tri_440(&g_isr_phase));
@@ -238,6 +241,19 @@ static void sai1_isr(void) {
         I2S1_TDR0 = ur; I2S1_TDR1 = ur; I2S1_TDR2 = ur; I2S1_TDR3 = ur;
         g_cstats.tx_frames++;
     }
+}
+
+static __attribute__((noinline)) void codec_reset_rings(void) {
+    __asm__ volatile("cpsid i" ::: "memory");
+    memset(g_hw_tx_l, 0, sizeof(g_hw_tx_l));
+    memset(g_hw_tx_r, 0, sizeof(g_hw_tx_r));
+    g_hw_rx_rd = g_hw_rx_wr;
+    g_hw_tx_wr = g_hw_tx_rd + HW_TX_TARGET_FRAMES;
+    g_cstats.rx_overruns = 0;
+    g_cstats.tx_underruns = 0;
+    g_cstats.last_adc_l_pk = 0;
+    g_cstats.last_adc_r_pk = 0;
+    __asm__ volatile("cpsie i" ::: "memory");
 }
 
 int codec_init(void) {
@@ -323,7 +339,7 @@ int codec_init(void) {
     static const uint8_t k_pcm_init[][2] = {
         { 0x05u, 0x86u }, { 0x06u, 0x50u }, { 0x07u, 0x50u },
         { 0x08u, 0x42u }, { 0x09u, 0x42u }, { 0x0Bu, 0x44u },
-        { 0x20u, 0x01u }, { 0x70u, 0x70u },
+        { 0x20u, 0x01u }, { 0x70u, 0x70u }, { 0x71u, 0x30u },
     };
     for (unsigned i = 0; ok && i < sizeof(k_pcm_init) / sizeof(k_pcm_init[0]); i++) {
         uint8_t cur = 0xFFu;
@@ -358,7 +374,7 @@ int codec_init(void) {
 
     board_irq_attach(IRQ_SAI1, sai1_isr, 0x20u);
 
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 8; i++) {
         I2S1_TDR0 = 0u; I2S1_TDR1 = 0u; I2S1_TDR2 = 0u; I2S1_TDR3 = 0u;
     }
     I2S1_TCSR = I2S_TCSR_TE;
@@ -381,16 +397,7 @@ int codec_init(void) {
     }
     g_cstats.i2c_ok = (uint32_t)(ok && locked);
 
-    __asm__ volatile("cpsid i" ::: "memory");
-    memset(g_hw_tx_l, 0, sizeof(g_hw_tx_l));
-    memset(g_hw_tx_r, 0, sizeof(g_hw_tx_r));
-    g_hw_rx_rd = g_hw_rx_wr;
-    g_hw_tx_wr = g_hw_tx_rd + 96u;
-    g_cstats.rx_overruns = 0;
-    g_cstats.tx_underruns = 0;
-    g_cstats.last_adc_l_pk = 0;
-    g_cstats.last_adc_r_pk = 0;
-    __asm__ volatile("cpsie i" ::: "memory");
+    codec_reset_rings();
     return (ok && locked) ? 1 : 0;
 }
 
@@ -401,6 +408,7 @@ void codec_unmute(void) {
     IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_00 = 0x010B0u;
     GPIO2_DR   |=  (1u << 0);
     GPIO2_GDIR |=  (1u << 0);
+    codec_reset_rings();
     GPIO1_DR &= ~(1u << 3);
 }
 
@@ -419,7 +427,8 @@ uint32_t codec_rx_available(void) {
 void codec_read_48(float out_l[48], float out_r[48]) {
     static const float SCALE = 1.0f / 2147483648.0f;
     uint32_t avail = g_hw_rx_wr - g_hw_rx_rd;
-    if (avail > 144u) {
+    uint32_t tx_used = g_hw_tx_wr - g_hw_tx_rd;
+    if (codec_rx_should_trim(avail, tx_used, 48u, HW_TX_TARGET_FRAMES)) {
         g_hw_rx_rd = g_hw_rx_wr - 48u;
     }
 
@@ -454,9 +463,17 @@ void codec_write_48(const float in_l[48], const float in_r[48]) {
     uint32_t rd = g_hw_tx_rd;
     uint32_t wr = g_hw_tx_wr;
     uint32_t used = wr - rd;
+    uint32_t rx_avail = g_hw_rx_wr - g_hw_rx_rd;
 
-    if (used < 16u) {
-        for (int k = 0; k < 48; k++) {
+    uint32_t excess = codec_rx_underrun_excess(rx_avail, used, 48u, HW_TX_TARGET_FRAMES);
+    if (excess > 0u) {
+        g_hw_rx_rd += excess;
+        rx_avail = g_hw_rx_wr - g_hw_rx_rd;
+    }
+
+    uint32_t pad = codec_tx_reprime_frames(rx_avail, used, 48u, HW_TX_TARGET_FRAMES);
+    if (pad > 0u) {
+        for (uint32_t k = 0; k < pad; k++) {
             uint32_t idx = wr & HW_RING_MASK;
             g_hw_tx_l[idx] = 0;
             g_hw_tx_r[idx] = 0;
@@ -483,8 +500,17 @@ void codec_write_48(const float in_l[48], const float in_r[48]) {
         }
         wr++;
     }
-    __asm__ volatile("dmb" ::: "memory");
+    /* Publish TX and clamp RX+TX atomically so an underrun during sample conversion cannot leave drift. */
+    __asm__ volatile("cpsid i" ::: "memory");
     g_hw_tx_wr = wr;
+    uint32_t rx_a = g_hw_rx_wr - g_hw_rx_rd;
+    uint32_t tx_u = g_hw_tx_wr - g_hw_tx_rd;
+    if (rx_a + tx_u > HW_TX_TARGET_FRAMES) {
+        uint32_t drop = (rx_a + tx_u) - HW_TX_TARGET_FRAMES;
+        if (drop > rx_a) drop = rx_a;
+        g_hw_rx_rd += drop;
+    }
+    __asm__ volatile("cpsie i" ::: "memory");
 }
 
 uint32_t codec_tx_buffered(void) {
