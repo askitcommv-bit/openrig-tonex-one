@@ -602,13 +602,31 @@ pub fn preset_holds_something(p: &TonexPreset) -> bool {
         || p.cab2_ir_path.is_some()
 }
 
+/// Slots per bank on the TONEX Pedal's footswitches (A/B/C): a page of [`BANK_SIZE`] is five.
+pub const PEDAL_BANK_SLOTS: usize = 3;
+
+/// Slot `s` (0-based) as the TONEX Pedal and IK number it: bank from 00, then A/B/C ("06A").
+pub fn pedal_slot_label(s: usize) -> String {
+    format!("{:02}{}", s / PEDAL_BANK_SLOTS, ['A', 'B', 'C'][s % PEDAL_BANK_SLOTS])
+}
+
 impl TonexSetlist {
-    /// Returns the display label for 0-based `bank` within `total_slots`.
-    /// Uses `"{:02} {name}"` when a custom non-empty name is set, else `"Bank {:02} ({start}-{end})"`.
-    pub fn bank_label(&self, bank: usize, total_slots: usize) -> String {
+    /// Returns the display label for 0-based page `bank` (of [`BANK_SIZE`] slots) within
+    /// `total_slots`. Uses `"{:02} {name}"` when a custom non-empty name is set, else
+    /// `"Bank {:02} ({start}-{end})"`. With `pedal_banks` (a TONEX Pedal) the page is named by
+    /// the pedal banks it holds, from 00 as IK does: `"Banks 00-04"`, `"00-04 {name}"` (its rows
+    /// show 00A…04C, the menu's tooltip the slot numbers).
+    pub fn bank_label(&self, bank: usize, total_slots: usize, pedal_banks: bool) -> String {
         let start_n = bank * BANK_SIZE + 1;
         let end_n = ((bank + 1) * BANK_SIZE).min(total_slots);
-        if let Some(custom) = self.bank_names.get(bank).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let custom = self.bank_names.get(bank).map(|s| s.trim()).filter(|s| !s.is_empty());
+        if pedal_banks {
+            let banks = format!("{:02}-{:02}", (start_n - 1) / PEDAL_BANK_SLOTS, (end_n.max(start_n) - 1) / PEDAL_BANK_SLOTS);
+            match custom {
+                Some(custom) => format!("{banks} {custom}"),
+                None => format!("Banks {banks}"),
+            }
+        } else if let Some(custom) = custom {
             format!("{:02} {custom}", bank + 1)
         } else {
             format!("Bank {:02} ({start_n}-{end_n})", bank + 1)
@@ -16594,16 +16612,20 @@ mod undo_tests {
         let legacy_json = r#"{"name":"Legacy","slots":[]}"#;
         let sl: TonexSetlist = serde_json::from_str(legacy_json).expect("legacy setlist deserializes");
         assert!(sl.bank_names.is_empty());
-        assert_eq!(sl.bank_label(0, 150), "Bank 01 (1-15)");
-        assert_eq!(sl.bank_label(9, 150), "Bank 10 (136-150)");
+        assert_eq!(sl.bank_label(0, 150, false), "Bank 01 (1-15)");
+        assert_eq!(sl.bank_label(9, 150, false), "Bank 10 (136-150)");
+        assert_eq!(sl.bank_label(0, 150, true), "Banks 00-04");
+        assert_eq!(sl.bank_label(9, 150, true), "Banks 45-49");
         let reserialized = serde_json::to_string(&sl).expect("serialize");
         assert!(!reserialized.contains("bank_names"), "empty bank_names omitted: {reserialized}");
 
         let mut custom = sl.clone();
         custom.bank_names = vec!["Clean".into(), "".into(), "Lead".into()];
-        assert_eq!(custom.bank_label(0, 150), "01 Clean");
-        assert_eq!(custom.bank_label(1, 150), "Bank 02 (16-30)");
-        assert_eq!(custom.bank_label(2, 150), "03 Lead");
+        assert_eq!(custom.bank_label(0, 150, false), "01 Clean");
+        assert_eq!(custom.bank_label(1, 150, false), "Bank 02 (16-30)");
+        assert_eq!(custom.bank_label(2, 150, false), "03 Lead");
+        assert_eq!(custom.bank_label(2, 150, true), "10-14 Lead");
+        assert_eq!((pedal_slot_label(0), pedal_slot_label(20), pedal_slot_label(149)), ("00A".into(), "06C".into(), "49C".into()));
         let ser = serde_json::to_string(&custom).expect("serialize custom");
         assert!(ser.contains("bank_names"));
         let roundtrip: TonexSetlist = serde_json::from_str(&ser).expect("roundtrip");
@@ -16635,11 +16657,11 @@ mod undo_tests {
         // Rename trims whitespace and trailing empty strings.
         mgr.apply(TonexIntent::RenameBank { bank: 2, name: "  Ambient  ".into() });
         assert_eq!(mgr.setlists[0].bank_names, vec!["", "", "Ambient"]);
-        assert_eq!(mgr.setlists[0].bank_label(2, 150), "03 Ambient");
+        assert_eq!(mgr.setlists[0].bank_label(2, 150, false), "03 Ambient");
 
         mgr.apply(TonexIntent::RenameBank { bank: 2, name: "   ".into() });
         assert!(mgr.setlists[0].bank_names.is_empty());
-        assert_eq!(mgr.setlists[0].bank_label(2, 150), "Bank 03 (31-45)");
+        assert_eq!(mgr.setlists[0].bank_label(2, 150, false), "Bank 03 (31-45)");
     }
 
     #[test]

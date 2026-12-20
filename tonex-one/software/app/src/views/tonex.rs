@@ -867,6 +867,10 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
             let render_slots = |ui: &mut egui::Ui, tonex: &mut TonexManager, out: &mut Vec<Intent>, max_h: Option<f32>| {
                 let total_slots = tonex.slot_count().min(tonex.presets().len());
                 let num_banks = crate::tonex::num_banks_for_slots(total_slots);
+                // TONEX Pedal: slots by its banks of three (00A, 00B, 00C, 01A…), as its display
+                // and IK number them; a page of 15 holds five.
+                let pedal_banks = total_slots > 16 && matches!(tonex.board, Some(pod_midi::tonex::Board::ToneXPedal));
+                let slot_num = |s: usize| if pedal_banks { crate::tonex::pedal_slot_label(s) } else { format!("{:02}", s + 1) };
                 if tonex.preset_bank >= num_banks {
                     tonex.preset_bank = 0;
                 }
@@ -874,7 +878,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                     let cur = tonex.preset_bank;
                     let start_n = cur * crate::tonex::BANK_SIZE + 1;
                     let end_n = ((cur + 1) * crate::tonex::BANK_SIZE).min(total_slots);
-                    let cur_bank_label = tonex.setlists[tonex.active_setlist].bank_label(cur, total_slots);
+                    let cur_bank_label = tonex.setlists[tonex.active_setlist].bank_label(cur, total_slots, pedal_banks);
                     let cur_bank_custom = tonex.setlists[tonex.active_setlist]
                         .bank_names
                         .get(cur)
@@ -1014,7 +1018,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                                     for b in 0..num_banks {
                                                         let bs = b * crate::tonex::BANK_SIZE + 1;
                                                         let be = ((b + 1) * crate::tonex::BANK_SIZE).min(total_slots);
-                                                        let b_lbl = tonex.setlists[tonex.active_setlist].bank_label(b, total_slots);
+                                                        let b_lbl = tonex.setlists[tonex.active_setlist].bank_label(b, total_slots, pedal_banks);
                                                         let item_text = if tonex.setlists[tonex.active_setlist]
                                                             .bank_names
                                                             .get(b)
@@ -1109,7 +1113,8 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                         if !query.is_empty() {
                             let num_str = format!("{}", s + 1);
                             let name_lc = raw_name.to_ascii_lowercase();
-                            if !num_str.contains(&query) && !name_lc.contains(&query) {
+                            let bank_str = slot_num(s).to_ascii_lowercase();
+                            if !num_str.contains(&query) && !name_lc.contains(&query) && !(pedal_banks && bank_str.contains(&query)) {
                                 continue;
                             }
                         }
@@ -1169,6 +1174,21 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
 
                         // Allocate exact fixed-width row rect and register click+drag UNDERNEATH
                         // the inline Save/Reset buttons & rename field so they receive input first.
+                        if pedal_banks && query.is_empty() && s % crate::tonex::PEDAL_BANK_SLOTS == 0 {
+                            // The pedal bank this row starts: its A/B/C follow under it.
+                            let (hr, _) = ui.allocate_exact_size(vec2(row_w, 16.0), Sense::hover());
+                            let p = ui.painter();
+                            let g = p.layout_no_wrap(
+                                format!("BANK {:02}", s / crate::tonex::PEDAL_BANK_SLOTS),
+                                egui::FontId::proportional(10.0),
+                                theme::MUTED,
+                            );
+                            let ty = hr.bottom() - 2.0 - g.size().y;
+                            let gw = g.size().x;
+                            p.galley(pos2(hr.left() + 6.0, ty), g, theme::MUTED);
+                            let ly = ty + 6.0;
+                            p.hline(hr.left() + 12.0 + gw..=hr.right() - 4.0, ly, Stroke::new(1.0_f32, Color32::from_rgb(52, 56, 64)));
+                        }
                         let (rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
                         let row_id = ui.make_persistent_id(("tonex_slot_row", s));
                         let row_sense = if is_renaming {
@@ -1203,7 +1223,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             if let Some(ptr) = ui.ctx().pointer_interact_pos() {
                                 let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tonex_slot_drag_ghost"));
                                 let gp = ui.ctx().layer_painter(layer);
-                                let ghost_txt = format!("{:02}  {}", s + 1, display_title);
+                                let ghost_txt = format!("{}  {}", slot_num(s), display_title);
                                 let g = gp.layout_no_wrap(ghost_txt, egui::FontId::proportional(12.0), theme::TEXT);
                                 let grect = egui::Rect::from_min_size(ptr + vec2(12.0, 10.0), g.size() + vec2(16.0, 10.0));
                                 gp.rect_filled(grect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(30, 34, 44, 235));
@@ -1244,12 +1264,12 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                         painter.text(
                             pos2(rect.left() + 24.0, top_cy),
                             egui::Align2::LEFT_CENTER,
-                            format!("{:02}", s + 1),
+                            slot_num(s),
                             egui::FontId::monospace(11.0),
                             if is_dirty { theme::ERR } else { theme::MUTED },
                         );
 
-                        let title_left = rect.left() + 44.0;
+                        let title_left = rect.left() + if pedal_banks { 50.0 } else { 44.0 };
                         if is_renaming {
                             let edit_rect = egui::Rect::from_min_max(
                                 pos2(title_left - 2.0, top_cy - 11.0),
