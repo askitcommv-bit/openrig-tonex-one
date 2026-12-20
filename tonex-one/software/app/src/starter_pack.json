@@ -15,6 +15,6 @@
   {"tone_id": 106343, "name": "Recto Red + OD",    "style": "High gain",       "gear": "Mesa Dual Rectifier Rev F",          "creator": "AmalgamAudio"},
   {"tone_id": 87919,  "name": "Satan 50",          "style": "Metal",           "gear": "Randall Satan 50 (Ola Englund)",     "creator": "olaenglund",      "model": "Mic Center"},
   {"tone_id": 28202,  "name": "Ampeg SVT",         "style": "Bass",            "gear": "Ampeg SVT Classic 6x10",             "creator": "TONE3000",        "model": "SVT - MD", "level_trim_db": -6},
-  {"tone_id": 26828,  "name": "Ampeg B-15",        "style": "Bass",            "gear": "Ampeg B-15 Fliptop (1960s)",         "creator": "TONE3000",        "model": "Sum"},
-  {"tone_id": 56782,  "name": "GK 800RB",          "style": "Bass",            "gear": "Gallien-Krueger 800RB + Mesa 8x10",  "creator": "joeformat"}
+  {"tone_id": 26828,  "name": "Ampeg B-15",        "style": "Bass",            "gear": "Ampeg B-15 Fliptop (1960s)",         "creator": "TONE3000",        "model": "Sum", "level_trim_db": -6},
+  {"tone_id": 56782,  "name": "GK 800RB",          "style": "Bass",            "gear": "Gallien-Krueger 800RB + Mesa 8x10",  "creator": "joeformat",       "level_trim_db": -8}
 ]

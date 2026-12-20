@@ -673,6 +673,10 @@ mod tests {
         );
         assert!(v[15..18].iter().all(|i| i.style == "Bass"), "the last bank is the basses");
         assert!(v[..15].iter().all(|i| i.style != "Bass"));
+        // Measured on a TONEX Pedal (DI take by USB reamp): at Auto-Match the B-15 peaked 6 dB and
+        // the GK 8 dB over the SVT (itself 6 dB under); with these trims all three peak alike.
+        let trims: Vec<i8> = v[15..18].iter().map(|i| i.level_trim_db).collect();
+        assert_eq!(trims, [-6, -6, -8]);
         assert_eq!((setlist_len(v.len()), setlist_len(3), setlist_len(500)), (18, LEGACY_NUM_SLOTS, MAX_NUM_SLOTS));
     }
 
