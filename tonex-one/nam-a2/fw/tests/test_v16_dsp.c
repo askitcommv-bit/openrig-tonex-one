@@ -517,7 +517,9 @@ static void test_76_spring_reverb(void) {
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) in[i] = 0.25f * sinf(0.2f * (float)i);
         spring_block(&sp, smem, in, ol, or_, 0.7f, 0.3f, 0.7f, 0u, 1u);
         CHECK(sp.drip_init == 1u && sp.drip_slew == 0.0f, "#76 drip_init snaps on first call");
-        spring_block(&sp, smem, in, ol, or_, 0.7f, 0.3f, 0.7f, 0u, 127u);
+        for (int blk = 0; blk < bpm; blk++) {
+            spring_block(&sp, smem, in, ol, or_, 0.7f, 0.3f, 0.7f, 0u, 127u);
+        }
         CHECK(sp.drip_slew > 0.05f && sp.drip_slew < 0.95f, "#76 drip_slew ramps smoothly on mid-stream step");
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             CHECK(isfinite(ol[i]) && isfinite(or_[i]), "#76 drip step finite");

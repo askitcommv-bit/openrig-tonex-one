@@ -25,9 +25,14 @@ volatile uint8_t g_spec_block = SPEC_OFF;
 
 /* Mono input and output of the analysed block (half floats: ~66 dB below the signal per sample,
  * far under what one band shows), the FFT workspace and the quarter-wave cosine of 2*pi*k/SPEC_N. */
-static fxs_t    g_spec_ring[2][SPEC_N]      __attribute__((section(".noinit_itcm")));
-static float    g_spec_work[SPEC_N]         __attribute__((section(".noinit_itcm")));
-static float    g_spec_cos[SPEC_Q + 1u]     __attribute__((section(".noinit_itcm")));
+#ifdef TONEX_PEDAL_IK129
+#define SPEC_MEM_SEC __attribute__((section(".dtcm")))
+#else
+#define SPEC_MEM_SEC __attribute__((section(".noinit_itcm")))
+#endif
+static fxs_t    g_spec_ring[2][SPEC_N]  SPEC_MEM_SEC;
+static float    g_spec_work[SPEC_N]     SPEC_MEM_SEC;
+static float    g_spec_cos[SPEC_Q + 1u] SPEC_MEM_SEC;
 static uint8_t  g_spec_cached[2][SPEC_BANDS];
 static uint32_t g_spec_wr, g_spec_filled;
 static uint32_t g_spec_oldest;

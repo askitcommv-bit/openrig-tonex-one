@@ -51,8 +51,16 @@ extern void *memset(void *dst, int c, size_t n);
 #define FRZ_MAXV      12u                /* grain voices per channel (8 + an old pad fading out) */
 #define FRZ_A         576u               /* alignment search: +-12 ms */
 #define FRZ_W         480u               /* alignment window: 10 ms */
-#define FRZ_JOB_WORDS 60u                /* SDRAM loads per block while an alignment loads */
+#if DSP_BLOCK_SIZE <= 12
+#define FRZ_JOB_WORDS      15u           /* SDRAM loads per block while an alignment loads */
+#define FRZ_COARSE_PER_BLK 20u           /* coarse candidates per block (120 MACs each) */
+#elif DSP_BLOCK_SIZE <= 24
+#define FRZ_JOB_WORDS      30u
+#define FRZ_COARSE_PER_BLK 40u
+#else
+#define FRZ_JOB_WORDS      60u           /* SDRAM loads per block while an alignment loads */
 #define FRZ_COARSE_PER_BLK 80u           /* coarse candidates per block (120 MACs each) */
+#endif
 #define FRZ_XFADE     2400u              /* an old pad's grains fade out over 50 ms on a new trigger */
 #define FRZ_N         2048u              /* cosine table period */
 #define FRZ_Q         (FRZ_N / 4u)

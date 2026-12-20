@@ -88,8 +88,8 @@ COLD_TEXT void feedback_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[D
         st->loc_pk = 0.0f;
         if (st->amp < 0.05f) st->steady_ms = 0u;
     }
-    const float dry_dec  = (DSP_BLOCK_SIZE == 24) ? 0.9695f : 0.94f;
-    const float slow_dec = (DSP_BLOCK_SIZE == 24) ? 0.9975f : 0.995f;
+    const float dry_dec  = (DSP_BLOCK_SIZE <= 12) ? 0.98465f : (DSP_BLOCK_SIZE == 24) ? 0.9695f : 0.94f;
+    const float slow_dec = (DSP_BLOCK_SIZE <= 12) ? 0.998748f : (DSP_BLOCK_SIZE == 24) ? 0.9975f : 0.995f;
     st->dry_env  = (lv > st->dry_env)  ? lv : st->dry_env * dry_dec;
     st->dry_slow = (lv > st->dry_slow) ? lv : st->dry_slow * slow_dec;
     float pk = 0.0f;

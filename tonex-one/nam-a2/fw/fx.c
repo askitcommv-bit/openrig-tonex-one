@@ -161,6 +161,20 @@ typedef struct {
     uint8_t       whammy_inited;
 } pitch_inst_t;
 static pitch_inst_t g_pitch[FX_TIME_INSTANCES];
+#if DSP_BLOCK_SIZE <= 12
+typedef struct {
+    pitch_inst_t *owner;
+    int   tau;
+    int   best_tau;
+    int   found_thresh;
+    float run_sum;
+    float best_cmndf;
+    float prev_cmndf;
+    uint8_t key, scale, iv;
+    uint8_t idle_blks;
+} harm_job_t;
+static harm_job_t g_harm_job __attribute__((section(".dtcm")));
+#endif
 
 /* Delay: when external SDRAM is online, each of the 2 instances owns its own 2000 ms (96,128 smp)
  * stereo ring (zero shared-memory collisions!). Without SDRAM, both fall back to sharing OCRAM2's
@@ -374,13 +388,17 @@ static float g_time_lvl_inv = 1.0f;
 
 void fx_set_time_fx_level(float g) {
     if (g < 1e-3f) g = 1e-3f;
-    g_time_lvl     = (g >= g_time_lvl) ? g : g + (g_time_lvl - g) * ((DSP_BLOCK_SIZE == 24) ? 0.999665f : 0.99933f); /* ~1.5 s TC */
+    const float tc = (DSP_BLOCK_SIZE <= 12) ? 0.9998325f : (DSP_BLOCK_SIZE == 24) ? 0.999665f : 0.99933f;
+    g_time_lvl     = (g >= g_time_lvl) ? g : g + (g_time_lvl - g) * tc; /* ~1.5 s TC */
     g_time_lvl_inv = 1.0f / g_time_lvl;
 }
 
 void fx_begin_block(void) {
     g_mod1_pool_idx   = 0u;
     g_rotary_pool_idx = 0u;
+#if DSP_BLOCK_SIZE <= 12
+    if (g_harm_job.owner && g_harm_job.idle_blks < 255u) g_harm_job.idle_blks++;
+#endif
 #if defined(__arm__)
     if (cold_code_ready()) fx_v16_begin_block();
 #endif
@@ -798,8 +816,15 @@ COLD_TEXT void fx_reset_pre_time_keep(uint16_t keep_slots, uint8_t keep_pitch) {
         g_pitch[k].harm_target    = 1.0f;
         g_pitch[k].harm_cand_semi = 0;
         g_pitch[k].harm_cand_cnt  = 0u;
+#if DSP_BLOCK_SIZE <= 12
+        g_pitch[k].harm_tick      = (uint8_t)((uint32_t)k * 16u);
+#else
         g_pitch[k].harm_tick      = 0u;
+#endif
         g_pitch[k].harm_last_cfg  = 0xFFFFu;
+#if DSP_BLOCK_SIZE <= 12
+        if (g_harm_job.owner == &g_pitch[k]) g_harm_job.owner = 0;
+#endif
         g_pitch[k].glide_semi     = 0.0f;
         g_pitch[k].glide_env      = 0.0f;
         g_pitch[k].glide_active   = 0u;
@@ -1456,6 +1481,186 @@ static void harm_diff_lags(int tau, int n, float *out) {
 #endif
 
 __attribute__((optimize("Os")))
+static void harm_track_finish(pitch_inst_t *P, int best_tau, int found_thresh, float best_cmndf,
+                              uint8_t key, uint8_t scale, uint8_t iv) {
+    if (best_tau < HARM_MIN_LAG || (!found_thresh && best_cmndf > 0.30f)) return;
+
+    float tau_f = (float)best_tau;
+    float d0 = g_harm_d[best_tau - 1];
+    float d1 = g_harm_d[best_tau];
+    float d2 = g_harm_d[best_tau + 1];
+    float denom = 2.0f * (d0 - 2.0f * d1 + d2);
+    if (f_abs(denom) > 1e-9f) {
+        float delta = (d0 - d2) / denom;
+        if (delta > -0.5f && delta < 0.5f) tau_f += delta;
+    }
+
+    float freq = 12000.0f / tau_f;
+    if (freq < 75.0f || freq > 1400.0f) return;
+    float midi_f = 69.0f + 12.0f * fast_log2(freq * (1.0f / 440.0f));
+    int midi = (int)(midi_f + ((midi_f >= 0.0f) ? 0.5f : -0.5f));
+
+    int pc = (midi - (int)key) % 12;
+    if (pc < 0) pc += 12;
+
+    int len = (scale == 5u) ? 5 : 7;
+    const uint8_t *sc = k_harm_scales[scale];
+    int deg = 0;
+    int best_dist = 99;
+    for (int i = 0; i < len; i++) {
+        int dist = pc - (int)sc[i];
+        if (dist < 0) dist = -dist;
+        if (dist < best_dist) {
+            best_dist = dist;
+            deg = i;
+        }
+    }
+
+    int step = (scale == 5u) ? (int)k_harm_steps5[iv] : (int)k_harm_steps7[iv];
+    int tgt_deg = deg + step;
+    int oct = 0;
+    while (tgt_deg < 0)    { tgt_deg += len; oct--; }
+    while (tgt_deg >= len) { tgt_deg -= len; oct++; }
+    int semi = (int)sc[tgt_deg] + oct * 12 - pc;
+    if (semi < -12) semi = -12;
+    if (semi >  12) semi =  12;
+
+    uint16_t cfg_sig = (uint16_t)((key & 0x0Fu) | ((scale & 0x0Fu) << 4) | ((iv & 0x0Fu) << 8));
+    if (cfg_sig != P->harm_last_cfg) {
+        P->harm_last_cfg  = cfg_sig;
+        P->harm_cand_semi = (int8_t)semi;
+        P->harm_cand_cnt  = 2u;
+    } else if (semi == (int)P->harm_cand_semi) {
+        if (P->harm_cand_cnt < 4u) P->harm_cand_cnt++;
+    } else {
+        P->harm_cand_semi = (int8_t)semi;
+        P->harm_cand_cnt  = 1u;
+    }
+    if (P->harm_cand_cnt >= 2u) {
+        P->harm_target = fast_exp2((float)semi * (1.0f / 12.0f));
+    }
+}
+
+#if DSP_BLOCK_SIZE <= 12
+__attribute__((optimize("Os")))
+static void harm_track_start(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t scale, uint8_t iv) {
+    if (g_harm_job.owner && g_harm_job.owner != P) {
+        if (g_harm_job.idle_blks >= 2u) {
+            g_harm_job.owner = 0;
+        } else {
+            if (g_harm_job.idle_blks < 255u) g_harm_job.idle_blks++;
+            return;
+        }
+    }
+    const int n_win = HARM_W + HARM_MAX_LAG + 2;
+    uint32_t start = wr - (uint32_t)(n_win * 4);
+    float energy = 0.0f;
+    for (int i = 0; i < n_win; i++) {
+        uint32_t idx = start + (uint32_t)(i * 4);
+        int32_t acc = (int32_t)P->buf[idx & PITCH_BUF_MASK]
+                    + (int32_t)P->buf[(idx + 1u) & PITCH_BUF_MASK]
+                    + (int32_t)P->buf[(idx + 2u) & PITCH_BUF_MASK]
+                    + (int32_t)P->buf[(idx + 3u) & PITCH_BUF_MASK];
+        float v = (float)acc * (0.25f / 32760.0f);
+        g_harm_win[i] = v;
+        if (i >= HARM_MAX_LAG) energy += v * v;
+    }
+    if (energy < 1.5e-4f) {
+        g_harm_job.owner = 0;
+        return;
+    }
+    g_harm_d[0]             = 0.0f;
+    g_harm_job.owner        = P;
+    g_harm_job.tau          = 1;
+    g_harm_job.best_tau     = -1;
+    g_harm_job.found_thresh = 0;
+    g_harm_job.run_sum      = 0.0f;
+    g_harm_job.best_cmndf   = 1.0f;
+    g_harm_job.prev_cmndf   = 1.0f;
+    g_harm_job.key          = key;
+    g_harm_job.scale        = scale;
+    g_harm_job.iv           = iv;
+    g_harm_job.idle_blks    = 0u;
+}
+
+__attribute__((optimize("Os")))
+static void harm_track_step(pitch_inst_t *P) {
+    if (g_harm_job.owner != P) return;
+    g_harm_job.idle_blks = 0u;
+    int   tau          = g_harm_job.tau;
+    int   end          = tau + 16;
+    if (end > HARM_MAX_LAG + 2) end = HARM_MAX_LAG + 2;
+    float run_sum      = g_harm_job.run_sum;
+    int   best_tau     = g_harm_job.best_tau;
+    float best_cmndf   = g_harm_job.best_cmndf;
+    int   found_thresh = g_harm_job.found_thresh;
+    float prev_cmndf   = g_harm_job.prev_cmndf;
+    int   done         = 0;
+#ifdef FX_HARM_TAU4
+    int   lag_done     = tau - 1;
+#endif
+    for (; tau < end; tau++) {
+        float diff_sum;
+#ifdef FX_HARM_TAU4
+        if (g_harm_tau4) {
+            if (tau > lag_done) {
+                int n = end - tau;
+                if (n > 4) n = 4;
+                harm_diff_lags(tau, n, &g_harm_d[tau]);
+                lag_done = tau + n - 1;
+            }
+            diff_sum = g_harm_d[tau];
+        } else
+#endif
+        {
+            diff_sum = 0.0f;
+            for (int i = 0; i < HARM_W; i++) {
+                float d = g_harm_win[i] - g_harm_win[i + tau];
+                diff_sum += d * d;
+            }
+        }
+        g_harm_d[tau] = diff_sum;
+        run_sum += diff_sum;
+        float cmndf = (run_sum > 1e-9f) ? (diff_sum * (float)tau / run_sum) : 1.0f;
+
+        if (tau >= HARM_MIN_LAG && tau <= HARM_MAX_LAG) {
+            if (!found_thresh) {
+                if (cmndf < best_cmndf) {
+                    best_cmndf = cmndf;
+                    best_tau = tau;
+                }
+                if (cmndf < 0.20f) {
+                    found_thresh = 1;
+                    best_cmndf = cmndf;
+                    best_tau = tau;
+                }
+            } else {
+                if (cmndf < best_cmndf) {
+                    best_cmndf = cmndf;
+                    best_tau = tau;
+                } else if (cmndf > prev_cmndf) {
+                    done = 1;
+                    break;
+                }
+            }
+        }
+        prev_cmndf = cmndf;
+    }
+    if (done || tau > HARM_MAX_LAG + 1) {
+        g_harm_job.owner = 0;
+        harm_track_finish(P, best_tau, found_thresh, best_cmndf,
+                          g_harm_job.key, g_harm_job.scale, g_harm_job.iv);
+    } else {
+        g_harm_job.tau          = tau;
+        g_harm_job.run_sum      = run_sum;
+        g_harm_job.best_tau     = best_tau;
+        g_harm_job.best_cmndf   = best_cmndf;
+        g_harm_job.found_thresh = found_thresh;
+        g_harm_job.prev_cmndf   = prev_cmndf;
+    }
+}
+#else
+__attribute__((optimize("Os")))
 static void harm_track_update(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t scale, uint8_t iv) {
     const int n_win = HARM_W + HARM_MAX_LAG + 2;
     uint32_t start = wr - (uint32_t)(n_win * 4);
@@ -1529,63 +1734,9 @@ static void harm_track_update(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t
         prev_cmndf = cmndf;
     }
 
-    if (best_tau < HARM_MIN_LAG || (!found_thresh && best_cmndf > 0.30f)) return;
-
-    float tau_f = (float)best_tau;
-    float d0 = g_harm_d[best_tau - 1];
-    float d1 = g_harm_d[best_tau];
-    float d2 = g_harm_d[best_tau + 1];
-    float denom = 2.0f * (d0 - 2.0f * d1 + d2);
-    if (f_abs(denom) > 1e-9f) {
-        float delta = (d0 - d2) / denom;
-        if (delta > -0.5f && delta < 0.5f) tau_f += delta;
-    }
-
-    float freq = 12000.0f / tau_f;
-    if (freq < 75.0f || freq > 1400.0f) return;
-    float midi_f = 69.0f + 12.0f * fast_log2(freq * (1.0f / 440.0f));
-    int midi = (int)(midi_f + ((midi_f >= 0.0f) ? 0.5f : -0.5f));
-
-    int pc = (midi - (int)key) % 12;
-    if (pc < 0) pc += 12;
-
-    int len = (scale == 5u) ? 5 : 7;
-    const uint8_t *sc = k_harm_scales[scale];
-    int deg = 0;
-    int best_dist = 99;
-    for (int i = 0; i < len; i++) {
-        int dist = pc - (int)sc[i];
-        if (dist < 0) dist = -dist;
-        if (dist < best_dist) {
-            best_dist = dist;
-            deg = i;
-        }
-    }
-
-    int step = (scale == 5u) ? (int)k_harm_steps5[iv] : (int)k_harm_steps7[iv];
-    int tgt_deg = deg + step;
-    int oct = 0;
-    while (tgt_deg < 0)    { tgt_deg += len; oct--; }
-    while (tgt_deg >= len) { tgt_deg -= len; oct++; }
-    int semi = (int)sc[tgt_deg] + oct * 12 - pc;
-    if (semi < -12) semi = -12;
-    if (semi >  12) semi =  12;
-
-    uint16_t cfg_sig = (uint16_t)((key & 0x0Fu) | ((scale & 0x0Fu) << 4) | ((iv & 0x0Fu) << 8));
-    if (cfg_sig != P->harm_last_cfg) {
-        P->harm_last_cfg  = cfg_sig;
-        P->harm_cand_semi = (int8_t)semi;
-        P->harm_cand_cnt  = 2u;
-    } else if (semi == (int)P->harm_cand_semi) {
-        if (P->harm_cand_cnt < 4u) P->harm_cand_cnt++;
-    } else {
-        P->harm_cand_semi = (int8_t)semi;
-        P->harm_cand_cnt  = 1u;
-    }
-    if (P->harm_cand_cnt >= 2u) {
-        P->harm_target = fast_exp2((float)semi * (1.0f / 12.0f));
-    }
+    harm_track_finish(P, best_tau, found_thresh, best_cmndf, key, scale, iv);
 }
+#endif
 
 /* ----------------------------------------------------------------------------
  * 9. PITCH / OCTAVE (model: 0=Octave Down, 1=Octave Up / 12-String, 2=Organ -1/+1,
@@ -1670,6 +1821,9 @@ void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[D
     float lpr = P->lp_r;
 
     if (m != 4u) P->whammy_inited = 0u;
+#if DSP_BLOCK_SIZE <= 12
+    if (m != 6u && g_harm_job.owner == P) g_harm_job.owner = 0;
+#endif
     if (m == 7u) {
         if (ext_itcm_ready()) pitch_glide_block(P, l, r, b); /* without the cold blob's ITCM part: dry */
         return;
@@ -1773,9 +1927,17 @@ void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[D
             wr++;
         }
         lpr = lpl;
+#if DSP_BLOCK_SIZE <= 12
+        if ((P->harm_tick++ & (8u * DSP_BLK_PER_MS - 1u)) == 0u) {
+            harm_track_start(P, wr, key, scale, iv);
+        } else if (g_harm_job.owner == P) {
+            harm_track_step(P);
+        }
+#else
         if ((P->harm_tick++ & (8u * DSP_BLK_PER_MS - 1u)) == 0u) {
             harm_track_update(P, wr, key, scale, iv);
         }
+#endif
     } else {
         /* m=0: Octave Down (0.5x), m=1: Octave Up / 12-String (2.0x),
          * m=4: Continuous Whammy Pitch Shift (-12.0..0.0..+12.0 st, slewed for expression pedals) */
@@ -2948,7 +3110,7 @@ void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOC
         }
         duck_step = (duck_tgt - duck_g) * (1.0f / (float)DSP_BLOCK_SIZE);
     } else if (duck_g < 0.9999f) {
-        D->duck_env *= (DSP_BLOCK_SIZE == 24) ? 0.9487f : 0.9f;
+        D->duck_env *= (DSP_BLOCK_SIZE <= 12) ? 0.97400f : (DSP_BLOCK_SIZE == 24) ? 0.9487f : 0.9f;
         duck_step = (1.0f - duck_g) * (1.0f / (float)DSP_BLOCK_SIZE);
     } else {
         D->duck_env = 0.0f;

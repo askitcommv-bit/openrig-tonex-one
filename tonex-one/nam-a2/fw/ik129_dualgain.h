@@ -15,9 +15,13 @@
 
 #include "hdr_adc.h"
 
+#ifndef IK129_DG_CAL_SAMPLES
 #define IK129_DG_CAL_SAMPLES 24000u  /* 0.5 s of usable samples at 48 kHz */
+#endif
 #define IK129_DG_CAL_MIN     0.10f   /* high-gain channel: usable from here up to HDR_ADC_LO */
+#ifndef IK129_DG_CAL_HOLDOFF
 #define IK129_DG_CAL_HOLDOFF 2400u   /* 50 ms pause after it was above HDR_ADC_HI */
+#endif
 #define IK129_DG_GAIN_MIN    5.0f    /* +14 dB */
 #define IK129_DG_GAIN_MAX    20.0f   /* +26 dB */
 #define IK129_DG_CORR2_MIN   0.99f   /* squared correlation of the two channels */

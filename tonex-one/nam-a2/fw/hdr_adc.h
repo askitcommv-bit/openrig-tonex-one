@@ -54,7 +54,9 @@
 #define HDR_ADC_LO       0.65f          /* 100% normalized ADC2 (L) below this peak level */
 #define HDR_ADC_HI       0.90f          /* 100% aligned ADC1 (R) above this peak level (below 0.97 linear ceiling) */
 #define HDR_ADC_ENV_CAP  1.65f          /* caps release hold to ~25 ms after a full-scale transient */
+#ifndef HDR_ADC_RELEASE
 #define HDR_ADC_RELEASE  0.9995f        /* exp(-1/(0.042*48000)) -> ~42 ms time constant */
+#endif
 
 typedef struct {
     float env;

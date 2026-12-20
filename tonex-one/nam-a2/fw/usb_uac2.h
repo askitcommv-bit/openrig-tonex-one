@@ -10,11 +10,18 @@
  * Layout and timing are in usb_uac2.c. */
 
 #include <stdint.h>
+#include "dsp_block.h"
 #include "usb_dev.h"
 #include "cold.h"
 
-/* UAC2 playback (OUT) ring target fill in 48 kHz frames (1.25 ms); DSP primes half a block higher. */
+/* UAC2 ring targets in 48 kHz frames; DSP primes OUT half a block above target. */
+#if DSP_BLOCK_SIZE <= 12
+#define USB_UAC2_IN_TARGET_FRAMES  36u
+#define USB_UAC2_OUT_TARGET_FRAMES 36u
+#else
+#define USB_UAC2_IN_TARGET_FRAMES  72u
 #define USB_UAC2_OUT_TARGET_FRAMES 60u
+#endif
 
 /* ---- Descriptors (usb_dev.c serves them; SDRAM) ---- */
 COLD_TEXT const uint8_t *usb_uac2_device_desc(uint32_t *len);

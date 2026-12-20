@@ -51,11 +51,12 @@ static int g_fails  = 0;
 } while (0)
 
 static void test_inc_accuracy(void) {
+    const double max_ppm = (DSP_BLOCK_SIZE <= 12) ? 18.0 : 10.0;
     for (uint32_t bpm = 400u; bpm <= 2400u; bpm += 10u) {
         uint32_t inc = beat_clock_inc((uint16_t)bpm);
         double exact = ((double)bpm * (double)DSP_BLOCK_SIZE * 4294967296.0) / 691200000.0;
         double err_ppm = fabs((double)inc - exact) / exact * 1e6;
-        CHECK(err_ppm < 10.0, "beat_clock_inc within 10 ppm");
+        CHECK(fabs((double)inc - exact) <= 0.500001 && err_ppm < max_ppm, "beat_clock_inc nearest-int within ppm bound");
     }
     const uint8_t divs[6] = {
         TEMPO_QUARTER, TEMPO_DOTTED8, TEMPO_EIGHTH, TEMPO_TRIPLET8, TEMPO_HALF, TEMPO_SIXTEENTH

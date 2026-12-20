@@ -1,3 +1,24 @@
+#ifndef CODEC_OSR
+#define CODEC_OSR 1u
+#endif
+#ifndef CODEC_HIIR_ORDER
+#define CODEC_HIIR_ORDER 6u
+#endif
+
+#if CODEC_OSR == 4u
+#define HDR_ADC_RELEASE      0.999875f
+#define IK129_DG_CAL_SAMPLES 96000u
+#define IK129_DG_CAL_HOLDOFF 9600u
+#define DC_BLK_R             0.9995f
+#elif CODEC_OSR == 2u
+#define HDR_ADC_RELEASE      0.99975f
+#define IK129_DG_CAL_SAMPLES 48000u
+#define IK129_DG_CAL_HOLDOFF 4800u
+#define DC_BLK_R             0.999f
+#else
+#define DC_BLK_R             0.998f
+#endif
+
 #include "codec.h"
 #include "codec_ring_guard.h"
 #include "cold.h"
@@ -16,15 +37,27 @@ extern void *memset(void *dst, int c, size_t n);
 #define CODEC_USE_EDMA 1
 #endif
 
+#if CODEC_USE_EDMA
 #define HW_RING_FRAMES       256u
+#elif CODEC_OSR >= 2u
+#define HW_RING_FRAMES       512u
+#else
+#define HW_RING_FRAMES       256u
+#endif
 #define HW_RING_MASK         (HW_RING_FRAMES - 1u)
-#if DSP_BLOCK_SIZE == 24
-#define HW_TX_TARGET_FRAMES  72u
+#ifndef HW_TX_TARGET_FRAMES
+#if DSP_BLOCK_SIZE <= 24
+#define HW_TX_TARGET_FRAMES  ((uint32_t)(DSP_BLOCK_SIZE * 3u))
 #else
 #define HW_TX_TARGET_FRAMES  88u
 #endif
+#endif
+#define HW_TX_TARGET_HW      (HW_TX_TARGET_FRAMES * (uint32_t)CODEC_OSR)
+#ifndef HW_RX_WM
+#define HW_RX_WM             ((uint32_t)(CODEC_OSR * 2u - 1u))
+#endif
 #ifndef HW_TX_FIFO_MAX_WORDS
-#define HW_TX_FIFO_MAX_WORDS 2u
+#define HW_TX_FIFO_MAX_WORDS ((uint32_t)(CODEC_OSR * 2u))
 #endif
 
 #define IK129_PCM186X_ADDR 0x4Au
@@ -63,6 +96,100 @@ static volatile int32_t g_tx_vol_q15 __attribute__((section(".dtcm"))) = 0x8000;
 static float g_dc_xl1 = 0.0f, g_dc_yl1 = 0.0f;
 static float g_dc_xr1 = 0.0f, g_dc_yr1 = 0.0f;
 static ik129_dualgain_t g_dualgain;
+
+#if CODEC_OSR >= 2u
+typedef struct { float z; } ap1_t;
+
+static inline __attribute__((always_inline)) float ap1_step(ap1_t *s, float c, float x) {
+    float y = s->z + c * x;
+    s->z = x - c * y;
+    return y;
+}
+
+typedef struct { ap1_t a0[3]; ap1_t a1[3]; } hiir_s1_t;
+static hiir_s1_t g_rx_s1   __attribute__((section(".dtcm")));
+static hiir_s1_t g_tx_s1_l __attribute__((section(".dtcm")));
+static hiir_s1_t g_tx_s1_r __attribute__((section(".dtcm")));
+
+static inline float hiir_s1_dec(hiir_s1_t *s, float x_even, float x_odd) {
+#if CODEC_HIIR_ORDER == 5u
+    float v0 = ap1_step(&s->a0[0], 0.0610907f, x_odd);
+    v0 = ap1_step(&s->a0[1], 0.4304638f, v0);
+    v0 = ap1_step(&s->a0[2], 0.8766567f, v0);
+    float v1 = ap1_step(&s->a1[0], 0.2210652f, x_even);
+    v1 = ap1_step(&s->a1[1], 0.6509648f, v1);
+    return 0.5f * (v0 + v1);
+#else
+    float v0 = ap1_step(&s->a0[0], 0.0441819f, x_odd);
+    v0 = ap1_step(&s->a0[1], 0.3307442f, v0);
+    v0 = ap1_step(&s->a0[2], 0.7020529f, v0);
+    float v1 = ap1_step(&s->a1[0], 0.1641889f, x_even);
+    v1 = ap1_step(&s->a1[1], 0.5150869f, v1);
+    v1 = ap1_step(&s->a1[2], 0.8948896f, v1);
+    return 0.5f * (v0 + v1);
+#endif
+}
+
+static inline void hiir_s1_int(hiir_s1_t *s, float x, float *y_even, float *y_odd) {
+#if CODEC_HIIR_ORDER == 5u
+    float v0 = ap1_step(&s->a0[0], 0.0610907f, x);
+    v0 = ap1_step(&s->a0[1], 0.4304638f, v0);
+    v0 = ap1_step(&s->a0[2], 0.8766567f, v0);
+    float v1 = ap1_step(&s->a1[0], 0.2210652f, x);
+    v1 = ap1_step(&s->a1[1], 0.6509648f, v1);
+    *y_even = v0;
+    *y_odd = v1;
+#else
+    float v0 = ap1_step(&s->a0[0], 0.0441819f, x);
+    v0 = ap1_step(&s->a0[1], 0.3307442f, v0);
+    v0 = ap1_step(&s->a0[2], 0.7020529f, v0);
+    float v1 = ap1_step(&s->a1[0], 0.1641889f, x);
+    v1 = ap1_step(&s->a1[1], 0.5150869f, v1);
+    v1 = ap1_step(&s->a1[2], 0.8948896f, v1);
+    *y_even = v0;
+    *y_odd = v1;
+#endif
+}
+
+#if CODEC_OSR == 4u
+typedef struct { ap1_t a0[2]; ap1_t a1[2]; } hiir_s2_t;
+static hiir_s2_t g_rx_s2   __attribute__((section(".dtcm")));
+static hiir_s2_t g_tx_s2_l __attribute__((section(".dtcm")));
+static hiir_s2_t g_tx_s2_r __attribute__((section(".dtcm")));
+
+static inline float hiir_s2_dec(hiir_s2_t *s, float x_even, float x_odd) {
+#if CODEC_HIIR_ORDER == 5u
+    float v0 = ap1_step(&s->a0[0], 0.0792218f, x_odd);
+    v0 = ap1_step(&s->a0[1], 0.7050347f, v0);
+    float v1 = ap1_step(&s->a1[0], 0.3097571f, x_even);
+    return 0.5f * (v0 + v1);
+#else
+    float v0 = ap1_step(&s->a0[0], 0.0481486f, x_odd);
+    v0 = ap1_step(&s->a0[1], 0.4203417f, v0);
+    float v1 = ap1_step(&s->a1[0], 0.1891165f, x_even);
+    v1 = ap1_step(&s->a1[1], 0.7630743f, v1);
+    return 0.5f * (v0 + v1);
+#endif
+}
+
+static inline void hiir_s2_int(hiir_s2_t *s, float x, float *y_even, float *y_odd) {
+#if CODEC_HIIR_ORDER == 5u
+    float v0 = ap1_step(&s->a0[0], 0.0792218f, x);
+    v0 = ap1_step(&s->a0[1], 0.7050347f, v0);
+    float v1 = ap1_step(&s->a1[0], 0.3097571f, x);
+    *y_even = v0;
+    *y_odd = v1;
+#else
+    float v0 = ap1_step(&s->a0[0], 0.0481486f, x);
+    v0 = ap1_step(&s->a0[1], 0.4203417f, v0);
+    float v1 = ap1_step(&s->a1[0], 0.1891165f, x);
+    v1 = ap1_step(&s->a1[1], 0.7630743f, v1);
+    *y_even = v0;
+    *y_odd = v1;
+#endif
+}
+#endif
+#endif
 
 /* 0..+12.0 dB in 0.5 dB steps for OpenRig HP boost on ik129. */
 static const float k_ik129_boost_lin[25] = {
@@ -192,8 +319,8 @@ static int ik129_mcp4451_write(uint8_t ch, uint8_t val) {
     return ik129_lpi2c_write_reg(&IMXRT_LPI2C3, IK129_MCP4451_ADDR, (uint8_t)(reg_map[ch] << 4), val);
 }
 
-static inline int32_t next_tri_440(uint32_t *phase_ptr) {
-    uint32_t ph = *phase_ptr + 39370534u;
+static inline int32_t next_tri_440(uint32_t *phase_ptr, uint32_t inc) {
+    uint32_t ph = *phase_ptr + inc;
     *phase_ptr = ph;
     int32_t tri = (int32_t)(ph >> 1);
     if (ph & 0x80000000u) tri = 0x7FFFFFFF - tri;
@@ -201,13 +328,13 @@ static inline int32_t next_tri_440(uint32_t *phase_ptr) {
     return (tri >> 1) * 3;
 }
 
-/* SAI1 transport for ik129 (48 kHz 2x32-bit Stereo I2S):
+/* SAI1 ISR for ik129 (48 kHz 2x32-bit Stereo I2S, I-cached OCRAM2):
  * RX Slot 0 is the low-gain guitar input; Slot 1 is the same signal hotter (+20.8 dB measured on one unit).
- * TX drives all 4 lanes in lockstep (B0_12 = Main Out / Headphone DAC) via linked eDMA Ch 1..4 (0 ISR). */
+ * TX writes all 4 lanes in lockstep (B0_12 = Main Out / Headphone DAC). */
 #if CODEC_USE_EDMA
 _Static_assert((HW_RING_FRAMES & (HW_RING_FRAMES - 1u)) == 0u, "HW_RING_FRAMES must be power of 2");
 _Static_assert(HW_RING_FRAMES <= 256u, "eDMA CITER is 9-bit and ring mask assumes <= 256");
-_Static_assert(HW_TX_TARGET_FRAMES + (uint32_t)DSP_BLOCK_SIZE < HW_RING_FRAMES, "TX target + block exceeds eDMA ring");
+_Static_assert(HW_TX_TARGET_HW + (uint32_t)DSP_BLOCK_SIZE * (uint32_t)CODEC_OSR < HW_RING_FRAMES, "TX target + block exceeds eDMA ring");
 static inline __attribute__((always_inline)) void codec_sync_dma(void) {
     uint32_t rx_pos = (((uintptr_t)DMA_TCD0_DADDR - (uintptr_t)g_dma_rx) >> 3) & HW_RING_MASK;
     uint32_t tx_pos = (((uintptr_t)DMA_TCD1_SADDR - (uintptr_t)g_dma_tx) >> 3) & HW_RING_MASK;
@@ -268,13 +395,13 @@ static void sai1_isr(void) {
         g_cstats.rx_frames++;
     }
 
-    for (int iter = 0; iter < 12; iter++) {
+    for (int iter = 0; iter < 16; iter++) {
         uint32_t tfr = I2S1_TFR1;
         uint32_t used = ((tfr >> 16) - tfr) & 0x3Fu;
         if (used > HW_TX_FIFO_MAX_WORDS) break;
         int32_t sl = 0, sr = 0;
         if (g_test_tone_mode >= 3u && g_test_tone_mode <= 8u) {
-            int32_t tri = tx_scale(next_tri_440(&g_isr_phase));
+            int32_t tri = tx_scale(next_tri_440(&g_isr_phase, 39370534u / (uint32_t)CODEC_OSR));
             sl = tri; sr = tri;
             if (g_test_tone_mode == 4u || g_test_tone_mode == 8u) { sr = 0; }
             else if (g_test_tone_mode == 7u)                      { sl = 0; }
@@ -311,7 +438,7 @@ static __attribute__((noinline)) void codec_reset_rings(void) {
     memset(g_hw_tx_r, 0, sizeof(g_hw_tx_r));
 #endif
     g_hw_rx_rd = g_hw_rx_wr;
-    g_hw_tx_wr = g_hw_tx_rd + HW_TX_TARGET_FRAMES;
+    g_hw_tx_wr = g_hw_tx_rd + HW_TX_TARGET_HW;
     g_cstats.rx_overruns = 0;
     g_cstats.tx_underruns = 0;
     g_cstats.last_adc_l_pk = 0;
@@ -325,6 +452,16 @@ int codec_init(void) {
     g_hw_tx_wr = g_hw_tx_rd = 0;
     g_dc_xl1 = g_dc_yl1 = g_dc_xr1 = g_dc_yr1 = 0.0f;
     ik129_dualgain_reset(&g_dualgain);
+#if CODEC_OSR >= 2u
+    memset(&g_rx_s1, 0, sizeof(g_rx_s1));
+    memset(&g_tx_s1_l, 0, sizeof(g_tx_s1_l));
+    memset(&g_tx_s1_r, 0, sizeof(g_tx_s1_r));
+#if CODEC_OSR == 4u
+    memset(&g_rx_s2, 0, sizeof(g_rx_s2));
+    memset(&g_tx_s2_l, 0, sizeof(g_tx_s2_l));
+    memset(&g_tx_s2_r, 0, sizeof(g_tx_s2_r));
+#endif
+#endif
     g_tx_vol_q15 = 0x8000;
     g_ik129_boost_gain = 1.0f;
     g_ik129_adc_pad  = 0xFFu;
@@ -363,7 +500,13 @@ int codec_init(void) {
         }
     }
     CCM_CSCMR1 = (CCM_CSCMR1 & ~CCM_CSCMR1_SAI1_CLK_SEL_MASK) | CCM_CSCMR1_SAI1_CLK_SEL(2);
-    CCM_CS1CDR = (CCM_CS1CDR & ~0x1FFu) | (7u << 6) | 15u;
+#if CODEC_OSR == 4u
+    CCM_CS1CDR = (CCM_CS1CDR & ~0x1FFu) | (7u << 6) | 3u;   /* 24.576 MHz (128 fS @ 192 kHz) */
+#elif CODEC_OSR == 2u
+    CCM_CS1CDR = (CCM_CS1CDR & ~0x1FFu) | (7u << 6) | 7u;   /* 12.288 MHz (128 fS @ 96 kHz) */
+#else
+    CCM_CS1CDR = (CCM_CS1CDR & ~0x1FFu) | (7u << 6) | 15u;  /* 6.144 MHz (128 fS @ 48 kHz) */
+#endif
     IOMUXC_GPR_GPR1 |= (1u << 19);
 
     I2S1_TCSR = 0; I2S1_RCSR = 0;
@@ -384,7 +527,11 @@ int codec_init(void) {
     IOMUXC_SAI1_RX_SYNC_SELECT_INPUT  = 2u;
     IOMUXC_SAI1_RX_DATA0_SELECT_INPUT = 2u;
 
-    I2S1_RCR1 = 1u;
+#if CODEC_USE_EDMA
+    I2S1_RCR1 = 1u; /* trigger eDMA ch0 whenever >= 2 words (1 stereo frame) arrive in RX FIFO */
+#else
+    I2S1_RCR1 = HW_RX_WM;
+#endif
     I2S1_RCR2 = I2S_RCR2_SYNC(0) | I2S_RCR2_MSEL(1) | I2S_RCR2_BCP | I2S_RCR2_BCD | I2S_RCR2_DIV(0);
     I2S1_RCR3 = I2S_RCR3_RCE;
     I2S1_RCR4 = I2S_RCR4_FCONT | I2S_RCR4_FRSZ(1) | I2S_RCR4_SYWD(31) | I2S_RCR4_MF | I2S_RCR4_FSE | I2S_RCR4_FSP | I2S_RCR4_FSD;
@@ -392,12 +539,14 @@ int codec_init(void) {
     I2S1_RMR  = 0u;
 
 #if CODEC_USE_EDMA
-    I2S1_TCR1 = 2u; /* trigger eDMA ch1 whenever TX FIFO <= 2 words (keeps FIFO at 2..4 words = 1..2 frames) */
+    I2S1_TCR1 = 2u; /* trigger eDMA ch1 whenever TX FIFO <= 2 words (keeps FIFO at 2..4 words = 1..2 frames @ 192 kHz) */
+    I2S1_TCR2 = I2S_TCR2_SYNC(1) | I2S_TCR2_BCP;
+    I2S1_TCR3 = (0x0Fu << 16); /* all 4 TX lanes via linked eDMA Ch 1->2->3->4 (Main Out + Headphone Out) */
 #else
     I2S1_TCR1 = 16u;
-#endif
     I2S1_TCR2 = I2S_TCR2_SYNC(1) | I2S_TCR2_BCP;
     I2S1_TCR3 = (0x0Fu << 16);
+#endif
     I2S1_TCR4 = I2S_TCR4_FCONT | I2S_TCR4_FRSZ(1) | I2S_TCR4_SYWD(31) | I2S_TCR4_MF | I2S_TCR4_FSE | I2S_TCR4_FSP;
     I2S1_TCR5 = I2S_TCR5_WNW(31) | I2S_TCR5_W0W(31) | I2S_TCR5_FBT(31);
     I2S1_TMR  = 0u;
@@ -441,7 +590,7 @@ int codec_init(void) {
     memset(g_dma_rx, 0, sizeof(g_dma_rx));
     memset(g_dma_tx, 0, sizeof(g_dma_tx));
     g_hw_rx_wr = 0; g_hw_rx_rd = 0;
-    g_hw_tx_rd = 0; g_hw_tx_wr = HW_TX_TARGET_FRAMES;
+    g_hw_tx_rd = 0; g_hw_tx_wr = HW_TX_TARGET_HW;
 
     CCM_CCGR5 |= CCM_CCGR5_DMA(CCM_CCGR_ON);
     /* Grant eDMA (bus master 2) full trusted/buffered privilege across all AIPS bridges (SAI1 is on AIPSTZ4). */
@@ -452,8 +601,12 @@ int codec_init(void) {
     AIPSTZ4_OPACR  = 0u; AIPSTZ4_OPACR1 = 0u; AIPSTZ4_OPACR2 = 0u;
     AIPSTZ4_OPACR3 = 0u; AIPSTZ4_OPACR4 = 0u;
 
+    DMA_CERQ = DMA_CERQ_CERQ(0);
+    DMA_CERQ = DMA_CERQ_CERQ(1);
+    DMA_CERQ = DMA_CERQ_CERQ(2);
+    DMA_CERQ = DMA_CERQ_CERQ(3);
+    DMA_CERQ = DMA_CERQ_CERQ(4);
     for (uint32_t ch = 0; ch < 5u; ch++) {
-        DMA_CERQ = DMA_CERQ_CERQ(ch);
         DMA_CERR = DMA_CERR_CERR(ch);
         DMA_CDNE = DMA_CDNE_CDNE(ch);
     }
@@ -462,8 +615,8 @@ int codec_init(void) {
     DMAMUX_CHCFG2 = 0u;
     DMAMUX_CHCFG3 = 0u;
     DMAMUX_CHCFG4 = 0u;
-    /* Fixed priority (ERCA=0): DCHPRI[n]=n gives Ch4 > Ch3 > Ch2 > Ch1 > Ch0 so the linked
-     * TX chain Ch1->Ch2->Ch3->Ch4 always finishes all 4 TDR lanes before Ch1 can re-arbitrate. */
+    /* Fixed priority (ERCA=0): reset default DCHPRI[n]=n gives Ch4 > Ch3 > Ch2 > Ch1 > Ch0 so
+     * linked TX chain Ch1->Ch2->Ch3->Ch4 always finishes all 4 TDR lanes before Ch1 can re-arbitrate. */
     DMA_DCHPRI0  = 0u;  DMA_DCHPRI1  = 1u;  DMA_DCHPRI2  = 2u;  DMA_DCHPRI3  = 3u;
     DMA_DCHPRI4  = 4u;  DMA_DCHPRI5  = 5u;  DMA_DCHPRI6  = 6u;  DMA_DCHPRI7  = 7u;
     DMA_DCHPRI8  = 8u;  DMA_DCHPRI9  = 9u;  DMA_DCHPRI10 = 10u; DMA_DCHPRI11 = 11u;
@@ -585,7 +738,13 @@ void codec_unmute(void) {
     /* Wait past PCM1789 reset release (3846 SCKI = 0.63 ms @ 6.144 MHz), then force SRDA=Single
      * so 128 fS keeps the 19/fS quad filter with x64 modulator OSR (20 kHz noise-free BW). */
     board_delay_ms(10);
-    (void)ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM1789_ADDR, 0x10u, 0xC1u);
+#if CODEC_OSR == 4u
+    (void)ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM1789_ADDR, 0x10u, 0xC3u); /* SRDA=Quad */
+#elif CODEC_OSR == 2u
+    (void)ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM1789_ADDR, 0x10u, 0xC2u); /* SRDA=Dual */
+#else
+    (void)ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM1789_ADDR, 0x10u, 0xC1u); /* SRDA=Single */
+#endif
     codec_reset_rings();
     GPIO1_DR &= ~(1u << 3);
 }
@@ -603,52 +762,112 @@ uint32_t codec_rx_available(void) {
     if (g_edma_paused) return 0u;
     codec_sync_dma();
 #endif
-    return g_hw_rx_wr - g_hw_rx_rd;
+    return (g_hw_rx_wr - g_hw_rx_rd) / (uint32_t)CODEC_OSR;
 }
 
-void codec_read_48(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
+static inline __attribute__((always_inline)) float rx_step_sample(
+    int32_t il, int32_t ir, int32_t *pk_l, int32_t *pk_r,
+    float *xl1, float *yl1, float *xr1, float *yr1) {
     static const float SCALE = 1.0f / 2147483648.0f;
+    int32_t al = (il < 0) ? ~il : il;
+    int32_t ar = (ir < 0) ? ~ir : ir;
+    if (al > *pk_l) *pk_l = al;
+    if (ar > *pk_r) *pk_r = ar;
+    float fl = (float)il * SCALE;
+    float fr = (float)ir * SCALE;
+    float yl = fl - *xl1 + DC_BLK_R * (*yl1);
+    *xl1 = fl; *yl1 = yl;
+    float yr = fr - *xr1 + DC_BLK_R * (*yr1);
+    *xr1 = fr; *yr1 = yr;
+    return ik129_dualgain_step(&g_dualgain, yl, yr);
+}
+
+static inline __attribute__((always_inline)) float rx_pop_merged(
+    uint32_t *rd_p, uint32_t wr, int32_t *pk_l, int32_t *pk_r,
+    float *xl1, float *yl1, float *xr1, float *yr1) {
+    uint32_t rd = *rd_p;
+    int32_t il = 0, ir = 0;
+    if (wr != rd) {
+        uint32_t idx = rd & HW_RING_MASK;
+#if CODEC_USE_EDMA
+        il = g_dma_rx[idx * 2u];
+        ir = g_dma_rx[idx * 2u + 1u];
+#else
+        il = g_hw_rx_l[idx];
+        ir = g_hw_rx_r[idx];
+#endif
+        *rd_p = rd + 1u;
+    }
+    return rx_step_sample(il, ir, pk_l, pk_r, xl1, yl1, xr1, yr1);
+}
+
+__attribute__((section(".itcm"), optimize("O2", "fast-math")))
+void codec_read_48(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
 #if CODEC_USE_EDMA
     codec_sync_dma();
 #endif
     uint32_t wr = g_hw_rx_wr;
     uint32_t rd = g_hw_rx_rd;
-    uint32_t avail = wr - rd;
+    uint32_t avail = (wr - rd) / (uint32_t)CODEC_OSR;
     int32_t tx_diff = (int32_t)(g_hw_tx_wr - g_hw_tx_rd);
-    uint32_t tx_used = (tx_diff > 0) ? (uint32_t)tx_diff : 0u;
+    uint32_t tx_used = (tx_diff > 0) ? (((uint32_t)tx_diff + (uint32_t)CODEC_OSR - 1u) / (uint32_t)CODEC_OSR) : 0u;
     if (codec_rx_should_trim(avail, tx_used, (uint32_t)DSP_BLOCK_SIZE, HW_TX_TARGET_FRAMES)) {
-        rd = wr - (uint32_t)DSP_BLOCK_SIZE;
+        rd = wr - (uint32_t)DSP_BLOCK_SIZE * (uint32_t)CODEC_OSR;
     }
 
     float xl1 = g_dc_xl1, yl1 = g_dc_yl1;
     float xr1 = g_dc_xr1, yr1 = g_dc_yr1;
     int32_t pk_l = g_cstats.last_adc_l_pk;
     int32_t pk_r = g_cstats.last_adc_r_pk;
-    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        int32_t il = 0, ir = 0;
-        if (wr != rd) {
+#if CODEC_USE_EDMA && (CODEC_OSR == 4u)
+    if ((uint32_t)(wr - rd) >= (uint32_t)DSP_BLOCK_SIZE * 4u) {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             uint32_t idx = rd & HW_RING_MASK;
-#if CODEC_USE_EDMA
-            il = g_dma_rx[idx * 2u];
-            ir = g_dma_rx[idx * 2u + 1u];
-            int32_t al = (il < 0) ? ~il : il;
-            int32_t ar = (ir < 0) ? ~ir : ir;
-            if (al > pk_l) pk_l = al;
-            if (ar > pk_r) pk_r = ar;
-#else
-            il = g_hw_rx_l[idx];
-            ir = g_hw_rx_r[idx];
-#endif
-            rd++;
+            int32_t s0l, s0r, s1l, s1r, s2l, s2r, s3l, s3r;
+            if (idx <= HW_RING_FRAMES - 4u) {
+                const int32_t *p = &g_dma_rx[idx * 2u];
+                s0l = p[0]; s0r = p[1]; s1l = p[2]; s1r = p[3];
+                s2l = p[4]; s2r = p[5]; s3l = p[6]; s3r = p[7];
+            } else {
+                uint32_t i1 = (idx + 1u) & HW_RING_MASK;
+                uint32_t i2 = (idx + 2u) & HW_RING_MASK;
+                uint32_t i3 = (idx + 3u) & HW_RING_MASK;
+                s0l = g_dma_rx[idx * 2u]; s0r = g_dma_rx[idx * 2u + 1u];
+                s1l = g_dma_rx[i1  * 2u]; s1r = g_dma_rx[i1  * 2u + 1u];
+                s2l = g_dma_rx[i2  * 2u]; s2r = g_dma_rx[i2  * 2u + 1u];
+                s3l = g_dma_rx[i3  * 2u]; s3r = g_dma_rx[i3  * 2u + 1u];
+            }
+            rd += 4u;
+            float x0 = rx_step_sample(s0l, s0r, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
+            float x1 = rx_step_sample(s1l, s1r, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
+            float x2 = rx_step_sample(s2l, s2r, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
+            float x3 = rx_step_sample(s3l, s3r, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
+            float m0 = hiir_s2_dec(&g_rx_s2, x0, x1);
+            float m1 = hiir_s2_dec(&g_rx_s2, x2, x3);
+            out_l[i] = out_r[i] = hiir_s1_dec(&g_rx_s1, m0, m1);
         }
-        float fl = (float)il * SCALE;
-        float fr = (float)ir * SCALE;
-        float yl = fl - xl1 + 0.998f * yl1;
-        xl1 = fl; yl1 = yl;
-        float yr = fr - xr1 + 0.998f * yr1;
-        xr1 = fr; yr1 = yr;
-        out_l[i] = out_r[i] = ik129_dualgain_step(&g_dualgain, yl, yr);
+    } else
+#endif
+    {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+#if CODEC_OSR == 4u
+            float x0 = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
+            float x1 = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
+            float x2 = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
+            float x3 = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
+            float m0 = hiir_s2_dec(&g_rx_s2, x0, x1);
+            float m1 = hiir_s2_dec(&g_rx_s2, x2, x3);
+            out_l[i] = out_r[i] = hiir_s1_dec(&g_rx_s1, m0, m1);
+#elif CODEC_OSR == 2u
+            float x0 = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
+            float x1 = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
+            out_l[i] = out_r[i] = hiir_s1_dec(&g_rx_s1, x0, x1);
+#else
+            out_l[i] = out_r[i] = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
+#endif
+        }
     }
+    __asm__ volatile("dmb" ::: "memory");
     g_hw_rx_rd = rd;
     g_cstats.last_adc_l_pk = pk_l;
     g_cstats.last_adc_r_pk = pk_r;
@@ -656,13 +875,13 @@ void codec_read_48(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
     g_dc_xr1 = xr1; g_dc_yr1 = yr1;
 }
 
-static inline int32_t float_to_i32_dac(float x) {
+static inline __attribute__((always_inline)) int32_t float_to_i32_dac(float x) {
     if (x > 0.999f)  x = 0.999f;
     if (x < -0.999f) x = -0.999f;
     return (int32_t)(x * 2147000000.0f);
 }
 
-static inline void tx_push_hw(uint32_t *wr, int32_t sl, int32_t sr) {
+static inline __attribute__((always_inline)) void tx_push_hw(uint32_t *wr, int32_t sl, int32_t sr) {
     uint32_t idx = (*wr) & HW_RING_MASK;
 #if CODEC_USE_EDMA
     g_dma_tx[idx * 2u]      = sl;
@@ -674,6 +893,7 @@ static inline void tx_push_hw(uint32_t *wr, int32_t sl, int32_t sr) {
     (*wr)++;
 }
 
+__attribute__((section(".itcm")))
 void codec_write_48(const float in_l[DSP_BLOCK_SIZE], const float in_r[DSP_BLOCK_SIZE]) {
 #if CODEC_USE_EDMA
     if (g_edma_paused) return;
@@ -688,40 +908,94 @@ void codec_write_48(const float in_l[DSP_BLOCK_SIZE], const float in_r[DSP_BLOCK
         wr = rd;
         tx_diff = 0;
     }
-    uint32_t used = (uint32_t)tx_diff;
+    uint32_t tx_hw = (uint32_t)tx_diff;
 #else
-    uint32_t used = wr - rd;
+    uint32_t tx_hw = wr - rd;
 #endif
-    uint32_t rx_avail = g_hw_rx_wr - g_hw_rx_rd;
+    uint32_t rx_hw = g_hw_rx_wr - g_hw_rx_rd;
+    /* Ceil tx_used so 1..3 remaining HW frames at OSR=4 never masquerade as tx_used==0 (underrun),
+     * and round pipe fill from the exact HW sum (rx_hw + tx_hw) so +/-1..2 HW DMA-skew never false-reprime. */
+    uint32_t used = (tx_hw + (uint32_t)CODEC_OSR - 1u) / (uint32_t)CODEC_OSR;
+    uint32_t rx_avail = rx_hw / (uint32_t)CODEC_OSR;
 
     uint32_t excess = codec_rx_underrun_excess(rx_avail, used, (uint32_t)DSP_BLOCK_SIZE, HW_TX_TARGET_FRAMES);
     if (excess > 0u) {
-        g_hw_rx_rd += excess;
-        rx_avail = g_hw_rx_wr - g_hw_rx_rd;
+        g_hw_rx_rd += excess * (uint32_t)CODEC_OSR;
+        rx_hw = g_hw_rx_wr - g_hw_rx_rd;
     }
 
-    uint32_t pad = codec_tx_reprime_frames(rx_avail, used, (uint32_t)DSP_BLOCK_SIZE, HW_TX_TARGET_FRAMES);
+    uint32_t pipe_frames = (rx_hw + tx_hw + ((uint32_t)CODEC_OSR >> 1)) / (uint32_t)CODEC_OSR;
+    uint32_t rx_eff = (pipe_frames > used) ? (pipe_frames - used) : 0u;
+    uint32_t pad = codec_tx_reprime_frames(rx_eff, used, (uint32_t)DSP_BLOCK_SIZE, HW_TX_TARGET_FRAMES);
     if (pad > 0u) {
-        for (uint32_t k = 0; k < pad; k++) tx_push_hw(&wr, 0, 0);
+        uint32_t pad_hw = pad * (uint32_t)CODEC_OSR;
+        for (uint32_t k = 0; k < pad_hw; k++) tx_push_hw(&wr, 0, 0);
         __asm__ volatile("dmb" ::: "memory");
         g_hw_tx_wr = wr;
-        used = (uint32_t)((int32_t)(wr - g_hw_tx_rd) > 0 ? (wr - g_hw_tx_rd) : 0u);
     }
 
-    if (used + (uint32_t)DSP_BLOCK_SIZE >= HW_RING_FRAMES) return;
+    if ((wr - rd) + (uint32_t)DSP_BLOCK_SIZE * (uint32_t)CODEC_OSR >= HW_RING_FRAMES) return;
 
     const uint8_t tt = g_test_tone_mode;
     if (tt == 1u || tt == 2u) {
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-            int32_t tri = next_tri_440(&g_wr_phase);
+            int32_t tri = next_tri_440(&g_wr_phase, 39370534u);
             if (tt == 1u) tri >>= 2;
             tri = tx_scale(tri);
-            tx_push_hw(&wr, tri, tri);
+            for (uint32_t k = 0; k < (uint32_t)CODEC_OSR; k++) tx_push_hw(&wr, tri, tri);
         }
     } else {
         const float boost = g_ik129_boost_gain;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-            tx_push_hw(&wr, float_to_i32_dac(in_l[i] * boost), float_to_i32_dac(in_r[i] * boost));
+            float fl = in_l[i] * boost;
+            float fr = in_r[i] * boost;
+#if CODEC_OSR == 4u
+            float ml0, ml1, mr0, mr1;
+            hiir_s1_int(&g_tx_s1_l, fl, &ml0, &ml1);
+            hiir_s1_int(&g_tx_s1_r, fr, &mr0, &mr1);
+            float l0, l1, r0, r1;
+#if CODEC_USE_EDMA
+            uint32_t idx = wr & HW_RING_MASK;
+            if (idx <= HW_RING_FRAMES - 4u) {
+                int32_t *q = &g_dma_tx[idx * 2u];
+                hiir_s2_int(&g_tx_s2_l, ml0, &l0, &l1);
+                hiir_s2_int(&g_tx_s2_r, mr0, &r0, &r1);
+                q[0] = float_to_i32_dac(l0); q[1] = float_to_i32_dac(r0);
+                q[2] = float_to_i32_dac(l1); q[3] = float_to_i32_dac(r1);
+                hiir_s2_int(&g_tx_s2_l, ml1, &l0, &l1);
+                hiir_s2_int(&g_tx_s2_r, mr1, &r0, &r1);
+                q[4] = float_to_i32_dac(l0); q[5] = float_to_i32_dac(r0);
+                q[6] = float_to_i32_dac(l1); q[7] = float_to_i32_dac(r1);
+                wr += 4u;
+            } else {
+                hiir_s2_int(&g_tx_s2_l, ml0, &l0, &l1);
+                hiir_s2_int(&g_tx_s2_r, mr0, &r0, &r1);
+                tx_push_hw(&wr, float_to_i32_dac(l0), float_to_i32_dac(r0));
+                tx_push_hw(&wr, float_to_i32_dac(l1), float_to_i32_dac(r1));
+                hiir_s2_int(&g_tx_s2_l, ml1, &l0, &l1);
+                hiir_s2_int(&g_tx_s2_r, mr1, &r0, &r1);
+                tx_push_hw(&wr, float_to_i32_dac(l0), float_to_i32_dac(r0));
+                tx_push_hw(&wr, float_to_i32_dac(l1), float_to_i32_dac(r1));
+            }
+#else
+            hiir_s2_int(&g_tx_s2_l, ml0, &l0, &l1);
+            hiir_s2_int(&g_tx_s2_r, mr0, &r0, &r1);
+            tx_push_hw(&wr, float_to_i32_dac(l0), float_to_i32_dac(r0));
+            tx_push_hw(&wr, float_to_i32_dac(l1), float_to_i32_dac(r1));
+            hiir_s2_int(&g_tx_s2_l, ml1, &l0, &l1);
+            hiir_s2_int(&g_tx_s2_r, mr1, &r0, &r1);
+            tx_push_hw(&wr, float_to_i32_dac(l0), float_to_i32_dac(r0));
+            tx_push_hw(&wr, float_to_i32_dac(l1), float_to_i32_dac(r1));
+#endif
+#elif CODEC_OSR == 2u
+            float l0, l1, r0, r1;
+            hiir_s1_int(&g_tx_s1_l, fl, &l0, &l1);
+            hiir_s1_int(&g_tx_s1_r, fr, &r0, &r1);
+            tx_push_hw(&wr, float_to_i32_dac(l0), float_to_i32_dac(r0));
+            tx_push_hw(&wr, float_to_i32_dac(l1), float_to_i32_dac(r1));
+#else
+            tx_push_hw(&wr, float_to_i32_dac(fl), float_to_i32_dac(fr));
+#endif
         }
     }
     /* Publish TX and clamp RX+TX atomically so an underrun during sample conversion cannot leave drift. */
@@ -734,10 +1008,10 @@ void codec_write_48(const float in_l[DSP_BLOCK_SIZE], const float in_r[DSP_BLOCK
     uint32_t rx_a = g_hw_rx_wr - g_hw_rx_rd;
     int32_t  tx_d = (int32_t)(g_hw_tx_wr - g_hw_tx_rd);
     uint32_t tx_u = (tx_d > 0) ? (uint32_t)tx_d : 0u;
-    /* Allow 1 frame of eDMA RX/TX phase skew so normal async DMA reads never falsely drop a sample. */
-    if (rx_a + tx_u > HW_TX_TARGET_FRAMES + 1u) {
-        uint32_t drop = (rx_a + tx_u) - HW_TX_TARGET_FRAMES;
-        if (drop > rx_a) drop = rx_a;
+    if (rx_a + tx_u > HW_TX_TARGET_HW + ((CODEC_OSR > 1u) ? ((uint32_t)CODEC_OSR - 1u) : 1u)) {
+        uint32_t excess_hw = (rx_a + tx_u) - HW_TX_TARGET_HW;
+        uint32_t drop = excess_hw & ~((uint32_t)CODEC_OSR - 1u);
+        if (drop > rx_a) drop = rx_a & ~((uint32_t)CODEC_OSR - 1u);
         g_hw_rx_rd += drop;
     }
     __asm__ volatile("cpsie i" ::: "memory");
@@ -747,9 +1021,9 @@ uint32_t codec_tx_buffered(void) {
 #if CODEC_USE_EDMA
     codec_sync_dma();
     int32_t d = (int32_t)(g_hw_tx_wr - g_hw_tx_rd);
-    return (d > 0) ? (uint32_t)d : 0u;
+    return (d > 0) ? ((uint32_t)d / (uint32_t)CODEC_OSR) : 0u;
 #else
-    return g_hw_tx_wr - g_hw_tx_rd;
+    return (g_hw_tx_wr - g_hw_tx_rd) / (uint32_t)CODEC_OSR;
 #endif
 }
 
