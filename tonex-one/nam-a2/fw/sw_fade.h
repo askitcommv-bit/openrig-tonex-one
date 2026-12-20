@@ -11,7 +11,11 @@
 
 typedef enum { SW_FADE_UP = 0, SW_FADE_DOWN = 1, SW_FADE_ZERO = 2 } sw_fade_dir_t;
 
+#if defined(__GNUC__)
+static inline __attribute__((always_inline)) float sw_fade_shape(float t) { return t * t * (3.0f - 2.0f * t); }
+#else
 static inline float sw_fade_shape(float t) { return t * t * (3.0f - 2.0f * t); }
+#endif
 
 /* Moves *t one sample at a time in `dir`, writing the level of each sample to env[0..n).
  * Returns 1 when *t has reached that direction's end (1 going up, 0 going down or held). */

@@ -5,10 +5,16 @@
 
 #include <stdint.h>
 
-static inline float f_abs(float x) { return (x < 0.0f) ? -x : x; }
+#if defined(__GNUC__)
+#define DSP_ALWAYS_INLINE __attribute__((always_inline))
+#else
+#define DSP_ALWAYS_INLINE
+#endif
+
+static inline DSP_ALWAYS_INLINE float f_abs(float x) { return (x < 0.0f) ? -x : x; }
 
 /* Pade tanh, exact at 0 and saturating to +-1 beyond +-2.5. */
-static inline float fast_tanh(float x) {
+static inline DSP_ALWAYS_INLINE float fast_tanh(float x) {
     if (x > 2.5f) return 1.0f;
     if (x < -2.5f) return -1.0f;
     float x2 = x * x;

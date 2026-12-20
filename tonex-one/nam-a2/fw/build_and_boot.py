@@ -115,7 +115,7 @@ SOURCES = [
     ("eq_store.c",    os.path.join(SCRIPT_DIR, "eq_store.c"),    ["-Os", "-mlong-calls"]),  # Multiband EQ setting per block (v1.3.77), all SDRAM
     ("nam_loader.c", os.path.join(SCRIPT_DIR, "nam_loader.c"), ["-Os", "-mlong-calls"]),
     ("namb_reader.c", os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "namb", "namb_reader.c"), ["-Os", "-mlong-calls"]),
-    ("nam_a2lite.c",  os.path.join(ROOT_DIR, "deps", "tone3000-embedded", "engines", "cortex-m7", "a2lite", "nam_a2lite.c"),
+    ("nam_a2lite_ws.c", os.path.join(SCRIPT_DIR, "nam_a2lite_ws.c"),
      ["-O3", "-ffast-math", "-include", FMAXF_H]),
 ]
 
@@ -373,7 +373,8 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
     objs = []
     for src_name, src, extra in sources:
         obj = os.path.join(build_dir, src_name.replace(".c", ".o"))
-        cmd = [GCC] + COMMON_FLAGS + extra + ["-c", src, "-o", obj]
+        peel = ["--param", "max-completely-peel-times=2", "--param", "max-completely-peeled-insns=20"] if (src_name not in ("nam_a2lite.c", "nam_a2lite_ws.c") and "-O3" in extra) else []
+        cmd = [GCC] + COMMON_FLAGS + extra + peel + ["-c", src, "-o", obj]
         print(f"CC {src_name}")
         run(cmd)
         objs.append(obj)

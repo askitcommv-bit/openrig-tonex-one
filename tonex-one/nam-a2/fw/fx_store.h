@@ -15,11 +15,17 @@ typedef _Float16 fxs_t; /* host unit tests */
 
 /* The same +/-0.999 ceiling as f_to_q15, so loud signals saturate exactly as with int16 and only
  * the resolution changed. */
-static inline float fxs_ld(fxs_t s) {
+#if defined(__GNUC__)
+#define FXS_ALWAYS_INLINE __attribute__((always_inline))
+#else
+#define FXS_ALWAYS_INLINE
+#endif
+
+static inline FXS_ALWAYS_INLINE float fxs_ld(fxs_t s) {
     return (float)s;
 }
 
-static inline fxs_t fxs_st(float x) {
+static inline FXS_ALWAYS_INLINE fxs_t fxs_st(float x) {
     if (x > 0.999f)  x = 0.999f;
     if (x < -0.999f) x = -0.999f;
     return (fxs_t)x;

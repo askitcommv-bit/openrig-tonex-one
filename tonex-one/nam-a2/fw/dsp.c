@@ -296,10 +296,58 @@ static inline void run_looper_with_crossfade(uint8_t run_pos) {
     }
 }
 
+static uint32_t g_time_fx_sig = 0u;
+static uint8_t  g_time_fx_sig_ok = 0u;
+static uint32_t g_ow_key = 0xFFFFFFFFu;
+static float    g_ow_cache[6];
+
+static inline uint32_t time_fx_signature(const fx_block_t *fx, const mtap_cfg_t *mt) {
+    static const uint8_t slots[FX_ASSIGNABLE_SLOTS] = {
+        FX_GATE, FX_COMP, FX_DRIVE, FX_EQ, FX_MOD, FX_DELAY, FX_REVERB, FX_PITCH, FX_FILTER, FX_MOD2
+    };
+    uint32_t h = (fx == g_aud_fx) ? 0x9E3779B9u : 0x517CC1B7u;
+    uint32_t meta = ((uint32_t)g_dsp.trails_en)
+                  | ((uint32_t)g_dly_pref_inst << 2)
+                  | ((uint32_t)g_rev_pref_inst << 4)
+                  | ((uint32_t)(fx_delay_has_tail(0) ? 1u : 0u) << 6)
+                  | ((uint32_t)(fx_delay_has_tail(1) ? 1u : 0u) << 7)
+                  | ((uint32_t)mt->magic << 8);
+    h = (h ^ meta) * 16777619u;
+    for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+        const fx_block_t *b = &fx[slots[s]];
+        uint32_t v = ((uint32_t)b->model) | ((uint32_t)b->enabled << 8) | ((uint32_t)b->p[0] << 16);
+        h = (h ^ v) * 16777619u;
+    }
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        uint32_t v = ((uint32_t)g_last_dly_cfg[k].model) | ((uint32_t)g_last_dly_cfg[k].p[0] << 8)
+                   | ((uint32_t)mt->u[k].block << 16) | ((uint32_t)mt->u[k].flags << 24);
+        h = (h ^ v) * 16777619u;
+        if (mt->u[k].block != MTAP_BLOCK_NONE) {
+            for (unsigned t = 0u; t < MTAP_TAPS; t++) {
+                uint32_t tv = ((uint32_t)mt->u[k].tap[t].time_hi << 8)
+                            | ((uint32_t)mt->u[k].tap[t].time_lo)
+                            | ((uint32_t)mt->u[k].tap[t].fb_cc  << 16)
+                            | ((uint32_t)mt->u[k].tap[t].pan_cc << 24);
+                h = (h ^ tv) * 16777619u;
+                h = (h ^ (uint32_t)mt->u[k].tap[t].lvl_cc) * 16777619u;
+            }
+        }
+    }
+    return h;
+}
+
 __attribute__((noinline, optimize("Os")))
-static void assign_time_fx_instances(const fx_block_t *fx, const mtap_cfg_t *mt) {
+static void assign_time_fx_instances_slow(const fx_block_t *fx, const mtap_cfg_t *mt) {
     spillover_assign_time_fx(fx, mt, g_dsp.trails_en, g_last_dly_cfg,
                              g_dly_pref_inst, g_rev_pref_inst, g_time_inst);
+}
+
+static inline void assign_time_fx_instances(const fx_block_t *fx, const mtap_cfg_t *mt) {
+    uint32_t sig = time_fx_signature(fx, mt);
+    if (g_time_fx_sig_ok && sig == g_time_fx_sig) return;
+    assign_time_fx_instances_slow(fx, mt);
+    g_time_fx_sig = sig;
+    g_time_fx_sig_ok = 1u;
 }
 
 /* ---- Tempo sync, per slot (v1.3.52). Cold: none of it runs at audio rate. ---- */
@@ -1412,6 +1460,7 @@ COLD_TEXT static int commit_step(void) {
         return 0;
     case CS_RESET:
         /* Pre-time-FX filter states, cleared at 0.0 */
+        g_time_fx_sig_ok = 0u;
         amp_sim_reset_all();
         cab_ir_reset_all();
         nam_align_reset_all();
@@ -1442,6 +1491,7 @@ COLD_TEXT static int commit_step(void) {
         /* Trails off: clear Delay / Reverb memory a chunk per step (their output is at 0.0) */
         g_cs_step = CS_FX_CLEAR;
         if (!fx_reset_state_step(&g_cs_fx, SW_COMMIT_CLEAR_BYTES)) return 0;
+        g_time_fx_sig_ok = 0u;
         break;
     }
     gate_handover_give();
@@ -3424,6 +3474,8 @@ void dsp_sync_store_ptrs(void) {
 
 void dsp_init(void) {
     memset(&g_dsp, 0, sizeof(g_dsp));
+    g_time_fx_sig_ok = 0u;
+    g_ow_key = 0xFFFFFFFFu;
     g_beat_inc = beat_clock_inc(TEMPO_X10_DEFAULT);
     if (cold_code_ready()) {
         if (!preset_store_ready()) (void)preset_store_init();
@@ -4046,16 +4098,20 @@ static __attribute__((noinline)) void run_single_block(uint8_t blk, float bl[DSP
     }
 }
 
-/* Output modes (v1.3.51, out_route.h): amp share of USB L/R and Headphones L/R, and the
- * Headphones level (0 = Off), for the live preset. Slewed per sample in process_48_frames. */
-COLD_TEXT static void out_targets(float t[6]) {
-    uint8_t b = g_dsp.route_mode;
-    uint8_t hp = out_route_effective(b, OUT_HP, g_dsp.out_hp_g);
-    uint8_t usb = out_route_effective(b, OUT_USB, g_dsp.out_usb_g);
-    out_mode_wet(usb, &t[0], &t[1]);
-    out_mode_wet(hp, &t[2], &t[3]);
-    t[4] = (hp == OUT_OFF) ? 0.0f : 1.0f;
-    t[5] = (usb == OUT_OFF) ? 0.0f : 1.0f;
+/* Output modes (v1.3.51, out_route.h): cached targets so steady-state blocks avoid SDRAM calls. */
+static inline void out_targets(float t[6]) {
+    uint32_t key = ((uint32_t)g_dsp.route_mode << 16) | ((uint32_t)g_dsp.out_hp_g << 8) | (uint32_t)g_dsp.out_usb_g;
+    if (key != g_ow_key) {
+        uint8_t b = g_dsp.route_mode;
+        uint8_t hp = out_route_effective(b, OUT_HP, g_dsp.out_hp_g);
+        uint8_t usb = out_route_effective(b, OUT_USB, g_dsp.out_usb_g);
+        out_mode_wet(usb, &g_ow_cache[0], &g_ow_cache[1]);
+        out_mode_wet(hp, &g_ow_cache[2], &g_ow_cache[3]);
+        g_ow_cache[4] = (hp == OUT_OFF) ? 0.0f : 1.0f;
+        g_ow_cache[5] = (usb == OUT_OFF) ? 0.0f : 1.0f;
+        g_ow_key = key;
+    }
+    for (int k = 0; k < 6; k++) t[k] = g_ow_cache[k];
 }
 
 static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float dry_mono[DSP_BLOCK_SIZE],
@@ -4100,24 +4156,38 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
      *   pre[i]  part applied before Delay/Reverb (1.0 when the volume stays at the output);
      *   pre_env = pre * switch fade, applied at the first Delay/Reverb (or at the end if none). */
     float og_env[DSP_BLOCK_SIZE], pre_gain[DSP_BLOCK_SIZE], pre_env[DSP_BLOCK_SIZE];
+    int   vol_const = 0;
+    float pre_c = 1.0f, post_c = 1.0f;
     {
         int has_tail = g_dsp.trails_en && (fx_delay_has_tail(0) || fx_delay_has_tail(1) ||
                                            fx_reverb_has_tail(0) || fx_reverb_has_tail(1));
         float split_tgt = volume_before_time_fx(fx_arr, ord_arr, lane_arr, sp, has_tail) ? 1.0f : 0.0f;
         float og = g_out_gain_slew, sp_s = g_vol_split_slew;
-        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-            og += 0.008f * (out_gain_tgt - og);
-            sp_s += 0.002f * (split_tgt - sp_s); /* ~10 ms: only moves when the chain changes */
-            float pre = 1.0f + sp_s * (og * (1.0f / VOL_POST_GAIN) - 1.0f);
-            og_env[i]   = og;
-            pre_gain[i] = pre;
-            pre_env[i]  = do_pre_fade ? pre * fade_env[i] : pre;
-            /* Trails off: the switch fade covers the whole wet signal, Delay / Reverb included */
-            if (do_pre_fade && !g_dsp.trails_en) og_env[i] *= fade_env[i];
+        if (!do_pre_fade && fast_abs(out_gain_tgt - og) < 1e-5f && fast_abs(split_tgt - sp_s) < 1e-5f) {
+            og = out_gain_tgt;
+            sp_s = split_tgt;
+            pre_c = 1.0f + sp_s * (og * (1.0f / VOL_POST_GAIN) - 1.0f);
+            post_c = (pre_c > 1e-6f) ? (og / pre_c) : VOL_POST_GAIN;
+            vol_const = 1;
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) pre_env[i] = pre_c;
+            g_out_gain_slew  = og;
+            g_vol_split_slew = sp_s;
+            fx_set_time_fx_level(pre_c);
+        } else {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                og += 0.008f * (out_gain_tgt - og);
+                sp_s += 0.002f * (split_tgt - sp_s); /* ~10 ms: only moves when the chain changes */
+                float pre = 1.0f + sp_s * (og * (1.0f / VOL_POST_GAIN) - 1.0f);
+                og_env[i]   = og;
+                pre_gain[i] = pre;
+                pre_env[i]  = do_pre_fade ? pre * fade_env[i] : pre;
+                /* Trails off: the switch fade covers the whole wet signal, Delay / Reverb included */
+                if (do_pre_fade && !g_dsp.trails_en) og_env[i] *= fade_env[i];
+            }
+            g_out_gain_slew  = og;
+            g_vol_split_slew = sp_s;
+            fx_set_time_fx_level(pre_gain[DSP_BLOCK_SIZE - 1]);
         }
-        g_out_gain_slew  = og;
-        g_vol_split_slew = sp_s;
-        fx_set_time_fx_level(pre_gain[DSP_BLOCK_SIZE - 1]);
     }
 
     float pk_in = g_dsp.in_peak * ((DSP_BLOCK_SIZE == 24) ? 0.9592f : 0.92f);
@@ -4194,11 +4264,28 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         uint8_t ran_masks[2] = { 0u, 0u };
         fx_begin_block();
         if (!sp->enabled) {
-            /* Serial Mode: execute all 14 modular blocks in chain_order[0..13] */
+            /* Serial Mode: execute active modular blocks in chain_order[0..13], fast-skipping settled-off slots */
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
                 if (blk >= FX_NUM_BLOCKS) continue;
-                run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
+                const fx_block_t *fb = &fx_arr[blk];
+                if (!fb->enabled && blk != g_spec_block && g_blk_vol_slew[blk] == 1.0f
+                    && !(g_et_out.enabled && g_et_cfg && blk == g_et_cfg->target_blk)
+#ifdef FX_CLICKLESS_BLOCKS
+                    && g_blk_on[blk] == 0.0f && g_blk_cfg[blk].model == fb->model
+#endif
+                ) {
+                    uint8_t cat = fx_effective_cat(blk, fb->model);
+                    if (cat != FXCAT_DELAY && cat != FXCAT_REVERB && cat != FXCAT_FEEDBACK &&
+                        !(cat == FXCAT_PITCH && fx_sub_model(fb->model) == 7u)
+#ifdef FX_CLICKLESS_BLOCKS
+                        && g_blk_prime[blk] == blk_prime_blocks(blk, cat)
+#endif
+                    ) {
+                        continue;
+                    }
+                }
+                run_single_block(blk, g_buf_l, g_buf_r, fb, nam1_ok, nam2_ok,
                                  pre_env, &pre_faded, ran_masks);
             }
         } else {
@@ -4314,7 +4401,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                 }
             }
         }
-        if (!pre_faded) apply_env(g_buf_l, g_buf_r, pre_env);
+        if (!pre_faded && !(vol_const && pre_c == 1.0f)) apply_env(g_buf_l, g_buf_r, pre_env);
         finish_orphaned_tails(ran_masks[0], ran_masks[1]);
     } else {
         /* Fully bypassed (the output adds the dry signal back) or committing: only the tails run. */
@@ -4340,26 +4427,52 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     uint16_t      lim_hold = g_out_lim_hold;
     float         lim_min  = 1.0f;
 
-    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        /* Rest of the volume, applied at the output (pre only reaches 0 at volume 0, where the
-         * split is complete and the output gain is exactly VOL_POST_GAIN). */
-        float post = (pre_gain[i] > 1e-6f) ? og_env[i] / pre_gain[i] : VOL_POST_GAIN;
-        byp_s += 0.015f * (byp_tgt - byp_s); /* ~5 ms smooth bypass crossfade */
-        if (run_rig) {
-            float wl = g_buf_l[i] * post;
-            float wr = g_buf_r[i] * post;
-            g_buf_l[i] = wl * (1.0f - byp_s) + dry_mono[i] * byp_s;
-            g_buf_r[i] = wr * (1.0f - byp_s) + dry_mono[i] * byp_s;
-        } else {
-            /* Tails keep the level they had while the rig was active. */
-            g_buf_l[i] = dry_mono[i] + g_buf_l[i] * post;
-            g_buf_r[i] = dry_mono[i] + g_buf_r[i] * post;
+    if (vol_const && run_rig && fast_abs(byp_tgt - byp_s) < 1e-5f && byp_tgt == 0.0f) {
+        byp_s = 0.0f;
+        if (post_c != 1.0f) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                g_buf_l[i] *= post_c;
+                g_buf_r[i] *= post_c;
+            }
+        }
+    } else {
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            /* Rest of the volume, applied at the output (pre only reaches 0 at volume 0, where the
+             * split is complete and the output gain is exactly VOL_POST_GAIN). */
+            float post = vol_const ? post_c : ((pre_gain[i] > 1e-6f) ? og_env[i] / pre_gain[i] : VOL_POST_GAIN);
+            byp_s += 0.015f * (byp_tgt - byp_s); /* ~5 ms smooth bypass crossfade */
+            if (run_rig) {
+                float wl = g_buf_l[i] * post;
+                float wr = g_buf_r[i] * post;
+                g_buf_l[i] = wl * (1.0f - byp_s) + dry_mono[i] * byp_s;
+                g_buf_r[i] = wr * (1.0f - byp_s) + dry_mono[i] * byp_s;
+            } else {
+                /* Tails keep the level they had while the rig was active. */
+                g_buf_l[i] = dry_mono[i] + g_buf_l[i] * post;
+                g_buf_r[i] = dry_mono[i] + g_buf_r[i] * post;
+            }
         }
     }
     if (!run_pos) {
         run_looper_with_crossfade(run_pos);
     }
     looper_stutter_process_block(g_buf_l, g_buf_r, DSP_BLOCK_SIZE);
+
+    float w0 = g_out_w[0], w1 = g_out_w[1], w2 = g_out_w[2];
+    float w3 = g_out_w[3], w4 = g_out_w[4], w5 = g_out_w[5];
+    int w_settled = (fast_abs(ow_t[0] - w0) < 1e-4f && fast_abs(ow_t[1] - w1) < 1e-4f &&
+                     fast_abs(ow_t[2] - w2) < 1e-4f && fast_abs(ow_t[3] - w3) < 1e-4f &&
+                     fast_abs(ow_t[4] - w4) < 1e-4f && fast_abs(ow_t[5] - w5) < 1e-4f);
+    if (w_settled) {
+        w0 = ow_t[0]; w1 = ow_t[1]; w2 = ow_t[2];
+        w3 = ow_t[3]; w4 = ow_t[4]; w5 = ow_t[5];
+    }
+    int w_unity_amp = (w_settled && w0 == 1.0f && w1 == 1.0f && w2 == 1.0f &&
+                       w3 == 1.0f && w4 == 1.0f && w5 == 1.0f && !hold_env);
+    uint32_t ring_wr = g_ring_wr;
+    uint32_t ring_room = TX_RING_FRAMES - (uint32_t)(ring_wr - g_ring_rd);
+    if (ring_room > TX_RING_FRAMES) ring_room = 0u;
+    const float usb_scale_const = TX_FULL_SCALE * g_out_hold_gain;
 
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float yl = g_buf_l[i];
@@ -4390,28 +4503,47 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
         if (am > pk_out) pk_out = am;
         if (am > blk_out_max) blk_out_max = am;
 
-        /* Output modes: each output mixes amp and dry per channel (~5 ms slews, no clicks). */
-        float d = dry_mono[i];
-        for (int k = 0; k < 6; k++) g_out_w[k] += 0.015f * (ow_t[k] - g_out_w[k]);
-        if (dac_l) dac_l[i] = limit_clean((d + g_out_w[2] * (yl - d)) * g_out_w[4]);
-        if (dac_r) dac_r[i] = limit_clean((d + g_out_w[3] * (yr - d)) * g_out_w[4]);
+        int32_t s_l, s_r;
+        if (w_unity_amp) {
+            float cl = limit_clean(yl);
+            float cr = limit_clean(yr);
+            if (dac_l) dac_l[i] = cl;
+            if (dac_r) dac_r[i] = cr;
+            s_l = (int32_t)(cl * usb_scale_const);
+            s_r = (int32_t)(cr * usb_scale_const);
+        } else {
+            float d = dry_mono[i];
+            if (!w_settled) {
+                w0 += 0.015f * (ow_t[0] - w0); w1 += 0.015f * (ow_t[1] - w1);
+                w2 += 0.015f * (ow_t[2] - w2); w3 += 0.015f * (ow_t[3] - w3);
+                w4 += 0.015f * (ow_t[4] - w4); w5 += 0.015f * (ow_t[5] - w5);
+            }
+            if (dac_l) dac_l[i] = limit_clean((d + w2 * (yl - d)) * w4);
+            if (dac_r) dac_r[i] = limit_clean((d + w3 * (yr - d)) * w4);
 
-        float hg = hold_env ? hold_env[i] : g_out_hold_gain;
-        int32_t s_l = (int32_t)(limit_clean(d + g_out_w[0] * (yl - d)) * (TX_FULL_SCALE * g_out_w[5] * hg));
-        int32_t s_r = (int32_t)(limit_clean(d + g_out_w[1] * (yr - d)) * (TX_FULL_SCALE * g_out_w[5] * hg));
+            float hg = hold_env ? hold_env[i] : g_out_hold_gain;
+            float sc = TX_FULL_SCALE * w5 * hg;
+            s_l = (int32_t)(limit_clean(d + w0 * (yl - d)) * sc);
+            s_r = (int32_t)(limit_clean(d + w1 * (yr - d)) * sc);
+        }
 
-        if ((uint32_t)(g_ring_wr - g_ring_rd) < TX_RING_FRAMES) {
-            uint32_t idx = g_ring_wr & TX_RING_MASK;
+        if (ring_room > 0u) {
+            uint32_t idx = ring_wr & TX_RING_MASK;
             g_ring_l[idx] = s_l;
             g_ring_r[idx] = s_r;
-            g_ring_wr++;
+            ring_wr++;
+            ring_room--;
         }
     }
+    g_ring_wr = ring_wr;
+    g_out_w[0] = w0; g_out_w[1] = w1; g_out_w[2] = w2;
+    g_out_w[3] = w3; g_out_w[4] = w4; g_out_w[5] = w5;
     if (bad_float) {
         /* Self-heal immediately if any NaN/Inf ever appeared in a filter/FX/amp state! */
         amp_sim_reset_all();
         cab_ir_reset_all();
         fx_reset_state();
+        g_time_fx_sig_ok = 0u;
         g_xo_lp1_l = g_xo_lp2_l = g_xo_lp1_r = g_xo_lp2_r = 0.0f;
     }
     g_out_lim_g     = lim_g;
@@ -4475,22 +4607,29 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
         avail--;
         g_usb_out_slips++;
     }
-    if (g_usb_primed && avail < DSP_BLOCK_SIZE) g_usb_out_dry++;
-    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        if (avail > 0u) {
-            uint32_t idx = g_usb_rx_rd & RING_MASK;
-            g_usb_last_l = g_usb_rx_l[idx];
-            g_usb_last_r = g_usb_rx_r[idx];
-            usb_l_blk[i] = g_usb_last_l;
-            usb_r_blk[i] = g_usb_last_r;
-            g_usb_rx_rd++;
-            avail--;
-        } else {
-            g_usb_primed = 0u;
-            g_usb_last_l *= 0.96f;
-            g_usb_last_r *= 0.96f;
-            usb_l_blk[i] = g_usb_last_l;
-            usb_r_blk[i] = g_usb_last_r;
+    int usb_active = 1;
+    if (!g_usb_primed && avail == 0u && g_usb_last_l == 0.0f && g_usb_last_r == 0.0f) {
+        usb_active = 0;
+    } else {
+        if (g_usb_primed && avail < DSP_BLOCK_SIZE) g_usb_out_dry++;
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            if (avail > 0u) {
+                uint32_t idx = g_usb_rx_rd & RING_MASK;
+                g_usb_last_l = g_usb_rx_l[idx];
+                g_usb_last_r = g_usb_rx_r[idx];
+                usb_l_blk[i] = g_usb_last_l;
+                usb_r_blk[i] = g_usb_last_r;
+                g_usb_rx_rd++;
+                avail--;
+            } else {
+                g_usb_primed = 0u;
+                g_usb_last_l *= 0.96f;
+                g_usb_last_r *= 0.96f;
+                if (fast_abs(g_usb_last_l) < 1e-7f) g_usb_last_l = 0.0f;
+                if (fast_abs(g_usb_last_r) < 1e-7f) g_usb_last_r = 0.0f;
+                usb_l_blk[i] = g_usb_last_l;
+                usb_r_blk[i] = g_usb_last_r;
+            }
         }
     }
 
@@ -4498,7 +4637,7 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
         /* Internal Karplus-Strong guitar riff -> NAM A2-Lite -> 1/4" DAC + USB Line IN! */
         if (cold_code_ready()) ks_generate_48(in_blk);
         else memset(in_blk, 0, sizeof(in_blk));
-    } else if (g_dsp.usb_reamp) {
+    } else if (g_dsp.usb_reamp && usb_active) {
         /* USB Re-Amp mode (CC 22 >= 64): sum HDR-stitched 1/4" guitar + USB Speakers DI into NAM */
         float trim = g_dsp.in_trim_lin;
 #ifdef TONEX_PEDAL_IK129
@@ -4533,7 +4672,7 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
 
     /* In normal mode (usb_reamp == 0), mix Windows Speakers cleanly in TRUE STEREO directly
      * into the 1/4" stereo headphones post-amp using transparent top-5% limiting (0 dB loss below 0.95)! */
-    if (!g_dsp.usb_reamp && g_dsp.hp_mix_usb) {
+    if (usb_active && !g_dsp.usb_reamp && g_dsp.hp_mix_usb) {
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             out_l[i] = limit_clean(out_l[i] + usb_l_blk[i]);
             out_r[i] = limit_clean(out_r[i] + usb_r_blk[i]);

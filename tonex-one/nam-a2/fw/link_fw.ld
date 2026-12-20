@@ -26,8 +26,8 @@ SECTIONS {
   .text.boot 0x20220040 : {
     KEEP(*(.text.startup))
     *(.text.boot*)
-    *(EXCLUDE_FILE(*nam_a2lite.o *qspi_ro.o *namb_reader.o *nam_loader.o *ptype.o) .text*)
-    *(EXCLUDE_FILE(*nam_a2lite.o *qspi_ro.o *namb_reader.o *nam_loader.o *ptype.o) .rodata*)
+    *(EXCLUDE_FILE(*nam_a2lite.o *nam_a2lite_ws.o *qspi_ro.o *namb_reader.o *nam_loader.o *ptype.o) .text*)
+    *(EXCLUDE_FILE(*nam_a2lite.o *nam_a2lite_ws.o *qspi_ro.o *namb_reader.o *nam_loader.o *ptype.o) .rodata*)
     . = ALIGN(4);
   } > OCRAM
 
@@ -35,6 +35,7 @@ SECTIONS {
   .itcm 0x00000000 : {
     __itcm_start = .;
     *nam_a2lite.o(.text* .rodata*)
+    *nam_a2lite_ws.o(.text* .rodata*)
     *(.itcm*)
     . = ALIGN(4);
     __itcm_end = .;

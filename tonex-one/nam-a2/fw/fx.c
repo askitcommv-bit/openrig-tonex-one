@@ -231,7 +231,7 @@ typedef struct {
 
 COLD_TEXT static void cut_design_2nd(eq_biquad_t *bq, float f0, int highpass, float q);
 
-static inline float wet_bq_step(const eq_biquad_t *bq, float z[2], float x) {
+static inline DSP_ALWAYS_INLINE float wet_bq_step(const eq_biquad_t *bq, float z[2], float x) {
     float y = bq->b0 * x + z[0];
     z[0] = bq->b1 * x - bq->a1 * y + z[1];
     z[1] = bq->b2 * x - bq->a2 * y;
@@ -425,19 +425,19 @@ COLD_TEXT void fx_gate_restore(int slot_idx, const fx_gate_state_t *in) {
     st->gate_hold_cnt = in->hold;
 }
 
-static inline int16_t f_to_q15(float x) {
+static inline DSP_ALWAYS_INLINE int16_t f_to_q15(float x) {
     if (x > 0.999f)  x = 0.999f;
     if (x < -0.999f) x = -0.999f;
     return (int16_t)(x * 32760.0f);
 }
 
-static inline float q15_to_f(int16_t s) {
+static inline DSP_ALWAYS_INLINE float q15_to_f(int16_t s) {
     return (float)s * (1.0f / 32760.0f);
 }
 
 
 /* Smooth parabolic sine approximation in [-1, +1] from 32-bit phase (0 trig calls!) */
-static inline float lfo_sin_approx(uint32_t ph) {
+static inline DSP_ALWAYS_INLINE float lfo_sin_approx(uint32_t ph) {
     int32_t s = (int32_t)ph;
     float x = (float)s * (1.0f / 2147483648.0f);
     return 4.0f * x * (1.0f - f_abs(x));
@@ -457,12 +457,14 @@ static inline float read_q15_catmull(const int16_t *buf, uint32_t mask, uint32_t
     return ((a0 * t + a1) * t + a2) * t + y1;
 }
 
-#ifdef FX_PITCH_SOLA_COPY
+#if defined(FX_PITCH_SOLA_COPY) || defined(__arm__)
+#if defined(FX_PITCH_SOLA_COPY) && !defined(__arm__)
 static int g_sola_copy = 1; /* host tests compare both paths */
-/* The search reads the ring 2 x 24 times per candidate, up to ~145 candidates, all in one block. Pitch
- * A's ring is in OCRAM (no D-cache): that one block reached about 36 % of a TONEX Pedal's 1 ms budget.
- * Here the whole searched span and the reference are copied once (32-bit reads) and the same sums run
- * on the copy, so the splice point found is the same. */
+#endif
+/* Copy searched span once (32-bit loads) into zero-wait DTCM stack so inner search never hits OCRAM/wrap. */
+#if defined(__arm__)
+__attribute__((section(".itcm"), optimize("O3")))
+#endif
 static void sola_ring_copy(const int16_t *buf, uint32_t mask, uint32_t from, uint32_t n, int16_t *out) {
     uint32_t p = from & mask;
     while (n > 0u) {
@@ -485,6 +487,22 @@ static void sola_ring_copy(const int16_t *buf, uint32_t mask, uint32_t from, uin
 
 /* Waveform-matched SOLA splice finder: searches +/- 288 samples (~12 ms, covering every guitar
  * fundamental from E2=82 Hz up!) around `target_d` for the exact phase/slope match to `ref_d`. */
+#if defined(__arm__)
+static inline __attribute__((always_inline)) uint8_t sola_pack_u8(int32_t v, int shift) {
+    int32_t s;
+    __asm__("ssat %0, #8, %1" : "=r"(s) : "r"(v >> shift));
+    return (uint8_t)(s ^ 0x80);
+}
+static inline __attribute__((always_inline)) uint32_t sola_usada8(uint32_t a, uint32_t b, uint32_t acc) {
+    uint32_t r;
+    __asm__("usada8 %0, %1, %2, %3" : "=r"(r) : "r"(a), "r"(b), "r"(acc));
+    return r;
+}
+#endif
+
+#if defined(__arm__)
+__attribute__((section(".itcm"), optimize("O3")))
+#endif
 static float sola_find_best_delay(const int16_t *buf, uint32_t mask, uint32_t wr,
                                   float ref_d, float target_d, float min_d, float max_d) {
     int ref_i = (int)ref_d;
@@ -500,6 +518,106 @@ static float sola_find_best_delay(const int16_t *buf, uint32_t mask, uint32_t wr
     if (best_c < lo) best_c = lo;
     if (best_c > hi) best_c = hi;
 
+#if defined(__arm__)
+    int16_t ref16[24];
+    int32_t ref_pk = 0;
+    for (int j = 0; j < 24; j++) {
+        int32_t rv = buf[(wr - (uint32_t)(ref_i + j * 2)) & mask];
+        ref16[j] = (int16_t)rv;
+        int32_t av = (rv < 0) ? -rv : rv;
+        if (av > ref_pk) ref_pk = av;
+    }
+    int16_t span[2 * 288 + 1 + 46];
+    const int top = hi + 46;
+    sola_ring_copy(buf, mask, wr - (uint32_t)top, (uint32_t)(top - lo + 1), span);
+    uint32_t best_sad = 0u;
+    {
+        const int16_t *wt = &span[top - best_c];
+        for (int j = 0; j < 24; j++) {
+            int32_t diff = (int32_t)wt[-j * 2] - (int32_t)ref16[j];
+            best_sad += (uint32_t)(diff < 0 ? -diff : diff);
+        }
+    }
+    if (best_sad == 0u || (ref_pk < 4 && best_sad <= 96u)) {
+        goto done;
+    }
+
+    int n_lags = (hi - lo) >> 1;
+    int n_pack = n_lags + 24;
+    if (n_pack > 320) n_pack = 320;
+    const int16_t *sp = &span[top - lo];
+    int32_t pk = ref_pk;
+    for (int m = 0; m < n_pack; m++) {
+        int32_t sv = sp[-m * 2];
+        int32_t av = (sv < 0) ? -sv : sv;
+        if (av > pk) pk = av;
+    }
+
+    int shift = 8;
+    if (pk < 128) shift = 0;
+    else if (pk < 256) shift = 1;
+    else if (pk < 512) shift = 2;
+    else if (pk < 1024) shift = 3;
+    else if (pk < 2048) shift = 4;
+    else if (pk < 4096) shift = 5;
+    else if (pk < 8192) shift = 6;
+    else if (pk < 16384) shift = 7;
+
+    uint8_t ref8[24] __attribute__((aligned(4)));
+    for (int j = 0; j < 24; j++) ref8[j] = sola_pack_u8(ref16[j], shift);
+
+    uint8_t win8[320] __attribute__((aligned(4)));
+    for (int m = 0; m < n_pack; m++) {
+        win8[m] = sola_pack_u8(sp[-m * 2], shift);
+    }
+
+    typedef struct __attribute__((packed, may_alias)) { uint32_t v; } sola_u32_t;
+    const sola_u32_t *rw = (const sola_u32_t *)(const void *)ref8;
+    uint32_t r0 = rw[0].v, r1 = rw[1].v, r2 = rw[2].v, r3 = rw[3].v, r4 = rw[4].v, r5 = rw[5].v;
+    int m_tgt = (best_c - lo) >> 1;
+    uint32_t best_c_sad = 0xFFFFFFFFu;
+    int coarse_c = best_c;
+    if (m_tgt >= 0 && m_tgt <= n_lags) {
+        const sola_u32_t *tw = (const sola_u32_t *)(const void *)(win8 + m_tgt);
+        uint32_t s0 = sola_usada8(tw[0].v, r0, 0u);
+        s0 = sola_usada8(tw[1].v, r1, s0);
+        s0 = sola_usada8(tw[2].v, r2, s0);
+        s0 = sola_usada8(tw[3].v, r3, s0);
+        s0 = sola_usada8(tw[4].v, r4, s0);
+        best_c_sad = sola_usada8(tw[5].v, r5, s0);
+    }
+    for (int m = 0; m <= n_lags; m += 2) {
+        const sola_u32_t *cw = (const sola_u32_t *)(const void *)(win8 + m);
+        uint32_t sad = sola_usada8(cw[0].v, r0, 0u);
+        sad = sola_usada8(cw[1].v, r1, sad);
+        sad = sola_usada8(cw[2].v, r2, sad);
+        if (sad >= best_c_sad) continue;
+        sad = sola_usada8(cw[3].v, r3, sad);
+        sad = sola_usada8(cw[4].v, r4, sad);
+        sad = sola_usada8(cw[5].v, r5, sad);
+        if (sad < best_c_sad) {
+            best_c_sad = sad;
+            coarse_c = lo + (m << 1);
+        }
+    }
+
+    int flo = coarse_c - 3; if (flo < lo) flo = lo;
+    int fhi = coarse_c + 3; if (fhi > hi) fhi = hi;
+    for (int c = flo; c <= fhi; c++) {
+        const int16_t *w = &span[top - c];
+        uint32_t sad = 0u;
+        for (int j = 0; j < 24; j++) {
+            int32_t diff = (int32_t)w[-j * 2] - (int32_t)ref16[j];
+            sad += (uint32_t)(diff < 0 ? -diff : diff);
+            if (sad >= best_sad) break;
+        }
+        if (sad < best_sad) {
+            best_sad = sad;
+            best_c = c;
+        }
+    }
+done: ;
+#else
 #ifdef FX_PITCH_SOLA_COPY
     if (g_sola_copy) {
         /* span[k] = buf[wr - (hi + 46) + k]: candidate c, step j reads span[hi + 46 - c - 2j] */
@@ -579,6 +697,7 @@ static float sola_find_best_delay(const int16_t *buf, uint32_t mask, uint32_t wr
             best_c = c;
         }
     }
+#endif
 
     float res = (float)best_c + frac;
     if (res < min_d) res = min_d;
@@ -588,8 +707,14 @@ static float sola_find_best_delay(const int16_t *buf, uint32_t mask, uint32_t wr
 
 /* Phase-locked SOLA dual-tap pitch reader from circular Q15 ring buffer.
  * Eliminates out-of-tune +/-35 Hz beating on 12-string (+1 Oct), Octave Down, Organ & Whammy! */
+#if defined(__arm__)
+__attribute__((section(".itcm"), noinline))
+static float pitch_voice_step(const int16_t *buf, uint32_t mask, uint32_t wr,
+                              pitch_voice_t *v, float win_len, float ratio) {
+#else
 static inline float pitch_voice_step(const int16_t *buf, uint32_t mask, uint32_t wr,
                                      pitch_voice_t *v, float win_len, float ratio) {
+#endif
     uint32_t buf_len = mask + 1u;
     if (win_len > (float)(buf_len - 720u)) win_len = (float)(buf_len - 720u);
     if (win_len < 384.0f) win_len = 384.0f;
@@ -3028,8 +3153,8 @@ void fx_process_delay(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE]
  *           5=Studio Plate, 6=Cloud (figure-of-eight tank, fx_plate.c)
  *    p0=Decay, p1=Damping, p2=Mix, p3=Stereo Width / Shimmer Amount
  * ---------------------------------------------------------------------------- */
-static inline float rev_comb(fxs_t *buf, uint16_t len, uint16_t *idx, float *filt,
-                             float in, float fb, float damp1, float damp2) {
+static inline DSP_ALWAYS_INLINE float rev_comb(fxs_t *buf, uint16_t len, uint16_t *idx, float *filt,
+                                               float in, float fb, float damp1, float damp2) {
     uint16_t k = *idx;
     if (k >= len) k = 0;
     float out = fxs_ld(buf[k]);
@@ -3043,7 +3168,7 @@ static inline float rev_comb(fxs_t *buf, uint16_t len, uint16_t *idx, float *fil
 }
 
 /* True unity-gain Schroeder allpass (|H(e^jw)| == 1.0 at all frequencies, zero metallic comb ripple). */
-static inline float rev_allpass(fxs_t *buf, uint16_t len, uint16_t *idx, float in, float coef) {
+static inline DSP_ALWAYS_INLINE float rev_allpass(fxs_t *buf, uint16_t len, uint16_t *idx, float in, float coef) {
     uint16_t k = *idx;
     if (k >= len) k = 0;
     float bufout = fxs_ld(buf[k]);

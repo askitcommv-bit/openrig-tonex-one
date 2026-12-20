@@ -105,7 +105,11 @@ enum {
 #endif
 
 /* One sample of a 5 ms ramp towards tgt (0 or 1); heard through sw_fade_shape (no corner at either end). */
+#if defined(__GNUC__)
+static inline __attribute__((always_inline)) float fx_onoff_step(float v, float tgt) {
+#else
 static inline float fx_onoff_step(float v, float tgt) {
+#endif
     if (v < tgt) { v += FX_ONOFF_STEP; return (v > tgt) ? tgt : v; }
     v -= FX_ONOFF_STEP;
     return (v < tgt) ? tgt : v;

@@ -392,7 +392,7 @@ static void apply_mic_to_ir(const float base_ir[CAB_IR_SAMPLES], float out_ir[CA
     const float pos  = (float)(pos_cc & 0x7Fu) * (1.0f / 127.0f);  /* 0=Cap, 0.5=Edge, 1.0=Cone */
     const float dist = (float)(dist_cc & 0x7Fu) * (1.0f / 127.0f); /* 0=Close 0", 1.0=Far 24" */
 
-    /* Physical distance time-of-arrival delay (0..42 samples = ~0..0.9 ms relative to grille) */
+    /* Physical distance time-of-arrival delay (0..36 smp = 0..0.75 ms) + cone edge offset (0..6 smp) */
     uint32_t d_samp = (uint32_t)(dist * 36.0f + pos * 6.0f);
     if (d_samp > 64u) d_samp = 64u;
     memset(out_ir, 0, CAB_IR_SAMPLES * sizeof(float));
@@ -910,10 +910,10 @@ void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], 
                 float ar1 = xr[1], ai1 = xi[1], br1 = hr[1], bi1 = hi[1];
                 float ar2 = xr[2], ai2 = xi[2], br2 = hr[2], bi2 = hi[2];
                 float ar3 = xr[3], ai3 = xi[3], br3 = hr[3], bi3 = hi[3];
-                r0 += ar0 * br0 - ai0 * bi0; i0 += ar0 * bi0 + ai0 * br0;
-                r1 += ar1 * br1 - ai1 * bi1; i1 += ar1 * bi1 + ai1 * br1;
-                r2 += ar2 * br2 - ai2 * bi2; i2 += ar2 * bi2 + ai2 * br2;
-                r3 += ar3 * br3 - ai3 * bi3; i3 += ar3 * bi3 + ai3 * br3;
+                r0 += ar0 * br0; r0 -= ai0 * bi0; i0 += ar0 * bi0; i0 += ai0 * br0;
+                r1 += ar1 * br1; r1 -= ai1 * bi1; i1 += ar1 * bi1; i1 += ai1 * br1;
+                r2 += ar2 * br2; r2 -= ai2 * bi2; i2 += ar2 * bi2; i2 += ai2 * br2;
+                r3 += ar3 * br3; r3 -= ai3 * bi3; i3 += ar3 * bi3; i3 += ai3 * br3;
                 xr -= CAB_BINS; xi -= CAB_BINS;
                 hr += CAB_BINS; hi += CAB_BINS;
             }
@@ -932,7 +932,7 @@ void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], 
             const float *hi = &g_h_im[seg_h[s]][k];
             for (uint32_t p = 0u; p < seg_n[s]; p++) {
                 float ar = *xr, ai = *xi, br = *hr, bi = *hi;
-                sr += ar * br - ai * bi; si += ar * bi + ai * br;
+                sr += ar * br; sr -= ai * bi; si += ar * bi; si += ai * br;
                 xr -= CAB_BINS; xi -= CAB_BINS;
                 hr += CAB_BINS; hi += CAB_BINS;
             }
