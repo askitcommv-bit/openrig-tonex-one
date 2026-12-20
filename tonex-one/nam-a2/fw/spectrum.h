@@ -31,7 +31,14 @@ void spectrum_capture(int out, const float *l, const float *r, int n);
  * Returns 0 (and writes nothing) until the rings hold SPEC_N samples since the last reset. */
 int spectrum_analyse(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]);
 
-/* Forget the captured samples (a new block is analysed). */
+/* Incremental main-loop analysis: keeps each background slice short (~30 us) so tight audio TX
+ * cushions never underrun. Call spectrum_begin() on the frame cadence, then spectrum_step() on
+ * idle main-loop passes until it returns 1 (both band buffers populated). */
+int spectrum_begin(void);
+int spectrum_busy(void);
+int spectrum_step(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]);
+
+/* Forget the captured samples and cancel any in-flight incremental pass. */
 void spectrum_reset(void);
 
 /* dBFS -> the band byte, and back (the host tests and the app use the same rule). */

@@ -1654,9 +1654,12 @@ impl RigApp {
 
                             ui.add_space(6.0);
 
-                            // Auto-subscribe live EQ FFT spectrum whenever an EQ block is selected.
+                            // Auto-subscribe live EQ FFT spectrum only while an EQ block is selected
+                            // and the user's spectrum display choice is not Off.
                             let selected_for_draw = self.selected_node.unwrap_or(NodeId::Input);
-                            let wanted_spec_blk = if vis.live_eq_spectrum {
+                            let spec_shown = crate::views::eq_spectrum::show(ctx)
+                                != crate::views::eq_spectrum::SpectrumShow::Off;
+                            let wanted_spec_blk = if vis.live_eq_spectrum && spec_shown {
                                 match selected_for_draw {
                                     NodeId::Block(id) => st
                                         .chain

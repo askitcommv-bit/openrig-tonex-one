@@ -88,6 +88,47 @@ int main(void) {
     CHECK(spectrum_db_to_byte(0.0f) == 127u && spectrum_db_to_byte(-96.0f) == 0u && spectrum_db_to_byte(5.0f) == 127u,
           "byte scale: 0 dBFS = 127, -96 dBFS = 0, clipped above");
 
+    /* Incremental spectrum_step() matches spectrum_analyse() byte-for-byte in 32 slices. */
+    spectrum_reset();
+    feed(1000.0f, 0.8f, 0.25f, 2400);
+    uint8_t ref_in[SPEC_BANDS], ref_out[SPEC_BANDS];
+    CHECK(spectrum_analyse(ref_in, ref_out) == 1, "reference analyse succeeded");
+    CHECK(spectrum_busy() == 0, "idle after analyse");
+    CHECK(spectrum_begin() == 1, "incremental begin succeeded");
+    CHECK(spectrum_busy() == 1, "busy while stepping");
+    CHECK(spectrum_begin() == 0, "second begin rejected while busy");
+    int slices = 0;
+    while (!spectrum_step(in, out) && slices < 100) slices++;
+    slices++;
+    CHECK(slices == 32, "expected 32 incremental slices (tables warm), got %d", slices);
+    CHECK(spectrum_busy() == 0, "idle once final slice returns 1");
+    int exact = 1;
+    for (int i = 0; i < (int)SPEC_BANDS; i++) exact &= (in[i] == ref_in[i] && out[i] == ref_out[i]);
+    CHECK(exact, "incremental step output is byte-identical to spectrum_analyse");
+
+    /* Live capture interleaved between slices stays tear-free. */
+    spectrum_reset();
+    feed(1000.0f, 1.0f, 0.5f, 2400);
+    CHECK(spectrum_begin() == 1, "interleaved begin succeeded");
+    slices = 0;
+    while (!spectrum_step(in, out) && slices < 100) {
+        feed(1000.0f, 1.0f, 0.5f, 48);
+        slices++;
+    }
+    in_db = sum_db(in, k - 1, k + 1);
+    out_db = sum_db(out, k - 1, k + 1);
+    CHECK(fabsf(in_db) < 0.8f, "interleaved capture 1 kHz in stays 0 dBFS, got %.2f", in_db);
+    CHECK(fabsf(out_db + 6.02f) < 0.8f, "interleaved capture 1 kHz out stays -6 dB, got %.2f", out_db);
+    CHECK(spectrum_byte_to_db(in[k]) > spectrum_byte_to_db(in[k - 6]) + 30.0f,
+          "interleaved capture keeps >30 dB sideband rejection");
+
+    /* spectrum_reset() cancels an in-flight pass cleanly. */
+    CHECK(spectrum_begin() == 1, "begin before cancel");
+    CHECK(spectrum_step(in, out) == 0, "partial step before cancel");
+    spectrum_reset();
+    CHECK(spectrum_busy() == 0, "reset cancels in-flight pass");
+    CHECK(spectrum_step(in, out) == 0, "step after reset is a no-op");
+
     if (g_fail) { printf("test_spectrum: FAILED\n"); return 1; }
     printf("test_spectrum: all passed\n");
     return 0;

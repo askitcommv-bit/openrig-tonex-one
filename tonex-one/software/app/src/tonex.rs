@@ -12065,6 +12065,11 @@ impl TonexManager {
         self.spectrum_wanted.set(Some((block, Instant::now())));
     }
 
+    /// Drop any live spectrum subscription immediately (e.g. when the user switches the display to Off).
+    pub fn clear_spectrum_want(&self) {
+        self.spectrum_wanted.set(None);
+    }
+
     /// The newest spectrum frame of `block`, for the EQ panel; `None` until one came.
     pub fn spectrum_feed(&self, block: u8) -> Option<SpectrumFeed<'_>> {
         (self.spectrum_of == Some(block) && self.spectrum_seq > 0).then_some(SpectrumFeed { frame: &self.spectrum, seq: self.spectrum_seq })

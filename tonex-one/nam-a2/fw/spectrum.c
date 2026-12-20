@@ -16,8 +16,26 @@ static float g_spec_cos[SPEC_Q + 1u] __attribute__((section(".noinit_itcm")));
 static uint32_t g_spec_wr, g_spec_filled;
 static uint8_t g_spec_tables_ok;
 
+enum {
+    SPEC_STEP_WIN_LO  = 0u,
+    SPEC_STEP_WIN_HI  = 1u,
+    SPEC_STEP_BITREV  = 2u,
+    SPEC_STEP_FFT0    = 3u,   /* 10 stages: 3..12 (len = 2 .. 1024) */
+    SPEC_STEP_PWR_LO  = 13u,
+    SPEC_STEP_PWR_HI  = 14u,
+    SPEC_STEP_BANDS   = 15u
+};
+
+static struct {
+    uint8_t  active;
+    uint8_t  pass;   /* 0 = input ring, 1 = output ring */
+    uint8_t  step;
+    uint32_t oldest; /* snapshot of g_spec_wr at start of current pass */
+} g_spec_job;
+
 COLD_TEXT void spectrum_reset(void) {
     g_spec_filled = 0u;
+    g_spec_job.active = 0u;
 }
 
 EXT_ITCM void spectrum_capture(int out, const float *l, const float *r, int n) {
@@ -39,7 +57,7 @@ SPEC_INLINE float spec_cos_q(float x) {
            x2 * (-1.0f / 3628800.0f + x2 * (1.0f / 479001600.0f + x2 * (-1.0f / 87178291200.0f)))))));
 }
 
-EXT_ITCM static void spec_build_tables(void) {
+COLD_TEXT static void spec_build_tables(void) {
     for (uint32_t k = 0; k <= SPEC_Q; k++) g_spec_cos[k] = spec_cos_q((float)k * (6.28318531f / (float)SPEC_N));
     g_spec_cos[SPEC_Q] = 0.0f;
     g_spec_tables_ok = 1u;
@@ -67,32 +85,6 @@ SPEC_INLINE float spec_log2(float x) {
     return (float)e + s * (2.88539008f + s2 * (0.961796694f + s2 * (0.577078016f + s2 * 0.412198583f)));
 }
 
-/* In-place complex FFT of SPEC_M points, interleaved re/im in z. */
-EXT_ITCM static void spec_fft(float *z) {
-    for (uint32_t i = 1, j = 0; i < SPEC_M; i++) { /* bit reversal */
-        uint32_t bit = SPEC_M >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) {
-            float tr = z[2 * i], ti = z[2 * i + 1];
-            z[2 * i] = z[2 * j]; z[2 * i + 1] = z[2 * j + 1];
-            z[2 * j] = tr;       z[2 * j + 1] = ti;
-        }
-    }
-    for (uint32_t len = 2; len <= SPEC_M; len <<= 1) {
-        uint32_t half = len >> 1, step = (SPEC_N / len); /* twiddle j of this stage = 2*pi*j*step/N */
-        for (uint32_t j = 0; j < half; j++) {
-            float wr = spec_cos(j * step), wi = -spec_sin(j * step);
-            for (uint32_t i = j; i < SPEC_M; i += len) {
-                float *a = &z[2 * i], *b = &z[2 * (i + half)];
-                float tr = b[0] * wr - b[1] * wi, ti = b[0] * wi + b[1] * wr;
-                b[0] = a[0] - tr; b[1] = a[1] - ti;
-                a[0] += tr;       a[1] += ti;
-            }
-        }
-    }
-}
-
 /* |X[k]|^2 of the real signal packed in Z (= FFT of x[2n] + i x[2n+1]), from Z[k] and Z[M-k]. */
 SPEC_INLINE float spec_bin_power(float ar, float ai, float br, float bi, uint32_t k) {
     float er = 0.5f * (ar + br), ei = 0.5f * (ai - bi);  /* (Z[k] + conj Z[M-k]) / 2 */
@@ -102,16 +94,44 @@ SPEC_INLINE float spec_bin_power(float ar, float ai, float br, float bi, uint32_
     return xr * xr + xi * xi;
 }
 
-/* One ring -> SPEC_BANDS bytes. The oldest sample is at the write index. */
-EXT_ITCM static void spec_one(const fxs_t *ring, uint32_t oldest, uint8_t bands[SPEC_BANDS]) {
+COLD_TEXT static void spec_window_range(const fxs_t *ring, uint32_t oldest, uint32_t lo, uint32_t hi) {
     float *z = g_spec_work;
-    for (uint32_t m = 0; m < SPEC_N; m++) {
+    for (uint32_t m = lo; m < hi; m++) {
         float w = 0.5f - 0.5f * spec_cos(m); /* Hann */
         z[m] = (float)ring[(oldest + m) & (SPEC_N - 1u)] * w;
     }
-    spec_fft(z);
-    /* Bin powers, written over the pair they came from: P[k] in z[2k] (bins 0..M-1). */
-    for (uint32_t k = 0; k <= SPEC_M / 2u; k++) {
+}
+
+COLD_TEXT static void spec_bitrev(float *z) {
+    for (uint32_t i = 1, j = 0; i < SPEC_M; i++) {
+        uint32_t bit = SPEC_M >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            float tr = z[2 * i], ti = z[2 * i + 1];
+            z[2 * i] = z[2 * j]; z[2 * i + 1] = z[2 * j + 1];
+            z[2 * j] = tr;       z[2 * j + 1] = ti;
+        }
+    }
+}
+
+COLD_TEXT static void spec_fft_stage(float *z, uint32_t stage) {
+    uint32_t len  = 2u << stage;
+    uint32_t half = len >> 1;
+    uint32_t step = SPEC_N / len; /* twiddle j of this stage = 2*pi*j*step/N */
+    for (uint32_t j = 0; j < half; j++) {
+        float wr = spec_cos(j * step), wi = -spec_sin(j * step);
+        for (uint32_t i = j; i < SPEC_M; i += len) {
+            float *a = &z[2 * i], *b = &z[2 * (i + half)];
+            float tr = b[0] * wr - b[1] * wi, ti = b[0] * wi + b[1] * wr;
+            b[0] = a[0] - tr; b[1] = a[1] - ti;
+            a[0] += tr;       a[1] += ti;
+        }
+    }
+}
+
+COLD_TEXT static void spec_power_range(float *z, uint32_t k0, uint32_t k1) {
+    for (uint32_t k = k0; k <= k1; k++) {
         uint32_t p = (SPEC_M - k) & (SPEC_M - 1u);
         float ar = z[2 * k], ai = z[2 * k + 1], br = z[2 * p], bi = z[2 * p + 1];
         float pk = spec_bin_power(ar, ai, br, bi, k);
@@ -119,6 +139,9 @@ EXT_ITCM static void spec_one(const fxs_t *ring, uint32_t oldest, uint8_t bands[
         z[2 * k] = pk;
         z[2 * p] = pp;
     }
+}
+
+COLD_TEXT static void spec_bands_out(const float *z, uint8_t bands[SPEC_BANDS]) {
     /* Energy per band: each bin's power spread evenly over [b - 0.5, b + 0.5) bins. A full-scale
      * sine sums to 3 N^2 / 32 over its bins (Parseval, Hann), which is 0 dBFS. */
     const float df_inv = (float)SPEC_N / 48000.0f;
@@ -141,11 +164,65 @@ EXT_ITCM static void spec_one(const fxs_t *ring, uint32_t oldest, uint8_t bands[
     }
 }
 
-EXT_ITCM int spectrum_analyse(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]) {
-    if (g_spec_filled < SPEC_N) return 0;
-    if (!g_spec_tables_ok) spec_build_tables();
-    uint32_t oldest = g_spec_wr;
-    spec_one(g_spec_ring[0], oldest, in_bands);
-    spec_one(g_spec_ring[1], oldest, out_bands);
+COLD_TEXT int spectrum_begin(void) {
+    if (g_spec_filled < SPEC_N || g_spec_job.active) return 0;
+    g_spec_job.active = 1u;
+    g_spec_job.pass   = 0u;
+    g_spec_job.step   = SPEC_STEP_WIN_LO;
+    return 1;
+}
+
+COLD_TEXT int spectrum_busy(void) {
+    return (int)g_spec_job.active;
+}
+
+COLD_TEXT int spectrum_step(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]) {
+    if (!g_spec_job.active) return 0;
+    if (!g_spec_tables_ok) {
+        spec_build_tables();
+        return 0;
+    }
+    const fxs_t *ring = g_spec_ring[g_spec_job.pass];
+    uint8_t st = g_spec_job.step;
+    if (st == SPEC_STEP_WIN_LO) {
+        g_spec_job.oldest = g_spec_wr;
+        spec_window_range(ring, g_spec_job.oldest, 0u, SPEC_M);
+        g_spec_job.step = SPEC_STEP_WIN_HI;
+    } else if (st == SPEC_STEP_WIN_HI) {
+        if ((uint32_t)(g_spec_wr - g_spec_job.oldest) >= SPEC_M) {
+            g_spec_job.step = SPEC_STEP_WIN_LO;
+            return 0;
+        }
+        spec_window_range(ring, g_spec_job.oldest, SPEC_M, SPEC_N);
+        g_spec_job.step = SPEC_STEP_BITREV;
+    } else if (st == SPEC_STEP_BITREV) {
+        spec_bitrev(g_spec_work);
+        g_spec_job.step = SPEC_STEP_FFT0;
+    } else if (st < SPEC_STEP_PWR_LO) {
+        spec_fft_stage(g_spec_work, (uint32_t)(st - SPEC_STEP_FFT0));
+        g_spec_job.step = (uint8_t)(st + 1u);
+    } else if (st == SPEC_STEP_PWR_LO) {
+        spec_power_range(g_spec_work, 0u, (SPEC_M / 4u) - 1u);
+        g_spec_job.step = SPEC_STEP_PWR_HI;
+    } else if (st == SPEC_STEP_PWR_HI) {
+        spec_power_range(g_spec_work, SPEC_M / 4u, SPEC_M / 2u);
+        g_spec_job.step = SPEC_STEP_BANDS;
+    } else {
+        spec_bands_out(g_spec_work, g_spec_job.pass ? out_bands : in_bands);
+        if (g_spec_job.pass == 0u) {
+            g_spec_job.pass = 1u;
+            g_spec_job.step = SPEC_STEP_WIN_LO;
+        } else {
+            g_spec_job.active = 0u;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+COLD_TEXT int spectrum_analyse(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]) {
+    g_spec_job.active = 0u;
+    if (!spectrum_begin()) return 0;
+    while (!spectrum_step(in_bands, out_bands)) {}
     return 1;
 }

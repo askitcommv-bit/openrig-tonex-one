@@ -2011,15 +2011,26 @@ COLD_TEXT static void tempo_tap_now(void) {
  * F0 7D 4E 32 7A <block> <64 input bands> <64 output bands> F7 about 25 times a second, sent only
  * when the USB MIDI line is idle. Anyone else, or no request for 3 s, turns it off. */
 static uint32_t g_spec_until;
+static uint8_t  g_spec_job_blk = SPEC_OFF;
+static uint8_t  g_spec_msg_ready = 0u;
+static uint32_t g_spec_last_blk = 0u;
+static uint8_t  g_spec_msg[6u + 2u * SPEC_BANDS + 1u];
+
+COLD_TEXT static void spectrum_cancel(void) {
+    g_spec_job_blk = SPEC_OFF;
+    g_spec_msg_ready = 0u;
+    spectrum_reset();
+}
 
 COLD_TEXT static void spectrum_request(uint8_t blk) {
     if (blk >= FX_NUM_BLOCKS) {
         g_spec_block = SPEC_OFF;
+        spectrum_cancel();
         return;
     }
     if (g_spec_block != blk) {
         g_spec_block = SPEC_OFF; /* the audio thread stops writing before the rings restart */
-        spectrum_reset();
+        spectrum_cancel();
         g_spec_block = blk;
     }
     g_spec_until = g_ui_tick + 300u;
@@ -2029,15 +2040,53 @@ COLD_TEXT static void spectrum_tick(uint32_t now) {
     if (g_spec_block == SPEC_OFF) return;
     if ((int32_t)(now - g_spec_until) >= 0 || g_proto.role != PROTO_ROLE_EDITOR) {
         g_spec_block = SPEC_OFF;
+        spectrum_cancel();
         return;
     }
-    if ((now & 3u) != 2u || !usb_midi_tx_idle() || !ext_itcm_ready()) return;
-    uint8_t msg[6u + 2u * SPEC_BANDS + 1u];
-    msg[0] = 0xF0u; msg[1] = 0x7Du; msg[2] = 0x4Eu; msg[3] = 0x32u; msg[4] = 0x7Au;
-    msg[5] = g_spec_block;
-    if (!spectrum_analyse(&msg[6], &msg[6u + SPEC_BANDS])) return;
-    msg[sizeof msg - 1u] = 0xF7u;
-    usb_midi_send_sysex(msg, (int)sizeof msg);
+    if ((now & 3u) != 2u || !ext_itcm_ready()) return;
+    if (g_spec_job_blk != SPEC_OFF || g_spec_msg_ready) return;
+    if (!spectrum_begin()) return;
+    g_spec_job_blk = g_spec_block;
+    g_spec_msg[0] = 0xF0u; g_spec_msg[1] = 0x7Du; g_spec_msg[2] = 0x4Eu;
+    g_spec_msg[3] = 0x32u; g_spec_msg[4] = 0x7Au; g_spec_msg[5] = g_spec_job_blk;
+    g_spec_msg[sizeof g_spec_msg - 1u] = 0xF7u;
+}
+
+COLD_TEXT static void spectrum_bg_poll(uint32_t bg_max_rx) {
+    const uint32_t min_blk = (DSP_BLOCK_SIZE <= 12) ? 8u : (DSP_BLOCK_SIZE <= 24) ? 4u : 2u;
+    if (codec_rx_available() > bg_max_rx &&
+        ((uint32_t)(g_audio_blocks - g_spec_last_blk) < min_blk ||
+         codec_tx_buffered() < ((uint32_t)DSP_BLOCK_SIZE / 2u + 2u))) {
+        return;
+    }
+    g_spec_last_blk = g_audio_blocks;
+    if (g_spec_block == SPEC_OFF || g_proto.role != PROTO_ROLE_EDITOR || !ext_itcm_ready()) {
+        if (g_spec_job_blk != SPEC_OFF || g_spec_msg_ready) spectrum_cancel();
+        return;
+    }
+    if (g_spec_msg_ready) {
+        if (g_spec_block != g_spec_job_blk) {
+            spectrum_cancel();
+        } else if (usb_midi_tx_idle()) {
+            usb_midi_send_sysex(g_spec_msg, (int)sizeof g_spec_msg);
+            g_spec_msg_ready = 0u;
+            g_spec_job_blk = SPEC_OFF;
+        }
+        return;
+    }
+    if (g_spec_job_blk == SPEC_OFF) return;
+    if (g_spec_block != g_spec_job_blk) {
+        spectrum_cancel();
+        return;
+    }
+    if (spectrum_step(&g_spec_msg[6], &g_spec_msg[6u + SPEC_BANDS])) {
+        if (usb_midi_tx_idle()) {
+            usb_midi_send_sysex(g_spec_msg, (int)sizeof g_spec_msg);
+            g_spec_job_blk = SPEC_OFF;
+        } else {
+            g_spec_msg_ready = 1u;
+        }
+    }
 }
 
 /* 100 Hz. Re-derives the synced blocks every tick, so a model change or the SDRAM delays coming up
@@ -4977,10 +5026,17 @@ void fw_main(void) {
         if (!pump_audio_if_ready()) {
             /* Run a preset-switch background slice only when ample runway remains before the next
              * audio block, or after 4 blocks so switching never starves on heavy rigs. */
-            const uint32_t bg_max_rx = (DSP_BLOCK_SIZE <= 24) ? 14u : 30u;
-            if (codec_rx_available() <= bg_max_rx || (uint32_t)(g_audio_blocks - g_bg_last_blk) >= 4u) {
+            const uint32_t bg_max_rx = (DSP_BLOCK_SIZE <= 12) ? 7u : (DSP_BLOCK_SIZE <= 24) ? 14u : 30u;
+            uint32_t rx_avail = codec_rx_available();
+            int bg_ran = 0;
+            if (rx_avail <= bg_max_rx || (uint32_t)(g_audio_blocks - g_bg_last_blk) >= 4u) {
                 g_bg_last_blk = g_audio_blocks;
-                dsp_background_step();
+                bg_ran = dsp_background_step();
+                (void)pump_audio_if_ready();
+            }
+            if (!bg_ran && g_spec_job_blk != SPEC_OFF && cold_code_ready() &&
+                !g_pending_reboot && !g_usb_reattach) {
+                spectrum_bg_poll(bg_max_rx);
                 (void)pump_audio_if_ready();
             }
         }

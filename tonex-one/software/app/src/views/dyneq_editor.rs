@@ -193,10 +193,7 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
     let amount = tonex.fx.get(blk).map_or(1.0, |b| f32::from(b.p[0] & 0x7F) / 127.0);
     let graph_id = egui::Id::new(("dyneq_graph", blk));
     let live = tonex.pedal_fw().spectrum().then(|| tonex.spectrum_feed(blk as u8));
-    if live.is_some() && eq_spectrum::show(ui.ctx()) != SpectrumShow::Off {
-        tonex.want_spectrum(blk as u8);
-    }
-    match dyneq_graph::show_dyneq_graph_live(
+    let graph_edit = dyneq_graph::show_dyneq_graph_live(
         ui,
         graph_id,
         LIVE_COLOR,
@@ -206,7 +203,13 @@ pub fn show(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, out: &mut Vec<I
         &mut sel,
         176.0,
         live,
-    ) {
+    );
+    if live.is_some() && eq_spectrum::show(ui.ctx()) != SpectrumShow::Off {
+        tonex.want_spectrum(blk as u8);
+    } else {
+        tonex.clear_spectrum_want();
+    }
+    match graph_edit {
         Some(edit) => apply_graph_edit(&mut cfg, edit),
         None => {}
     }
