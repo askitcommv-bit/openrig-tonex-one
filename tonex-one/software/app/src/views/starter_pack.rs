@@ -1,8 +1,9 @@
 //! The starter-pack window: the app downloads the pack's captures with the user's TONE3000
-//! sign-in and makes them a setlist of their own, which Push to Pedal then sends to the pedal.
+//! sign-in and makes them a setlist of their own, or puts them into banks of the open setlist
+//! (firmware with 150 slots), which Push to Pedal then sends to the pedal.
 
 use crate::intent::Intent;
-use crate::starter_pack::{Install, Outcome, PackItem, Phase, Step, SETLIST_NAME};
+use crate::starter_pack::{free_bank, start_banks, used_in, Install, Outcome, PackItem, Phase, Step, Target, BANK_SLOTS, SETLIST_NAME};
 use crate::theme;
 use crate::tonex::TonexManager;
 use eframe::egui::{self, RichText};
@@ -11,16 +12,72 @@ use openrig_tone3000::{Browser, Request};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingSignIn {
-    /// Whether a Starter pack setlist existed when OAuth started, so mid-OAuth creation or
-    /// removal cancels auto-download and lets the user confirm the Replace state explicitly.
-    pub replace_existed: bool,
+    /// How many presets the chosen place held when OAuth started (a Starter pack setlist counts
+    /// as one), so a change meanwhile cancels auto-download and lets the user confirm the
+    /// Replace state explicitly.
+    pub used_at_start: usize,
+}
+
+/// Where the pack goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// A setlist of its own, "Starter pack" (replacing one of that name).
+    NewSetlist,
+    /// Slots of the open setlist from this bank on (banks of three, numbered from 00 as IK does).
+    Bank(usize),
+}
+
+impl Place {
+    /// The setlist or slots an install into this place goes into, as they are now.
+    pub fn target(self, tonex: &TonexManager) -> Option<Target> {
+        match self {
+            Place::NewSetlist => tonex.starter_pack_target(),
+            Place::Bank(b) => tonex.starter_pack_slots_target(b),
+        }
+    }
+
+    /// How many presets the place holds now: what an install replaces.
+    pub fn used(self, tonex: &TonexManager, n: usize) -> usize {
+        match self.target(tonex) {
+            None => 0,
+            Some(t) => match t.first {
+                None => 1,
+                Some(first) => used_in(&t.before, first, n),
+            },
+        }
+    }
+}
+
+/// The place offered when the window opens: the open setlist's first banks with room for the
+/// whole pack (firmware with 150 slots), else a setlist of its own.
+pub fn default_place(tonex: &TonexManager, n: usize) -> Place {
+    let room = tonex.starter_pack_slot_room();
+    tonex
+        .setlists
+        .get(tonex.active_setlist)
+        .filter(|_| room > 0)
+        .and_then(|sl| free_bank(sl, n, room))
+        .map_or(Place::NewSetlist, Place::Bank)
+}
+
+/// "Banks 06-11" on the TONEX Pedal; "Slots 19-36" on the ToneX One, whose footswitch has no
+/// banks of three.
+pub fn place_label(bank: usize, n: usize, pedal: bool) -> String {
+    let first = bank * BANK_SLOTS;
+    if pedal {
+        format!("Banks {:02}-{:02}", bank, (first + n.max(1) - 1) / BANK_SLOTS)
+    } else {
+        format!("Slots {}-{}", first + 1, first + n.max(1))
+    }
 }
 
 /// The window's own state.
 #[derive(Default)]
 pub struct Draft {
     pub open: bool,
-    /// "Replace the Starter pack setlist" was ticked (it exists already).
+    /// Where the pack goes (`None` until the window first shows: then [`default_place`]).
+    pub place: Option<Place>,
+    /// "Replace…" was ticked for a place that holds presets.
     pub replace: bool,
     /// The pack, read (off the UI thread) when the window opens.
     pub items: Vec<PackItem>,
@@ -50,14 +107,14 @@ impl Draft {
 
     /// Consumes a completed "Sign in and download" once OAuth finishes, returning `true` only if
     /// the download should start automatically.
-    pub fn take_ready_sign_in(&mut self, busy_none: bool, signed_in: bool, exists_now: bool, has_items: bool) -> bool {
+    pub fn take_ready_sign_in(&mut self, busy_none: bool, signed_in: bool, used_now: usize, has_items: bool) -> bool {
         if !busy_none {
             return false;
         }
         let Some(pending) = self.pending_sign_in.take() else {
             return false;
         };
-        signed_in && pending.replace_existed == exists_now && has_items
+        signed_in && pending.used_at_start == used_now && has_items
     }
 }
 
@@ -68,7 +125,21 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, t: &Browser, install: Opt
     if open && !running && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         open = false;
     }
-    let exists = tonex.setlists.iter().any(|s| s.name.eq_ignore_ascii_case(SETLIST_NAME));
+    let n = install.map_or(items.len(), |i| i.items.len());
+    if draft.place.is_none() && !items.is_empty() {
+        draft.place = Some(default_place(tonex, n));
+    }
+    let room = tonex.starter_pack_slot_room();
+    // A bank that no longer fits (the pedal went to 16 slots) falls back to a setlist.
+    if matches!(draft.place, Some(Place::Bank(b)) if !start_banks(n, room).contains(&b)) {
+        draft.place = Some(Place::NewSetlist);
+        draft.replace = false;
+    }
+    let place = draft.place.unwrap_or(Place::NewSetlist);
+    let used = place.used(tonex, n);
+    let exists = used > 0;
+    let pedal = matches!(tonex.board, Some(pod_midi::tonex::Board::ToneXPedal));
+    let open_setlist = tonex.setlists.get(tonex.active_setlist).map(|s| s.name.clone()).unwrap_or_default();
     let layout = openrig_core::layout::get(ctx);
     openrig_core::adaptive::sheet_window(
         layout,
@@ -78,7 +149,7 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, t: &Browser, install: Opt
     .show(ctx, |ui| {
         ui.label(
             RichText::new(format!(
-                "Eighteen well-known amp + cab captures from TONE3000, from clean to metal and bass, as a setlist of their own (\"{SETLIST_NAME}\"). Push to Pedal sends it to the pedal.\n\nEach capture is a full rig: amp, cab and mic are in the capture, so the presets keep Cab 1 and Cab 2 off. Turning a cab on would add a second one."
+                "Eighteen well-known amp + cab captures from TONE3000, from clean to metal and bass: six banks of three on the TONEX Pedal (clean, edge, crunch, rock, high gain, bass). Push to Pedal sends them to the pedal.\n\nEach capture is a full rig: amp, cab and mic are in the capture, so the presets keep Cab 1 and Cab 2 off. Turning a cab on would add a second one."
             ))
             .size(12.5),
         );
@@ -89,10 +160,57 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, t: &Browser, install: Opt
         );
         ui.add_space(8.0);
 
-        // An install again replaces the setlist, edits included.
+        // Where it goes: a setlist of its own, or banks of the open setlist (150 slots).
+        if !running && n > 0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Into").strong());
+                if ui.radio(place == Place::NewSetlist, format!("a setlist of its own (\"{SETLIST_NAME}\")")).clicked() && place != Place::NewSetlist {
+                    draft.place = Some(Place::NewSetlist);
+                    draft.replace = false;
+                }
+            });
+            let banks = start_banks(n, room);
+            if !banks.is_empty() {
+                if let Some(sl) = tonex.setlists.get(tonex.active_setlist) {
+                    ui.horizontal_wrapped(|ui| {
+                        let is_bank = matches!(place, Place::Bank(_));
+                        let bank = match place {
+                            Place::Bank(b) => b,
+                            Place::NewSetlist => free_bank(sl, n, room).unwrap_or(0),
+                        };
+                        if ui.radio(is_bank, format!("\"{open_setlist}\":")).clicked() && !is_bank {
+                            draft.place = Some(Place::Bank(bank));
+                            draft.replace = false;
+                        }
+                        let describe = |b: usize| {
+                            let u = used_in(sl, b * BANK_SLOTS, n);
+                            let what = if u == 0 { "empty".to_string() } else { format!("{u} in use") };
+                            format!("{} · {what}", place_label(b, n, pedal))
+                        };
+                        egui::ComboBox::from_id_salt("starter_pack_bank").selected_text(describe(bank)).show_ui(ui, |ui| {
+                            for b in banks.clone() {
+                                if ui.selectable_label(is_bank && b == bank, describe(b)).clicked() && !(is_bank && b == bank) {
+                                    draft.place = Some(Place::Bank(b));
+                                    draft.replace = false;
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+        }
+        // A place that holds presets (the pack's own setlist too, for an install again) asks
+        // first: what is in it now, edits included, is replaced.
         if exists && !running {
-            ui.checkbox(&mut draft.replace, RichText::new(format!("Replace the \"{SETLIST_NAME}\" setlist")).color(theme::WARN))
-                .on_hover_text("Your changes to its presets are lost. Your other setlists stay as they are.");
+            let text = match place {
+                Place::NewSetlist => format!("Replace the \"{SETLIST_NAME}\" setlist"),
+                Place::Bank(b) => format!("Replace the {used} preset{} in {}", if used == 1 { "" } else { "s" }, place_label(b, n, pedal)),
+            };
+            let hover = match place {
+                Place::NewSetlist => "Your changes to its presets are lost. Your other setlists stay as they are.",
+                Place::Bank(_) => "Those presets and their unsaved changes are lost. The other slots stay as they are.",
+            };
+            ui.checkbox(&mut draft.replace, RichText::new(text).color(theme::WARN)).on_hover_text(hover);
         }
         ui.add_space(6.0);
 
@@ -197,7 +315,7 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, t: &Browser, install: Opt
                 });
                 return;
             }
-            if draft.take_ready_sign_in(t.busy.is_none(), t.signed_in, exists, !items.is_empty()) {
+            if draft.take_ready_sign_in(t.busy.is_none(), t.signed_in, used, !items.is_empty()) {
                 out.push(Intent::StarterPackInstall);
             }
             let ok = (!exists || draft.replace) && t.busy.is_none() && !items.is_empty();
@@ -206,7 +324,8 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, t: &Browser, install: Opt
             }
             let label = match (t.signed_in, exists) {
                 (false, _) => "Sign in and download…",
-                (true, true) => "Download again",
+                (true, true) if place == Place::NewSetlist => "Download again",
+                (true, true) => "Download and replace",
                 (true, false) => "Download",
             };
             // Light green like Push to Pedal: the step forward.
@@ -245,7 +364,7 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, t: &Browser, install: Opt
                 if t.signed_in {
                     out.push(Intent::StarterPackInstall);
                 } else {
-                    draft.pending_sign_in = Some(PendingSignIn { replace_existed: exists });
+                    draft.pending_sign_in = Some(PendingSignIn { used_at_start: used });
                     out.push(Intent::Tone3000(Request::SignIn));
                 }
                 draft.replace = false;

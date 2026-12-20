@@ -158,13 +158,47 @@ pub enum Step {
     Skipped,
 }
 
-/// The setlist an install replaces, as the user confirmed it when the download started. At the end
-/// it is found by these contents, not by its name: a setlist renamed "Starter pack" meanwhile is
-/// not it, and one edited meanwhile is left alone.
+/// The setlist an install goes into, as the user confirmed it when the download started. At the
+/// end it is found by these contents, not by its name: a setlist renamed "Starter pack" meanwhile
+/// is not it, and one edited meanwhile is left alone.
 #[derive(Debug, Clone)]
 pub struct Target {
     pub index: usize,
     pub before: TonexSetlist,
+    /// `None`: the pack replaces the whole setlist (its own, "Starter pack"). `Some(first)`: the
+    /// pack's presets go into slots `first..` of it, and its other slots stay as they are.
+    pub first: Option<usize>,
+}
+
+impl Target {
+    /// Whether an install of `n` presets replaces presets (then only the whole pack is taken, see
+    /// [`takes`]); presets into empty slots take what came.
+    pub fn replaces(&self, n: usize) -> bool {
+        match self.first {
+            None => true,
+            Some(first) => used_in(&self.before, first, n) > 0,
+        }
+    }
+}
+
+/// Presets in a bank of the TONEX Pedal (footswitches A, B, C; IK numbers the banks from 00).
+pub const BANK_SLOTS: usize = 3;
+
+/// How many of `setlist`'s slots `first..first + n` hold a preset.
+pub fn used_in(setlist: &TonexSetlist, first: usize, n: usize) -> usize {
+    setlist.slots.iter().skip(first).take(n).filter(|p| crate::tonex::preset_holds_something(p)).count()
+}
+
+/// The banks an install of `n` presets can start at in a setlist of `total` slots: whole banks
+/// that leave room for the pack.
+pub fn start_banks(n: usize, total: usize) -> std::ops::Range<usize> {
+    let last = total.saturating_sub(n) / BANK_SLOTS;
+    0..if n == 0 || n > total { 0 } else { last + 1 }
+}
+
+/// The bank offered first: the first one whose slots for the pack are all empty.
+pub fn free_bank(setlist: &TonexSetlist, n: usize, total: usize) -> Option<usize> {
+    start_banks(n, total).find(|&b| used_in(setlist, b * BANK_SLOTS, n) == 0)
 }
 
 /// Where an install stands.
@@ -213,6 +247,11 @@ impl Install {
         Self { items, steps, target, phase: Phase::Downloading, dirs }
     }
 
+    /// Whether the install replaces presets ([`Target::replaces`]).
+    fn replaces(&self) -> bool {
+        self.target.as_ref().is_some_and(|t| t.replaces(self.items.len()))
+    }
+
     /// A download's answer for preset `i`.
     pub fn downloaded(&mut self, i: usize, result: Result<PathBuf, String>) {
         if let Some(s) = self.steps.get_mut(i) {
@@ -252,7 +291,7 @@ impl Install {
         let (tx, rx) = channel();
         let items = self.items.clone();
         let paths = self.paths();
-        let has_target = self.target.is_some();
+        let has_target = self.replaces();
         let (staging, downloads) = (self.dirs.pack_staging(), self.dirs.downloads());
         self.phase = Phase::Reading(rx);
         std::thread::spawn(move || {
@@ -291,7 +330,9 @@ impl Install {
     /// counted as installed). A replace happens only with the whole pack, so a setlist the user
     /// has is never traded for one with empty slots; a new setlist takes what came.
     pub fn read(&mut self, read: Vec<Result<TonexPreset, String>>) -> Decision {
-        let mut slots = vec![TonexPreset::default(); setlist_len(self.items.len())];
+        // Into slots of a setlist: just the pack's (the rest of the setlist stays); else a setlist.
+        let len = if self.target.as_ref().is_some_and(|t| t.first.is_some()) { self.items.len() } else { setlist_len(self.items.len()) };
+        let mut slots = vec![TonexPreset::default(); len];
         for (i, r) in read.into_iter().enumerate().take(self.steps.len()) {
             let path = match &self.steps[i] {
                 Step::Downloaded(p) => p.clone(),
@@ -311,7 +352,7 @@ impl Install {
         let loaded = self.done_count();
         let decision = match (&self.target, loaded) {
             (_, 0) => Decision::Keep("Nothing was downloaded - no setlist changed.".into()),
-            (Some(t), _) if !takes(true, loaded, self.items.len()) => Decision::Keep(format!(
+            (Some(t), _) if self.replaces() && !takes(true, loaded, self.items.len()) => Decision::Keep(format!(
                 "{loaded} of {} presets came, so the \"{}\" setlist is as it was (a replace needs the whole pack). Try Download again.",
                 self.items.len(),
                 t.before.name
@@ -653,7 +694,7 @@ mod tests {
     }
 
     fn target() -> Target {
-        Target { index: 2, before: TonexSetlist { name: SETLIST_NAME.into(), slots: vec![TonexPreset::default(); LEGACY_NUM_SLOTS], bank_names: Vec::new() } }
+        Target { index: 2, before: TonexSetlist { name: SETLIST_NAME.into(), slots: vec![TonexPreset::default(); LEGACY_NUM_SLOTS], bank_names: Vec::new() }, first: None }
     }
 
     /// Stop (or a run that broke off) changes nothing, whatever came before it.
@@ -707,6 +748,55 @@ mod tests {
         let mut whole = Install::new(items, Some(target()), test_dirs("a"));
         came(&mut whole);
         assert!(matches!(whole.read(vec![Ok(p("a")), Ok(p("b")), Ok(p("c"))]), Decision::Commit(_)), "the whole pack replaces");
+    }
+
+    /// Into banks of a setlist: the pack's presets alone (the setlist keeps the rest); into empty
+    /// slots what came is taken, over presets only the whole pack.
+    #[test]
+    fn into_banks_empty_slots_take_what_came_and_a_replace_needs_the_whole_pack() {
+        let items = parse(BUILT_IN).unwrap()[..3].to_vec();
+        let p = |name: &str| TonexPreset { name: name.into(), ..TonexPreset::default() };
+        let mut mine = TonexSetlist { name: "Mine".into(), slots: vec![TonexPreset::default(); MAX_NUM_SLOTS], bank_names: Vec::new() };
+        mine.slots[0] = p("kept");
+        mine.slots[7] = p("in bank 02");
+        let at = |bank: usize| Target { index: 0, before: mine.clone(), first: Some(bank * BANK_SLOTS) };
+        assert!(!at(1).replaces(3) && at(2).replaces(3) && at(0).replaces(3));
+        let came = |inst: &mut Install| {
+            for i in 0..3 {
+                inst.downloaded(i, Ok(format!("{i}.nam").into()));
+            }
+        };
+
+        let mut empty = Install::new(items.clone(), Some(at(1)), test_dirs("d"));
+        came(&mut empty);
+        match empty.read(vec![Ok(p("a")), Err("not an A2 capture".into()), Ok(p("c"))]) {
+            Decision::Commit(sl) => assert_eq!(sl.slots.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["a", "", "c"], "just the pack's slots"),
+            d => panic!("{d:?}"),
+        }
+
+        let mut over = Install::new(items, Some(at(2)), test_dirs("e"));
+        came(&mut over);
+        let d = over.read(vec![Ok(p("a")), Err("not an A2 capture".into()), Ok(p("c"))]);
+        assert!(matches!(d, Decision::Keep(ref w) if w.contains("2 of 3") && w.contains("Mine")), "{d:?}");
+    }
+
+    /// The banks a pack can start at: whole banks of three with room for it, and the first one
+    /// whose slots are all empty is offered.
+    #[test]
+    fn the_pack_starts_at_a_whole_bank_with_room_and_the_first_empty_one_is_offered() {
+        assert_eq!(start_banks(18, MAX_NUM_SLOTS), 0..45, "banks 00-44: 44 + 6 = 50");
+        assert_eq!(start_banks(18, LEGACY_NUM_SLOTS), 0..0, "no room in 16 slots");
+        assert_eq!(start_banks(0, MAX_NUM_SLOTS), 0..0);
+        let mut sl = TonexSetlist { name: "Mine".into(), slots: vec![TonexPreset::default(); LEGACY_NUM_SLOTS], bank_names: Vec::new() };
+        for s in &mut sl.slots {
+            s.name = "x".into();
+        }
+        assert_eq!(used_in(&sl, 15, 18), 1, "slots past the setlist's end are empty");
+        assert_eq!(free_bank(&sl, 18, MAX_NUM_SLOTS), Some(6), "after the sixteen: banks 06-11");
+        sl.ensure_slot_count(MAX_NUM_SLOTS);
+        sl.slots[25].name = "y".into();
+        assert_eq!(free_bank(&sl, 18, MAX_NUM_SLOTS), Some(9), "slot 26 is in bank 08");
+        assert_eq!(free_bank(&sl, 18, LEGACY_NUM_SLOTS), None);
     }
 
     /// The pack downloads into the staging folder: a replace that doesn't take (a capture that

@@ -10804,7 +10804,29 @@ impl TonexManager {
     pub fn starter_pack_target(&self) -> Option<crate::starter_pack::Target> {
         let name = crate::starter_pack::SETLIST_NAME;
         let index = self.setlists.iter().position(|s| s.name.eq_ignore_ascii_case(name))?;
-        Some(crate::starter_pack::Target { index, before: self.setlists[index].clone() })
+        Some(crate::starter_pack::Target { index, before: self.setlists[index].clone(), first: None })
+    }
+
+    /// Slots a starter-pack install can go into in the open setlist: the pedal's count on
+    /// firmware with 150 slots, else none (16-slot firmware takes the pack as a setlist).
+    pub fn starter_pack_slot_room(&self) -> usize {
+        let legacy = self.fw_ver.is_some_and(|v| v < pod_midi::tonex_proto::SLOTS_150_FW);
+        if legacy || self.slot_count() < MAX_NUM_SLOTS {
+            0
+        } else {
+            MAX_NUM_SLOTS
+        }
+    }
+
+    /// The open setlist as a starter-pack install into its slots from bank `bank` would find it
+    /// at the end ([`Self::commit_starter_pack`]).
+    pub fn starter_pack_slots_target(&self, bank: usize) -> Option<crate::starter_pack::Target> {
+        let sl = self.setlists.get(self.active_setlist)?;
+        Some(crate::starter_pack::Target {
+            index: self.active_setlist,
+            before: sl.clone(),
+            first: Some(bank * crate::starter_pack::BANK_SLOTS),
+        })
     }
 
     /// The starter pack's setlist, selected and open on its first preset. With a target it replaces
@@ -10821,8 +10843,38 @@ impl TonexManager {
                 self.setlists.iter().position(|s| same(s, &t.before))
             }
         });
-        let idx = match found {
-            Some(i) => {
+        let first = target.and_then(|t| t.first);
+        let idx = match (found, first) {
+            (Some(i), Some(first)) => {
+                // Into slots of a setlist: only those slots change (and their unsaved edits go).
+                let n = setlist.slots.len();
+                if i == self.active_setlist {
+                    for d in self.unsaved_drafts.iter_mut().skip(first).take(n) {
+                        *d = None;
+                    }
+                }
+                if let Some(d) = self.setlist_drafts.get_mut(&i) {
+                    for d in d.iter_mut().skip(first).take(n) {
+                        *d = None;
+                    }
+                }
+                if self.pedal_setlist == PedalSetlist::Known(i) {
+                    // The pedal doesn't have these presets yet: browse until Push to Pedal.
+                    self.pedal_setlist = PedalSetlist::Replaced;
+                }
+                let dst = &mut self.setlists[i];
+                dst.ensure_slot_count(first + n);
+                for (k, p) in setlist.slots.into_iter().enumerate() {
+                    if let Some(slot) = dst.slots.get_mut(first + k) {
+                        *slot = p;
+                    }
+                }
+                let name = dst.name.clone();
+                self.switch_setlist_to(i, Some(first.min(u8::MAX as usize) as u8));
+                self.error = None;
+                return name;
+            }
+            (Some(i), None) => {
                 if i == self.active_setlist {
                     // Its unsaved edits belong to the presets being replaced.
                     self.unsaved_drafts = vec![None; MAX_NUM_SLOTS];
@@ -10837,7 +10889,8 @@ impl TonexManager {
                 self.setlists[i] = setlist;
                 i
             }
-            None => {
+            (None, _) => {
+                setlist.ensure_slot_count(LEGACY_NUM_SLOTS);
                 setlist.name = self.unique_setlist_name(&setlist.name);
                 self.setlists.push(setlist);
                 self.setlists.len() - 1
@@ -14029,7 +14082,7 @@ mod undo_tests {
         assert_eq!(m.setlists[pack_idx + 1].slots[0].name, "New pack", "found where it moved to");
 
         // The confirmed setlist edited meanwhile: kept, and the pack comes as a new one.
-        let target = Some(crate::starter_pack::Target { index: pack_idx + 1, before: m.setlists[pack_idx + 1].clone() });
+        let target = Some(crate::starter_pack::Target { index: pack_idx + 1, before: m.setlists[pack_idx + 1].clone(), first: None });
         m.setlists[pack_idx + 1].slots[3].name = "Edited".into();
         let n = m.setlists.len();
         let name = m.commit_starter_pack(pack("Newer pack"), target.as_ref());
@@ -14037,6 +14090,41 @@ mod undo_tests {
         assert_eq!(m.setlists[pack_idx + 1].slots[3].name, "Edited");
         assert_eq!(name, format!("{} (2)", crate::starter_pack::SETLIST_NAME), "a name not in use");
         assert_eq!(m.setlists[n].slots[0].name, "Newer pack");
+    }
+
+    /// Into banks of the open setlist: only those slots change (their unsaved edits go, others
+    /// stay), the setlist grows to hold them, and it opens on the pack's first preset. A setlist
+    /// edited meanwhile is left alone: the pack comes as a setlist of its own.
+    #[test]
+    fn the_starter_pack_into_banks_changes_only_those_slots() {
+        let mut m = mgr();
+        let idx = m.active_setlist;
+        m.setlists[idx].slots[0].name = "Mine 1".into();
+        m.setlists[idx].slots[15].name = "Mine 16".into();
+        m.unsaved_drafts[2] = Some(m.preset_snapshot(2));
+        m.unsaved_drafts[19] = Some(m.preset_snapshot(0));
+        let target = m.starter_pack_slots_target(6).unwrap();
+        assert_eq!(target.first, Some(18));
+        let mut pack = TonexSetlist::empty(crate::starter_pack::SETLIST_NAME);
+        pack.slots = (0..18).map(|i| TonexPreset { name: format!("Pack {}", i + 1), ..TonexPreset::default() }).collect();
+        let name = m.commit_starter_pack(pack.clone(), Some(&target));
+        let sl = &m.setlists[idx];
+        assert_eq!(name, sl.name);
+        assert_eq!(sl.slots.len(), 36, "grown to hold banks 06-11");
+        assert_eq!((sl.slots[0].name.as_str(), sl.slots[15].name.as_str()), ("Mine 1", "Mine 16"));
+        assert!(sl.slots[16].name.is_empty() && sl.slots[17].name.is_empty(), "bank 05's last two stay empty");
+        assert_eq!((sl.slots[18].name.as_str(), sl.slots[35].name.as_str()), ("Pack 1", "Pack 18"));
+        assert!(m.unsaved_drafts[2].is_some(), "an edit outside the pack's slots stays");
+        assert!(m.unsaved_drafts[19].is_none(), "an edit in them goes with the preset replaced");
+        assert_eq!((m.active_setlist, m.selected_slot), (idx, 18), "opens on the pack's first preset");
+
+        let target = m.starter_pack_slots_target(0).unwrap();
+        m.setlists[idx].slots[1].name = "Edited".into();
+        let n = m.setlists.len();
+        m.commit_starter_pack(pack, Some(&target));
+        assert_eq!(m.setlists.len(), n + 1, "edited meanwhile: a setlist of its own instead");
+        assert_eq!((m.setlists[idx].slots[0].name.as_str(), m.setlists[idx].slots[1].name.as_str()), ("Mine 1", "Edited"));
+        assert_eq!(m.setlists[n].slots[0].name, "Pack 1");
     }
 
     /// Installing while preset 06 of another setlist has unsaved edits: they stay with 06 of that
