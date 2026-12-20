@@ -7591,14 +7591,14 @@ impl TonexManager {
     /// while none is connected).
     /// The connected pedal's name ("ToneX One", "ToneX Pedal"), the same as its USB name; the
     /// ToneX One until a pedal has said which one it is.
+    pub fn pedal_name(&self) -> &'static str {
+        self.board.map_or(tonex::Board::ToneXOne.usb_name(), tonex::Board::usb_name)
+    }
+
     /// Slots read as a TONEX Pedal's banks of three (00A, 00B, 00C…): the pedal connected, or the
     /// last one that was, is a TONEX Pedal.
     pub fn pedal_banks(&self) -> bool {
         matches!(self.board.or(self.last_board), Some(tonex::Board::ToneXPedal))
-    }
-
-    pub fn pedal_name(&self) -> &'static str {
-        self.board.map_or(tonex::Board::ToneXOne.usb_name(), tonex::Board::usb_name)
     }
 
     /// The connected firmware has the hardware check (report + LED colour order, #25).
