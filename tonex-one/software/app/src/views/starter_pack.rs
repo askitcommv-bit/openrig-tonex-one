@@ -78,7 +78,7 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, t: &Browser, install: Opt
     .show(ctx, |ui| {
         ui.label(
             RichText::new(format!(
-                "Sixteen well-known amp + cab captures from TONE3000, from clean to metal and bass, as a setlist of their own (\"{SETLIST_NAME}\"). Push to Pedal sends it to the pedal.\n\nEach capture is a full rig: amp, cab and mic are in the capture, so the presets keep Cab 1 and Cab 2 off. Turning a cab on would add a second one."
+                "Eighteen well-known amp + cab captures from TONE3000, from clean to metal and bass, as a setlist of their own (\"{SETLIST_NAME}\"). Push to Pedal sends it to the pedal.\n\nEach capture is a full rig: amp, cab and mic are in the capture, so the presets keep Cab 1 and Cab 2 off. Turning a cab on would add a second one."
             ))
             .size(12.5),
         );

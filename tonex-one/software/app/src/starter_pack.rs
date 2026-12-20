@@ -1,5 +1,8 @@
-//! The starter pack: sixteen well-known full-rig A2 captures from TONE3000, made into a setlist
+//! The starter pack: eighteen well-known full-rig A2 captures from TONE3000, made into a setlist
 //! of their own ("Starter pack") that goes to the pedal with Push to Pedal, as any setlist does.
+//! Six banks of three on the TONEX Pedal (clean, edge, crunch, rock, high gain, bass); the first
+//! sixteen keep their slots, so firmware with 16 slots (and the ToneX One's A/B on 1-2) gets the
+//! same presets as before and Push to Pedal skips 17-18 there.
 //! The app downloads them with the user's own TONE3000 sign-in (their licences allow use, not
 //! redistribution), so neither the app nor the firmware carries them: the app holds only the
 //! list, `starter_pack.json`. A file of that name in the app's data folder replaces it, so the
@@ -8,7 +11,7 @@
 use crate::tonex::{TonexPreset, TonexSetlist};
 use pod_midi::tonex::{
     self as tonex, TonexFxBlock, TonexNamOutMode, DEFAULT_CHAIN_ORDER, FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_EQ, FX_FILTER, FX_GATE,
-    FX_MOD, FX_MOD2, FX_NAM1, FX_PITCH, FX_REVERB, NUM_SLOTS,
+    FX_MOD, FX_MOD2, FX_NAM1, FX_PITCH, FX_REVERB, LEGACY_NUM_SLOTS, MAX_NUM_SLOTS,
 };
 use serde::Deserialize;
 use eframe::egui;
@@ -108,6 +111,11 @@ pub fn effects(item: &PackItem) -> Vec<PackFx> {
     }
 }
 
+/// Slots of the pack's setlist: one per preset, and never under a setlist's usual 16.
+fn setlist_len(items: usize) -> usize {
+    items.clamp(LEGACY_NUM_SLOTS, MAX_NUM_SLOTS)
+}
+
 fn override_path() -> PathBuf {
     pod_store::data_dir().join("starter_pack.json")
 }
@@ -133,7 +141,7 @@ pub fn items_in_background(ctx: egui::Context) -> Receiver<Vec<PackItem>> {
 
 fn parse(text: &str) -> Result<Vec<PackItem>, serde_json::Error> {
     let mut v: Vec<PackItem> = serde_json::from_str(text)?;
-    v.truncate(NUM_SLOTS);
+    v.truncate(MAX_NUM_SLOTS);
     Ok(v)
 }
 
@@ -283,7 +291,7 @@ impl Install {
     /// counted as installed). A replace happens only with the whole pack, so a setlist the user
     /// has is never traded for one with empty slots; a new setlist takes what came.
     pub fn read(&mut self, read: Vec<Result<TonexPreset, String>>) -> Decision {
-        let mut slots = vec![TonexPreset::default(); NUM_SLOTS];
+        let mut slots = vec![TonexPreset::default(); setlist_len(self.items.len())];
         for (i, r) in read.into_iter().enumerate().take(self.steps.len()) {
             let path = match &self.steps[i] {
                 Step::Downloaded(p) => p.clone(),
@@ -598,7 +606,7 @@ mod tests {
     #[test]
     fn the_built_in_pack_fills_a_setlist_with_names_the_pedal_keeps() {
         let v = parse(BUILT_IN).unwrap();
-        assert_eq!(v.len(), NUM_SLOTS);
+        assert_eq!(v.len(), 18);
         for it in &v {
             assert!(!it.name.is_empty() && it.name.len() <= pod_midi::tonex_proto::PRESET_NAME_MAX, "{}", it.name);
             assert!(it.name.is_ascii());
@@ -608,7 +616,23 @@ mod tests {
         let mut ids: Vec<u64> = v.iter().map(|i| i.tone_id).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), NUM_SLOTS, "no tone twice");
+        assert_eq!(ids.len(), v.len(), "no tone twice");
+    }
+
+    /// The TONEX Pedal plays presets in banks of three (A, B, C): the pack fills six of them, one
+    /// style each, and keeps the first sixteen where they were, for 16-slot firmware.
+    #[test]
+    fn the_built_in_pack_fills_six_banks_of_three_and_keeps_the_first_sixteen() {
+        let v = parse(BUILT_IN).unwrap();
+        assert_eq!(v.len() % 3, 0, "whole banks");
+        let first16: Vec<u64> = v[..LEGACY_NUM_SLOTS].iter().map(|i| i.tone_id).collect();
+        assert_eq!(
+            first16,
+            [65227, 89797, 10912, 104093, 88775, 82521, 77706, 65578, 87735, 117833, 108393, 28956, 32868, 106343, 87919, 28202]
+        );
+        assert!(v[15..18].iter().all(|i| i.style == "Bass"), "the last bank is the basses");
+        assert!(v[..15].iter().all(|i| i.style != "Bass"));
+        assert_eq!((setlist_len(v.len()), setlist_len(3), setlist_len(500)), (18, LEGACY_NUM_SLOTS, MAX_NUM_SLOTS));
     }
 
     #[test]
@@ -629,7 +653,7 @@ mod tests {
     }
 
     fn target() -> Target {
-        Target { index: 2, before: TonexSetlist { name: SETLIST_NAME.into(), slots: vec![TonexPreset::default(); NUM_SLOTS], bank_names: Vec::new() } }
+        Target { index: 2, before: TonexSetlist { name: SETLIST_NAME.into(), slots: vec![TonexPreset::default(); LEGACY_NUM_SLOTS], bank_names: Vec::new() } }
     }
 
     /// Stop (or a run that broke off) changes nothing, whatever came before it.
@@ -897,7 +921,7 @@ mod tests {
         let (sl, inst) = setlist(true);
         assert_eq!(inst.done_count(), 2, "a file that doesn't read isn't counted");
         assert!(matches!(inst.steps[2], Step::Failed(_)));
-        assert_eq!((sl.name.as_str(), sl.slots.len()), (SETLIST_NAME, NUM_SLOTS));
+        assert_eq!((sl.name.as_str(), sl.slots.len()), (SETLIST_NAME, items.len()));
         let p = &sl.slots[0];
         assert_eq!(p.name, "Deluxe Reverb");
         assert!(p.capture_path.as_deref().is_some_and(|c| c.ends_with("deluxe.nam")));
