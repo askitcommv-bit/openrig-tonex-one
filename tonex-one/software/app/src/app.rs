@@ -381,8 +381,8 @@ impl RigModule for TonexOneRig {
         // (cancelled, failed, or a Starter pack setlist appeared meanwhile) leaves nothing waiting.
         let has_items = !self.ui.starter_pack.items.is_empty();
         let place = self.ui.starter_pack.place.unwrap_or(views::starter_pack::Place::NewSetlist);
-        let used_now = place.used(&self.tonex, self.ui.starter_pack.items.len());
-        if self.ui.starter_pack.take_ready_sign_in(self.tone3000.busy.is_none(), self.tone3000.signed_in, used_now, has_items) {
+        let now = (place.used(&self.tonex, self.ui.starter_pack.items.len()), place.setlist(&self.tonex));
+        if self.ui.starter_pack.take_ready_sign_in(self.tone3000.busy.is_none(), self.tone3000.signed_in, now, has_items) {
             self.apply_starter_pack_install();
         }
         // Starter pack: when the downloads run to the end, a worker reads the captures; a stopped

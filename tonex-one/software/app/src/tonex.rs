@@ -10849,6 +10849,9 @@ impl TonexManager {
                 // Into slots of a setlist: only those slots change (and their unsaved edits go).
                 let n = setlist.slots.len();
                 if i == self.active_setlist {
+                    // The slot shown keeps its edits only in the live state: stash them first, as
+                    // a setlist switch would, so a slot outside the range keeps them.
+                    self.stash_active_if_dirty();
                     for d in self.unsaved_drafts.iter_mut().skip(first).take(n) {
                         *d = None;
                     }
@@ -14125,6 +14128,30 @@ mod undo_tests {
         assert_eq!(m.setlists.len(), n + 1, "edited meanwhile: a setlist of its own instead");
         assert_eq!((m.setlists[idx].slots[0].name.as_str(), m.setlists[idx].slots[1].name.as_str()), ("Mine 1", "Edited"));
         assert_eq!(m.setlists[n].slots[0].name, "Pack 1");
+    }
+
+    /// Into banks of the open setlist while the slot shown (outside them) has edits only in the
+    /// live state: they are stashed under that slot, not lost to the reload of the pack's first.
+    #[test]
+    fn an_install_into_banks_keeps_the_shown_presets_live_edits() {
+        let mut m = mgr();
+        let idx = m.active_setlist;
+        let base = m.preset_snapshot(5);
+        m.active_slot = 5;
+        m.selected_slot = 5;
+        m.set_from_snapshot(&base);
+        m.baseline = Some(base.clone());
+        let edited = (base.gain + 25).min(127);
+        m.apply(TonexIntent::SetFxParam { block: FX_NAM1, pidx: 0, value: edited });
+        assert!(m.is_dirty());
+        assert!(m.unsaved_drafts[5].is_none(), "only in the live state so far");
+
+        let target = m.starter_pack_slots_target(6).unwrap();
+        let mut p = TonexSetlist::empty(crate::starter_pack::SETLIST_NAME);
+        p.slots = (0..18).map(|i| TonexPreset { name: format!("Pack {}", i + 1), ..TonexPreset::default() }).collect();
+        m.commit_starter_pack(p, Some(&target));
+        assert_eq!((m.active_setlist, m.selected_slot), (idx, 18));
+        assert_eq!(m.unsaved_drafts[5].as_ref().map(|d| d.gain), Some(edited), "06 keeps its edit");
     }
 
     /// Installing while preset 06 of another setlist has unsaved edits: they stay with 06 of that
