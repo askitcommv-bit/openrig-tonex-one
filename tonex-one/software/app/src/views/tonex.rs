@@ -1030,14 +1030,16 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                                         let bs = b * crate::tonex::BANK_SIZE + 1;
                                                         let be = ((b + 1) * crate::tonex::BANK_SIZE).min(total_slots);
                                                         let b_lbl = tonex.setlists[tonex.active_setlist].bank_label(b, total_slots, pedal_banks);
-                                                        let item_text = if tonex.setlists[tonex.active_setlist]
+                                                        let named = tonex.setlists[tonex.active_setlist]
                                                             .bank_names
                                                             .get(b)
-                                                            .is_some_and(|s| !s.trim().is_empty())
-                                                        {
-                                                            format!("{b_lbl} ({bs}-{be})")
-                                                        } else {
-                                                            b_lbl
+                                                            .is_some_and(|s| !s.trim().is_empty());
+                                                        let base = if named { format!("{b_lbl} ({bs}-{be})") } else { b_lbl };
+                                                        // What the page holds: the used pages of 150 slots at a glance.
+                                                        let item_text = match tonex.setlists[tonex.active_setlist].page_used(b) {
+                                                            0 => format!("{base} · empty"),
+                                                            1 => format!("{base} · 1 preset"),
+                                                            u => format!("{base} · {u} presets"),
                                                         };
                                                         let b_target = Target::TonexBank { bank: b as u8 };
                                                         let b_info = midi_menu::info_published(ui.ctx(), &b_target);

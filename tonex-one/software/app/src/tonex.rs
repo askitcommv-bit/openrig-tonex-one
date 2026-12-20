@@ -633,6 +633,12 @@ impl TonexSetlist {
         }
     }
 
+    /// How many presets page `bank` (of [`BANK_SIZE`] slots) holds: the page menu shows it, so
+    /// the used pages of 150 slots are seen at a glance.
+    pub fn page_used(&self, bank: usize) -> usize {
+        self.slots.iter().skip(bank * BANK_SIZE).take(BANK_SIZE).filter(|p| preset_holds_something(p)).count()
+    }
+
     /// Grows this setlist to hold at least `count` slots (clamped to `16..=150`), never shrinking
     /// an existing larger setlist.
     pub fn ensure_slot_count(&mut self, count: usize) {
@@ -16641,6 +16647,12 @@ mod undo_tests {
         assert_eq!(sl.bank_label(0, 150, false), "Bank 01 (1-15)");
         assert_eq!(sl.bank_label(9, 150, false), "Bank 10 (136-150)");
         assert_eq!(sl.bank_label(0, 150, true), "Banks 00-04");
+        let mut used = TonexSetlist::empty("Used");
+        used.ensure_slot_count(150);
+        used.slots[0].name = "A".into();
+        used.slots[14].name = "B".into();
+        used.slots[15].name = "C".into();
+        assert_eq!((used.page_used(0), used.page_used(1), used.page_used(2), used.page_used(10)), (2, 1, 0, 0));
         assert_eq!(sl.bank_label(9, 150, true), "Banks 45-49");
         let reserialized = serde_json::to_string(&sl).expect("serialize");
         assert!(!reserialized.contains("bank_names"), "empty bank_names omitted: {reserialized}");
