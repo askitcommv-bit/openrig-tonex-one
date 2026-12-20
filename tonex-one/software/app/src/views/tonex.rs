@@ -868,7 +868,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                 let total_slots = tonex.slot_count().min(tonex.presets().len());
                 let num_banks = crate::tonex::num_banks_for_slots(total_slots);
                 // TONEX Pedal: slots by its banks of three (01A, 01B, 01C, 02A…), as its display
-                // and IK number them; a page of 15 holds five.
+                // numbers them; a page of 15 holds five.
                 // Every setlist alike, a short one (16 presets) too, and offline: the banks are
                 // the pedal's own (its display and footswitches), not the setlist's length.
                 let pedal_banks = tonex.pedal_banks();

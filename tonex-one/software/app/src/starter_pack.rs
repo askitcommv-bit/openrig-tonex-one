@@ -762,7 +762,7 @@ mod tests {
         let p = |name: &str| TonexPreset { name: name.into(), ..TonexPreset::default() };
         let mut mine = TonexSetlist { name: "Mine".into(), slots: vec![TonexPreset::default(); MAX_NUM_SLOTS], bank_names: Vec::new() };
         mine.slots[0] = p("kept");
-        mine.slots[7] = p("in bank 02");
+        mine.slots[7] = p("in BANK 03");
         let at = |bank: usize| Target { index: 0, before: mine.clone(), first: Some(bank * BANK_SLOTS) };
         assert!(!at(1).replaces(3) && at(2).replaces(3) && at(0).replaces(3));
         let came = |inst: &mut Install| {
@@ -788,7 +788,7 @@ mod tests {
     /// whose slots are all empty is offered.
     #[test]
     fn the_pack_starts_at_a_whole_bank_with_room_and_the_first_empty_one_is_offered() {
-        assert_eq!(start_banks(18, MAX_NUM_SLOTS), 0..45, "banks 00-44: 44 + 6 = 50");
+        assert_eq!(start_banks(18, MAX_NUM_SLOTS), 0..45, "start indexes 0-44 (BANK 01-45): the last six end at BANK 50");
         assert_eq!(start_banks(18, LEGACY_NUM_SLOTS), 0..0, "no room in 16 slots");
         assert_eq!(start_banks(0, MAX_NUM_SLOTS), 0..0);
         let mut sl = TonexSetlist { name: "Mine".into(), slots: vec![TonexPreset::default(); LEGACY_NUM_SLOTS], bank_names: Vec::new() };
@@ -799,7 +799,7 @@ mod tests {
         assert_eq!(free_bank(&sl, 18, MAX_NUM_SLOTS), Some(6), "after the sixteen: the pedal's banks 07-12");
         sl.ensure_slot_count(MAX_NUM_SLOTS);
         sl.slots[25].name = "y".into();
-        assert_eq!(free_bank(&sl, 18, MAX_NUM_SLOTS), Some(9), "slot 26 is in bank 08");
+        assert_eq!(free_bank(&sl, 18, MAX_NUM_SLOTS), Some(9), "slot 26 is in BANK 09 (index 8)");
         assert_eq!(free_bank(&sl, 18, LEGACY_NUM_SLOTS), None);
     }
 

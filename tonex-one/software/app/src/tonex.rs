@@ -14151,7 +14151,7 @@ mod undo_tests {
         assert_eq!(name, sl.name);
         assert_eq!(sl.slots.len(), 36, "grown to hold the pedal's banks 07-12");
         assert_eq!((sl.slots[0].name.as_str(), sl.slots[15].name.as_str()), ("Mine 1", "Mine 16"));
-        assert!(sl.slots[16].name.is_empty() && sl.slots[17].name.is_empty(), "bank 05's last two stay empty");
+        assert!(sl.slots[16].name.is_empty() && sl.slots[17].name.is_empty(), "BANK 06's last two stay empty");
         assert_eq!((sl.slots[18].name.as_str(), sl.slots[35].name.as_str()), ("Pack 1", "Pack 18"));
         assert!(m.unsaved_drafts[2].is_some(), "an edit outside the pack's slots stays");
         assert!(m.unsaved_drafts[19].is_none(), "an edit in them goes with the preset replaced");
