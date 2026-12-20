@@ -5178,12 +5178,14 @@ void fw_main(void) {
 
         if (!pump_audio_if_ready()) {
             /* Run a preset-switch background slice only when ample runway remains before the next
-             * audio block, or after 4 blocks so switching never starves on heavy rigs. */
-            const uint32_t bg_max_rx = (DSP_BLOCK_SIZE <= 24) ? 14u : 30u;
+             * audio block, or after 4 blocks with healthy TX cushion so switching never starves. */
+            const uint32_t bg_max_rx = (DSP_BLOCK_SIZE <= 12) ? 6u : (DSP_BLOCK_SIZE <= 24) ? 14u : 30u;
             const uint32_t spec_min_tx = (uint32_t)DSP_BLOCK_SIZE / 2u + 2u;
             int bg_ran = 0;
 #if DSP_BLOCK_SIZE <= 24
-            if (codec_rx_available() <= bg_max_rx || (uint32_t)(g_audio_blocks - g_bg_last_blk) >= 4u) {
+            if (codec_rx_available() <= bg_max_rx ||
+                ((uint32_t)(g_audio_blocks - g_bg_last_blk) >= 4u &&
+                 codec_tx_buffered() >= spec_min_tx)) {
                 g_bg_last_blk = g_audio_blocks;
                 bg_ran = dsp_background_step();
                 (void)pump_audio_if_ready();

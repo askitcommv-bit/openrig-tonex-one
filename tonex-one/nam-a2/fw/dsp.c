@@ -47,11 +47,14 @@ static float   *g_nam_dly[2]      = { 0, 0 };
 static uint32_t g_nam_dly_wr[2]   = { 0u, 0u };
 static float    g_nam_dly_slew[2] = { 0.0f, 0.0f };
 
+static void nam_align_reset_unit(int u) {
+    if (g_nam_dly[u]) memset(g_nam_dly[u], 0, NAM_ALIGN_BUF_LEN * sizeof(float));
+    g_nam_dly_wr[u] = 0u;
+}
+
 static void nam_align_reset_all(void) {
-    for (int u = 0; u < 2; u++) {
-        if (g_nam_dly[u]) memset(g_nam_dly[u], 0, NAM_ALIGN_BUF_LEN * sizeof(float));
-        g_nam_dly_wr[u] = 0u;
-    }
+    nam_align_reset_unit(0);
+    nam_align_reset_unit(1);
 }
 
 #ifndef TONEX_PEDAL_IK129
@@ -169,16 +172,17 @@ static uint8_t  g_sw_state       __attribute__((section(".dtcm"))) = SW_IDLE;
 typedef struct {
     uint8_t  eng;   /* NAM_PLAN_NO_ENG when idle */
     uint8_t  cap;
-    uint8_t  start; /* the first slice loads the capture (when `load`) and resets the engine */
+    uint8_t  start; /* 1: load weights + bind, 2: clear state in 8KB slices, 0: run prewarm */
     uint8_t  load;
     uint8_t  hold;  /* late: the output stays at 0.0 (SW_HOLDZERO) until this engine is warm */
     uint32_t h;
     uint32_t rem;   /* samples of silence still to run */
+    uint32_t clr_off; /* byte offset cleared in g_st[eng] */
 } nam_warm_t;
-static nam_warm_t g_sw_warm  __attribute__((section(".dtcm"))) = { NAM_PLAN_NO_ENG, 0u, 0u, 0u, 0u, 0u, 0u };
+static nam_warm_t g_sw_warm  __attribute__((section(".dtcm"))) = { NAM_PLAN_NO_ENG, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
 static uint8_t g_sw_warm_unit __attribute__((section(".dtcm"))) = 0u; /* unit g_sw_warm serves */
-static nam_warm_t g_late[2]  __attribute__((section(".dtcm"))) = { { NAM_PLAN_NO_ENG, 0u, 0u, 0u, 0u, 0u, 0u },
-                                                                   { NAM_PLAN_NO_ENG, 0u, 0u, 0u, 0u, 0u, 0u } };
+static nam_warm_t g_late[2]  __attribute__((section(".dtcm"))) = { { NAM_PLAN_NO_ENG, 0u, 0u, 0u, 0u, 0u, 0u, 0u },
+                                                                   { NAM_PLAN_NO_ENG, 0u, 0u, 0u, 0u, 0u, 0u, 0u } };
 static uint8_t g_sw_late[2]  __attribute__((section(".dtcm"))) = { 0u, 0u }; /* unit warms after the commit */
 static uint8_t g_sw_set_roles __attribute__((section(".dtcm"))) = 0u; /* the commit sets g_sw_eng_of */
 static uint8_t g_sw_eng_of[2] __attribute__((section(".dtcm"))) = { 0u, 1u };
@@ -1272,8 +1276,13 @@ static int load_nam_unit_fast_nowarm(uint8_t eng, uint8_t cap_idx, uint32_t h) {
     capture_pool_slot_t *cap = &CAP_POOL[cap_idx];
     if (cap->valid != CAP_VALID_MAGIC) return 0;
     if (nam_loader_load(&g_w[eng], cap->weights, DSP_A2LITE_WEIGHTS) != 0) return 0;
-    nam_a2lite_init(&g_inst[eng], &g_w[eng], &g_st[eng]);
-    g_eng_valid[eng] = 1u;
+    /* Weights load into fixed g_w[eng]; pointers stay bound after dsp_init().
+     * State clear + prewarm run incrementally via late_arm() -> nam_warm_step() before playback.
+     * Keep g_eng_valid[eng] = 0 until warm completes so an interrupted switch never plays stale state. */
+    if (g_inst[eng].weights != &g_w[eng] || g_inst[eng].state != &g_st[eng]) {
+        nam_a2lite_init(&g_inst[eng], &g_w[eng], &g_st[eng]);
+    }
+    g_eng_valid[eng] = 0u;
     g_eng_cap[eng]   = cap_idx;
     g_eng_hash[eng]  = h;
     return 1;
@@ -1301,7 +1310,7 @@ static int late_arm(void);
 /* One step of putting the new preset in place at 0.0 (SW_COMMIT). Returns 1 when done, having set
  * the next state. Each step stays under ~0.3 ms; nothing runs the effects until the last one.
  * Steps that take several slices (cab builds, clearing the effect memory) repeat until done. */
-enum { CS_NAM1, CS_NAM2, CS_TONE, CS_CUSTOM_IRS, CS_CAB_BEGIN, CS_CAB_BUILD, CS_RESET, CS_RINGS, CS_FX_CLEAR };
+enum { CS_NAM1, CS_NAM2, CS_TONE, CS_CUSTOM_IRS, CS_CAB_BEGIN, CS_CAB_BUILD, CS_RESET, CS_RESET_CAB1, CS_RESET_SLOTS, CS_RINGS, CS_FX_CLEAR };
 
 /* Trails on: what the commit leaves alone, from the new chain (sw_keep.h). */
 COLD_TEXT static sw_keep_t switch_keep(void) {
@@ -1411,12 +1420,18 @@ COLD_TEXT static int commit_step(void) {
         if (!cab_ir_switch_step()) g_cs_step = CS_CAB_BUILD;
         return 0;
     case CS_RESET:
-        /* Pre-time-FX filter states, cleared at 0.0 */
+        /* Pre-time-FX filter states, cleared at 0.0 in bounded slices */
         amp_sim_reset_all();
-        cab_ir_reset_all();
-        nam_align_reset_all();
+        cab_ir_reset(0);
+        nam_align_reset_unit(0);
+        return 0;
+    case CS_RESET_CAB1:
+        cab_ir_reset(1);
+        nam_align_reset_unit(1);
         g_xo_lp1_l = g_xo_lp2_l = g_xo_lp1_r = g_xo_lp2_r = 0.0f;
         if (cold_code_ready()) env_trig_reset();
+        return 0;
+    case CS_RESET_SLOTS:
         if (g_dsp.trails_en) {
             /* Delay / Reverb keep their tails, and so does whatever runs after them. The effects
              * ahead of them start from 0.0, memory included (sw_keep.h). */
@@ -1465,16 +1480,32 @@ static void commit_run(uint32_t t0) {
  * per sample measured last time. Returns 1 when warm, -1 when the capture would not load, else 0. */
 static int nam_warm_step(nam_warm_t *j, uint32_t t0) {
     uint8_t e = j->eng;
-    if (j->start) {
-        j->start = 0u;
+    if (j->start == 1u) {
+        g_eng_valid[e] = 0u;
         if (j->load) {
-            g_eng_valid[e] = 0u;
-            if (nam_loader_load(&g_w[e], CAP_POOL[j->cap].weights, DSP_A2LITE_WEIGHTS) != 0) return -1;
-            g_eng_valid[e] = 1u;
+            if (nam_loader_load(&g_w[e], CAP_POOL[j->cap].weights, DSP_A2LITE_WEIGHTS) != 0) {
+                j->start = 0u;
+                return -1;
+            }
             g_eng_cap[e]   = j->cap;
             g_eng_hash[e]  = j->h;
         }
-        nam_a2lite_init(&g_inst[e], &g_w[e], &g_st[e]);
+        if (g_inst[e].weights != &g_w[e] || g_inst[e].state != &g_st[e]) {
+            nam_a2lite_init(&g_inst[e], &g_w[e], &g_st[e]);
+        }
+        memset(g_inst[e].la0_hbuf, 0, sizeof(g_inst[e].la0_hbuf));
+        for (int l = 0; l < 23; l++) g_inst[e].la0_layers[l].wp = 0;
+        j->clr_off = 0u;
+        j->start   = 2u;
+        return 0;
+    }
+    if (j->start == 2u) {
+        const uint32_t total = (uint32_t)sizeof(nam_a2lite_state_t);
+        uint32_t rem = (j->clr_off < total) ? (total - j->clr_off) : 0u;
+        uint32_t n = (rem > 8192u) ? 8192u : rem;
+        if (n > 0u) memset((uint8_t *)&g_st[e] + j->clr_off, 0, n);
+        j->clr_off += n;
+        if (j->clr_off >= total) j->start = 0u;
         return 0;
     }
     float zero[SW_PREWARM_MAX_SAMPLES], out[SW_PREWARM_MAX_SAMPLES];
@@ -1492,20 +1523,24 @@ static int nam_warm_step(nam_warm_t *j, uint32_t t0) {
         g_pw_cyc_per_smp = (board_cycles() - c0) / n + 1u;
         j->rem -= n;
         want -= n;
-        if (j->rem == 0u) nam_dcb_seed(&g_nam_dcb[e & 1u], out[n - 1u]);
+        if (j->rem == 0u) {
+            nam_dcb_seed(&g_nam_dcb[e & 1u], out[n - 1u]);
+            g_eng_valid[e] = 1u;
+        }
         if ((uint32_t)(board_cycles() - t0) >= SW_SLICE_CYC) break;
     }
     return j->rem == 0u;
 }
 
 static void nam_warm_begin(nam_warm_t *j, uint8_t eng, uint8_t cap, uint32_t h, uint8_t load) {
-    j->cap   = cap;
-    j->h     = h;
-    j->load  = load;
-    j->start = 1u;
-    j->hold  = 0u;
-    j->rem   = NAM_A2LITE_PREWARM_SAMPLES;
-    j->eng   = eng;
+    j->cap     = cap;
+    j->h       = h;
+    j->load    = load;
+    j->start   = 1u;
+    j->hold    = 0u;
+    j->rem     = NAM_A2LITE_PREWARM_SAMPLES;
+    j->clr_off = 0u;
+    j->eng     = eng;
 }
 
 /* SW_PREWARM: the NAM the incoming preset plays, in an engine the old preset isn't playing, while
@@ -1580,6 +1615,8 @@ int dsp_background_step(void) {
         prewarm_run(t0);
         return 1;
     } else if (late_run(t0)) {
+        return 1;
+    } else if (cold_code_ready() && !cab_ir_switch_step()) {
         return 1;
     } else {
         return fx_background_step(SW_DLY_TIDY_SAMPLES);
@@ -2205,13 +2242,20 @@ int dsp_write_slot_state(int slot, float gain, float bass, float mid, float treb
         if (mics_opt) {
             g_dsp.cab_mic[0] = s->cab_mic[0];
             g_dsp.cab_mic[1] = s->cab_mic[1];
-            cab_ir_set_mic_cfg(0, &g_dsp.cab_mic[0]);
-            cab_ir_set_mic_cfg(1, &g_dsp.cab_mic[1]);
         }
         for (int i = 0; i < FX_NUM_BLOCKS; i++) {
             g_dsp.chain_order[i] = s->chain_order[i];
             g_dsp.fx[i]          = s->fx[i];
             if (lanes_opt) g_dsp.block_lane[i] = s->block_lane[i];
+        }
+        if (cold_code_ready()) {
+            if (g_sw_state == SW_IDLE) {
+                cab_ir_switch_begin(0, &g_dsp.cab_mic[0], g_dsp.fx[FX_CAB1].model);
+                cab_ir_switch_begin(1, &g_dsp.cab_mic[1], g_dsp.fx[FX_CAB2].model);
+            }
+        } else if (mics_opt) {
+            cab_ir_set_mic_cfg(0, &g_dsp.cab_mic[0]);
+            cab_ir_set_mic_cfg(1, &g_dsp.cab_mic[1]);
         }
         dsp_sync_legacy_knobs_to_fx();
     }
@@ -3545,6 +3589,8 @@ void dsp_init(void) {
     g_dsp.pedal_lock         = 0u; /* Pedal Lock off (CC 44) */
     g_dsp.pb_focus           = FX_DRIVE; /* Default Mode 4 Pedalboard focus: Drive */
     g_dsp.stomp_lock_mask    = 0u; /* No blocks stomp-locked by default */
+    nam_a2lite_init(&g_inst[0], &g_w[0], &g_st[0]);
+    nam_a2lite_init(&g_inst[1], &g_w[1], &g_st[1]);
     g_eng_valid[0] = g_eng_valid[1] = 0u;
     g_eng_cap[0] = g_eng_cap[1] = DSP_CAP_NONE;
     g_sw_state      = SW_IDLE;

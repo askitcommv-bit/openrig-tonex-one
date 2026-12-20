@@ -118,7 +118,7 @@ void cab_ir_load_builtin(int unit, uint8_t model);
  * begin unit 0 before unit 1. */
 COLD_TEXT void cab_ir_switch_begin(int unit, const cab_mic_cfg_t *cfg, uint8_t fx_model);
 /* One slice of the queued builds (~0.25 ms at most); returns 1 when nothing is left. */
-int  cab_ir_switch_step(void);
+COLD_TEXT int  cab_ir_switch_step(void);
 
 /* Process 48-sample stereo block through Cab unit (0=CAB1, 1=CAB2):
  *   b->model: 0=Custom .wav IR, 1..16=Built-in Cab + Dual-Mic Studio Positioning

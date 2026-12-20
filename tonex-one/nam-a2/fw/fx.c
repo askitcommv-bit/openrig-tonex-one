@@ -219,6 +219,11 @@ typedef struct {
     uint8_t       last_mode;
     uint8_t       mod_cc;      /* v1.6 (#122): Plate/Spring mod depth, preserved across rev_clear_inst */
     uint8_t       drip_cc;     /* v1.4.8 (#76): Spring surf drip, preserved across rev_clear_inst */
+    uint8_t       tank_dirty;  /* R->t holds non-zero audio from prior use */
+    uint8_t       plate_dirty; /* R->plate_mem holds non-zero audio from prior plate/cloud/shimmer */
+    uint8_t       clearing;    /* incremental clear in progress (ARM real-time path) */
+    uint32_t      clr_fast_off;
+    uint32_t      clr_slow_off;
     plate_t       pl;          /* Studio Plate / Cloud tank layout and state (pl.mode 0: Freeverb) */
     spring_state_t sp;         /* v1.6 (#76): clean-room MIT Spring Reverb state (uses t->plate_fast) */
 } rev_inst_t;
@@ -930,7 +935,12 @@ static void dly_layout_reset(void) {
     }
 }
 
+static int rev_clear_step(rev_inst_t *R);
+
 int fx_background_step(uint32_t max_samples) {
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        if (rev_clear_step(&g_rev[k])) return 1;
+    }
     if (!g_dly_sdram_ok) return 0;
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
         dly_inst_t *D = &g_dly[k];
@@ -961,7 +971,8 @@ static int fx_reset_region(uint32_t r, uint8_t **p, uint32_t *n) {
     r -= 2u * FX_TIME_INSTANCES;
     if (r < FX_TIME_INSTANCES) {
         *p = (uint8_t *)g_plate_sdram[r];
-        *n = (g_plate_sdram[r] && g_rev[r].pl.mode != 0u) ? (PLATE_SLOW_SAMPLES * sizeof(float)) : 0u;
+        *n = (g_plate_sdram[r] && (g_rev[r].plate_dirty || g_rev[r].pl.mode != 0u))
+             ? (PLATE_SLOW_SAMPLES * sizeof(float)) : 0u;
         return 1;
     }
     return 0;
@@ -3070,20 +3081,69 @@ void fx_reverb_set_ext_p(int inst, uint8_t mod_cc, uint8_t drip_cc) {
     R->drip_cc = drip_cc & 0x7Fu;
 }
 
-static void rev_clear_inst(rev_inst_t *R) {
-    rev_tank_t *t = R->t;
-    float *pm = R->plate_mem;
-    float dry_cut = R->dry_cut_slew;
-    uint8_t mod_cc = R->mod_cc;
-    uint8_t drip_cc = R->drip_cc;
-    if (t) memset(t, 0, sizeof(*t));
-    if (pm && R->pl.mode != 0u) memset(pm, 0, PLATE_SLOW_SAMPLES * sizeof(float));
-    memset(R, 0, sizeof(*R));
-    R->t = t;
-    R->plate_mem = pm;
-    R->dry_cut_slew = dry_cut;
-    R->mod_cc = mod_cc;
-    R->drip_cc = drip_cc;
+#define REV_TANK_BYTES       ((uint32_t)sizeof(rev_tank_t))
+#define REV_PLATE_SLOW_BYTES ((uint32_t)(PLATE_SLOW_SAMPLES * sizeof(float)))
+#define REV_CLR_FAST_CHUNK   4096u
+#define REV_CLR_SLOW_CHUNK   2048u
+
+static __attribute__((noinline, optimize("Os")))
+void rev_begin_clear(rev_inst_t *R, int need_slow, int keep_state) {
+    if (!keep_state) {
+        rev_tank_t *t = R->t;
+        float *pm = R->plate_mem;
+        float dry_cut = R->dry_cut_slew;
+        uint8_t mod_cc = R->mod_cc;
+        uint8_t drip_cc = R->drip_cc;
+        uint8_t td = R->tank_dirty;
+        uint8_t pd = R->plate_dirty;
+        memset(R, 0, sizeof(*R));
+        R->t = t;
+        R->plate_mem = pm;
+        R->dry_cut_slew = dry_cut;
+        R->mod_cc = mod_cc;
+        R->drip_cc = drip_cc;
+        R->tank_dirty = td;
+        R->plate_dirty = pd;
+    }
+#if defined(__arm__)
+    uint32_t fo = (R->tank_dirty && R->t) ? 0u : REV_TANK_BYTES;
+    uint32_t so = (need_slow && R->plate_dirty && R->plate_mem) ? 0u : REV_PLATE_SLOW_BYTES;
+    if (fo < REV_TANK_BYTES || so < REV_PLATE_SLOW_BYTES) {
+        R->clr_fast_off = fo;
+        R->clr_slow_off = so;
+        R->clearing = 1u;
+    }
+#else
+    if (R->tank_dirty && R->t) { memset(R->t, 0, sizeof(*R->t)); R->tank_dirty = 0u; }
+    if (need_slow && R->plate_dirty && R->plate_mem) { memset(R->plate_mem, 0, REV_PLATE_SLOW_BYTES); R->plate_dirty = 0u; }
+#endif
+}
+
+static int rev_clear_step(rev_inst_t *R) {
+    if (!R->clearing) return 0;
+    if (R->clr_fast_off < REV_TANK_BYTES && R->t) {
+        uint32_t rem = REV_TANK_BYTES - R->clr_fast_off;
+        uint32_t n = (rem > REV_CLR_FAST_CHUNK) ? REV_CLR_FAST_CHUNK : rem;
+        memset((uint8_t *)R->t + R->clr_fast_off, 0, n);
+        R->clr_fast_off += n;
+        if (R->clr_fast_off >= REV_TANK_BYTES) R->tank_dirty = 0u;
+        if (R->clr_fast_off >= REV_TANK_BYTES && R->clr_slow_off >= REV_PLATE_SLOW_BYTES)
+            R->clearing = 0u;
+        return 1;
+    }
+    if (R->clr_slow_off < REV_PLATE_SLOW_BYTES && R->plate_mem) {
+        uint32_t rem = REV_PLATE_SLOW_BYTES - R->clr_slow_off;
+        uint32_t n = (rem > REV_CLR_SLOW_CHUNK) ? REV_CLR_SLOW_CHUNK : rem;
+        memset((uint8_t *)R->plate_mem + R->clr_slow_off, 0, n);
+        R->clr_slow_off += n;
+        if (R->clr_slow_off >= REV_PLATE_SLOW_BYTES) {
+            R->plate_dirty = 0u;
+            R->clearing = 0u;
+        }
+        return 1;
+    }
+    R->clearing = 0u;
+    return 0;
 }
 
 /* Reverb Mix -> wet target + dry cut (0..1): p2 <= 64 keeps 100% dry, p2 > 64 blends to true 100%
@@ -3153,12 +3213,6 @@ static void rev_finish(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK
  * Runs from ITCM via the cold blob. */
 EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b,
                                      int input_en, int kind) {
-    if (R->pl.mode != (uint8_t)(kind + 1) || R->sp.active) {
-        R->sp.active = 0u;
-        memset(R->t->plate_fast, 0, PLATE_FAST_SAMPLES * sizeof(float));
-        memset(R->plate_mem, 0, PLATE_SLOW_SAMPLES * sizeof(float));
-        plate_setup(&R->pl, kind);
-    }
     const int shimmer = (kind == PLATE_SHIMMER);
     float in[DSP_BLOCK_SIZE], wl[DSP_BLOCK_SIZE], wr[DSP_BLOCK_SIZE];
     float in_pk = 0.0f;
@@ -3199,10 +3253,25 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[DSP_BLOCK_SIZE], flo
     rev_finish(R, l, r, wl, wr, in_pk, input_en, dry_cut_tgt);
 }
 
+static __attribute__((noinline, optimize("Os")))
+int rev_clear_step_cut(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE]) {
+    if (!rev_clear_step(R)) return 0;
+    if (R->dry_cut_slew > 0.0f) {
+        float dry_g = 1.0f - sw_fade_shape(R->dry_cut_slew);
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            l[i] *= dry_g;
+            r[i] *= dry_g;
+        }
+    }
+    return 1;
+}
+
 __attribute__((section(".itcm"), optimize("Os")))
 void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int input_en) {
     rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
-    if (R->clear_req) rev_clear_inst(R);
+    uint8_t mode = fx_sub_model(b->model);
+    if (R->clear_req) rev_begin_clear(R, mode >= 5u, 0);
+    if (rev_clear_step_cut(R, l, r)) return;
     rev_tank_t *T = R->t;
     if (!input_en && R->drain_blocks == 0u) {
 #ifdef FX_CLICKLESS_BLOCKS
@@ -3222,20 +3291,36 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
         return;
     }
 
-    uint8_t mode = fx_sub_model(b->model);
     if (mode >= 5u) { /* 5 Studio Plate, 6 Cloud, 7 Shimmer Plate: the float tank */
-        if (ext_itcm_ready() && R->plate_mem) { rev_plate_block(R, l, r, b, input_en, (int)mode - 5); return; }
+        if (ext_itcm_ready() && R->plate_mem) {
+            int kind = (int)mode - 5;
+            if (R->pl.mode != (uint8_t)(kind + 1) || R->sp.active) {
+                int was_plate = (R->pl.mode != 0u && !R->sp.active);
+                R->sp.active = 0u;
+                if (R->tank_dirty || R->plate_dirty) {
+                    rev_begin_clear(R, 1, was_plate);
+                    if (rev_clear_step_cut(R, l, r)) return;
+                }
+                plate_setup(&R->pl, kind);
+            }
+            R->tank_dirty = 1u;
+            R->plate_dirty = 1u;
+            rev_plate_block(R, l, r, b, input_en, kind);
+            return;
+        }
         /* without SDRAM / cold ITCM: the nearest classic type */
         mode = (mode == 5u) ? 1u : ((mode == 7u) ? 4u : 0u);
     }
     if (mode == 2u && ext_itcm_ready() && T) {
         /* v1.6 (#76): clean-room MIT Spring Reverb tank in T->plate_fast (zero DTCM bloat). */
         if (!R->sp.active || R->last_mode != 2u || R->pl.mode != 0u) {
-            rev_clear_inst(R);
-            spring_reset(&R->sp, T->plate_fast);
+            rev_begin_clear(R, 0, 0);
+            if (rev_clear_step_cut(R, l, r)) return;
+            spring_reset(&R->sp, NULL);
             R->sp.active = 1u;
             R->last_mode = 2u;
         }
+        R->tank_dirty = 1u;
         float in[DSP_BLOCK_SIZE], wl[DSP_BLOCK_SIZE], wr[DSP_BLOCK_SIZE];
         float in_pk = 0.0f;
 #ifdef FX_CLICKLESS_BLOCKS
@@ -3275,13 +3360,17 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
         rev_finish(R, l, r, wl, wr, in_pk, input_en, dry_cut_tgt);
         return;
     }
-    if (R->pl.mode || R->sp.active) rev_clear_inst(R); /* back from plate/cloud/spring: start combs clean */
+    if (R->pl.mode || R->sp.active) {
+        rev_begin_clear(R, 0, 0);
+        if (rev_clear_step_cut(R, l, r)) return;
+    }
     /* shim_buf is shared between Shimmer's +1 oct ring (mode 4) and natural pre-delay (modes 0..3) */
     if (R->last_mode != mode && (R->last_mode == 4u || mode == 4u)) {
         memset(T->shim_buf, 0, sizeof(T->shim_buf));
         R->shim_wr = 0u;
     }
     R->last_mode = mode;
+    R->tank_dirty = 1u;
     /* Effective comb lengths, diffusion & natural pre-delay per reverb architecture (v1.3.62) */
     uint16_t c0l = RC0_L, c1l = RC1_L, c2l = RC2_L, c3l = RC3_L;
     uint16_t c0r = RC0_R, c1r = RC1_R, c2r = RC2_R, c3r = RC3_R;

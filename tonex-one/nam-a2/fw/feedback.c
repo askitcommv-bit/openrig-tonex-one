@@ -4,6 +4,9 @@
 #include "tuner.h"
 #include "freeze.h"
 #include "dsp_math.h"
+#include <stddef.h>
+
+extern void *memset(void *dst, int c, size_t n);
 
 #define FB_F_MAX      2400.0f  /* a harmonic above this drops an octave (thin, piercing above) */
 #define FB_FLOOR      0.0005f  /* about -66 dBFS of clean input: below it the string is silent */
@@ -39,8 +42,7 @@ static fb_state_t g_fb[FX_ASSIGNABLE_SLOTS] __attribute__((section(".dtcm")));
 void feedback_reset_slot(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     fb_state_t *st = &g_fb[slot_idx];
-    uint8_t *p = (uint8_t *)st;
-    for (unsigned i = 0; i < sizeof(*st); i++) p[i] = 0u;
+    memset(st, 0, sizeof(*st));
     st->c = 1.0f;
     st->seq = tuner_state()->seq;
     st->rnd = 0x9E3779B9u ^ (uint32_t)slot_idx;

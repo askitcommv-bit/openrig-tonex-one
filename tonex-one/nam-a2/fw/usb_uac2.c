@@ -171,6 +171,7 @@ static uint32_t s_in_sum;
 static uint8_t  s_in_n;
 static int8_t   s_in_adj;
 static int32_t  s_in_avg_q8;
+static uint16_t s_in_clean_ms;
 static uint32_t s_frindex;
 static usb_uac2_stats_t s_st;
 
@@ -321,6 +322,15 @@ EXT_ITCM static void in_service(const usb_uac2_dsp_t *dsp) {
         s_in_sum = 0u;
         s_in_n = 0u;
         s_in_avg_q8 += (avg_q8 - s_in_avg_q8) >> 3;
+        if (s_st.in_target > U2_IN_TARGET0) {
+            if (++s_in_clean_ms >= 4000u) {
+                s_in_clean_ms = 0u;
+                s_st.in_target = (s_st.in_target >= U2_IN_TARGET0 + 6u)
+                               ? (s_st.in_target - 6u) : U2_IN_TARGET0;
+            }
+        } else {
+            s_in_clean_ms = 0u;
+        }
         int32_t e = s_in_avg_q8 - (int32_t)(s_st.in_target << 8);
         s_in_adj = (int8_t)((e > (3 << 8)) ? 1 : (e < -(3 << 8)) ? -1 : 0);
         s_st.in_fill_q8 = (uint32_t)s_in_avg_q8;
@@ -339,6 +349,7 @@ EXT_ITCM static void in_service(const usb_uac2_dsp_t *dsp) {
         if (fill < s_st.in_fill_min) s_st.in_fill_min = fill;
         if (fill < n) {
             s_st.in_short++;
+            s_in_clean_ms = 0u;
             if (s_st.in_target + 6u <= U2_IN_TARGET_MAX) s_st.in_target += 6u;
         }
         dsp->in_take((int32_t *)s_in_buf[i], (int)n);
@@ -432,6 +443,7 @@ COLD_TEXT void usb_uac2_set_interface(uint16_t iface, uint8_t alt) {
             s_in_adj = 0;
             s_in_sum = 0u;
             s_in_n = 0u;
+            s_in_clean_ms = 0u;
             s_dsp->in_align(U2_IN_TARGET0); /* start fresh: no stale audio from before */
             s_in_on = 1u;
         }

@@ -749,21 +749,31 @@ COLD_TEXT int fx_v16_clear_dirty_step(uint32_t *region, uint32_t *off, uint32_t 
 }
 
 COLD_TEXT void fx_v16_reset_slot(int sidx) {
-    if (!g_v16 || !v16_slot_ok(sidx)) return;
-    memset(&g_v16->slicer[sidx], 0, sizeof(v16_slicer_st_t));
-    g_v16->slicer[sidx].env_l = 1.0f;
-    g_v16->slicer[sidx].env_r = 1.0f;
-    memset(&g_v16->bitcrush[sidx], 0, sizeof(v16_bitcrush_st_t));
-    g_v16->bitcrush[sidx].rng = 0x13579BDFu + (uint32_t)sidx * 97u;
-    memset(&g_v16->tape[sidx], 0, sizeof(v16_tape_st_t));
-    g_v16->tape[sidx].rng = 0x2468ACE1u + (uint32_t)sidx * 131u;
-    memset(&g_v16->sag[sidx], 0, sizeof(v16_sag_st_t));
-    g_v16->sag[sidx].v_rail = 1.0f;
-    g_v16->sag[sidx].rng = 0x5A61C0DEu + (uint32_t)sidx * 173u;
-    g_v16->sag[sidx].hit_scale = 1.0f;
-    g_v16->sag[sidx].above_trig = 0u;
-    memset(&g_v16->swell[sidx], 0, sizeof(v16_swell_st_t));
-    g_v16->swell[sidx].swell_env = 1.0f;
+    if (!g_v16 || !v16_slot_ok(sidx) || g_v16->dirty_mask == 0u) return;
+    if (g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_SLICER)) {
+        memset(&g_v16->slicer[sidx], 0, sizeof(v16_slicer_st_t));
+        g_v16->slicer[sidx].env_l = 1.0f;
+        g_v16->slicer[sidx].env_r = 1.0f;
+    }
+    if (g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_BITCRUSH)) {
+        memset(&g_v16->bitcrush[sidx], 0, sizeof(v16_bitcrush_st_t));
+        g_v16->bitcrush[sidx].rng = 0x13579BDFu + (uint32_t)sidx * 97u;
+    }
+    if (g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_TAPE)) {
+        memset(&g_v16->tape[sidx], 0, sizeof(v16_tape_st_t));
+        g_v16->tape[sidx].rng = 0x2468ACE1u + (uint32_t)sidx * 131u;
+    }
+    if (g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_SAG)) {
+        memset(&g_v16->sag[sidx], 0, sizeof(v16_sag_st_t));
+        g_v16->sag[sidx].v_rail = 1.0f;
+        g_v16->sag[sidx].rng = 0x5A61C0DEu + (uint32_t)sidx * 173u;
+        g_v16->sag[sidx].hit_scale = 1.0f;
+        g_v16->sag[sidx].above_trig = 0u;
+    }
+    if (g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_SWELL)) {
+        memset(&g_v16->swell[sidx], 0, sizeof(v16_swell_st_t));
+        g_v16->swell[sidx].swell_env = 1.0f;
+    }
 
     /* Clear and release any pooled instance owned by this slot */
     for (int p = 0; p < V16_POOL_COUNT; p++) {

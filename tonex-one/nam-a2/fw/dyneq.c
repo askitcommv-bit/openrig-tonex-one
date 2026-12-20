@@ -7,6 +7,9 @@
 #include "cold.h"
 #include "dsp_math.h"
 #include "sdram.h"
+#include <stddef.h>
+
+extern void *memset(void *dst, int c, size_t n);
 
 #define DQ_GAIN_MIN_DB (-36.0f) /* a band never cuts more than this ... */
 #define DQ_GAIN_MAX_DB  (18.0f) /* ... nor lifts more than this, whatever the settings add up to */
@@ -122,8 +125,7 @@ COLD_TEXT void dyneq_get_block_cfg(int slot_idx, dyneq_cfg_t *out) {
 void dyneq_reset_slot(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     dq_slot_t *st = &g_dq_st[slot_idx];
-    uint8_t *p = (uint8_t *)st;
-    for (unsigned i = 0; i < sizeof(*st); i++) p[i] = 0u;
+    memset(st, 0, sizeof(*st));
     for (unsigned k = 0; k < DYNEQ_BANDS; k++) st->band[k].g = 1.0f;
     st->lvl = 1.0f;
 }
