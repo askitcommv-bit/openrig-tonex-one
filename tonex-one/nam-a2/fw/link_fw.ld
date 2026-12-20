@@ -68,6 +68,7 @@ SECTIONS {
 
   .usbdma (NOLOAD) : {
     __usbdma_start = .;
+    *(.usbdma.saiaudio)
     *(.usbdma.dqh)
     *(.usbdma*)
     . = ALIGN(32);

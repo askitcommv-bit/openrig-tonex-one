@@ -66,10 +66,8 @@ static inline void hdr_adc_reset(hdr_adc_t *s) {
     s->r_prev = 0.0f;
 }
 
-static inline float hdr_adc_step_cfg(hdr_adc_t *s, float l, float r_in,
-                                     float gain, float inv_gain, float polarity) {
-    float r = s->r_prev;
-    s->r_prev = r_in;
+static inline float hdr_adc_step_aligned(hdr_adc_t *s, float l, float r,
+                                         float gain, float inv_gain, float polarity) {
 
     float al = (l < 0.0f) ? -l : l;
     float ar = (r < 0.0f) ? -r : r;
@@ -89,6 +87,13 @@ static inline float hdr_adc_step_cfg(hdr_adc_t *s, float l, float r_in,
     float t = (env - HDR_ADC_LO) * (1.0f / (HDR_ADC_HI - HDR_ADC_LO));
     float w = t * t * (3.0f - 2.0f * t);
     return l_norm + w * (r - l_norm);
+}
+
+static inline float hdr_adc_step_cfg(hdr_adc_t *s, float l, float r_in,
+                                     float gain, float inv_gain, float polarity) {
+    float r = s->r_prev;
+    s->r_prev = r_in;
+    return hdr_adc_step_aligned(s, l, r, gain, inv_gain, polarity);
 }
 
 static inline float hdr_adc_step(hdr_adc_t *s, float l, float r_in) {

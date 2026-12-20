@@ -28,20 +28,18 @@ static float pluck(int n, float peak) {
     return peak * expf(-3.0f * t) * (0.7f * sinf(ph) + 0.3f * sinf(3.0f * ph + 0.4f));
 }
 
-typedef struct { ik129_dualgain_t s; float gain, x_prev, lo_prev, hi_prev; } rig_t;
+typedef struct { ik129_dualgain_t s; float gain; } rig_t;
 static void rig_reset(rig_t *r, float gain) {
     ik129_dualgain_reset(&r->s);
     r->gain = gain;
-    r->x_prev = r->lo_prev = r->hi_prev = 0.0f;
     g_rng = 12345u;
 }
 /* Feeds one sample. *ref = the clean input the output belongs to, *lo / *hi = its two channels. */
 static float rig_step(rig_t *r, float x, float *ref, float *lo, float *hi) {
-    *ref = r->x_prev; *lo = r->lo_prev; *hi = r->hi_prev;
-    r->x_prev  = x;
-    r->lo_prev = x + noise(LO_RMS);
-    r->hi_prev = clip1(r->gain * x + noise(HI_RMS));
-    return ik129_dualgain_step(&r->s, r->lo_prev, r->hi_prev);
+    *ref = x;
+    *lo  = x + noise(LO_RMS);
+    *hi  = clip1(r->gain * x + noise(HI_RMS));
+    return ik129_dualgain_step(&r->s, *lo, *hi);
 }
 
 static void run(float gain) {
@@ -103,7 +101,6 @@ static void test_mismatch_keeps_low_gain(void) {
     for (int k = 0; k < 5; k++) {
         ik129_dualgain_t s;
         ik129_dualgain_reset(&s);
-        float lo_prev = 0.0f;
         g_rng = 1u;
         for (int n = 0; n < 5 * FS; n++) {
             float lo = pluck(n, 0.05f), hi = 0.0f;
@@ -113,8 +110,7 @@ static void test_mismatch_keeps_low_gain(void) {
             if (k == 3) { lo = pluck(n, 0.5f); hi = lo; }                   /* same gain */
             if (k == 4) hi = 0.0f;                                          /* not connected */
             float y = ik129_dualgain_step(&s, lo, hi);
-            if (y != lo_prev || s.gain != 0.0f) { printf("  case %d, sample %d\n", k, n); CHECK(0); break; }
-            lo_prev = lo;
+            if (y != lo || s.gain != 0.0f) { printf("  case %d, sample %d\n", k, n); CHECK(0); break; }
         }
     }
 }
@@ -126,13 +122,11 @@ static void test_holdoff_after_calibration(void) {
     s.gain = 10.0f;
     s.inv_gain = 0.1f;
     s.holdoff = 4u;
-    s.hdr.r_prev = 0.0f;
-    float expected[4] = { 0.0f, 0.1f, 0.2f, 0.3f };
     for (int i = 0; i < 4; i++) {
         float lo = (i + 1) * 0.1f;
         float hi = 0.5f; /* deliberately mismatched high-gain sample */
         float y = ik129_dualgain_step(&s, lo, hi);
-        CHECK(y == expected[i]);
+        CHECK(y == lo);
         CHECK(s.hdr.env == HDR_ADC_ENV_CAP);
     }
     CHECK(s.holdoff == 0u);

@@ -24,8 +24,6 @@
 
 typedef struct {
     hdr_adc_t hdr;
-    float    hi_prev;             /* hdr_adc.h delays the low-gain side by 1 sample (a ToneX One quirk);
-                                   * here the channels are in step, so the other side waits as well */
     float    gain, inv_gain;      /* 0 until measured */
     float    s_ll, s_lh, s_hh;
     uint32_t cal_n, holdoff;
@@ -33,13 +31,16 @@ typedef struct {
 
 static inline void ik129_dualgain_reset(ik129_dualgain_t *s) {
     hdr_adc_reset(&s->hdr);
-    s->hi_prev = 0.0f;
     s->gain = s->inv_gain = 0.0f;
     s->s_ll = s->s_lh = s->s_hh = 0.0f;
     s->cal_n = s->holdoff = 0u;
 }
 
+#if defined(__GNUC__)
+static __attribute__((noinline, unused)) void ik129_dualgain_calibrate(ik129_dualgain_t *s, float lo, float hi) {
+#else
 static inline void ik129_dualgain_calibrate(ik129_dualgain_t *s, float lo, float hi) {
+#endif
     float ah = (hi < 0.0f) ? -hi : hi;
     if (ah > HDR_ADC_HI) { s->holdoff = IK129_DG_CAL_HOLDOFF; return; }
     if (s->holdoff) { s->holdoff--; return; }
@@ -60,26 +61,24 @@ static inline void ik129_dualgain_calibrate(ik129_dualgain_t *s, float lo, float
     s->cal_n = 0u;
 }
 
-/* One frame in (both -1..+1), the merged sample out, 1 sample late, on the low-gain scale. */
+/* One frame in (both -1..+1), the merged sample out with zero added delay, on the low-gain scale. */
+#if defined(__GNUC__)
+static inline __attribute__((always_inline)) float ik129_dualgain_step(ik129_dualgain_t *s, float lo, float hi) {
+#else
 static inline float ik129_dualgain_step(ik129_dualgain_t *s, float lo, float hi) {
-    float hi_d = s->hi_prev;
-    s->hi_prev = hi;
+#endif
     if (s->gain == 0.0f) {
-        float lo_d = s->hdr.r_prev;
-        s->hdr.r_prev = lo;
         ik129_dualgain_calibrate(s, lo, hi);
-        return lo_d;
+        return lo;
     }
     if (s->holdoff > 0u) {
         /* Stay strictly on the low-gain channel during a PGA transition holdoff and
          * fade back smoothly afterward with zero crossover glitch. */
-        float lo_d = s->hdr.r_prev;
-        s->hdr.r_prev = lo;
         s->hdr.env = HDR_ADC_ENV_CAP;
         s->holdoff--;
-        return lo_d;
+        return lo;
     }
-    return hdr_adc_step_cfg(&s->hdr, hi_d, lo, s->gain, s->inv_gain, 1.0f);
+    return hdr_adc_step_aligned(&s->hdr, hi, lo, s->gain, s->inv_gain, 1.0f);
 }
 
 #endif /* TONEX_IK129_DUALGAIN_H */
