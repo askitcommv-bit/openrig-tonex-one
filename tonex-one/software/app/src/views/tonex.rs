@@ -869,7 +869,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                 let num_banks = crate::tonex::num_banks_for_slots(total_slots);
                 // TONEX Pedal: slots by its banks of three (00A, 00B, 00C, 01A…), as its display
                 // and IK number them; a page of 15 holds five.
-                let pedal_banks = total_slots > 16 && matches!(tonex.board, Some(pod_midi::tonex::Board::ToneXPedal));
+                let pedal_banks = total_slots > 16 && tonex.pedal_banks();
                 let slot_num = |s: usize| if pedal_banks { crate::tonex::pedal_slot_label(s) } else { format!("{:02}", s + 1) };
                 if tonex.preset_bank >= num_banks {
                     tonex.preset_bank = 0;
@@ -969,7 +969,11 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                             ui.memory_mut(|m| m.close_popup());
                                         }
                                         if ui
-                                            .button(format!("Map Bank {:02} to Key / MIDI…", cur + 1))
+                                            .button(if pedal_banks {
+                                                format!("Map {} to Key / MIDI…", tonex.setlists[tonex.active_setlist].bank_label(cur, total_slots, true))
+                                            } else {
+                                                format!("Map Bank {:02} to Key / MIDI…", cur + 1)
+                                            })
                                             .clicked()
                                         {
                                             midi_menu::show_menu_open_for(
@@ -1000,9 +1004,14 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                 let bank_combo_w = (bank_row_w - 3.0 * btn_sq - 3.0 * row_gap).max(60.0);
                                 let bank_target = Target::TonexBank { bank: cur as u8 };
                                 let bank_info = midi_menu::info_published(ui.ctx(), &bank_target);
+                                let page = if pedal_banks {
+                                    format!("Banks {:02}-{:02}", (start_n - 1) / crate::tonex::PEDAL_BANK_SLOTS, (end_n.max(start_n) - 1) / crate::tonex::PEDAL_BANK_SLOTS)
+                                } else {
+                                    format!("Bank {:02}", cur + 1)
+                                };
                                 let bank_tip = match mapping_hint(&bank_info) {
-                                    Some(k) => format!("Bank {:02} (slots {start_n}-{end_n}) [{k}]", cur + 1),
-                                    None => format!("Bank {:02} (slots {start_n}-{end_n}) - right-click to map Key / MIDI", cur + 1),
+                                    Some(k) => format!("{page} (slots {start_n}-{end_n}) [{k}]"),
+                                    None => format!("{page} (slots {start_n}-{end_n}) - right-click to map Key / MIDI"),
                                 };
                                 let combo_resp = ui
                                     .allocate_ui_with_layout(
@@ -1119,13 +1128,15 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             }
                         }
                         let notes = tonex.presets()[s].notes.trim().to_string();
+                        // On a TONEX Pedal the row already starts with 06A: no second, 1-based number.
+                        let what = if pedal_banks { String::new() } else { format!("Slot {} ", s + 1) };
                         let title = if raw_name.is_empty() {
                             if loaded_hw {
-                                format!("Slot {} (Loaded)", s + 1)
+                                format!("{what}(Loaded)")
                             } else if occupancy_unknown {
-                                format!("Slot {} (...)", s + 1)
+                                format!("{what}(...)")
                             } else {
-                                format!("Slot {} (Empty)", s + 1)
+                                format!("{what}(Empty)")
                             }
                         } else {
                             raw_name.clone()
@@ -1280,8 +1291,8 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             if let Some((_, draft, just_opened)) = tonex.renaming_slot.as_mut() {
                                 let edit_w = (edit_rect.width() - 8.0).max(20.0);
                                 let field = TextField::singleline(&mut *draft)
-                                    .title(format!("Slot {} name", s + 1))
-                                    .hint(format!("Slot {} name", s + 1))
+                                    .title(format!("{} name", if pedal_banks { slot_num(s) } else { format!("Slot {}", s + 1) }))
+                                    .hint(format!("{} name", if pedal_banks { slot_num(s) } else { format!("Slot {}", s + 1) }))
                                     .char_limit(48)
                                     .with(|te| te.font(egui::FontId::proportional(12.5)).desired_width(edit_w))
                                     .show_at(ui, edit_rect);

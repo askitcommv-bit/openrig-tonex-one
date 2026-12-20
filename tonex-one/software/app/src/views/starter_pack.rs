@@ -65,7 +65,7 @@ impl Place {
 /// from preset 1 on is the one it reaches; its later slots stay a choice (by MIDI or set steps).
 pub fn default_place(tonex: &TonexManager, n: usize) -> Place {
     let room = tonex.starter_pack_slot_room();
-    let pedal = matches!(tonex.board, Some(pod_midi::tonex::Board::ToneXPedal));
+    let pedal = tonex.pedal_banks();
     tonex
         .setlists
         .get(tonex.active_setlist)
@@ -162,7 +162,7 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, t: &Browser, install: Opt
     let place = draft.place.unwrap_or(Place::NewSetlist);
     let used = place.used(tonex, n);
     let exists = used > 0;
-    let pedal = matches!(tonex.board, Some(pod_midi::tonex::Board::ToneXPedal));
+    let pedal = tonex.pedal_banks();
     let open_setlist = tonex.setlists.get(tonex.active_setlist).map(|s| s.name.clone()).unwrap_or_default();
     let layout = openrig_core::layout::get(ctx);
     openrig_core::adaptive::sheet_window(

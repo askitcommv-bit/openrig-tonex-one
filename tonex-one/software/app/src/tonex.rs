@@ -2556,6 +2556,9 @@ pub struct TonexManager {
     /// The pedal the firmware runs on (PING), `None` until it answered. A full-size TONEX Pedal
     /// runs a RAM-only test build: nothing the app does may write its flash ([`Self::ram_only_board`]).
     pub board: Option<tonex::Board>,
+    /// The last pedal that said which one it is (kept while disconnected), so how slots are
+    /// numbered ([`Self::pedal_banks`]) doesn't flip at every disconnect.
+    pub last_board: Option<tonex::Board>,
     /// The board's own test build on top of `fw_ver` (0 on a regular release).
     pub board_build: u8,
     /// Which version of the board the firmware found (PING; [`tonex::Board::variant_label`]).
@@ -3022,6 +3025,7 @@ impl TonexManager {
             fw_ver: None,
             fw_from_flash: None,
             board: None,
+            last_board: None,
             board_build: 0,
             board_variant: 0,
             chip_uid: None,
@@ -6019,6 +6023,7 @@ impl TonexManager {
             self.status = Some(connected_status(t.board.usb_name()));
         }
         self.board = Some(t.board);
+        self.last_board = Some(t.board);
         self.board_build = t.board_build;
         self.board_variant = t.board_variant;
         self.chip_uid = t.chip_uid;
@@ -7586,6 +7591,12 @@ impl TonexManager {
     /// while none is connected).
     /// The connected pedal's name ("ToneX One", "ToneX Pedal"), the same as its USB name; the
     /// ToneX One until a pedal has said which one it is.
+    /// Slots read as a TONEX Pedal's banks of three (00A, 00B, 00C…): the pedal connected, or the
+    /// last one that was, is a TONEX Pedal.
+    pub fn pedal_banks(&self) -> bool {
+        matches!(self.board.or(self.last_board), Some(tonex::Board::ToneXPedal))
+    }
+
     pub fn pedal_name(&self) -> &'static str {
         self.board.map_or(tonex::Board::ToneXOne.usb_name(), tonex::Board::usb_name)
     }
@@ -14146,6 +14157,21 @@ mod undo_tests {
         assert_eq!(m.setlists.len(), n + 1, "edited meanwhile: a setlist of its own instead");
         assert_eq!((m.setlists[idx].slots[0].name.as_str(), m.setlists[idx].slots[1].name.as_str()), ("Mine 1", "Edited"));
         assert_eq!(m.setlists[n].slots[0].name, "Pack 1");
+    }
+
+    /// Slots read as TONEX Pedal banks while it is connected and after, not on a ToneX One.
+    #[test]
+    fn the_pedal_bank_numbering_outlasts_a_disconnect() {
+        let mut m = mgr();
+        assert!(!m.pedal_banks(), "no pedal yet");
+        m.board = Some(tonex::Board::ToneXPedal);
+        m.last_board = m.board;
+        assert!(m.pedal_banks());
+        m.board = None;
+        assert!(m.pedal_banks(), "disconnected: still the Pedal's numbering");
+        m.board = Some(tonex::Board::ToneXOne);
+        m.last_board = m.board;
+        assert!(!m.pedal_banks());
     }
 
     /// Into banks of the open setlist while the slot shown (outside them) has edits only in the
