@@ -867,7 +867,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
             let render_slots = |ui: &mut egui::Ui, tonex: &mut TonexManager, out: &mut Vec<Intent>, max_h: Option<f32>| {
                 let total_slots = tonex.slot_count().min(tonex.presets().len());
                 let num_banks = crate::tonex::num_banks_for_slots(total_slots);
-                // TONEX Pedal: slots by its banks of three (00A, 00B, 00C, 01A…), as its display
+                // TONEX Pedal: slots by its banks of three (01A, 01B, 01C, 02A…), as its display
                 // and IK number them; a page of 15 holds five.
                 // Every setlist alike, a short one (16 presets) too, and offline: the banks are
                 // the pedal's own (its display and footswitches), not the setlist's length.
@@ -1007,7 +1007,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                 let bank_target = Target::TonexBank { bank: cur as u8 };
                                 let bank_info = midi_menu::info_published(ui.ctx(), &bank_target);
                                 let page = if pedal_banks {
-                                    format!("Banks {:02}-{:02}", (start_n - 1) / crate::tonex::PEDAL_BANK_SLOTS, (end_n.max(start_n) - 1) / crate::tonex::PEDAL_BANK_SLOTS)
+                                    format!("Banks {:02}-{:02}", (start_n - 1) / crate::tonex::PEDAL_BANK_SLOTS + 1, (end_n.max(start_n) - 1) / crate::tonex::PEDAL_BANK_SLOTS + 1)
                                 } else {
                                     format!("Bank {:02}", cur + 1)
                                 };
@@ -1132,7 +1132,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             }
                         }
                         let notes = tonex.presets()[s].notes.trim().to_string();
-                        // On a TONEX Pedal the row already starts with 06A: no second, 1-based number.
+                        // On a TONEX Pedal the row already starts with 07A: no second, 1-based number.
                         let what = if pedal_banks { String::new() } else { format!("Slot {} ", s + 1) };
                         let title = if raw_name.is_empty() {
                             if loaded_hw {
@@ -1194,7 +1194,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             let (hr, _) = ui.allocate_exact_size(vec2(row_w, 16.0), Sense::hover());
                             let p = ui.painter();
                             let g = p.layout_no_wrap(
-                                format!("BANK {:02}", s / crate::tonex::PEDAL_BANK_SLOTS),
+                                format!("BANK {:02}", s / crate::tonex::PEDAL_BANK_SLOTS + 1),
                                 egui::FontId::proportional(10.0),
                                 theme::MUTED,
                             );

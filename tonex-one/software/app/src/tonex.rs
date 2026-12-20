@@ -605,23 +605,24 @@ pub fn preset_holds_something(p: &TonexPreset) -> bool {
 /// Slots per bank on the TONEX Pedal's footswitches (A/B/C): a page of [`BANK_SIZE`] is five.
 pub const PEDAL_BANK_SLOTS: usize = 3;
 
-/// Slot `s` (0-based) as the TONEX Pedal and IK number it: bank from 00, then A/B/C ("06A").
+/// Slot `s` (0-based) by the TONEX Pedal's banks: bank from 01 as the pedal's display numbers
+/// them ("BANK 07" holds slots 19-21), then its footswitch A/B/C ("07A").
 pub fn pedal_slot_label(s: usize) -> String {
-    format!("{:02}{}", s / PEDAL_BANK_SLOTS, ['A', 'B', 'C'][s % PEDAL_BANK_SLOTS])
+    format!("{:02}{}", s / PEDAL_BANK_SLOTS + 1, ['A', 'B', 'C'][s % PEDAL_BANK_SLOTS])
 }
 
 impl TonexSetlist {
     /// Returns the display label for 0-based page `bank` (of [`BANK_SIZE`] slots) within
     /// `total_slots`. Uses `"{:02} {name}"` when a custom non-empty name is set, else
     /// `"Bank {:02} ({start}-{end})"`. With `pedal_banks` (a TONEX Pedal) the page is named by
-    /// the pedal banks it holds, from 00 as IK does: `"Banks 00-04"`, `"00-04 {name}"` (its rows
-    /// show 00A…04C, the menu's tooltip the slot numbers).
+    /// the pedal banks it holds, from 01 as the pedal's display does: `"Banks 01-05"`,
+    /// `"01-05 {name}"` (its rows show 01A…05C, the menu's tooltip the slot numbers).
     pub fn bank_label(&self, bank: usize, total_slots: usize, pedal_banks: bool) -> String {
         let start_n = bank * BANK_SIZE + 1;
         let end_n = ((bank + 1) * BANK_SIZE).min(total_slots);
         let custom = self.bank_names.get(bank).map(|s| s.trim()).filter(|s| !s.is_empty());
         if pedal_banks {
-            let banks = format!("{:02}-{:02}", (start_n - 1) / PEDAL_BANK_SLOTS, (end_n.max(start_n) - 1) / PEDAL_BANK_SLOTS);
+            let banks = format!("{:02}-{:02}", (start_n - 1) / PEDAL_BANK_SLOTS + 1, (end_n.max(start_n) - 1) / PEDAL_BANK_SLOTS + 1);
             match custom {
                 Some(custom) => format!("{banks} {custom}"),
                 None => format!("Banks {banks}"),
@@ -7601,7 +7602,7 @@ impl TonexManager {
         self.board.map_or(tonex::Board::ToneXOne.usb_name(), tonex::Board::usb_name)
     }
 
-    /// Slots read as a TONEX Pedal's banks of three (00A, 00B, 00C…): the pedal connected, or the
+    /// Slots read as a TONEX Pedal's banks of three (01A, 01B, 01C…): the pedal connected, or the
     /// last one that was, is a TONEX Pedal.
     pub fn pedal_banks(&self) -> bool {
         matches!(self.board.or(self.last_board), Some(tonex::Board::ToneXPedal))
@@ -14148,7 +14149,7 @@ mod undo_tests {
         let name = m.commit_starter_pack(pack.clone(), Some(&target));
         let sl = &m.setlists[idx];
         assert_eq!(name, sl.name);
-        assert_eq!(sl.slots.len(), 36, "grown to hold banks 06-11");
+        assert_eq!(sl.slots.len(), 36, "grown to hold the pedal's banks 07-12");
         assert_eq!((sl.slots[0].name.as_str(), sl.slots[15].name.as_str()), ("Mine 1", "Mine 16"));
         assert!(sl.slots[16].name.is_empty() && sl.slots[17].name.is_empty(), "bank 05's last two stay empty");
         assert_eq!((sl.slots[18].name.as_str(), sl.slots[35].name.as_str()), ("Pack 1", "Pack 18"));
@@ -16646,14 +16647,14 @@ mod undo_tests {
         assert!(sl.bank_names.is_empty());
         assert_eq!(sl.bank_label(0, 150, false), "Bank 01 (1-15)");
         assert_eq!(sl.bank_label(9, 150, false), "Bank 10 (136-150)");
-        assert_eq!(sl.bank_label(0, 150, true), "Banks 00-04");
+        assert_eq!(sl.bank_label(0, 150, true), "Banks 01-05");
         let mut used = TonexSetlist::empty("Used");
         used.ensure_slot_count(150);
         used.slots[0].name = "A".into();
         used.slots[14].name = "B".into();
         used.slots[15].name = "C".into();
         assert_eq!((used.page_used(0), used.page_used(1), used.page_used(2), used.page_used(10)), (2, 1, 0, 0));
-        assert_eq!(sl.bank_label(9, 150, true), "Banks 45-49");
+        assert_eq!(sl.bank_label(9, 150, true), "Banks 46-50");
         let reserialized = serde_json::to_string(&sl).expect("serialize");
         assert!(!reserialized.contains("bank_names"), "empty bank_names omitted: {reserialized}");
 
@@ -16662,8 +16663,8 @@ mod undo_tests {
         assert_eq!(custom.bank_label(0, 150, false), "01 Clean");
         assert_eq!(custom.bank_label(1, 150, false), "Bank 02 (16-30)");
         assert_eq!(custom.bank_label(2, 150, false), "03 Lead");
-        assert_eq!(custom.bank_label(2, 150, true), "10-14 Lead");
-        assert_eq!((pedal_slot_label(0), pedal_slot_label(20), pedal_slot_label(149)), ("00A".into(), "06C".into(), "49C".into()));
+        assert_eq!(custom.bank_label(2, 150, true), "11-15 Lead");
+        assert_eq!((pedal_slot_label(0), pedal_slot_label(20), pedal_slot_label(149)), ("01A".into(), "07C".into(), "50C".into()));
         let ser = serde_json::to_string(&custom).expect("serialize custom");
         assert!(ser.contains("bank_names"));
         let roundtrip: TonexSetlist = serde_json::from_str(&ser).expect("roundtrip");

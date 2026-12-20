@@ -181,7 +181,7 @@ impl Target {
     }
 }
 
-/// Presets in a bank of the TONEX Pedal (footswitches A, B, C; IK numbers the banks from 00).
+/// Presets in a bank of the TONEX Pedal (footswitches A, B, C; its display numbers the banks from 01).
 pub const BANK_SLOTS: usize = 3;
 
 /// How many of `setlist`'s slots `first..first + n` hold a preset.
@@ -796,7 +796,7 @@ mod tests {
             s.name = "x".into();
         }
         assert_eq!(used_in(&sl, 15, 18), 1, "slots past the setlist's end are empty");
-        assert_eq!(free_bank(&sl, 18, MAX_NUM_SLOTS), Some(6), "after the sixteen: banks 06-11");
+        assert_eq!(free_bank(&sl, 18, MAX_NUM_SLOTS), Some(6), "after the sixteen: the pedal's banks 07-12");
         sl.ensure_slot_count(MAX_NUM_SLOTS);
         sl.slots[25].name = "y".into();
         assert_eq!(free_bank(&sl, 18, MAX_NUM_SLOTS), Some(9), "slot 26 is in bank 08");

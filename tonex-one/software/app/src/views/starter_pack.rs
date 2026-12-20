@@ -26,7 +26,7 @@ pub struct PendingSignIn {
 pub enum Place {
     /// A setlist of its own, "Starter pack" (replacing one of that name).
     NewSetlist,
-    /// Slots of the open setlist from this bank on (banks of three, numbered from 00 as IK does).
+    /// Slots of the open setlist from this bank on (banks of three; the index is 0-based, shown from 01 as the pedal's display does).
     Bank(usize),
 }
 
@@ -74,13 +74,13 @@ pub fn default_place(tonex: &TonexManager, n: usize) -> Place {
         .map_or(Place::NewSetlist, Place::Bank)
 }
 
-/// "Banks 06-11 (19-36)" on the TONEX Pedal (its banks of three, numbered from 00 as IK does,
+/// "Banks 07-12 (19-36)" on the TONEX Pedal (its banks of three, numbered from 01 as its display does,
 /// then the slot numbers the app's list shows); "Slots 19-36" on the ToneX One, whose footswitch
 /// has no banks of three.
 pub fn place_label(bank: usize, n: usize, pedal: bool) -> String {
     let first = bank * BANK_SLOTS;
     if pedal {
-        format!("Banks {:02}-{:02} ({}-{})", bank, (first + n.max(1) - 1) / BANK_SLOTS, first + 1, first + n.max(1))
+        format!("Banks {:02}-{:02} ({}-{})", bank + 1, (first + n.max(1) - 1) / BANK_SLOTS + 1, first + 1, first + n.max(1))
     } else {
         format!("Slots {}-{}", first + 1, first + n.max(1))
     }
@@ -420,8 +420,8 @@ mod tests {
 
     #[test]
     fn a_place_reads_as_pedal_banks_with_their_slots_or_as_slots_on_the_one() {
-        assert_eq!(place_label(6, 18, true), "Banks 06-11 (19-36)");
-        assert_eq!(place_label(44, 18, true), "Banks 44-49 (133-150)");
+        assert_eq!(place_label(6, 18, true), "Banks 07-12 (19-36)");
+        assert_eq!(place_label(44, 18, true), "Banks 45-50 (133-150)");
         assert_eq!(place_label(6, 18, false), "Slots 19-36");
     }
 
