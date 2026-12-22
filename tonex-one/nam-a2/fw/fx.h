@@ -93,14 +93,13 @@ enum {
 #define FX_MTAP_PREFETCH 1
 #endif
 /* Pitch's SOLA splice search reads a copy of the searched span (fx.c), not the OCRAM ring: the same
- * splice points, without one-block spikes of up to about 36 % on a TONEX Pedal. The TONEX Pedal only
- * until it is tried on a ToneX One (nothing in it is board-specific). */
-#if defined(TONEX_PEDAL_IK129) && !defined(FX_PITCH_SOLA_COPY)
+ * splice points, without one-block spikes of up to about 36 %. Enabled for all boards (#157). */
+#ifndef FX_PITCH_SOLA_COPY
 #define FX_PITCH_SOLA_COPY 1
 #endif
 /* The Harmonizer's pitch tracker works out four lags per pass (fx.c): the same result in half the time.
- * The TONEX Pedal only until it is tried on a ToneX One. */
-#if defined(TONEX_PEDAL_IK129) && !defined(FX_HARM_TAU4)
+ * Enabled for all boards (#157). */
+#ifndef FX_HARM_TAU4
 #define FX_HARM_TAU4 1
 #endif
 
@@ -391,5 +390,10 @@ int  fx_reverb_has_tail(int inst);
 /* Request a tank / ring wipe on the next audio block (enable rising edge / model change). */
 void fx_reverb_request_clear(int inst);
 void fx_delay_request_clear(int inst);
+/* Smooth wet-only attenuation ramp [g0..g1] for orphaned spillover tails under sustained overload,
+ * plus non-blocking tail retirement once any dry-cut / kill-dry ramp has settled. */
+void fx_set_spill_wet_ramp(float g0, float g1);
+int  fx_delay_retire_tail(int inst);
+int  fx_reverb_retire_tail(int inst);
 
 #endif /* TONEX_FX_H */

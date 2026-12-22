@@ -55,6 +55,20 @@ typedef struct {
     /* metering of the last block (left channel): what came in and went out */
     float m_in_pk, m_out_pk;   /* peaks */
     float m_in_e, m_out_e;     /* sums of squares */
+    /* cached voicing + derived block constants, invalidated whenever model or p[0..3] changes */
+    uint8_t cache_valid;
+    uint8_t cache_model;
+    uint8_t cache_p[4];
+    uint8_t v_fb, v_rms;
+    float v_drive_db, v_out_db;
+    float v_thr1, v_slope1, v_knee1, v_ik1;
+    float v_thr2, v_slope2, v_knee2, v_ik2;
+    float v_det_gain_db;
+    float v_det_c, v_atk, v_rel, v_slow_frac, v_s_chg, v_s_rel;
+    float v_s, v_fb_atk, v_fb_rel, v_ota_k;
+    float v_dry, v_sat, v_sat_gr, v_even;
+    float v_boost, v_wet_g, v_pre, v_ota_ik, v_log2_ivt;
+    float v_hp_a, v_lp_a, v_tilt_a, v_tilt_lo, v_tilt_hi;
 } comp_state_t;
 
 void  comp_reset(comp_state_t *st);

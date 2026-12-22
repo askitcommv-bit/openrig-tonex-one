@@ -37,6 +37,9 @@ int spectrum_step(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]);
  * Thin wrapper around spectrum_step(). Returns 0 until the rings hold SPEC_N samples. */
 int spectrum_analyse(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]);
 
+/* Allocate SDRAM workspace once at boot (no-op on host). */
+void spectrum_init(void);
+
 /* Forget the captured samples (a new block is analysed). */
 void spectrum_reset(void);
 

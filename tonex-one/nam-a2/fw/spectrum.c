@@ -4,6 +4,9 @@
 #include "spectrum.h"
 #include "cold.h"
 #include "fx_store.h"
+#ifdef __arm__
+#include "sdram.h"
+#endif
 
 #define SPEC_M         (SPEC_N / 2u) /* the real FFT runs as one complex FFT of half the size */
 #define SPEC_Q         (SPEC_N / 4u) /* quarter wave of the cosine table */
@@ -25,14 +28,21 @@ volatile uint8_t g_spec_block = SPEC_OFF;
 
 /* Mono input and output of the analysed block (half floats: ~66 dB below the signal per sample,
  * far under what one band shows), the FFT workspace and the quarter-wave cosine of 2*pi*k/SPEC_N. */
-#ifdef TONEX_PEDAL_IK129
-#define SPEC_MEM_SEC __attribute__((section(".dtcm")))
+typedef struct {
+    fxs_t ring[2][SPEC_N];
+    float work[SPEC_N];
+    float cos_q[SPEC_Q + 1u];
+} spec_bufs_t;
+
+#ifdef __arm__
+static spec_bufs_t *g_spec_mem __attribute__((section(".dtcm")));
 #else
-#define SPEC_MEM_SEC __attribute__((section(".noinit_itcm")))
+static spec_bufs_t  g_spec_mem_host;
+static spec_bufs_t * const g_spec_mem = &g_spec_mem_host;
 #endif
-static fxs_t    g_spec_ring[2][SPEC_N]  SPEC_MEM_SEC;
-static float    g_spec_work[SPEC_N]     SPEC_MEM_SEC;
-static float    g_spec_cos[SPEC_Q + 1u] SPEC_MEM_SEC;
+#define g_spec_ring (g_spec_mem->ring)
+#define g_spec_work (g_spec_mem->work)
+#define g_spec_cos  (g_spec_mem->cos_q)
 static uint8_t  g_spec_cached[2][SPEC_BANDS];
 static uint32_t g_spec_wr, g_spec_filled;
 static uint32_t g_spec_oldest;
@@ -47,6 +57,15 @@ static uint8_t  g_spec_ring_idx;
 static uint8_t  g_spec_tables_ok;
 static volatile uint8_t g_spec_hold;
 static uint8_t  g_spec_hold_blk;
+
+COLD_TEXT void spectrum_init(void) {
+#ifdef __arm__
+    if (!g_spec_mem && sdram_ok()) {
+        g_spec_mem = (spec_bufs_t *)sdram_alloc(sizeof(spec_bufs_t));
+    }
+#endif
+    spectrum_reset();
+}
 
 COLD_TEXT void spectrum_reset(void) {
     g_spec_filled   = 0u;
@@ -63,6 +82,7 @@ COLD_TEXT void spectrum_reset(void) {
 }
 
 EXT_ITCM void spectrum_capture(int out, const float *l, const float *r, int n) {
+    if (!g_spec_mem) return;
     if (!out) {
         g_spec_hold_blk = g_spec_hold;
         if (g_spec_hold_blk) return;
@@ -125,6 +145,7 @@ SPEC_INLINE float spec_bin_power(float ar, float ai, float br, float bi, uint32_
 }
 
 COLD_TEXT int spectrum_step(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]) {
+    if (!g_spec_mem) return 0;
     float *z = g_spec_work;
 
     switch (g_spec_state) {
@@ -289,7 +310,7 @@ COLD_TEXT int spectrum_step(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC
 }
 
 COLD_TEXT int spectrum_analyse(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]) {
-    if (g_spec_filled < SPEC_N) return 0;
+    if (!g_spec_mem || g_spec_filled < SPEC_N) return 0;
     g_spec_state = SPEC_ST_IDLE;
     while (!spectrum_step(in_bands, out_bands)) {
         if (g_spec_filled < SPEC_N) return 0;

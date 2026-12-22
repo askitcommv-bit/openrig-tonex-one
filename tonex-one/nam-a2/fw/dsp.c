@@ -147,21 +147,27 @@ enum {
  * block (~0.55 ms) and a program change in the USB poll (~0.35 ms) a main-loop pass stays < 1 ms. */
 #if DSP_BLOCK_SIZE <= 12
 #define SW_SLICE_CYC 14000u
-#define SW_COMMIT_CLEAR_BYTES 2048u
+#define SW_MUTED_SLICE_CYC 36000u
+#define SW_COMMIT_CLEAR_BYTES 4096u
 #define SW_PREWARM_MIN_SAMPLES 2u
 #define SW_PREWARM_MAX_SAMPLES 4u
+#define SW_MUTED_PREWARM_MAX ((uint32_t)NAM_A2LITE_MAX_BUFFER_SIZE)
 #define SW_DLY_TIDY_SAMPLES 512u
 #elif DSP_BLOCK_SIZE == 24
 #define SW_SLICE_CYC 45000u
-#define SW_COMMIT_CLEAR_BYTES 6144u
+#define SW_MUTED_SLICE_CYC 90000u
+#define SW_COMMIT_CLEAR_BYTES 12288u
 #define SW_PREWARM_MIN_SAMPLES 8u
 #define SW_PREWARM_MAX_SAMPLES 16u
+#define SW_MUTED_PREWARM_MAX ((uint32_t)NAM_A2LITE_MAX_BUFFER_SIZE)
 #define SW_DLY_TIDY_SAMPLES 4096u /* unused SDRAM delay memory cleared per idle slice (16 KB, ~50 us) */
 #else
 #define SW_SLICE_CYC 90000u
-#define SW_COMMIT_CLEAR_BYTES 12288u /* effect memory cleared per step (OCRAM ~0.2 ms) */
+#define SW_MUTED_SLICE_CYC 150000u
+#define SW_COMMIT_CLEAR_BYTES 16384u /* effect memory cleared per step (OCRAM ~0.25 ms) */
 #define SW_PREWARM_MIN_SAMPLES 8u /* per slice, so the warm-up always moves on */
 #define SW_PREWARM_MAX_SAMPLES 24u /* per engine call (~0.15 ms) */
+#define SW_MUTED_PREWARM_MAX 24u
 #define SW_DLY_TIDY_SAMPLES 4096u /* unused SDRAM delay memory cleared per idle slice (16 KB, ~50 us) */
 #endif
 #define SW_HOLDZERO_SAMPLES 384u /* 8.0 ms @ 48 kHz (fade lengths: sw_fade.h) */
@@ -173,6 +179,8 @@ static uint8_t  g_eng_cap[2]     __attribute__((section(".dtcm")));
 static uint32_t g_eng_hash[2]    __attribute__((section(".dtcm")));
 
 static uint8_t  g_sw_state       __attribute__((section(".dtcm"))) = SW_IDLE;
+static float    g_spill_fade     __attribute__((section(".dtcm")));
+static uint8_t  g_spill_ov_cnt   __attribute__((section(".dtcm")));
 /* An engine warming up in the background (nam_warm_step, nam_plan.h): before the fade-out, the
  * NAM the incoming preset plays (g_sw_warm, SW_PREWARM); after the fade-in, a NAM it holds but has
  * off (g_late, by unit), where nobody hears it. */
@@ -448,7 +456,12 @@ typedef struct {
     float    pend_bright;
 } ks_voice_t;
 
-static ks_voice_t g_ks[KS_VOICES] __attribute__((section(".dtcm")));
+#ifdef __arm__
+static ks_voice_t *g_ks;
+#else
+static ks_voice_t g_ks_host[KS_VOICES];
+static ks_voice_t * const g_ks = g_ks_host;
+#endif
 static uint32_t   g_ks_rng        = 0x13579BDFu;
 static uint32_t   g_ks_step_samp  = 0;
 static uint32_t   g_ks_step_idx   = 0;
@@ -601,8 +614,12 @@ COLD_TEXT static void ks_advance_step(void) {
 }
 
 COLD_TEXT static void ks_generate_48(float out[DSP_BLOCK_SIZE]) {
+    if (!g_ks) {
+        memset(out, 0, sizeof(float) * (size_t)DSP_BLOCK_SIZE);
+        return;
+    }
     if (!g_ks_inited) {
-        memset(g_ks, 0, sizeof(g_ks));
+        memset(g_ks, 0, sizeof(ks_voice_t) * KS_VOICES);
         g_ks_step_samp = 0;
         g_ks_step_idx  = 0;
         g_ks_dc_x1 = g_ks_dc_y1 = 0.0f;
@@ -1519,21 +1536,47 @@ COLD_TEXT static int commit_step(void) {
 #endif
     if (late_arm()) g_cs_hold = 1u;
     if (cold_code_ready()) dsp_tempo_sync_beat_cycles();
-    g_sw_state    = g_cs_hold ? SW_HOLDZERO : SW_FADEIN;
+    g_spill_fade   = 1.0f;
+    g_spill_ov_cnt = 0u;
+    g_sw_state     = g_cs_hold ? SW_HOLDZERO : SW_FADEIN;
     g_sw_fade_pos = 0u;
     return 1;
 }
 
 static void commit_run(uint32_t t0) {
     while (!commit_step()) {
-        if ((uint32_t)(board_cycles() - t0) >= SW_SLICE_CYC) return;
+        if ((uint32_t)(board_cycles() - t0) >= SW_MUTED_SLICE_CYC) return;
     }
 }
 
+static int late_holding(void);
+
+static int split_has_premerge_time_fx(const fx_block_t *fx, const uint8_t *ord,
+                                      const uint8_t *lanes, const split_cfg_t *sp) {
+    if (!sp->enabled || !g_dsp.trails_en) return 0;
+    for (int step = 0; step < FX_NUM_BLOCKS; step++) {
+        uint8_t blk = ord[step];
+        if (blk >= FX_NUM_BLOCKS || lanes[blk] == LANE_POST) continue;
+        uint8_t cat = fx_effective_cat(blk, fx[blk].model);
+        if (cat == FXCAT_DELAY || cat == FXCAT_REVERB) return 1;
+    }
+    return 0;
+}
+
+/* True while SW_HOLDZERO is holding output at 0.0 for late NAM warm-up: process_48_frames() skips
+ * heavy pre-time DSP (both serial and split-lane) so background slices get full CPU runway. */
+static int late_hold_active(void) {
+    return (g_sw_state == SW_HOLDZERO && late_holding()) ? 1 : 0;
+}
+
 /* One slice of warming an engine: as many samples of silence as fit the slice, sized from the cost
- * per sample measured last time. Returns 1 when warm, -1 when the capture would not load, else 0. */
+ * per sample measured last time. When late_hold_active() is true, process_48_frames() skips heavy
+ * pre-time DSP so full-block calls and a larger muted slice budget are safe. Returns 1 when warm,
+ * -1 on load error, else 0. */
 static int nam_warm_step(nam_warm_t *j, uint32_t t0) {
     uint8_t e = j->eng;
+    const int muted = (j->hold && late_hold_active());
+    const uint32_t slice_cyc = muted ? SW_MUTED_SLICE_CYC : SW_SLICE_CYC;
     if (j->start == 1u) {
         g_eng_valid[e] = 0u;
         if (j->load) {
@@ -1554,12 +1597,13 @@ static int nam_warm_step(nam_warm_t *j, uint32_t t0) {
     }
     if (j->start == 2u) {
         const uint32_t total = (uint32_t)sizeof(nam_a2lite_state_t);
+        const uint32_t chunk = muted ? 16384u : 8192u;
         while (j->clr_off < total) {
             uint32_t rem = total - j->clr_off;
-            uint32_t n = (rem > 8192u) ? 8192u : rem;
+            uint32_t n = (rem > chunk) ? chunk : rem;
             memset((uint8_t *)&g_st[e] + j->clr_off, 0, n);
             j->clr_off += n;
-            if ((uint32_t)(board_cycles() - t0) >= SW_SLICE_CYC) {
+            if ((uint32_t)(board_cycles() - t0) >= slice_cyc) {
                 if (j->clr_off >= total) j->start = 0u;
                 return 0;
             }
@@ -1567,14 +1611,16 @@ static int nam_warm_step(nam_warm_t *j, uint32_t t0) {
         j->start = 0u;
         return 0;
     }
-    float zero[SW_PREWARM_MAX_SAMPLES], out[SW_PREWARM_MAX_SAMPLES];
-    memset(zero, 0, sizeof(zero));
+    float zero[SW_MUTED_PREWARM_MAX], out[SW_MUTED_PREWARM_MAX];
+    const uint32_t max_n = muted ? SW_MUTED_PREWARM_MAX : SW_PREWARM_MAX_SAMPLES;
+    memset(zero, 0, sizeof(float) * max_n);
     const float *in_p[1] = { zero };
     float *out_p[1] = { out };
-    uint32_t want = SW_SLICE_CYC / g_pw_cyc_per_smp;
+    uint32_t cps = g_pw_cyc_per_smp ? g_pw_cyc_per_smp : 4000u;
+    uint32_t want = slice_cyc / cps;
     if (want < SW_PREWARM_MIN_SAMPLES) want = SW_PREWARM_MIN_SAMPLES;
     while (want > 0u && j->rem > 0u) {
-        uint32_t n = SW_PREWARM_MAX_SAMPLES;
+        uint32_t n = max_n;
         if (n > want) n = want;
         if (n > j->rem) n = j->rem;
         uint32_t c0 = board_cycles();
@@ -1586,7 +1632,7 @@ static int nam_warm_step(nam_warm_t *j, uint32_t t0) {
             g_eng_valid[e] = 1u;
             nam_dcb_seed(&g_nam_dcb[e & 1u], out[n - 1u]);
         }
-        if ((uint32_t)(board_cycles() - t0) >= SW_SLICE_CYC) break;
+        if ((uint32_t)(board_cycles() - t0) >= slice_cyc) break;
     }
     return j->rem == 0u;
 }
@@ -3601,6 +3647,13 @@ void dsp_init(void) {
     cab_ir_init();
     freeze_init();
     tuner_init();
+#ifdef __arm__
+    if (cold_code_ready()) spectrum_init();
+    if (!g_ks && sdram_ok()) {
+        g_ks = (ks_voice_t *)sdram_alloc(sizeof(ks_voice_t) * KS_VOICES);
+        g_ks_inited = 0;
+    }
+#endif
     for (int u = 0; u < 2; u++) {
         if (!g_nam_dly[u] && sdram_ok()) {
             g_nam_dly[u] = (float *)sdram_alloc(NAM_ALIGN_BUF_LEN * sizeof(float));
@@ -3660,9 +3713,12 @@ void dsp_init(void) {
     nam_dcb_seed(&g_nam_dcb[1], 0.0f);
     g_sw_late[0] = g_sw_late[1] = 0u;
     late_cancel();
-    g_sw_fade_pos   = 0u;
-    g_sw_t          = 1.0f;
-    g_out_gain_slew = 1.0f;
+    g_sw_fade_pos    = 0u;
+    g_sw_t           = 1.0f;
+    g_pw_cyc_per_smp = 4000u;
+    g_spill_fade     = 1.0f;
+    g_spill_ov_cnt   = 0u;
+    g_out_gain_slew  = 1.0f;
     g_bypass_slew   = 0.0f;
 #ifdef FX_CLICKLESS_BLOCKS
     blk_changes_snap(g_dsp.fx);
@@ -3709,6 +3765,7 @@ void dsp_init(void) {
     }
 }
 
+__attribute__((section(".itcm")))
 static void run_nam_block(int unit, int nam_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
     float in_g  = input_gain_curve((float)b->p[0] * (1.0f / 127.0f)) * g_nam_in_cal[nam_idx & 1];
     float out_g = ((float)b->p[1] * (2.0f / 127.0f)) * g_nam_out_cal[nam_idx & 1];
@@ -3910,6 +3967,7 @@ static int blk_change_step(uint8_t blk, uint8_t cat, float bl[DSP_BLOCK_SIZE], f
 }
 #endif
 
+__attribute__((section(".itcm")))
 static void run_block_dsp(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
                           const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
                           const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
@@ -3949,7 +4007,8 @@ static void run_block_dsp(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BL
     run_block_body(blk, cat, inst, bl, br, fb, nam1_ok, nam2_ok);
 }
 
-static __attribute__((noinline)) void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_BLOCK_SIZE],
+__attribute__((section(".itcm"), noinline))
+static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_BLOCK_SIZE],
                                                      float br[DSP_BLOCK_SIZE], const fx_block_t *fb,
                                                      uint8_t nam1_ok, uint8_t nam2_ok) {
 #endif
@@ -4051,12 +4110,64 @@ static __attribute__((noinline)) void run_block_body(uint8_t blk, uint8_t cat, u
 /* One block of the chain; the block OpenRig's EQ graph shows (spectrum.h) is captured around it,
  * and active blocks record their post-block output peak for live per-block chain meters (v1.3.59). */
 __attribute__((noinline, optimize("Os")))
-static void finish_orphaned_tails(uint8_t dly_ran_mask, uint8_t rev_ran_mask) {
+static void finish_orphaned_tails(uint8_t dly_ran_mask, uint8_t rev_ran_mask, uint32_t t0) {
+    int any_orphan = 0;
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        if (!(dly_ran_mask & (uint8_t)(1u << k)) && fx_delay_has_tail(k))  any_orphan = 1;
+        if (!(rev_ran_mask & (uint8_t)(1u << k)) && fx_reverb_has_tail(k)) any_orphan = 1;
+    }
+    if (!any_orphan) {
+        g_spill_fade   = 1.0f;
+        g_spill_ov_cnt = 0u;
+        return;
+    }
+    /* Under sustained deadline pressure + falling TX ring cushion, smoothly fade ONLY the
+     * orphaned wet tails over 4 blocks (per-sample ramp, preserving smooth dry-cut restoration)
+     * and retire via bounded background clearing so heavy Dual-NAM rigs never starve the DAC. */
+#if DSP_BLOCK_SIZE <= 12
+    const uint32_t tx_low  = 22u;
+    const uint32_t tx_crit = 16u;
+#elif DSP_BLOCK_SIZE <= 24
+    const uint32_t tx_low  = 22u;
+    const uint32_t tx_crit = 14u;
+#else
+    const uint32_t tx_low  = 8u;
+    const uint32_t tx_crit = 4u;
+#endif
+    const uint32_t cpu_hi  = ((uint32_t)DSP_BLOCK_SIZE * 12500u * 85u) / 100u;
+    uint32_t tx_buf  = codec_tx_buffered();
+    uint32_t elapsed = (uint32_t)(board_cycles() - t0);
+    int pressured = (tx_buf <= tx_crit) || (tx_buf <= tx_low && elapsed >= cpu_hi);
+    if (pressured) {
+        if (g_spill_ov_cnt < 255u) g_spill_ov_cnt++;
+    } else if (g_spill_ov_cnt > 0u) {
+        g_spill_ov_cnt--;
+    }
+
+    if (g_spill_fade >= 1.0f && g_spill_ov_cnt < 3u) {
+        fx_set_spill_wet_ramp(1.0f, 1.0f);
+        spillover_finish_tails(g_dsp.trails_en, dly_ran_mask, rev_ran_mask, g_buf_l, g_buf_r,
+                               g_last_dly_cfg, g_last_rev_cfg);
+        return;
+    }
+    float g0 = g_spill_fade;
+    float g1 = g0 - 0.25f;
+    if (g1 < 0.0f) g1 = 0.0f;
+    fx_set_spill_wet_ramp(g0, g1);
     spillover_finish_tails(g_dsp.trails_en, dly_ran_mask, rev_ran_mask, g_buf_l, g_buf_r,
                            g_last_dly_cfg, g_last_rev_cfg);
+    fx_set_spill_wet_ramp(1.0f, 1.0f);
+    g_spill_fade = g1;
+    if (g1 <= 0.0f) {
+        for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+            if (!(dly_ran_mask & (uint8_t)(1u << k)) && fx_delay_has_tail(k))  (void)fx_delay_retire_tail(k);
+            if (!(rev_ran_mask & (uint8_t)(1u << k)) && fx_reverb_has_tail(k)) (void)fx_reverb_retire_tail(k);
+        }
+    }
 }
 
-static __attribute__((noinline)) void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+__attribute__((section(".itcm"), noinline))
+static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
                              const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
                              const float pre_env[DSP_BLOCK_SIZE], int *pre_applied,
                              uint8_t ran_masks[2]) {
@@ -4170,9 +4281,7 @@ static inline void out_targets(float t[6]) {
     for (int k = 0; k < 6; k++) t[k] = g_ow_cache[k];
 }
 
-#ifdef TONEX_PEDAL_IK129
 __attribute__((section(".itcm"), noinline))
-#endif
 static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float dry_mono[DSP_BLOCK_SIZE],
                               float *dac_l, float *dac_r, const float *hold_env) {
     uint32_t t0 = board_cycles();
@@ -4309,8 +4418,14 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     int run_rig   = (!g_dsp.bypass || byp_s < 0.999f);
     int pre_faded = 0;
 
+    /* While holding at 0.0 for late NAM warm-up, skip heavy pre-time DSP so background slices get
+     * full CPU runway. When split-lane trails exist, keep split/merge routing active for gates and
+     * time FX (and any post-time FX) while still skipping pre-time NAM/CAB/FX blocks. */
+    int late_hold       = late_hold_active();
+    int late_hold_split = late_hold && split_has_premerge_time_fx(fx_arr, ord_arr, lane_arr, sp);
+    int hold_silent     = committing || (late_hold && !late_hold_split);
     /* Trails off: the commit is clearing the delay memory, sized from the delays as they stand */
-    if (!committing || g_dsp.trails_en) assign_time_fx_instances(fx_arr, &g_dsp.mtap);
+    if (!hold_silent || g_dsp.trails_en) assign_time_fx_instances(fx_arr, &g_dsp.mtap);
     fx_set_gate_sidechain(dry_mono);
     const env_trig_cfg_t *et_cfg = use_old ? &g_aud_env_trig : &g_dsp.env_trig;
     g_et_cfg = et_cfg;
@@ -4320,7 +4435,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     } else {
         g_et_out.enabled = 0u;
     }
-    if (run_rig && !committing) {
+    if (run_rig && !hold_silent) {
         uint8_t ran_masks[2] = { 0u, 0u };
         fx_begin_block();
         if (!sp->enabled) {
@@ -4357,6 +4472,10 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_PRE) {
+                    if (late_hold_split && !pre_faded) {
+                        uint8_t cat = fx_effective_cat(blk, fx_arr[blk].model);
+                        if (cat != FXCAT_GATE && !cat_is_time_fx(cat)) continue;
+                    }
                     run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
                                      pre_env, &pre_faded, ran_masks);
                 }
@@ -4398,6 +4517,10 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_A) {
+                    if (late_hold_split && !pre_faded) {
+                        uint8_t cat = fx_effective_cat(blk, fx_arr[blk].model);
+                        if (cat != FXCAT_GATE && !cat_is_time_fx(cat)) continue;
+                    }
                     run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
                                      pre_env, &pre_faded, ran_masks);
                 }
@@ -4408,6 +4531,10 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_B) {
+                    if (late_hold_split && !pf_b) {
+                        uint8_t cat = fx_effective_cat(blk, fx_arr[blk].model);
+                        if (cat != FXCAT_GATE && !cat_is_time_fx(cat)) continue;
+                    }
                     run_single_block(blk, g_pathb_l, g_pathb_r, &fx_arr[blk], nam1_ok, nam2_ok,
                                      pre_env, &pf_b, ran_masks);
                 }
@@ -4455,14 +4582,46 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_POST) {
+                    if (late_hold_split && !pre_faded) {
+                        uint8_t cat = fx_effective_cat(blk, fx_arr[blk].model);
+                        if (cat != FXCAT_GATE && !cat_is_time_fx(cat)) continue;
+                    }
                     run_single_block(blk, g_buf_l, g_buf_r, &fx_arr[blk], nam1_ok, nam2_ok,
                                      pre_env, &pre_faded, ran_masks);
                 }
             }
         }
         if (!pre_faded && !(vol_const && pre_c == 1.0f)) apply_env(g_buf_l, g_buf_r, pre_env);
-        finish_orphaned_tails(ran_masks[0], ran_masks[1]);
+        if (g_dsp.trails_en) finish_orphaned_tails(ran_masks[0], ran_masks[1], t0);
     } else {
+        if (run_rig && late_hold) {
+            /* Advance handed-over gate envelope/hold/release on the zero-faded signal while muted
+             * (respecting sidechain dry_mono and env_trig overrides, never feeding unfaded in_mono). */
+            for (int step = 0; step < FX_NUM_BLOCKS; step++) {
+                uint8_t blk = ord_arr[step];
+                if (blk >= FX_NUM_BLOCKS) continue;
+                fx_block_t fb_ov;
+                const fx_block_t *fb = &fx_arr[blk];
+                if (fx_effective_cat(blk, fb->model) != FXCAT_GATE) continue;
+                if (g_et_out.enabled && g_et_cfg && blk == g_et_cfg->target_blk) {
+                    if (g_et_cfg->target_kind == ENV_TGT_BLOCK_ENABLE) {
+                        if (!g_et_out.active) continue;
+                        fb_ov = *fb;
+                        fb_ov.enabled = 1u;
+                        fb = &fb_ov;
+                    } else if (g_et_cfg->target_kind == ENV_TGT_BLOCK_PARAM && fb->enabled) {
+                        fb_ov = *fb;
+                        fb_ov.p[g_et_cfg->target_param & 3u] = g_et_out.mod_cc;
+                        fb = &fb_ov;
+                    }
+                }
+                if (!fb->enabled) continue;
+                int sidx = fx_slot_index(blk);
+                if (sidx < 0) continue;
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) g_buf_l[i] = g_buf_r[i] = 0.0f;
+                fx_process_gate(sidx, g_buf_l, g_buf_r, fb);
+            }
+        }
         /* Fully bypassed (the output adds the dry signal back) or committing: only the tails run. */
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             g_buf_l[i] = 0.0f;
@@ -4637,6 +4796,7 @@ COLD_TEXT void dsp_usb_out_events_clear(void) {
     g_usb_out_dry = g_usb_out_slips = g_usb_out_recentres = 0u;
 }
 
+__attribute__((section(".itcm")))
 void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP_BLOCK_SIZE],
                           float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
     g_hw_clock_seen = 1;

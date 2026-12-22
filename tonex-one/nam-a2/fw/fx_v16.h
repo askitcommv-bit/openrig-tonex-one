@@ -15,6 +15,10 @@
 
 #define FX_V16_INSTANCES 2
 
+/* Non-zero in DTCM whenever any v16 pooled instance is live or clearing in SDRAM; lets
+ * fx_begin_block() skip calling SDRAM code on presets without pooled v16 effects. */
+extern uint8_t g_fx_v16_needs_tick;
+
 COLD_TEXT int    fx_v16_init(void);
 COLD_TEXT size_t fx_v16_sdram_bytes(void);
 COLD_TEXT void   fx_v16_begin_block(void);

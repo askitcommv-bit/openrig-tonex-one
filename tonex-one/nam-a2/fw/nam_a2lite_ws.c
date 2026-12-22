@@ -599,10 +599,12 @@ void nam_a2lite_process(nam_a2lite_t *inst, const float *const *input, float *co
         const float *rb = d->rb;
         const int wp = d->wp, cols = d->cols, dil = d->dil;
         const float *tap[15];
+        int c = wp - (K - 1) * dil;
+        if (c < 0) c += cols;
         for (int k = 0; k < K; k++) {
-            int c = wp - (K - 1 - k) * dil;
-            if (c < 0) c += cols;
             tap[k] = rb + c * 3;
+            c += dil;
+            if (c >= cols) c -= cols;
         }
         const float *li = rb + wp * 3;
         float *lo = d_next ? ((float *)d_next->rb + d_next->wp * 3) : NULL;
