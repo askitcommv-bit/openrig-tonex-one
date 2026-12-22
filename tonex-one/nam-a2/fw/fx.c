@@ -207,8 +207,13 @@ typedef struct {
     uint32_t drain_blocks;
     uint32_t trails_age;
     uint32_t dirty;          /* ring samples [0, dirty) may hold old echoes; the rest is silent */
+    uint8_t  clearing;       /* incremental clear in progress (ARM real-time path) */
+    uint32_t clr_off;
+    uint32_t clr_len;
     uint8_t  clear_req;
     uint8_t  kill_dry_mode;  /* v1.4.8 (#90): DLY_KILL_DRY_* per-instance override */
+    uint8_t  at_unity;       /* 1 when running pre-anchor (before preset volume split) */
+    uint8_t  log_mix;        /* latched PRESET_V2_FLAG_LOG_MIX for spillover tails */
 } dly_inst_t;
 static dly_inst_t g_dly[FX_TIME_INSTANCES];
 
@@ -237,6 +242,9 @@ typedef struct {
     uint8_t       last_mode;
     uint8_t       mod_cc;      /* v1.6 (#122): Plate/Spring mod depth, preserved across rev_clear_inst */
     uint8_t       drip_cc;     /* v1.4.8 (#76): Spring surf drip, preserved across rev_clear_inst */
+    uint8_t       at_unity;    /* 1 when running pre-anchor (before preset volume split) */
+    uint8_t       log_mix;     /* latched PRESET_V2_FLAG_LOG_MIX for spillover tails */
+    uint8_t       rev_ext;     /* latched REV_EXT_* for spillover tails */
     uint8_t       tank_dirty;  /* R->t holds non-zero audio from prior use */
     uint8_t       plate_dirty; /* R->plate_mem holds non-zero audio from prior plate/cloud/shimmer */
     uint8_t       clearing;    /* incremental clear in progress (ARM real-time path) */
@@ -280,8 +288,8 @@ void fx_set_rev_ext(uint8_t v) {
 }
 
 __attribute__((section(".itcm"), noinline, optimize("Os")))
-static float fx_time_mix_tgt(uint8_t cc, float scale) {
-    return (g_fx_preset_flags & 0x01u)
+static float fx_time_mix_tgt(uint8_t cc, float scale, uint8_t log_mix) {
+    return log_mix
          ? (fx_curve_time_mix_log(cc) * scale)
          : ((float)cc * (scale / 127.0f));
 }
@@ -392,10 +400,21 @@ static float g_time_lvl     = 1.0f;
 static float g_time_lvl_inv = 1.0f;
 static float g_spill_wg0    = 1.0f;
 static float g_spill_wg1    = 1.0f;
+static uint8_t g_evict_dly_mask = 0u;
+static uint8_t g_evict_rev_mask = 0u;
+static float   g_evict_g0       = 1.0f;
+static float   g_evict_g1       = 1.0f;
 
 void fx_set_spill_wet_ramp(float g0, float g1) {
     g_spill_wg0 = g0;
     g_spill_wg1 = g1;
+}
+
+void fx_set_evict_fade(uint8_t dly_mask, uint8_t rev_mask, float g0, float g1) {
+    g_evict_dly_mask = dly_mask;
+    g_evict_rev_mask = rev_mask;
+    g_evict_g0 = g0;
+    g_evict_g1 = g1;
 }
 
 void fx_set_time_fx_level(float g) {
@@ -1033,6 +1052,17 @@ static void dly_resize(int k, uint32_t len) {
     dly_inst_t *D = &g_dly[k];
     if (len > D->max_len) len = D->max_len;
     if (len == D->len) return;
+    if (D->clearing) {
+        if (!g_dly_sdram_ok) {
+            D->clr_len = len;
+        } else {
+            uint32_t need_clr = (len < D->dirty) ? len : D->dirty;
+            if (need_clr > D->clr_len) D->clr_len = need_clr;
+            if (len > D->dirty) D->dirty = len;
+        }
+        D->len = len;
+        return;
+    }
     if (len > D->len) {
         if (D->len == 0u) {
             D->wr = 0u; D->mod_ph = 0u; D->lp_l = D->lp_r = 0.0f;
@@ -1096,11 +1126,14 @@ static void dly_layout_reset(void) {
     }
 }
 
+static int dly_clear_step(dly_inst_t *D, uint32_t max_smp);
+static void rev_begin_clear(rev_inst_t *R, int need_slow);
 static int rev_clear_step(rev_inst_t *R);
 
 int fx_background_step(uint32_t max_samples) {
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
         if (rev_clear_step(&g_rev[k])) return 1;
+        if (dly_clear_step(&g_dly[k], max_samples)) return 1;
     }
     if (!g_dly_sdram_ok) return 0;
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
@@ -1168,6 +1201,8 @@ int fx_reset_state_step(fx_reset_job_t *job, uint32_t max_bytes) {
     g_rev[1].t = &FXRAM->rev_b;
     g_rev[0].plate_mem = g_plate_sdram[0];
     g_rev[1].plate_mem = g_plate_sdram[1];
+    g_rev[0].rev_ext = REV_EXT_DEFAULT;
+    g_rev[1].rev_ext = REV_EXT_DEFAULT;
     fx_reset_pre_time_state();
     dly_layout_reset();
     return 1;
@@ -1246,6 +1281,10 @@ COLD_TEXT static uint32_t beat_lfo(int slot_idx, uint32_t *trem_ph) {
 void fx_init(void) {
     g_spill_wg0 = 1.0f;
     g_spill_wg1 = 1.0f;
+    g_evict_dly_mask = 0u;
+    g_evict_rev_mask = 0u;
+    g_evict_g0 = 1.0f;
+    g_evict_g1 = 1.0f;
     g_beat_inc = beat_clock_inc(TEMPO_X10_DEFAULT);
     g_beat_phase = 0u;
     g_beat_held = 0u;
@@ -2948,28 +2987,6 @@ void fx_delay_request_clear(int inst) {
     g_dly[inst & (FX_TIME_INSTANCES - 1)].clear_req = 1u;
 }
 
-static void dly_clear_inst(dly_inst_t *D) {
-    if (D->len > 0u) dly_clear(D, 0u, D->len);
-    D->wr = 0u;
-    D->mod_ph = 0u;
-    D->lp_l = D->lp_r = 0.0f;
-    memset(D->lo_z, 0, sizeof(D->lo_z));
-    memset(D->hi_z, 0, sizeof(D->hi_z));
-    D->flp_l = D->flp_r = 0.0f;
-    memset(D->flo_z, 0, sizeof(D->flo_z));
-    memset(D->fhi_z, 0, sizeof(D->fhi_z));
-    D->mix_slew = 0.0f;
-    D->fb_slew = 0.0f;
-#ifdef FX_CLICKLESS_BLOCKS
-    D->in_slew = 0.0f;
-#endif
-    D->duck_env = 0.0f;
-    D->duck_gain = 1.0f;
-    D->drain_blocks = 0u;
-    D->trails_age = 0u;
-    D->clear_req = 0u;
-}
-
 void fx_delay_set_kill_dry(int inst, uint8_t mode) {
     dly_inst_t *D = &g_dly[inst & (FX_TIME_INSTANCES - 1)];
     D->kill_dry_mode = (mode <= DLY_KILL_DRY_ON) ? mode : DLY_KILL_DRY_INHERIT;
@@ -2995,6 +3012,227 @@ int fx_delay_retire_tail(int inst) {
     D->duck_env = 0.0f;
     D->duck_gain = 1.0f;
     dly_resize(k, 0u);
+    return 1;
+}
+
+__attribute__((noinline, optimize("Os")))
+static void dly_begin_clear(dly_inst_t *D) {
+    D->wr = 0u;
+    D->mod_ph = 0u;
+    D->lp_l = D->lp_r = 0.0f;
+    memset(D->lo_z, 0, sizeof(D->lo_z));
+    memset(D->hi_z, 0, sizeof(D->hi_z));
+    D->flp_l = D->flp_r = 0.0f;
+    memset(D->flo_z, 0, sizeof(D->flo_z));
+    memset(D->fhi_z, 0, sizeof(D->fhi_z));
+    D->mix_slew = 0.0f;
+    D->fb_slew = 0.0f;
+#ifdef FX_CLICKLESS_BLOCKS
+    D->in_slew = 0.0f;
+#endif
+    D->duck_env = 0.0f;
+    D->duck_gain = 1.0f;
+    D->drain_blocks = 0u;
+    D->trails_age = 0u;
+    D->clear_req = 0u;
+    uint32_t clr_len = g_dly_sdram_ok ? D->dirty : D->len;
+    if (D->clr_len > clr_len) clr_len = D->clr_len;
+    if (clr_len > D->max_len) clr_len = D->max_len;
+#if defined(__arm__)
+    if (clr_len > 0u && D->buf_l && D->buf_r) {
+        D->clr_off = 0u;
+        D->clr_len = clr_len;
+        D->clearing = 1u;
+    } else {
+        D->clearing = 0u;
+        D->clr_off = 0u;
+        D->clr_len = 0u;
+    }
+#else
+    if (clr_len > 0u && D->buf_l && D->buf_r) dly_clear(D, 0u, clr_len);
+    if (g_dly_sdram_ok) D->dirty = D->len;
+    D->clearing = 0u;
+    D->clr_off = 0u;
+    D->clr_len = 0u;
+#endif
+}
+
+__attribute__((noinline, optimize("Os")))
+static int dly_clear_step(dly_inst_t *D, uint32_t max_smp) {
+    if (!D->clearing) return 0;
+    if (max_smp == 0u) max_smp = 1u;
+    if (D->buf_l && D->buf_r && D->clr_off < D->clr_len) {
+        uint32_t rem = D->clr_len - D->clr_off;
+        uint32_t n = (rem > max_smp) ? max_smp : rem;
+        dly_clear(D, D->clr_off, D->clr_off + n);
+        D->clr_off += n;
+    }
+    if (!D->buf_l || !D->buf_r || D->clr_off >= D->clr_len) {
+        D->clearing = 0u;
+        D->clr_off = 0u;
+        D->clr_len = 0u;
+        if (g_dly_sdram_ok) D->dirty = D->len;
+    }
+    return 1;
+}
+
+static inline void dly_clear_inst(dly_inst_t *D) {
+    dly_begin_clear(D);
+}
+
+__attribute__((optimize("Os")))
+void fx_delay_force_clear(int inst) {
+    dly_begin_clear(&g_dly[inst & (FX_TIME_INSTANCES - 1)]);
+}
+
+__attribute__((optimize("Os")))
+void fx_reverb_force_clear(int inst) {
+    rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
+    R->dry_cut_slew = 0.0f;
+#ifdef FX_CLICKLESS_BLOCKS
+    R->in_slew = 0.0f;
+#endif
+    rev_begin_clear(R, (R->pl.mode != 0u || R->plate_dirty != 0u) ? 1 : 0);
+}
+
+void fx_delay_set_post_anchor(int inst, int is_post) {
+    g_dly[inst & (FX_TIME_INSTANCES - 1)].at_unity = is_post ? 0u : 1u;
+}
+
+void fx_reverb_set_post_anchor(int inst, int is_post) {
+    g_rev[inst & (FX_TIME_INSTANCES - 1)].at_unity = is_post ? 0u : 1u;
+}
+
+void fx_delay_snap_orphan_in(int inst) {
+#ifdef FX_CLICKLESS_BLOCKS
+    g_dly[inst & (FX_TIME_INSTANCES - 1)].in_slew = 0.0f;
+#else
+    (void)inst;
+#endif
+}
+
+void fx_reverb_snap_orphan_in(int inst) {
+    rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
+    R->dry_cut_slew = 0.0f;
+#ifdef FX_CLICKLESS_BLOCKS
+    R->in_slew = 0.0f;
+#endif
+}
+
+COLD_TEXT void fx_time_clear_begin(fx_time_clear_job_t *job, uint8_t dly_mask, uint8_t rev_mask) {
+    memset(job, 0, sizeof(*job));
+    job->dly_mask = dly_mask;
+    job->rev_mask = rev_mask;
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        if ((dly_mask >> k) & 1u) {
+            dly_inst_t *D = &g_dly[k];
+            uint32_t clr_len = g_dly_sdram_ok ? D->dirty : D->len;
+            if (D->clr_len > clr_len) clr_len = D->clr_len;
+            if (clr_len > D->max_len) clr_len = D->max_len;
+            job->dly_len[k] = clr_len;
+            D->clearing = 0u;
+            D->clr_off = 0u;
+            D->clr_len = g_dly_sdram_ok ? 0u : clr_len;
+            D->wr = 0u;
+            D->mod_ph = 0u;
+            D->lp_l = D->lp_r = 0.0f;
+            memset(D->lo_z, 0, sizeof(D->lo_z));
+            memset(D->hi_z, 0, sizeof(D->hi_z));
+            D->flp_l = D->flp_r = 0.0f;
+            memset(D->flo_z, 0, sizeof(D->flo_z));
+            memset(D->fhi_z, 0, sizeof(D->fhi_z));
+            D->mix_slew = 0.0f;
+            D->fb_slew = 0.0f;
+#ifdef FX_CLICKLESS_BLOCKS
+            D->in_slew = 0.0f;
+#endif
+            D->duck_env = 0.0f;
+            D->duck_gain = 1.0f;
+            D->drain_blocks = 0u;
+            D->trails_age = 0u;
+            D->clear_req = 0u;
+            D->len = 0u;
+        }
+        if ((rev_mask >> k) & 1u) {
+            rev_inst_t *R = &g_rev[k];
+            R->dry_cut_slew = 0.0f;
+            R->log_mix = 0u;
+            R->rev_ext = REV_EXT_DEFAULT;
+#ifdef FX_CLICKLESS_BLOCKS
+            R->in_slew = 0.0f;
+#endif
+            rev_begin_clear(R, (R->pl.mode != 0u || R->plate_dirty != 0u) ? 1 : 0);
+        }
+    }
+}
+
+COLD_TEXT void fx_time_clear_add_grow(fx_time_clear_job_t *job, int inst, uint32_t need) {
+    int k = inst & (FX_TIME_INSTANCES - 1);
+    if (!g_dly_sdram_ok || ((job->dly_mask >> k) & 1u)) return;
+    dly_inst_t *D = &g_dly[k];
+    if (need > D->max_len) need = D->max_len;
+    if (need > D->len && D->dirty > D->len) {
+        job->grow_mask |= (uint8_t)(1u << k);
+    }
+}
+
+COLD_TEXT int fx_time_clear_step(fx_time_clear_job_t *job, uint32_t max_bytes) {
+    uint32_t max_smp = max_bytes / (uint32_t)sizeof(fxs_t);
+    if (max_smp == 0u) max_smp = 1u;
+    while (job->cur_dly < FX_TIME_INSTANCES) {
+        int k = (int)job->cur_dly;
+        if (!((job->dly_mask >> k) & 1u) || job->dly_len[k] == 0u) {
+            job->cur_dly++;
+            job->cur_side = 0u;
+            job->dly_off = 0u;
+            continue;
+        }
+        dly_inst_t *D = &g_dly[k];
+        fxs_t *buf = job->cur_side ? D->buf_r : D->buf_l;
+        if (buf && job->dly_off < job->dly_len[k]) {
+            uint32_t rem = job->dly_len[k] - job->dly_off;
+            uint32_t n = (rem > max_smp) ? max_smp : rem;
+            int32_t p0 = D->anchor + D->dir * (int32_t)job->dly_off;
+            int32_t p1 = D->anchor + D->dir * (int32_t)(job->dly_off + n - 1u);
+            int32_t lo = (p0 < p1) ? p0 : p1;
+            memset(&buf[lo], 0, n * sizeof(fxs_t));
+            job->dly_off += n;
+            if (job->dly_off >= job->dly_len[k]) {
+                job->dly_off = 0u;
+                if (++job->cur_side >= 2u) {
+                    if (g_dly_sdram_ok) D->dirty = 0u;
+                    D->clr_len = 0u;
+                    job->cur_side = 0u;
+                    job->cur_dly++;
+                }
+            }
+            return 0;
+        }
+        if (g_dly_sdram_ok) D->dirty = 0u;
+        D->clr_len = 0u;
+        job->cur_side = 0u;
+        job->dly_off = 0u;
+        job->cur_dly++;
+    }
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        if (((job->grow_mask >> k) & 1u) && g_dly_sdram_ok) {
+            dly_inst_t *D = &g_dly[k];
+            if (D->dirty > D->len && D->buf_l && D->buf_r) {
+                uint32_t step_smp = max_smp >> 1;
+                if (step_smp == 0u) step_smp = 1u;
+                uint32_t lo = (D->dirty - D->len > step_smp) ? (D->dirty - step_smp) : D->len;
+                memset(&D->buf_l[lo], 0, (D->dirty - lo) * sizeof(fxs_t));
+                memset(&D->buf_r[lo], 0, (D->dirty - lo) * sizeof(fxs_t));
+                D->dirty = lo;
+                if (D->dirty > D->len) return 0;
+            }
+            job->grow_mask &= (uint8_t)~(1u << k);
+            return 0;
+        }
+    }
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        if (((job->rev_mask >> k) & 1u) && rev_clear_step(&g_rev[k])) return 0;
+    }
     return 1;
 }
 
@@ -3030,7 +3268,8 @@ static inline void mt_ring_fetch(const fxs_t *buf, uint32_t len, int32_t st, uin
 __attribute__((section(".itcm"), optimize("O2")))
 void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int input_en) {
     dly_inst_t *D = &g_dly[inst & (FX_TIME_INSTANCES - 1)];
-    if (D->clear_req) dly_clear_inst(D);
+    if (D->clear_req) dly_begin_clear(D);
+    if (dly_clear_step(D, 1024u)) return;
     if (D->len < DLY_MARGIN || !D->buf_l || !D->buf_r) return; /* owns no part of the delay line right now */
 #ifdef FX_CLICKLESS_BLOCKS
     if (!input_en && D->drain_blocks == 0u) { D->in_slew = 0.0f; return; }
@@ -3065,8 +3304,11 @@ void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOC
     /* how long the line may sound silent between echoes: the longest tap for a 4-Tap with its own */
     uint32_t dly_blocks = ((mt_custom ? (uint32_t)mtap_longest(M, b) : (mode == 7u ? 2u * dly : dly)) / (uint32_t)DSP_BLOCK_SIZE) + 32u * DSP_BLK_PER_MS;
 
+    if (input_en) D->log_mix = (uint8_t)(g_fx_preset_flags & 0x01u);
+    const float time_lvl     = D->at_unity ? 1.0f : g_time_lvl;
+    const float time_lvl_inv = D->at_unity ? 1.0f : g_time_lvl_inv;
     float fb_tgt  = (float)b->p[1] * ((mode == 5u ? 0.50f : 0.96f) / 127.0f);
-    float mix_tgt = fx_time_mix_tgt(b->p[2], 1.00f);
+    float mix_tgt = fx_time_mix_tgt(b->p[2], 1.00f, D->log_mix);
     float p3      = (float)b->p[3] * (1.0f / 127.0f);
     int pingpong  = (mode == 1u) ? 1 : 0;
     int kill_dry  = dly_kill_dry_active(D) && input_en;
@@ -3182,7 +3424,7 @@ void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOC
         float env = D->duck_env;
         env += (blk_pk > env ? (0.25f * DSP_BLK_MS_SCALE) : (0.012f * DSP_BLK_MS_SCALE)) * (blk_pk - env);
         D->duck_env = env;
-        float norm = env * g_time_lvl_inv;
+        float norm = env * time_lvl_inv;
         float excess = norm - 0.012f;
         float duck_tgt = 1.0f;
         if (excess > 0.0f) {
@@ -3198,8 +3440,14 @@ void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOC
         duck_g = 1.0f;
     }
 
-    const float spill_dg = input_en ? 0.0f : ((g_spill_wg1 - g_spill_wg0) * (1.0f / (float)DSP_BLOCK_SIZE));
-    float spill_g = input_en ? 1.0f : g_spill_wg0;
+    float wg0 = input_en ? 1.0f : g_spill_wg0;
+    float wg1 = input_en ? 1.0f : g_spill_wg1;
+    if ((g_evict_dly_mask >> (inst & (FX_TIME_INSTANCES - 1))) & 1u) {
+        wg0 *= g_evict_g0;
+        wg1 *= g_evict_g1;
+    }
+    const float spill_dg = (wg1 - wg0) * (1.0f / (float)DSP_BLOCK_SIZE);
+    float spill_g = wg0;
 
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         mix += 0.008f * (mix_tgt - mix);
@@ -3290,8 +3538,8 @@ void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOC
         lp_r += lp_c * (tap_r - lp_r);
         if (mode == 0u || mode == 3u) {
             /* Gentle tape/BBD saturation inside feedback loop */
-            lp_l = fast_tanh(lp_l * (1.15f * g_time_lvl_inv)) * (0.90f * g_time_lvl);
-            lp_r = fast_tanh(lp_r * (1.15f * g_time_lvl_inv)) * (0.90f * g_time_lvl);
+            lp_l = fast_tanh(lp_l * (1.15f * time_lvl_inv)) * (0.90f * time_lvl);
+            lp_r = fast_tanh(lp_r * (1.15f * time_lvl_inv)) * (0.90f * time_lvl);
         }
 
         /* Optional 12 dB/oct Butterworth Low Cut (HPF) + High Cut (LPF) on wet repeats */
@@ -3343,9 +3591,9 @@ void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOC
         }
         /* Gentle safety ceiling at extreme feedback (>85%) so self-oscillation stays warm */
         if (fb > 0.85f && mode != 0u && mode != 3u) {
-            float lim = 1.15f * g_time_lvl;
-            if (f_abs(bl) > lim) bl = fast_tanh(bl * (0.85f * g_time_lvl_inv)) * (1.18f * g_time_lvl);
-            if (f_abs(br) > lim) br = fast_tanh(br * (0.85f * g_time_lvl_inv)) * (1.18f * g_time_lvl);
+            float lim = 1.15f * time_lvl;
+            if (f_abs(bl) > lim) bl = fast_tanh(bl * (0.85f * time_lvl_inv)) * (1.18f * time_lvl);
+            if (f_abs(br) > lim) br = fast_tanh(br * (0.85f * time_lvl_inv)) * (1.18f * time_lvl);
         }
         if (pingpong) {
             dl[s * (int32_t)wr] = fxs_st(0.5f * (feed_l + feed_r) + br * fb);
@@ -3388,12 +3636,12 @@ void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOC
 
     if (input_en) {
         D->trails_age = 0u;
-        if (in_pk > 0.0005f * g_time_lvl || wet_pk > 0.0004f * g_time_lvl) D->drain_blocks = dly_blocks;
+        if (in_pk > 0.0005f * time_lvl || wet_pk > 0.0004f * time_lvl) D->drain_blocks = dly_blocks;
         else if (D->drain_blocks > 0u)        D->drain_blocks--;
     } else {
         D->trails_age++;
         if (D->trails_age > 10000u * DSP_BLK_PER_MS)      D->drain_blocks = 0u;
-        else if (wet_pk > 0.0004f * g_time_lvl) D->drain_blocks = dly_blocks;
+        else if (wet_pk > 0.0004f * time_lvl) D->drain_blocks = dly_blocks;
         else if (D->drain_blocks > 0u)   D->drain_blocks--;
     }
 }
@@ -3461,6 +3709,9 @@ static void rev_begin_clear(rev_inst_t *R, int need_slow) {
     float dry_cut = R->dry_cut_slew;
     uint8_t mod_cc = R->mod_cc;
     uint8_t drip_cc = R->drip_cc;
+    uint8_t at_unity = R->at_unity;
+    uint8_t log_mix = R->log_mix;
+    uint8_t rev_ext = R->rev_ext;
     uint8_t td = R->tank_dirty;
     uint8_t pd = R->plate_dirty;
     memset(R, 0, sizeof(*R));
@@ -3469,6 +3720,9 @@ static void rev_begin_clear(rev_inst_t *R, int need_slow) {
     R->dry_cut_slew = dry_cut;
     R->mod_cc = mod_cc;
     R->drip_cc = drip_cc;
+    R->at_unity = at_unity;
+    R->log_mix = log_mix;
+    R->rev_ext = rev_ext;
     R->tank_dirty = td;
     R->plate_dirty = pd;
 #if defined(__arm__)
@@ -3521,14 +3775,14 @@ static int rev_clear_step(rev_inst_t *R) {
 
 /* Reverb Mix -> wet target + dry cut (0..1): p2 <= 64 keeps 100% dry, p2 > 64 blends to true 100%
  * wet at p2=127 (while input_en is 1; Trails draining keeps full dry pass-through). */
-static inline void rev_mix_params(uint8_t p2, int input_en, float *mix_tgt, float *dry_cut_tgt) {
+static inline void rev_mix_params(uint8_t p2, int input_en, uint8_t log_mix, float *mix_tgt, float *dry_cut_tgt) {
     if (p2 <= 64u) {
-        *mix_tgt = fx_time_mix_tgt(p2, 0.72f);
+        *mix_tgt = fx_time_mix_tgt(p2, 0.72f, log_mix);
         *dry_cut_tgt = 0.0f;
     } else {
         float t = (float)(p2 - 64u) * (1.0f / 63.0f);
         float scale = 0.72f + 0.28f * t;
-        *mix_tgt = fx_time_mix_tgt(p2, scale);
+        *mix_tgt = fx_time_mix_tgt(p2, scale, log_mix);
         *dry_cut_tgt = input_en ? t : 0.0f;
     }
 }
@@ -3543,8 +3797,15 @@ static void rev_finish(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK
     const eq_biquad_t rhi = g_rev_hi_bq;
     float wet_pk = 0.0f;
     float dc = R->dry_cut_slew;
-    const float spill_dg = input_en ? 0.0f : ((g_spill_wg1 - g_spill_wg0) * (1.0f / (float)DSP_BLOCK_SIZE));
-    float spill_g = input_en ? 1.0f : g_spill_wg0;
+    int ridx = (R == &g_rev[1]) ? 1 : 0;
+    float wg0 = input_en ? 1.0f : g_spill_wg0;
+    float wg1 = input_en ? 1.0f : g_spill_wg1;
+    if ((g_evict_rev_mask >> ridx) & 1u) {
+        wg0 *= g_evict_g0;
+        wg1 *= g_evict_g1;
+    }
+    const float spill_dg = (wg1 - wg0) * (1.0f / (float)DSP_BLOCK_SIZE);
+    float spill_g = wg0;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float wl = wbl[i], wr = wbr[i];
         if (rlo.active) {
@@ -3571,14 +3832,15 @@ static void rev_finish(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK
     }
     R->dry_cut_slew = dc;
 
+    const float time_lvl = R->at_unity ? 1.0f : g_time_lvl;
     if (input_en) {
         R->trails_age = 0u;
-        if (in_pk > 0.0003f * g_time_lvl || wet_pk > 0.0003f * g_time_lvl) R->drain_blocks = 180u * DSP_BLK_PER_MS;
+        if (in_pk > 0.0003f * time_lvl || wet_pk > 0.0003f * time_lvl) R->drain_blocks = 180u * DSP_BLK_PER_MS;
         else if (R->drain_blocks > 0u)        R->drain_blocks--;
     } else {
         R->trails_age++;
         if (R->trails_age > 10000u * DSP_BLK_PER_MS)    R->drain_blocks = 0u;
-        else if (wet_pk > 0.0003f * g_time_lvl) R->drain_blocks = 150u * DSP_BLK_PER_MS;
+        else if (wet_pk > 0.0003f * time_lvl) R->drain_blocks = 150u * DSP_BLK_PER_MS;
         else if (R->drain_blocks > 0u) R->drain_blocks--;
     }
 }
@@ -3612,10 +3874,10 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[DSP_BLOCK_SIZE], flo
     plate_block(&R->pl, R->t->plate_fast, R->plate_mem, in, wl, wr,
                 (float)b->p[0] * (1.0f / 127.0f), (float)b->p[1] * (1.0f / 127.0f),
                 shimmer ? (float)b->p[3] * (1.0f / 127.0f) : 0.0f,
-                g_rev_ext & REV_EXT_SHIM_MASK, R->mod_cc);
+                R->rev_ext & REV_EXT_SHIM_MASK, R->mod_cc);
 
     float mix_tgt, dry_cut_tgt;
-    rev_mix_params(b->p[2], input_en, &mix_tgt, &dry_cut_tgt);
+    rev_mix_params(b->p[2], input_en, R->log_mix, &mix_tgt, &dry_cut_tgt);
     const float width   = shimmer ? 1.0f : (0.5f + (float)b->p[3] * (0.5f / 127.0f));
     float mix = R->mix_slew;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -3635,7 +3897,7 @@ static inline __attribute__((always_inline)) void rev_clear_dry_step(rev_inst_t 
                                                                        const fx_block_t *b,
                                                                        int input_en) {
     float mix_tgt, dry_cut_tgt;
-    rev_mix_params(b->p[2], input_en, &mix_tgt, &dry_cut_tgt);
+    rev_mix_params(b->p[2], input_en, R->log_mix, &mix_tgt, &dry_cut_tgt);
     (void)mix_tgt;
     float dc = R->dry_cut_slew;
     const float dc_step = 1.0f / (6.0f * 48.0f);
@@ -3655,6 +3917,10 @@ static inline __attribute__((always_inline)) void rev_clear_dry_step(rev_inst_t 
 __attribute__((section(".itcm"), optimize("Os")))
 void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int input_en) {
     rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
+    if (input_en) {
+        R->log_mix = (uint8_t)(g_fx_preset_flags & 0x01u);
+        R->rev_ext = g_rev_ext;
+    }
     if (R->clear_req) rev_begin_clear(R, (R->pl.mode != 0u) ? 1 : 0);
     if (rev_clear_step(R)) { rev_clear_dry_step(R, l, r, b, input_en); return; }
     rev_tank_t *T = R->t;
@@ -3731,7 +3997,7 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
                      (float)b->p[3] * (1.0f / 127.0f),
                      R->mod_cc, R->drip_cc);
         float mix_tgt, dry_cut_tgt;
-        rev_mix_params(b->p[2], input_en, &mix_tgt, &dry_cut_tgt);
+        rev_mix_params(b->p[2], input_en, R->log_mix, &mix_tgt, &dry_cut_tgt);
         const float width = 0.5f + (float)b->p[3] * (0.5f / 127.0f);
         float mix = R->mix_slew;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -3789,7 +4055,7 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
     if (damp1 > 0.88f) damp1 = 0.88f;
     float damp2   = 1.0f - damp1;
     float mix_tgt, dry_cut_tgt;
-    rev_mix_params(b->p[2], input_en, &mix_tgt, &dry_cut_tgt);
+    rev_mix_params(b->p[2], input_en, R->log_mix, &mix_tgt, &dry_cut_tgt);
     float p3      = (float)b->p[3] * (1.0f / 127.0f);
     float width   = (mode == 4u) ? 0.90f : (0.5f + p3 * 0.5f);
     float shim_amt = (mode == 4u) ? (0.15f + p3 * 0.85f) : 0.0f;
@@ -3826,12 +4092,14 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
         }
         float oct_out = 0.0f;
         if (mode == 4u) {
+            const float time_lvl     = R->at_unity ? 1.0f : g_time_lvl;
+            const float time_lvl_inv = R->at_unity ? 1.0f : g_time_lvl_inv;
             /* Pitch-shift normalized reverb tail +1 Octave (SOLA phase-locked), DC-block + warm LPF */
             float raw_oct = pitch_voice_step(T->shim_buf, SHIM_BUF_MASK, swr, &R->shim_v, 1328.0f, 2.0f);
             float hp = 0.985f * (sdy + raw_oct - sdx);
             sdx = raw_oct; sdy = hp;
             slp += 0.36f * (hp - slp);
-            oct_out = fast_tanh(slp * g_time_lvl_inv) * g_time_lvl;
+            oct_out = fast_tanh(slp * time_lvl_inv) * time_lvl;
             in += oct_out * shim_amt * 0.28f;
         }
 

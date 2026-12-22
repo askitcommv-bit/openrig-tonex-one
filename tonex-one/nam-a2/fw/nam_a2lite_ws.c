@@ -9,6 +9,7 @@
  *   - Fused head seed (pass 0) + fused head_scale output write (pass 3). */
 
 #include "../deps/tone3000-embedded/engines/cortex-m7/a2lite/nam_a2lite.h"
+#include "nam_loader.h"
 #include <string.h>
 
 #if defined(__GNUC__) && defined(__ARM_ARCH_7EM__) && defined(__ARM_FEATURE_FMA) && defined(__thumb2__)
@@ -698,6 +699,105 @@ NAM_WS_SETUP_SEC void nam_a2lite_prewarm(nam_a2lite_t *inst) {
         nam_a2lite_process(inst, in_ptrs, out_ptrs, n);
         done += n;
     }
+}
+
+/* Exact closed-form zero-input steady state for the feed-forward causal WaveNet. */
+COLD_TEXT void nam_a2lite_silent_begin(nam_a2lite_t *inst, nam_a2lite_silent_t *sol) {
+    const nam_a2lite_weights_t *const wt = inst->weights;
+    nam_a2lite_layer_t *const layers = inst->la0_layers;
+    float c[3] = { 0.0f, 0.0f, 0.0f };
+    float h[3] = { 0.0f, 0.0f, 0.0f };
+
+    for (int l = 0; l < 23; l++) {
+        layers[l].wp = 0;
+        const int K = (l == 14 || l == 15) ? 15 : 6;
+        const float *w  = layers[l].w;
+        const float *cb = w + K * 9;
+        const float *lw = cb + 6;
+        const float *lb = lw + 9;
+        sol->col[l][0] = c[0];
+        sol->col[l][1] = c[1];
+        sol->col[l][2] = c[2];
+
+        float a0 = cb[0], a1 = cb[1], a2 = cb[2];
+        for (int k = 0; k < K; k++) {
+            const float *wk = w + k * 9;
+            a0 += wk[0] * c[0] + wk[3] * c[1] + wk[6] * c[2];
+            a1 += wk[1] * c[0] + wk[4] * c[1] + wk[7] * c[2];
+            a2 += wk[2] * c[0] + wk[5] * c[1] + wk[8] * c[2];
+        }
+        if (a0 < 0.0f) a0 *= NAM_WS_SLOPE;
+        if (a1 < 0.0f) a1 *= NAM_WS_SLOPE;
+        if (a2 < 0.0f) a2 *= NAM_WS_SLOPE;
+        h[0] += a0;
+        h[1] += a1;
+        h[2] += a2;
+
+        if (l < 22) {
+            float p0 = lb[0] + lw[0] * a0 + lw[3] * a1 + lw[6] * a2;
+            float p1 = lb[1] + lw[1] * a0 + lw[4] * a1 + lw[7] * a2;
+            float p2 = lb[2] + lw[2] * a0 + lw[5] * a1 + lw[8] * a2;
+            c[0] += p0;
+            c[1] += p1;
+            c[2] += p2;
+        }
+    }
+
+    sol->head[0] = h[0];
+    sol->head[1] = h[1];
+    sol->head[2] = h[2];
+    const float *hw = wt->la0_w + 1821;
+    float acc = wt->la0_w[1869];
+    for (int k = 0; k < 16; k++) {
+        acc += hw[k * 3 + 0] * h[0] + hw[k * 3 + 1] * h[1] + hw[k * 3 + 2] * h[2];
+    }
+    sol->dc_out = acc * wt->head_scale;
+    sol->layer  = 0u;
+    sol->off    = 0u;
+}
+
+COLD_TEXT int nam_a2lite_silent_step(nam_a2lite_t *inst, nam_a2lite_silent_t *sol, uint32_t max_cols) {
+    uint32_t budget = max_cols ? max_cols : 1u;
+    nam_a2lite_layer_t *layers = inst->la0_layers;
+
+    while (sol->layer < 23u && budget > 0u) {
+        nam_a2lite_layer_t *d = &layers[sol->layer];
+        uint32_t total = (uint32_t)d->cols + (uint32_t)NAM_A2LITE_MAX_BUFFER_SIZE;
+        uint32_t rem = (sol->off < total) ? (total - (uint32_t)sol->off) : 0u;
+        uint32_t n = (rem > budget) ? budget : rem;
+        float *p = (float *)d->rb + (size_t)sol->off * 3u;
+        const float v0 = sol->col[sol->layer][0];
+        const float v1 = sol->col[sol->layer][1];
+        const float v2 = sol->col[sol->layer][2];
+        for (uint32_t i = 0u; i < n; i++) {
+            p[0] = v0;
+            p[1] = v1;
+            p[2] = v2;
+            p += 3;
+        }
+        sol->off = (uint16_t)(sol->off + n);
+        budget -= n;
+        if ((uint32_t)sol->off >= total) {
+            d->wp = 0;
+            sol->layer++;
+            sol->off = 0u;
+        }
+    }
+
+    if (sol->layer == 23u) {
+        const uint32_t hcols = 15u + (uint32_t)NAM_A2LITE_MAX_BUFFER_SIZE;
+        float *p = inst->la0_hbuf;
+        const float h0 = sol->head[0], h1 = sol->head[1], h2 = sol->head[2];
+        for (uint32_t i = 0u; i < hcols; i++) {
+            p[0] = h0;
+            p[1] = h1;
+            p[2] = h2;
+            p += 3;
+        }
+        sol->layer = 24u;
+        return 1;
+    }
+    return (sol->layer >= 24u) ? 1 : 0;
 }
 
 NAM_WS_SETUP_SEC static void ws_ld_conv(float *dst, const float **src, int cin, int cout, int taps) {

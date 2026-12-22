@@ -393,7 +393,27 @@ void fx_delay_request_clear(int inst);
 /* Smooth wet-only attenuation ramp [g0..g1] for orphaned spillover tails under sustained overload,
  * plus non-blocking tail retirement once any dry-cut / kill-dry ramp has settled. */
 void fx_set_spill_wet_ramp(float g0, float g1);
+void fx_set_evict_fade(uint8_t dly_mask, uint8_t rev_mask, float g0, float g1);
 int  fx_delay_retire_tail(int inst);
 int  fx_reverb_retire_tail(int inst);
+void fx_delay_force_clear(int inst);
+void fx_reverb_force_clear(int inst);
+void fx_delay_set_post_anchor(int inst, int is_post);
+void fx_reverb_set_post_anchor(int inst, int is_post);
+void fx_delay_snap_orphan_in(int inst);
+void fx_reverb_snap_orphan_in(int inst);
+
+typedef struct {
+    uint8_t  dly_mask;
+    uint8_t  grow_mask;
+    uint8_t  rev_mask;
+    uint8_t  cur_dly;
+    uint8_t  cur_side;
+    uint32_t dly_off;
+    uint32_t dly_len[FX_TIME_INSTANCES];
+} fx_time_clear_job_t;
+COLD_TEXT void fx_time_clear_begin(fx_time_clear_job_t *job, uint8_t dly_mask, uint8_t rev_mask);
+COLD_TEXT void fx_time_clear_add_grow(fx_time_clear_job_t *job, int inst, uint32_t need);
+COLD_TEXT int  fx_time_clear_step(fx_time_clear_job_t *job, uint32_t max_bytes);
 
 #endif /* TONEX_FX_H */
