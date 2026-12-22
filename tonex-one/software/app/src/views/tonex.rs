@@ -3632,7 +3632,23 @@ fn v16_ext_p_chips(
     out: &mut Vec<Intent>,
 ) {
     let v16 = tonex.supports_v16();
-    let tip = if v16 { help } else { "Requires OpenRig firmware v1.4.0+ on the pedal." };
+    v16_ext_p_chips_gated(ui, tonex, blk, idx, label, help, choices, v16, "Requires OpenRig firmware v1.4.0+ on the pedal.", out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v16_ext_p_chips_gated(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    blk: usize,
+    idx: usize,
+    label: &str,
+    help: &str,
+    choices: &[(u8, &str)],
+    v16: bool,
+    disabled_tip: &str,
+    out: &mut Vec<Intent>,
+) {
+    let tip = if v16 { help } else { disabled_tip };
     let mut params = tonex.v16_extras.fx_ext_p[blk];
     let mut cur = params[idx];
     let prev = cur;
@@ -5386,10 +5402,13 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             }
             6 => {
                 const KEYS: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
-                const IVS: [&str; 8] = ["-6th", "-5th", "-4th", "-3rd", "+3rd", "+4th", "+5th", "+6th"];
+                const IVS: [&str; 8] = pod_midi::tonex::HARMONY_INTERVALS;
                 let k = ((fb.p[0] as usize * 11 + 63) / 127).min(11);
                 let iv = ((fb.p[2] as usize * 7 + 63) / 127).min(7);
-                format!("Harmonizer ({} {})", KEYS[k], IVS[iv])
+                match tonex.v16_extras.fx_ext_p[blk][0] {
+                    0 => format!("Harmonizer ({} {})", KEYS[k], IVS[iv]),
+                    v2 => format!("Harmonizer ({} {} {})", KEYS[k], IVS[iv], IVS[(v2 as usize - 1).min(7)]),
+                }
             }
             pod_midi::tonex::PITCH_GLIDE => {
                 let st = (((fb.p[0] as f32 * 48.0 + 63.5) / 127.0) as i32 - 24).clamp(-24, 24);
@@ -6006,7 +6025,7 @@ fn block_inspector_card(
                         6 => {
                             const KEYS: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
                             const SCALES: [&str; 6] = ["Major", "Nat Minor", "Harm Minor", "Dorian", "Mixolydian", "Pent Minor"];
-                            const IVS: [&str; 8] = ["-6th", "-5th", "-4th", "-3rd", "+3rd", "+4th", "+5th", "+6th"];
+                            const IVS: [&str; 8] = pod_midi::tonex::HARMONY_INTERVALS;
                             fx_slider(ui, blk, 0, "Key", fb.p[0], |v| {
                                 KEYS[((v as usize * 11 + 63) / 127).min(11)].into()
                             }, out);
@@ -6020,6 +6039,23 @@ fn block_inspector_card(
                                 let pct = (v as u32 * 100 + 63) / 127;
                                 if pct == 50 { "50% (Dual)".into() } else { format!("{pct}%") }
                             }, out);
+                            const NEEDS: &str = "Requires OpenRig firmware v1.4.15+ on the pedal.";
+                            let ok = tonex.supports_harmony2();
+                            let mut choices = vec![(0u8, "Off")];
+                            choices.extend(IVS.iter().enumerate().map(|(i, &t)| (i as u8 + 1, t)));
+                            v16_ext_p_chips_gated(ui, tonex, blk, 0, "Voice 2",
+                                "A second harmony in the same key and scale. Both voices follow the guitar itself, not each other.",
+                                &choices, ok, NEEDS, out);
+                            if tonex.v16_extras.fx_ext_p[blk][0] > 0 {
+                                v16_ext_p_slider_gated(ui, tonex, blk, 1, "Balance",
+                                    "The two voices against each other: both at full level in the middle.", 64, ok, NEEDS, |v| match v {
+                                        64 => "Equal".into(),
+                                        v if v < 64 => format!("V2 {}%", ((v.max(1) - 1) as u32 * 100 + 31) / 63),
+                                        v => format!("V1 {}%", ((127 - v) as u32 * 100 + 31) / 63),
+                                    }, out);
+                                v16_ext_p_slider_gated(ui, tonex, blk, 2, "Spread",
+                                    "0% keeps both voices in the centre; 100% puts voice 1 left and voice 2 right.", 0, ok, NEEDS, pct_fmt, out);
+                            }
                         }
                         pod_midi::tonex::PITCH_GLIDE => {
                             // the firmware's curves (fx.c pitch_glide_block)
@@ -10195,6 +10231,23 @@ mod tests {
         let cp = clean_presets.expect("Presets button missing (clean)");
         let dp = dirty_presets.expect("Presets button missing (dirty)");
         assert!((cp.left() - dp.left()).abs() < 0.5 && (cp.width() - dp.width()).abs() < 0.5, "Presets button shifted/resized: clean={cp:?} dirty={dp:?}");
+    }
+
+    #[test]
+    fn harmonizer_tile_names_both_voices_and_needs_the_firmware_that_has_them() {
+        use pod_midi::tonex::{FXCAT_PITCH, FX_PITCH, PITCH_HARMONIZER};
+        let mut tonex = crate::tonex::TonexManager::new(egui::Context::default());
+        tonex.fx[FX_PITCH].model = (FXCAT_PITCH << 3) | PITCH_HARMONIZER;
+        tonex.fx[FX_PITCH].p = [104, 0, 73, 64]; // A, Major, +3rd
+        assert_eq!(super::block_subtitle(&tonex, FX_PITCH), "Harmonizer (A +3rd)");
+        tonex.v16_extras.fx_ext_p[FX_PITCH][0] = 3;
+        assert_eq!(super::block_subtitle(&tonex, FX_PITCH), "Harmonizer (A +3rd -4th)");
+        tonex.v16_extras.fx_ext_p[FX_PITCH][0] = 127; // the firmware plays the last interval too
+        assert_eq!(super::block_subtitle(&tonex, FX_PITCH), "Harmonizer (A +3rd +6th)");
+        tonex.fw_ver = Some((1, 4, 14));
+        assert!(!tonex.supports_harmony2());
+        tonex.fw_ver = Some((1, 4, 15));
+        assert!(tonex.supports_harmony2());
     }
 
     #[test]

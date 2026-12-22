@@ -2436,6 +2436,12 @@ pub const DLY_KILL_DRY_OFF: u8 = 1;
 pub const DLY_KILL_DRY_ON: u8 = 2;
 /// First firmware with per-block Delay Kill Dry (#90) and Spring Reverb Drip (#76).
 pub const V148_FW: (u8, u8, u8) = (1, 4, 8);
+/// The Harmonizer's second voice in `fx_ext_p[b]`: `[0]` its interval (0 = off, 1..=8 as
+/// [`HARMONY_INTERVALS`]), `[1]` Balance (0 / 64 = both full), `[2]` Spread.
+pub const PITCH_HARMONIZER: u8 = 6;
+pub const HARMONY_INTERVALS: [&str; 8] = ["-6th", "-5th", "-4th", "-3rd", "+3rd", "+4th", "+5th", "+6th"];
+/// First firmware with the Harmonizer's second voice.
+pub const HARMONY2_FW: (u8, u8, u8) = (1, 4, 15);
 /// First firmware with [`CC_PEDAL_LOCK`].
 pub const PEDAL_LOCK_FW: (u8, u8, u8) = (1, 3, 70);
 /// First firmware whose codec diagnostic ends with its board check ([`TonexEvent::BoardCheck`]).

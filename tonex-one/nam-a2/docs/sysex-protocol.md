@@ -505,6 +505,9 @@ Flag bits (`preset_v2_flags`):
   `FX_TONE_FLAG_KILL_DRY`, `1`=explicit OFF, `2`=explicit ON).
 - `fx_ext_p[blk][1]` on `FX_REVERB` Spring (`v1.4.8`, `#76`): surf drip intensity (`0`=default 75%,
   `1..127`=0..100%).
+- `fx_ext_p[blk][0..2]` on `FX_PITCH` Harmonizer: its second voice. `[0]` interval (`0`=off,
+  `1..8`=-6th, -5th, -4th, -3rd, +3rd, +4th, +5th, +6th), `[1]` balance (`0`/`64`=both full, `1`=voice 1
+  only, `127`=voice 2 only), `[2]` spread (`0`=both centred, `127`=voice 1 left and voice 2 right).
 
 Hold actions (`0x06`): `0`=Tuner (3 s), `1`=Bypass (3 s), `2`=Clear Looper (3 s), `3`=Freeze
 momentary (>=250 ms), `4`=Tap Tempo (>=250 ms), `5`=Toggle Block (`arg0` = `0..13`, >=250 ms),

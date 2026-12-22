@@ -4387,6 +4387,11 @@ impl TonexManager {
         self.fw_ver.is_none_or(|v| v >= (1, 4, 11))
     }
 
+    /// True offline or when connected to firmware with the Harmonizer's second voice.
+    pub fn supports_harmony2(&self) -> bool {
+        self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::HARMONY2_FW)
+    }
+
     /// Effective Delay Kill Dry state for block `blk` (per-block override on FW v1.4.8+, else global).
     pub fn delay_kill_dry_for(&self, blk: usize) -> bool {
         if !self.supports_v148() {
