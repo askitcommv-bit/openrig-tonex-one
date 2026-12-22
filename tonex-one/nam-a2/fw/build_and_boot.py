@@ -97,6 +97,7 @@ SOURCES = [
     ("fx_v16.c",  os.path.join(SCRIPT_DIR, "fx_v16.c"),  ["-O2", "-ffast-math"]),  # M3 extended FX engines (all SDRAM .coldtext)
     ("fx_plate.c", os.path.join(SCRIPT_DIR, "fx_plate.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # Studio Plate / Cloud tank (ITCM via the cold blob)
     ("fx_spring.c", os.path.join(SCRIPT_DIR, "fx_spring.c"), ["-Os", "-ffast-math"]),  # Clean-room MIT Spring Reverb tank (ITCM via the cold blob)
+    ("fx_ringmod.c", os.path.join(SCRIPT_DIR, "fx_ringmod.c"), ["-O2", "-ffast-math"]),  # ring modulator (SDRAM .coldtext)
     ("comp.c",    os.path.join(SCRIPT_DIR, "comp.c"),    ["-O2", "-ffast-math"]),  # -O3 unrolls it to 4.5 KB for no gain
     ("amp_sim.c", os.path.join(SCRIPT_DIR, "amp_sim.c"), ["-O3", "-ffast-math"]),
     ("acoustic.c", os.path.join(SCRIPT_DIR, "acoustic.c"), ["-O2", "-ffast-math"]),

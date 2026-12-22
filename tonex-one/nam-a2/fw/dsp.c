@@ -6,6 +6,7 @@
 #include "fx_v16.h"
 #include "feedback.h"
 #include "dyneq.h"
+#include "fx_ringmod.h"
 #include "looper.h"
 #include "sdram.h"
 #include "preset_store.h"
@@ -3327,6 +3328,13 @@ COLD_TEXT void dsp_set_fx_model(uint8_t block, uint8_t model) {
         memset(g_dsp.fx_ext_p[block], 0, sizeof(g_dsp.fx_ext_p[block]));
         if (sidx >= 0) fx_set_ext_p(sidx, g_dsp.fx_ext_p[block]);
     }
+    /* Reset Ring Mod state when entering or leaving its EXT sub-model. */
+    if (prev_cat == FXCAT_EXT && next_cat == FXCAT_EXT &&
+        ((fx_sub_model(prev_m) == FXEXT_RINGMOD) !=
+         (fx_sub_model(m) == FXEXT_RINGMOD))) {
+        int sidx = fx_slot_index(block);
+        if (sidx >= 0 && cold_code_ready()) ringmod_reset_slot(sidx);
+    }
     if (next_cat == FXCAT_REVERB && prev_cat == FXCAT_REVERB && prev_m != m) {
         uint8_t inst = g_time_inst[block];
         if (inst != TIME_INST_NONE) fx_reverb_request_clear((int)inst);
@@ -4039,6 +4047,7 @@ static __attribute__((noinline)) void run_block_body(uint8_t blk, uint8_t cat, u
             case FXEXT_LOFI_REVERB:  fx_v16_process_lofi_reverb(sidx, bl, br, fb); break;
             case FXEXT_RESONATOR:    fx_v16_process_resonator(sidx, bl, br, fb); break;
             case FXEXT_FB_LOOPER:    fx_v16_process_fb_looper(sidx, bl, br, fb); break;
+            case FXEXT_RINGMOD:      ringmod_process(sidx, bl, br, fb); break;
             default: break;
             }
         }
