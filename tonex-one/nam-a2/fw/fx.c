@@ -1811,6 +1811,231 @@ EXT_ITCM static void pitch_glide_block(pitch_inst_t *P, float l[DSP_BLOCK_SIZE],
     P->glide_env = env;
     P->glide_active = (b->enabled || s1 != 0.0f || env > 0.0f) ? 1u : 0u;
 }
+
+/* Drop Tune (model 5): made for chords. The dual-tap shifter above always plays two copies of the
+ * signal 10..20 ms apart and matches 1 ms of it at a splice: fine for one note, but on a chord the
+ * copies cancel some notes and lift others, and that moves with every splice (a slow chorus). Here ONE
+ * tap plays. Its delay grows as the pitch drops; now and then it has to jump ahead, and then:
+ *   - the jump is the one, of all that fit, where the last 16 ms of the signal look most like
+ *     themselves (normalised correlation at 12 kHz, highs lifted so they count too), so all the notes
+ *     of a chord line up as well as they can;
+ *   - the two taps overlap only for a short fade, its level corrected by how alike they are;
+ *   - a new attack makes the tap jump right to it: strums sound sooner, and never twice.
+ * The search is spread over DROP_JOB samples, a fixed few lags a block.
+ * p0 Drop 0..-12 st, p1 Tracking (Fast..Smooth: the longest delay, 23..40 ms), p2 Tone, p3 Mix.
+ * Runs from ITCM via the cold blob. */
+#define DROP_OWNS    2u      /* v1.inited while Drop Tune plays: the other models start fresh after it */
+#define DROP_D_MIN   128.0f  /* shortest delay, samples */
+#define DROP_WIN     192u    /* match window at 12 kHz: 16 ms */
+#define DROP_WIN_ATK 64u     /* the same for a jump to an attack: 5 ms */
+#define DROP_JOB     960.0f  /* samples a regular search takes at most */
+#define DROP_MACS    96u     /* multiplies per sample of audio while searching */
+
+/* One reading tap, and what the search for its next splice needs. The match runs
+ * on a 12 kHz copy of the signal with its highs lifted; every value is stored twice, DROP_DEC_LEN
+ * apart, so any window of it is contiguous. */
+#define DROP_DEC_LEN  1024u               /* the pitch ring's 4096 samples / 4 */
+#define DROP_DEC_MASK (DROP_DEC_LEN - 1u)
+typedef struct {
+    float    d, d2;                       /* delay of the playing tap, and of the one fading in */
+    float    rho;                         /* how alike the two are (0..1): sets the fade's level */
+    uint16_t fade, fade_len;              /* samples left of the fade, 0 = none */
+    uint8_t  job;                         /* the search: 0 = none, 1 = the regular splice, 2 = an attack */
+    uint8_t  found;                       /* the search is done, the splice waits for the last fade */
+    uint8_t  onset;                       /* an attack came in: jump to it */
+    uint8_t  hold;                        /* no new attack for this many ms */
+    uint32_t ref;                         /* 12 kHz index the match window ends at */
+    uint16_t win, lag, lag_end, best_lag; /* 12 kHz samples */
+    float    ref_e, lag_e;                /* energy of the window, and of the one it is compared with */
+    float    best, best_l, best_r, last;  /* best match, its two neighbours, the lag before */
+    int32_t  dec_last;
+    float    env_f, env_s;                /* fast and slow level, for the attacks */
+} drop_voice_t;
+static drop_voice_t g_drop[FX_TIME_INSTANCES];
+static int16_t g_drop_dec[FX_TIME_INSTANCES][2u * DROP_DEC_LEN];
+
+/* sum of x[i] * y[i], n a multiple of 4 */
+static inline float drop_dot(const int16_t *x, const int16_t *y, uint32_t n) {
+#if defined(__arm__)
+    uint32_t lo = 0u, hi = 0u;
+    for (uint32_t i = 0; i < n; i += 4u) {
+        uint32_t a, b, c, e;
+        __builtin_memcpy(&a, x + i, 4u);
+        __builtin_memcpy(&b, y + i, 4u);
+        __builtin_memcpy(&c, x + i + 2u, 4u);
+        __builtin_memcpy(&e, y + i + 2u, 4u);
+        __asm__("smlald %0, %1, %2, %3" : "+r"(lo), "+r"(hi) : "r"(a), "r"(b));
+        __asm__("smlald %0, %1, %2, %3" : "+r"(lo), "+r"(hi) : "r"(c), "r"(e));
+    }
+    return (float)(int32_t)hi * 4294967296.0f + (float)lo; /* the 64-bit sum, without the library call */
+#else
+    int64_t s = 0;
+    for (uint32_t i = 0; i < n; i++) s += (int32_t)x[i] * (int32_t)y[i];
+    return (float)(int32_t)(s >> 32) * 4294967296.0f + (float)(uint32_t)s;
+#endif
+}
+
+/* The window of n values that ends at index `end` */
+static inline const int16_t *drop_win(const int16_t *dec, uint32_t end, uint32_t n) {
+    return dec + ((end + 1u - n) & DROP_DEC_MASK);
+}
+
+/* Starts a search from a tap at delay d (samples), jumps of lo..hi samples; now = newest 12 kHz index */
+EXT_ITCM static void drop_job_start(drop_voice_t *V, const int16_t *dec, uint32_t wr, float d, float lo, float hi, uint8_t kind) {
+    const uint32_t now = (wr >> 2) - 1u;
+    V->ref = (wr - (uint32_t)d) >> 2;
+    const uint32_t room = now - V->ref;
+    uint32_t a = (lo > 4.0f) ? (uint32_t)(lo * 0.25f) : 1u, e = (hi > 4.0f) ? (uint32_t)(hi * 0.25f) : 1u;
+    if (e > room) e = room;
+    if (a > e) a = e;
+    V->win = (uint16_t)((kind == 2u) ? DROP_WIN_ATK : DROP_WIN);
+    V->lag = (uint16_t)a;
+    V->lag_end = (uint16_t)e;
+    V->best_lag = (uint16_t)e;            /* silence: jump as far as it goes */
+    V->best = V->last = -2.0f;
+    V->best_l = V->best_r = -2.0f;
+    const int16_t *x = drop_win(dec, V->ref, V->win), *y = drop_win(dec, V->ref + a, V->win);
+    V->ref_e = drop_dot(x, x, V->win);
+    V->lag_e = drop_dot(y, y, V->win);
+    V->job = kind;
+    V->found = 0u;
+}
+
+EXT_ITCM static void drop_job_step(drop_voice_t *V, const int16_t *dec) {
+    const int16_t *x = drop_win(dec, V->ref, V->win);
+    uint32_t n = (DROP_MACS * (uint32_t)DSP_BLOCK_SIZE) / V->win;
+    float e = V->lag_e;
+    while (n-- > 0u) {
+        const uint32_t at = V->ref + V->lag;
+        const float xy = drop_dot(x, drop_win(dec, at, V->win), V->win);
+        const float ee = V->ref_e * e;
+        const float c = (ee > 1.0e6f) ? xy / __builtin_sqrtf(ee) : -1.0f;
+        if (V->best_lag + 1u == V->lag) V->best_r = c;
+        if (c > V->best && c > -1.0f) {
+            V->best = c;
+            V->best_l = V->last;
+            V->best_r = -2.0f;
+            V->best_lag = V->lag;
+        }
+        V->last = c;
+        if (V->lag >= V->lag_end) { V->found = 1u; break; }
+        V->lag++;
+        /* slide the other window's energy on by one */
+        const float in = (float)dec[(at + 1u) & DROP_DEC_MASK], gone = (float)dec[(at + 1u - V->win) & DROP_DEC_MASK];
+        e += in * in - gone * gone;
+        if (e < 0.0f) e = 0.0f;
+    }
+    V->lag_e = e;
+}
+
+EXT_ITCM static void drop_tune_block(pitch_inst_t *P, int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+    drop_voice_t *V = &g_drop[inst];
+    int16_t *dec = g_drop_dec[inst];
+    int drop = (int)(((uint32_t)b->p[0] * 12u + 63u) / 127u);
+    if (drop > 12) drop = 12;
+    const uint32_t wr0 = P->wr;
+
+    if (P->v1.inited != DROP_OWNS) { /* a reset, or another Pitch model played last */
+        *V = (drop_voice_t){ .d = DROP_D_MIN };
+        memset(dec, 0, sizeof(g_drop_dec[0])); /* no match against the audio of another preset */
+        P->v1.inited = DROP_OWNS;
+    }
+    /* write the block into both rings and watch the level for attacks (2 ms against 40 ms) */
+    for (int i = 0; i < DSP_BLOCK_SIZE; i += 4) {
+        int32_t sum = 0;
+        float e4 = 0.0f;
+        for (int k = i; k < i + 4; k++) {
+            const float x = 0.5f * (l[k] + r[k]);
+            const int16_t q = f_to_q15(x);
+            P->buf[(wr0 + (uint32_t)k) & PITCH_BUF_MASK] = q;
+            sum += q;
+            e4 += x * x;
+        }
+        int32_t v = (sum - ((V->dec_last * 13) >> 4)) >> 2; /* first difference, 0.8 of the last value */
+        V->dec_last = sum;
+        if (v > 32767) v = 32767;
+        if (v < -32767) v = -32767;
+        const uint32_t at = ((wr0 + (uint32_t)i) >> 2) & DROP_DEC_MASK;
+        dec[at] = dec[at + DROP_DEC_LEN] = (int16_t)v;
+        V->env_f += (e4 * 0.25f - V->env_f) * (4.0f / 96.0f);
+        V->env_s += (e4 * 0.25f - V->env_s) * (4.0f / 1920.0f);
+        if (((wr0 + (uint32_t)i) % 48u) == 0u && V->hold > 0u) V->hold--;
+        if (V->hold == 0u && V->env_f > 1.0e-5f && V->env_f > 4.0f * V->env_s) {
+            V->hold = 100u;
+            V->onset = 1u;
+        }
+    }
+    const uint32_t wr1 = wr0 + (uint32_t)DSP_BLOCK_SIZE;
+    P->wr = wr1;
+    if (drop == 0) { /* standard tuning: the signal passes as it is, the rings stay warm */
+        V->d = DROP_D_MIN;
+        V->fade = 0u;
+        V->job = V->found = V->onset = 0u;
+        return;
+    }
+
+    const float step = 1.0f - fast_exp2(-(float)drop * (1.0f / 12.0f)); /* the delay grows this much a sample */
+    const float d_max = 1100.0f + (float)b->p[1] * (800.0f / 127.0f);
+    /* A regular search takes DROP_JOB samples, so it starts that much early; a jump has to win back at
+     * least what the delay grows until the next one can follow. */
+    float j_min = 1.25f * step * DROP_JOB;
+    if (j_min < 200.0f) j_min = 200.0f;
+    {
+        const float d = V->fade ? V->d2 : V->d;
+        if (V->onset) {
+            if (d <= DROP_D_MIN + 200.0f) {
+                V->onset = 0u;                                  /* already close behind */
+            } else if (V->fade == 0u && V->job != 2u) {
+                const float far = d - DROP_D_MIN;
+                drop_job_start(V, dec, wr1, d, far - 300.0f, far, 2u);
+            }
+        } else if (V->job == 0u && d >= d_max - step * DROP_JOB) {
+            drop_job_start(V, dec, wr1, d, j_min, d - DROP_D_MIN, 1u);
+        }
+    }
+    if (V->job && !V->found) drop_job_step(V, dec);
+    if (V->found && V->fade == 0u) {
+        float j = (float)V->best_lag;
+        const float cl = V->best_l, cr = V->best_r, den = cl - 2.0f * V->best + cr;
+        if (cl > -1.0f && cr > -1.0f && den < -1.0e-6f) { /* between two 12 kHz samples */
+            const float o = 0.5f * (cl - cr) / den;
+            if (o > -1.0f && o < 1.0f) j += o;
+        }
+        V->d2 = V->d - 4.0f * j;
+        if (V->d2 < 64.0f) V->d2 = 64.0f;
+        V->rho = (V->best > 0.0f) ? ((V->best < 1.0f) ? V->best : 1.0f) : 0.0f;
+        V->fade = V->fade_len = (V->job == 2u) ? 240u : ((step > 0.15f) ? 720u : 960u);
+        if (V->job == 2u) V->onset = 0u;
+        V->job = V->found = 0u;
+    }
+
+    const float lp_c = 0.16f + ((float)b->p[2] * (0.82f / 127.0f));
+    const float mix = (float)b->p[3] * (1.0f / 127.0f), dry_g = 1.0f - mix;
+    float lp = P->lp_l, d = V->d, d2 = V->d2;
+    uint32_t fade = V->fade;
+    const float fade_k = fade ? 1.0f / (float)V->fade_len : 0.0f;
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        const uint32_t wr = wr0 + (uint32_t)i;
+        d += step;
+        float w = read_q15_catmull(P->buf, PITCH_BUF_MASK, wr, d);
+        if (fade > 0u) {
+            d2 += step;
+            const float t = 1.0f - (float)fade * fade_k, in = t * t * (3.0f - 2.0f * t), out = 1.0f - in;
+            const float g = 1.0f / __builtin_sqrtf(in * in + out * out + 2.0f * V->rho * in * out);
+            w = g * (out * w + in * read_q15_catmull(P->buf, PITCH_BUF_MASK, wr, d2));
+            if (--fade == 0u) d = d2;
+        }
+        lp += lp_c * (w - lp);
+        l[i] = l[i] * dry_g + lp * mix;
+        r[i] = r[i] * dry_g + lp * mix;
+    }
+    if (d > 3000.0f) d = 3000.0f; /* never reached: the searches keep it near d_max */
+    V->d = d;
+    V->d2 = d2;
+    V->fade = (uint16_t)fade;
+    P->lp_l = P->lp_r = lp;
+}
+
 __attribute__((section(".itcm")))
 void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
     (void)slot_idx;
@@ -1824,8 +2049,13 @@ void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[D
 #if DSP_BLOCK_SIZE <= 12
     if (m != 6u && g_harm_job.owner == P) g_harm_job.owner = 0;
 #endif
+    if (m != 5u && P->v1.inited == DROP_OWNS) P->v1.inited = 0u;
     if (m == 7u) {
         if (ext_itcm_ready()) pitch_glide_block(P, l, r, b); /* without the cold blob's ITCM part: dry */
+        return;
+    }
+    if (m == 5u) {
+        if (ext_itcm_ready()) drop_tune_block(P, inst & (FX_TIME_INSTANCES - 1), l, r, b); /* likewise */
         return;
     }
     if (m == 2u) {
@@ -1866,35 +2096,6 @@ void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[D
             l[i] = l[i] * (1.0f - 0.5f * mix) + lpl * mix;
             r[i] = r[i] * (1.0f - 0.5f * mix) + lpr * mix;
             wr++;
-        }
-    } else if (m == 5u) {
-        /* Alternate-Tuning Drop Shifter: p0=Drop (0..-12 st), p1=Tracking (Fast..Smooth),
-         * p2=Tone (Dark..Crisp), p3=Mix (default 100% wet for true down-tuning). */
-        int drop = (int)(((uint32_t)b->p[0] * 12u + 63u) / 127u);
-        if (drop < 0) drop = 0;
-        if (drop > 12) drop = 12;
-        if (drop == 0) {
-            /* Standard tuning (0 st): zero-latency transparent pass-through while keeping ring warm */
-            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-                P->buf[wr & PITCH_BUF_MASK] = f_to_q15(0.5f * (l[i] + r[i]));
-                wr++;
-            }
-        } else {
-            float ratio = fast_exp2(-(float)drop * (1.0f / 12.0f));
-            float win   = 512.0f + ((float)b->p[1] * (1024.0f / 127.0f)); /* ~10.7..32 ms SOLA window */
-            float lp_c  = 0.16f + ((float)b->p[2] * (0.82f / 127.0f));
-            float mix   = (float)b->p[3] * (1.0f / 127.0f);
-            float dry_g = 1.0f - mix;
-            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-                float x = 0.5f * (l[i] + r[i]);
-                P->buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
-                float w = pitch_voice_step(P->buf, PITCH_BUF_MASK, wr, &P->v1, win, ratio);
-                lpl += lp_c * (w - lpl);
-                l[i] = l[i] * dry_g + lpl * mix;
-                r[i] = r[i] * dry_g + lpl * mix;
-                wr++;
-            }
-            lpr = lpl;
         }
     } else if (m == 6u) {
         /* Intelligent Diatonic Scale Harmonizer:
