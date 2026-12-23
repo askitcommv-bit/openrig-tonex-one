@@ -5219,14 +5219,19 @@ void fw_main(void) {
         if (!pump_audio_if_ready()) {
             /* Run a preset-switch background slice only when ample runway remains before the next
              * audio block, or (on ik129) after 2 blocks with healthy TX cushion so switching never starves. */
-#if DSP_BLOCK_SIZE <= 24
-            const uint32_t bg_max_rx = ((uint32_t)DSP_BLOCK_SIZE * 2u) / 3u;
-            /* ik129 TX target is 72 frames (1.5 ms, 3 blocks); even at 95% CPU (rx=23)
+#if DSP_BLOCK_SIZE <= 12
+            const uint32_t bg_max_rx   = 5u;
+            const uint32_t spec_max_rx = ((uint32_t)DSP_BLOCK_SIZE * 2u) / 3u;
+            const uint32_t bg_min_tx   = (uint32_t)DSP_BLOCK_SIZE + 8u;
+#elif DSP_BLOCK_SIZE <= 24
+            const uint32_t bg_max_rx   = ((uint32_t)DSP_BLOCK_SIZE * 2u) / 3u;
+            const uint32_t spec_max_rx = bg_max_rx;
+            /* TX target is 72 frames (1.5 ms, 3 blocks); even at 95% CPU (rx=23)
              * steady-state tx=49 >= 32, so the 2-block fallback remains reachable while
              * keeping +142 us margin above a 75 us slice + 90%-CPU 450 us block. */
-            const uint32_t bg_min_tx = (uint32_t)DSP_BLOCK_SIZE + 8u;
+            const uint32_t bg_min_tx   = (uint32_t)DSP_BLOCK_SIZE + 8u;
 #else
-            const uint32_t bg_max_rx = 30u;
+            const uint32_t spec_max_rx = 30u;
 #endif
             const uint32_t spec_min_tx = (uint32_t)DSP_BLOCK_SIZE / 2u + 2u;
             int bg_ran = 0;
@@ -5246,7 +5251,7 @@ void fw_main(void) {
 #endif
             if (!bg_ran && g_spec_block != SPEC_OFF && cold_code_ready() && ext_itcm_ready() &&
                 !g_pending_reboot && !g_usb_reattach &&
-                codec_rx_available() <= bg_max_rx && codec_tx_buffered() >= spec_min_tx &&
+                codec_rx_available() <= spec_max_rx && codec_tx_buffered() >= spec_min_tx &&
                 !pump_audio_if_ready()) {
                 spectrum_tick(g_ui_tick);
                 (void)pump_audio_if_ready();

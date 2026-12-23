@@ -24,7 +24,7 @@ static inline __attribute__((always_inline)) float ap1_step(ap1_t *s, float c, f
 
 typedef struct { ap1_t a0[3]; ap1_t a1[3]; } hiir_s1_t;
 
-static inline float hiir_s1_dec(hiir_s1_t *s, float x_even, float x_odd) {
+static inline __attribute__((always_inline)) float hiir_s1_dec(hiir_s1_t *s, float x_even, float x_odd) {
 #if CODEC_HIIR_ORDER == 5u
     float v0 = ap1_step(&s->a0[0], 0.0610907f, x_odd);
     v0 = ap1_step(&s->a0[1], 0.4304638f, v0);
@@ -43,7 +43,7 @@ static inline float hiir_s1_dec(hiir_s1_t *s, float x_even, float x_odd) {
 #endif
 }
 
-static inline void hiir_s1_int(hiir_s1_t *s, float x, float *y_even, float *y_odd) {
+static inline __attribute__((always_inline)) void hiir_s1_int(hiir_s1_t *s, float x, float *y_even, float *y_odd) {
 #if CODEC_HIIR_ORDER == 5u
     float v0 = ap1_step(&s->a0[0], 0.0610907f, x);
     v0 = ap1_step(&s->a0[1], 0.4304638f, v0);
@@ -68,7 +68,7 @@ static inline void hiir_s1_int(hiir_s1_t *s, float x, float *y_even, float *y_od
 
 typedef struct { ap1_t a0[2]; ap1_t a1[2]; } hiir_s2_t;
 
-static inline float hiir_s2_dec(hiir_s2_t *s, float x_even, float x_odd) {
+static inline __attribute__((always_inline)) float hiir_s2_dec(hiir_s2_t *s, float x_even, float x_odd) {
 #if CODEC_HIIR_ORDER == 5u
     float v0 = ap1_step(&s->a0[0], 0.0792218f, x_odd);
     v0 = ap1_step(&s->a0[1], 0.7050347f, v0);
@@ -83,7 +83,7 @@ static inline float hiir_s2_dec(hiir_s2_t *s, float x_even, float x_odd) {
 #endif
 }
 
-static inline void hiir_s2_int(hiir_s2_t *s, float x, float *y_even, float *y_odd) {
+static inline __attribute__((always_inline)) void hiir_s2_int(hiir_s2_t *s, float x, float *y_even, float *y_odd) {
 #if CODEC_HIIR_ORDER == 5u
     float v0 = ap1_step(&s->a0[0], 0.0792218f, x);
     v0 = ap1_step(&s->a0[1], 0.7050347f, v0);

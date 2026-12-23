@@ -9,4 +9,15 @@
  * 21 KB of unrolled code. Returns 0, or -1 if `num_weights` is not the engine's weight count. */
 COLD_CALL int nam_loader_load(nam_a2lite_weights_t *dst, const float *weights, int num_weights);
 
+typedef struct {
+    float    col[23][3];
+    float    head[3];
+    float    dc_out;
+    uint8_t  layer;
+    uint16_t off;
+} nam_a2lite_silent_t;
+
+COLD_CALL void nam_a2lite_silent_begin(nam_a2lite_t *inst, nam_a2lite_silent_t *sol);
+COLD_CALL int  nam_a2lite_silent_step(nam_a2lite_t *inst, nam_a2lite_silent_t *sol, uint32_t max_cols);
+
 #endif /* TONEX_NAM_LOADER_H */
