@@ -4047,7 +4047,7 @@ static __attribute__((noinline)) void run_block_body(uint8_t blk, uint8_t cat, u
             case FXEXT_LOFI_REVERB:  fx_v16_process_lofi_reverb(sidx, bl, br, fb); break;
             case FXEXT_RESONATOR:    fx_v16_process_resonator(sidx, bl, br, fb); break;
             case FXEXT_FB_LOOPER:    fx_v16_process_fb_looper(sidx, bl, br, fb); break;
-            case FXEXT_RINGMOD:      ringmod_process(sidx, bl, br, fb); break;
+            case FXEXT_RINGMOD:      ringmod_process(sidx, bl, br, fb, g_dsp.fx_ext_p[blk]); break;
             default: break;
             }
         }

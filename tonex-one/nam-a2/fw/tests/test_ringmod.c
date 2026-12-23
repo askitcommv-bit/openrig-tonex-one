@@ -2,10 +2,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "../fx_ringmod.c"
+#include "../tuner.h"
+
+static tuner_state_t test_tuner_state;
+
+const tuner_state_t* tuner_state(void) {
+    return &test_tuner_state;
+}
+
+void tuner_track(void) {
+}
 
 #define N 48000
 static float out[N];
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d\n", __LINE__); exit(1); } } while (0)
+static const uint8_t test_ext[4] = { 0, 0, 1, 0 };
 
 static void run(fx_block_t *b, float f_in, float amp) {
     float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
@@ -13,7 +24,7 @@ static void run(fx_block_t *b, float f_in, float amp) {
     for (int n = 0; n + DSP_BLOCK_SIZE <= 2 * N; n += DSP_BLOCK_SIZE) {
         for (int i = 0; i < DSP_BLOCK_SIZE; i++)
             l[i] = r[i] = amp * (float)sin(6.283185307179586 * f_in * (n + i) / 48000.0);
-        ringmod_process(0, l, r, b);
+        ringmod_process(0, l, r, b, test_ext);
         if (n >= N) for (int i = 0; i < DSP_BLOCK_SIZE; i++) out[n - N + i] = l[i];
     }
 }
@@ -49,7 +60,7 @@ static void knob_jump(int from, int to) {
     for (int n = 0; n < END; n += DSP_BLOCK_SIZE) {
         if (n == AT) b.p[0] = (uint8_t)to;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) l[i] = r[i] = guitar(n + i);
-        ringmod_process(0, l, r, &b);
+        ringmod_process(0, l, r, &b, test_ext);
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             double x = guitar(n + i);
             f += (hz(b.p[0]) - f) / 481.0; /* 10 ms one-pole */
@@ -68,7 +79,22 @@ static void knob_jump(int from, int to) {
            DSP_BLOCK_SIZE, from, to, err, step);
     CHECK(err < 0.01);
 }
+static void test_pitch_tracking(void) {
+    fx_block_t b = { .enabled = 1, .p = { 64, 127, 64, 0 } };
+    const uint8_t ext[4] = { 0, 0, 0, 0 };
+    float l[DSP_BLOCK_SIZE] = { 0 };
+    float r[DSP_BLOCK_SIZE] = { 0 };
 
+    test_tuner_state.freq_hz = 440.0f;
+    test_tuner_state.seq = 1;
+
+    ringmod_reset_slot(0);
+    ringmod_process(0, l, r, &b, ext);
+
+    float got_hz = g_rm[0].inc / RM_INC_PER_HZ;
+    printf("ringmod: tracking 440 Hz, ratio 0.5 -> %.2f Hz\n", got_hz);
+    CHECK(fabsf(got_hz - 220.0f) < 0.1f);
+}
 int main(void) {
     fx_block_t b = { .enabled = 1, .p = { 64, 127, 64, 0 } };
     double fc = 20.0 * pow(2.0, 64 * 7.965784 / 127.0);
@@ -99,7 +125,7 @@ int main(void) {
     knob_jump(0, 127);
     knob_jump(127, 0);
     knob_jump(64, 96);
-
+    test_pitch_tracking();
     puts("ringmod: OK");
     return 0;
 }

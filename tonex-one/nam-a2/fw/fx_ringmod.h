@@ -7,6 +7,6 @@
 #include "fx.h"
 
 COLD_TEXT void ringmod_reset_slot(int sidx);
-COLD_TEXT void ringmod_process(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
+COLD_TEXT void ringmod_process(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t* b, const uint8_t ext[4]);
 
 #endif
