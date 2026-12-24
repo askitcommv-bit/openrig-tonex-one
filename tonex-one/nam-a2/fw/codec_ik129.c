@@ -991,19 +991,25 @@ int codec_set_input_pad(uint8_t pad) {
      *   pad != 0: 0xE8 = -12.0 dB.
      * Returns 1 when already matching or both writes succeed; 0 on failure. */
     uint8_t p = pad ? 1u : 0u;
-    if (p == g_ik129_adc_pad) return 1;
+    if (p == g_ik129_adc_pad) {
+        g_dualgain.hdr.pre_pad = p ? IK129_PAD_PRE : 1.0f; /* also after a failed switch that was taken back */
+        return 1;
+    }
     if (g_pcm_page != 0u) {
         if (!ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x00u, 0x00u)) return 0;
         g_pcm_page = 0u;
         g_pcm_reg_cache[0] = 0u;
     }
     uint8_t reg_val = p ? 0xE8u : 0x00u;
+    /* Until the pad is known to be off, as if it is on: that only leaves the hot channel sooner. */
+    g_dualgain.hdr.pre_pad = IK129_PAD_PRE;
     int ok1 = ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x01u, reg_val);
     int ok2 = ik129_lpi2c_write_reg(&IMXRT_LPI2C2, IK129_PCM186X_ADDR, 0x02u, reg_val);
     if (ok1) g_pcm_reg_cache[0x01u] = reg_val;
     if (ok2) g_pcm_reg_cache[0x02u] = reg_val;
     if (ok1 && ok2) {
         g_ik129_adc_pad = p;
+        if (!p) g_dualgain.hdr.pre_pad = 1.0f;
         g_dualgain.s_ll = g_dualgain.s_lh = g_dualgain.s_hh = 0.0f;
         g_dualgain.cal_n = 0u;
         g_dualgain.holdoff = IK129_DG_CAL_HOLDOFF;

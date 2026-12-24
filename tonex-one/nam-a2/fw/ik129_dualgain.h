@@ -22,13 +22,14 @@
 #ifndef IK129_DG_CAL_HOLDOFF
 #define IK129_DG_CAL_HOLDOFF 2400u   /* 50 ms pause after it was above HDR_ADC_HI */
 #endif
+#define IK129_PAD_PRE        3.981f  /* the input pad: 12 dB in both channels (PCM1863 PGA 0xE8) */
 #define IK129_DG_GAIN_MIN    5.0f    /* +14 dB */
 #define IK129_DG_GAIN_MAX    20.0f   /* +26 dB */
 #define IK129_DG_CORR2_MIN   0.99f   /* squared correlation of the two channels */
 
 typedef struct {
     hdr_adc_t hdr;
-    float    gain, inv_gain;      /* 0 until measured */
+    float    gain, inv_gain;      /* 0 until measured; the pad is the same in both channels */
     float    s_ll, s_lh, s_hh;
     uint32_t cal_n, holdoff;
 } ik129_dualgain_t;
@@ -45,7 +46,7 @@ static __attribute__((noinline, unused)) void ik129_dualgain_calibrate(ik129_dua
 #else
 static inline void ik129_dualgain_calibrate(ik129_dualgain_t *s, float lo, float hi) {
 #endif
-    float ah = (hi < 0.0f) ? -hi : hi;
+    float ah = ((hi < 0.0f) ? -hi : hi) * s->hdr.pre_pad;
     if (ah > HDR_ADC_HI) { s->holdoff = IK129_DG_CAL_HOLDOFF; return; }
     if (s->holdoff) { s->holdoff--; return; }
     if (ah < IK129_DG_CAL_MIN || ah > HDR_ADC_LO) return;

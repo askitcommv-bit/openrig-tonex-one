@@ -2104,13 +2104,21 @@ void dsp_set_input_trim_cc(uint8_t cc_val) {
      * headroom simultaneously (~123 dB float DR). Moving the PGA to +9 dB clips ADC2 early and
      * robs ADC1 of headroom. Apply Input Trim + HDR_ADC_REF_DB (+10 dB -> ~+12 dBu 0 dBFS) in
      * lossless 32-bit float after hdr_adc_step()! */
-    codec_set_input_pad(g_dsp.input_pad);
+    (void)dsp_set_input_pad(g_dsp.input_pad);
     g_dsp.in_trim_lin = db_to_lin_fast(db + HDR_ADC_REF_DB);
 }
 
 int dsp_set_input_pad(uint8_t pad) {
     g_dsp.input_pad = pad ? 1u : 0u;
-    return codec_set_input_pad(g_dsp.input_pad);
+#ifdef TONEX_PEDAL_IK129
+    return codec_set_input_pad(g_dsp.input_pad); /* joins its own two channels, ik129_dualgain.h */
+#else
+    /* Until the pad is known to be off, as if it is on: that only leaves the hot path sooner. */
+    if (g_dsp.input_pad) g_hdr_adc.pre_pad = HDR_ADC_PAD_PRE;
+    int ok = codec_set_input_pad(g_dsp.input_pad);
+    if (ok && !g_dsp.input_pad) g_hdr_adc.pre_pad = 1.0f;
+    return ok;
+#endif
 }
 
 /* A NAM block set to its capture (not to an amp sim). */

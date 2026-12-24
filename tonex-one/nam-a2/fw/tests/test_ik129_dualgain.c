@@ -132,12 +132,62 @@ static void test_holdoff_after_calibration(void) {
     CHECK(s.holdoff == 0u);
 }
 
+/* The preamp of the high-gain channel sits in front of the pad and overloads at `preamp` (1 = where the
+ * converter does without the pad): a chord at any level comes out clean, and the gain is still measured
+ * right. Judged behind the pad, medium chords came from the overloaded channel (up to 35 % off). */
+static void test_pad_on_keeps_an_overloaded_preamp_out(float preamp) {
+    printf("input pad on, preamp overloads at %.1f: no level distorts\n", (double)preamp);
+    const float pad = 1.0f / IK129_PAD_PRE, gain = 10.95f;
+    ik129_dualgain_t s;
+    ik129_dualgain_reset(&s);
+    s.hdr.pre_pad = IK129_PAD_PRE;
+    g_rng = 12345u;
+    for (int db = -36; db <= 9; db += 3) {
+        const float peak = powf(10.0f, (float)db / 20.0f);
+        float max_err = 0.0f;
+        for (int n = 0; n < 2 * FS; n++) {
+            const float t = 2.0f * 3.14159265f * (float)(n % FS) / (float)FS;
+            const float x = peak * (0.5f * sinf(110.0f * t) + 0.3f * sinf(165.0f * t) + 0.2f * sinf(220.0f * t));
+            float over = gain * x;
+            over = over > preamp ? preamp : (over < -preamp ? -preamp : over);
+            const float y = ik129_dualgain_step(&s, clip1(x * pad + noise(LO_RMS)), clip1(over * pad + noise(HI_RMS)));
+            const float e = fabsf(y - x * pad);
+            if (e > max_err) max_err = e;
+        }
+        CHECK(max_err < 1e-3f * peak * pad + 6.0f * LO_RMS);
+    }
+    CHECK(s.gain != 0.0f && fabsf(s.gain / gain - 1.0f) < 0.002f);
+}
+
+/* Loud playing first, with the pad on: the gain must not be measured from an overloaded channel. */
+static void test_pad_on_measures_no_overloaded_samples(void) {
+    printf("input pad on, loud playing first: the gain is still measured right\n");
+    const float pad = 1.0f / IK129_PAD_PRE, gain = 10.95f, preamp = 1.12f;
+    ik129_dualgain_t s;
+    ik129_dualgain_reset(&s);
+    s.hdr.pre_pad = IK129_PAD_PRE;
+    g_rng = 12345u;
+    for (int n = 0; n < 6 * FS; n++) {
+        const float t = 2.0f * 3.14159265f * (float)(n % FS) / (float)FS;
+        const float peak = (n < 3 * FS ? 1.41f : 0.4f) / gain;
+        const float x = peak * (0.5f * sinf(110.0f * t) + 0.3f * sinf(165.0f * t) + 0.2f * sinf(220.0f * t));
+        float over = gain * x;
+        over = over > preamp ? preamp : (over < -preamp ? -preamp : over);
+        (void)ik129_dualgain_step(&s, clip1(x * pad + noise(LO_RMS)), clip1(over * pad + noise(HI_RMS)));
+    }
+    CHECK(s.gain != 0.0f && fabsf(s.gain / gain - 1.0f) < 0.002f);
+}
+
 int main(void) {
     run(10.949f);   /* +20.8 dB, measured on a Pedal without 0x2C */
     run(6.683f);    /* +16.5 dB */
     test_hard_playing_calibrates_too();
     test_mismatch_keeps_low_gain();
     test_holdoff_after_calibration();
+    test_pad_on_measures_no_overloaded_samples();
+    test_pad_on_keeps_an_overloaded_preamp_out(1.0f);
+    test_pad_on_keeps_an_overloaded_preamp_out(1.5f);
+    test_pad_on_keeps_an_overloaded_preamp_out(3.0f);
     if (g_failed) return 1;
     printf("test_ik129_dualgain: OK\n");
     return 0;

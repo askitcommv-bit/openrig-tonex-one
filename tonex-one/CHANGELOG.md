@@ -2,6 +2,16 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.1] - 2026-12-25
+
+Test build with firmware **v1.4.17**, for the ToneX One and the full-size TONEX Pedal.
+
+### Fixed
+- **The Input Pad no longer distorts medium playing** with a hot guitar. With the pad on, the pedal judged how hard you play by the quieter level behind the pad, and kept using its sensitive input while that was already overloaded. (prog n roll on The Gear Forum)
+
+### New on the full-size TONEX Pedal
+- **Everything v1.6.2 brought to the ToneX One:** preset changes, blocks and knobs without clicks, Twin Echo, every slider on MIDI, and the footswitch options.
+
 ## [v1.6.2] - 2026-12-24 (Bundled Firmware v1.4.16 for the ToneX One, v1.4.14 for the TONEX Pedal)
 
 Everything since v1.6.0 (bundled firmware v1.4.14). v1.6.1 was a local test build and was not published.
