@@ -27,6 +27,7 @@ typedef struct {
     float    in_level;
     float    gain;     /* smoothed playback gain (Play <-> Mute & Level changes only) */
     uint32_t start;    /* frame index in the pool */
+    uint32_t max_end;  /* exclusive frame ceiling of the allocated pool gap */
     uint32_t length;   /* frames */
     uint32_t pos;
     uint32_t close_at; /* non-zero: keep recording until this length */
@@ -228,7 +229,7 @@ static void set_in_level(int i, uint8_t cc) {
     g_loop[i].in_level = (float)(cc & 0x7Fu) * (1.0f / 127.0f);
 }
 
-static void press_selected(void);
+COLD_TEXT static void press_selected(void);
 
 /* Leaving a loop that is still recording closes it first, exactly as a stomp press would (it
  * starts playing on the cycle grid), so a loop never keeps recording once it isn't selected.
@@ -328,12 +329,13 @@ COLD_TEXT void looper_sel_knob(float pos) {
     if (v >= 0.0f) set_level_f(i, v);
 }
 
-static uint32_t round_cycle(uint32_t n) {
+COLD_TEXT static uint32_t round_cycle(uint32_t n) {
     if (g_cycle == 0u) return n < 48u ? 48u : n;
     uint32_t q = (n + g_cycle / 2u) / g_cycle;
     if (q < 1u) q = 1u;
     uint32_t frames = q * g_cycle;
-    uint32_t room = g_pool_frames - g_loop[g_sel].start;
+    uint32_t end = g_loop[g_sel].max_end ? g_loop[g_sel].max_end : g_pool_frames;
+    uint32_t room = (end > g_loop[g_sel].start) ? (end - g_loop[g_sel].start) : 0u;
     if (frames > room) {
         frames = (room / g_cycle) * g_cycle;
         if (frames < g_cycle) frames = 0;
@@ -442,16 +444,75 @@ COLD_TEXT static void loop_fresh(int i) {
     }
 }
 
-static void start_rec(int i) {
+/* Select the largest free contiguous frame gap in [0, g_pool_frames) not occupied by other loops.
+ * Prevents monotonic SDRAM pool fragmentation when loops are repeatedly cleared and re-recorded. */
+COLD_TEXT static void looper_find_gap(int skip_i, uint32_t *out_start, uint32_t *out_end) {
+    uint32_t seg_s[LOOP_N], seg_e[LOOP_N];
+    int n = 0;
+    uint32_t pm = irq_save();
+    for (int k = 0; k < LOOP_N; k++) {
+        if (k == skip_i) continue;
+        uint8_t st = g_loop[k].state;
+        uint32_t len = g_loop[k].length;
+        if (st == LOOP_EMPTY || (st != LOOP_REC && len == 0u)) continue;
+        uint32_t s = g_loop[k].start;
+        uint32_t e;
+        if (st == LOOP_REC) {
+            uint32_t limit = g_loop[k].max_end ? g_loop[k].max_end : g_pool_frames;
+            if (limit > g_pool_frames) limit = g_pool_frames;
+            if (g_loop[k].close_at > 0u) {
+                uint32_t want = (g_loop[k].close_at > len) ? g_loop[k].close_at : len;
+                uint32_t room = (limit > s) ? (limit - s) : 0u;
+                e = (want >= room) ? limit : (s + want);
+            } else {
+                e = limit;
+            }
+        } else {
+            uint32_t room = (g_pool_frames > s) ? (g_pool_frames - s) : 0u;
+            e = (len >= room) ? g_pool_frames : (s + len);
+        }
+        if (e > g_pool_frames) e = g_pool_frames;
+        if (e <= s) continue;
+        int j = n++;
+        while (j > 0 && seg_s[j - 1] > s) {
+            seg_s[j] = seg_s[j - 1];
+            seg_e[j] = seg_e[j - 1];
+            j--;
+        }
+        seg_s[j] = s;
+        seg_e[j] = e;
+    }
+    irq_restore(pm);
+    uint32_t best_s = 0u, best_e = 0u, cur = 0u;
+    for (int k = 0; k < n; k++) {
+        if (seg_s[k] > cur && (seg_s[k] - cur) > (best_e - best_s)) {
+            best_s = cur;
+            best_e = seg_s[k];
+        }
+        if (seg_e[k] > cur) cur = seg_e[k];
+    }
+    if (g_pool_frames > cur && (g_pool_frames - cur) > (best_e - best_s)) {
+        best_s = cur;
+        best_e = g_pool_frames;
+    }
+    *out_start = best_s;
+    *out_end = best_e;
+}
+
+COLD_TEXT static void start_rec(int i) {
     loop_t *L = &g_loop[i];
-    if (g_used >= g_pool_frames) return;
+    uint32_t gap_s = 0u, gap_e = 0u;
+    looper_find_gap(i, &gap_s, &gap_e);
+    uint32_t min_gap = g_cycle ? g_cycle : 48u;
+    if (gap_e <= gap_s || (gap_e - gap_s) < min_gap) return;
     loop_fresh(i);
     uint32_t pm = irq_save();
     /* Its first frame is the next one: the cycle's top is that many frames in. */
     L->top = g_cycle ? (g_cycle - (g_cph + 1u) % g_cycle) % g_cycle : 0u;
     L->xf_n = 0;
     L->state = LOOP_REC;
-    L->start = g_used;
+    L->start = gap_s;
+    L->max_end = gap_e;
     L->length = 0;
     L->pos = 0;
     L->close_at = 0;
@@ -466,8 +527,11 @@ static void finish_rec(int i, uint32_t length) {
     loop_t *L = &g_loop[i];
     if (length < 48u) {
         uint32_t pm = irq_save();
+        if (L->state != LOOP_REC) { irq_restore(pm); return; }
         L->state = LOOP_EMPTY;
+        L->max_end = 0;
         L->length = 0;
+        L->close_at = 0;
         L->tail_xfd = 0;
         L->tail_xfd_len = 0;
         L->peak = 0.0f;
@@ -482,6 +546,7 @@ static void finish_rec(int i, uint32_t length) {
     /* Atomically close recording against the 48 kHz SAI1 audio ISR so L->pos, L->length,
      * and L->tail_xfd_len are always 100% in sync when playback begins on frame 0! */
     uint32_t pm = irq_save();
+    if (L->state != LOOP_REC) { irq_restore(pm); return; }
     uint32_t recorded = L->length;
     L->length = length;
     /* A take trimmed back to the cycle grid (a late press) has run on past its end: it goes on
@@ -541,7 +606,7 @@ COLD_TEXT static void play_all(void) {
     restart_all();
 }
 
-static void press_selected(void) {
+COLD_TEXT static void press_selected(void) {
     if (!g_ready) return;
     if (g_sel == SEL_ALL) { /* stop them all, or start them all */
         if (any_playing()) stop_everything();
@@ -552,15 +617,27 @@ static void press_selected(void) {
     if (L->state == LOOP_EMPTY) {
         start_rec(g_sel);
     } else if (L->state == LOOP_REC) {
-        uint32_t target = round_cycle(L->length);
-        if (target == 0u) {
-            L->state = LOOP_EMPTY;
-            reclaim_if_all_empty();
-        } else if (L->length >= target) {
-            finish_rec(g_sel, target);
-        } else {
-            L->close_at = target;
+        uint32_t pm = irq_save();
+        uint32_t target = 0u;
+        int do_finish = 0, do_reclaim = 0;
+        if (L->state == LOOP_REC) {
+            target = round_cycle(L->length);
+            if (target == 0u) {
+                L->state = LOOP_EMPTY;
+                L->max_end = 0;
+                L->length = 0;
+                L->close_at = 0;
+                do_reclaim = 1;
+            } else if (L->length >= target) {
+                do_finish = 1;
+            } else {
+                L->close_at = target;
+                L->max_end = L->start + target;
+            }
         }
+        irq_restore(pm);
+        if (do_finish) finish_rec(g_sel, target);
+        else if (do_reclaim) reclaim_if_all_empty();
     } else if (L->state == LOOP_PLAY) {
         L->state = LOOP_MUTE;
     } else if (L->state == LOOP_MUTE) {
@@ -572,10 +649,17 @@ static void undo_press(void) {
     if (g_sel == SEL_ALL) return;
     loop_t *L = &g_loop[g_sel];
     if (g_from == LOOP_EMPTY && L->state == LOOP_REC) {
-        L->state = LOOP_EMPTY;
-        L->length = 0;
-        L->close_at = 0;
-        reclaim_if_all_empty();
+        uint32_t pm = irq_save();
+        int cleared = 0;
+        if (L->state == LOOP_REC) {
+            L->state = LOOP_EMPTY;
+            L->max_end = 0;
+            L->length = 0;
+            L->close_at = 0;
+            cleared = 1;
+        }
+        irq_restore(pm);
+        if (cleared) reclaim_if_all_empty();
     } else if (g_from == LOOP_PLAY && L->state == LOOP_MUTE) {
         L->state = LOOP_PLAY;
     } else if (g_from == LOOP_MUTE && L->state == LOOP_PLAY) {
@@ -590,8 +674,9 @@ COLD_TEXT static void clear_loop(int i) {
     }
     if (i < 0 || i >= LOOP_N) return;
     loop_t *L = &g_loop[i];
+    uint32_t pm = irq_save();
     L->state = LOOP_EMPTY;
-    loop_fresh(i);
+    L->max_end = 0;
     L->length = 0;
     L->pos = 0;
     L->close_at = 0;
@@ -601,11 +686,13 @@ COLD_TEXT static void clear_loop(int i) {
     L->gain = 0.0f;
     L->peak = 0.0f;
     uint32_t top = 0;
-    for (int i = 0; i < LOOP_N; i++) {
-        if (g_loop[i].state != LOOP_EMPTY && g_loop[i].start + g_loop[i].length > top)
-            top = g_loop[i].start + g_loop[i].length;
+    for (int k = 0; k < LOOP_N; k++) {
+        if (g_loop[k].state != LOOP_EMPTY && g_loop[k].start + g_loop[k].length > top)
+            top = g_loop[k].start + g_loop[k].length;
     }
     g_used = top;
+    irq_restore(pm);
+    loop_fresh(i);
     reclaim_if_all_empty();
 }
 
@@ -647,7 +734,7 @@ COLD_TEXT static void restart_all(void) {
     irq_restore(pm);
 }
 
-static void press_now(void) {
+COLD_TEXT static void press_now(void) {
     g_defer = 0;
     if (g_restart) {
         restart_all();
@@ -671,10 +758,17 @@ COLD_TEXT static void stop_one(int i) {
             if (g_loop[i].tail_xfd_len > 0u) seam_cut(&g_loop[i]);
             g_loop[i].state = LOOP_MUTE;
         } else {
-            L->state = LOOP_EMPTY;
-            L->length = 0;
-            L->close_at = 0;
-            reclaim_if_all_empty();
+            uint32_t pm = irq_save();
+            int cleared = 0;
+            if (L->state == LOOP_REC) {
+                L->state = LOOP_EMPTY;
+                L->max_end = 0;
+                L->length = 0;
+                L->close_at = 0;
+                cleared = 1;
+            }
+            irq_restore(pm);
+            if (cleared) reclaim_if_all_empty();
         }
     } else if (L->state == LOOP_PLAY) {
         L->state = LOOP_MUTE;
@@ -891,7 +985,11 @@ COLD_TEXT void looper_send_state(void) {
     int k = 0;
     msg[k++] = 0xF0; msg[k++] = 0x7D; msg[k++] = 0x4E; msg[k++] = 0x32; msg[k++] = 0x5C;
     msg[k++] = g_sel & 3u;
-    uint32_t pct = g_pool_frames ? (g_used * 100u) / g_pool_frames : 0u;
+    uint32_t active = 0u;
+    for (int i = 0; i < LOOP_N; i++) {
+        if (g_loop[i].state != LOOP_EMPTY) active += g_loop[i].length;
+    }
+    uint32_t pct = g_pool_frames ? (active * 100u) / g_pool_frames : 0u;
     if (pct > 127u) pct = 127u;
     msg[k++] = (uint8_t)pct;
     msg[k++] = g_restart;
@@ -954,14 +1052,19 @@ void looper_sample(float *l, float *r) {
             if (pr > p_rec) p_rec = pr;
             if (p_rec > L->peak) L->peak = p_rec;
 
-            if (L->start + L->length < g_pool_frames) {
+            if (L->close_at && L->length >= L->close_at) {
+                finish_rec(i, L->close_at);
+                continue;
+            }
+            uint32_t limit = L->max_end ? L->max_end : g_pool_frames;
+            if (L->start + L->length < limit) {
                 uint32_t p = L->start + L->length;
                 g_pool[p * 2u]      = looper_q15(rl);
                 g_pool[p * 2u + 1u] = looper_q15(rr);
                 L->length++;
             }
             if (L->close_at && L->length >= L->close_at) finish_rec(i, L->close_at);
-            else if (L->start + L->length >= g_pool_frames) {
+            else if (L->start + L->length >= limit) {
                 uint32_t n = L->length;
                 if (g_cycle) n = (n / g_cycle) * g_cycle;
                 finish_rec(i, n);
