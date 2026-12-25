@@ -621,7 +621,7 @@ pub fn preset(item: &PackItem, path: &Path, cal_fw: bool, level: tonex::LevelRef
     p.chain_order = DEFAULT_CHAIN_ORDER;
     for fx in effects(item) {
         if let Some(i) = fx.index() {
-            p.fx[i] = TonexFxBlock { enabled: true, model: fx.model & 7, p: fx.p.map(|v| v & 0x7F) };
+            p.fx[i] = TonexFxBlock { enabled: true, model: tonex::fx_encode_model(i, i, fx.model), p: fx.p.map(|v| v & 0x7F) };
         }
     }
     p.notes = format!("{FULL_RIG_NOTE}\n{}", credit(item, path));
@@ -843,13 +843,12 @@ mod tests {
         };
         let run = |inst: &mut Install| -> Decision {
             inst.read_in_background(None, true, level);
-            for _ in 0..500 {
-                if let Some(d) = inst.poll() {
-                    return d;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            panic!("the worker never answered");
+            let mut answer = None;
+            crate::eventually("the worker answers", || {
+                answer = inst.poll();
+                answer.is_some()
+            });
+            answer.expect("eventually waited for it")
         };
 
         let files = stage(true);

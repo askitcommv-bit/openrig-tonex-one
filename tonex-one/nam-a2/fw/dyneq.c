@@ -52,17 +52,13 @@ EXT_ITCM static void dq_sin_cos(float w, float *out_s, float *out_c) {
     *out_c = sign_c * (1.0f + x2 * (-0.5f + x2 * (0.04166667f + x2 * (-0.00138889f + x2 * 0.00002480f))));
 }
 
-/* Same map as eq_cc_to_db in fx.c: -12 .. +12 dB, 64 = 0.0 */
-static inline float dq_cc_db12(uint8_t cc) {
-    uint8_t v = cc & 0x7Fu;
-    if (v == 64u) return 0.0f;
-    return (v < 64u) ? ((float)((int)v - 64) * (12.0f / 64.0f)) : ((float)((int)v - 64) * (12.0f / 63.0f));
+/* Same map as eq_cc_to_db in fx.c: -12 .. +12 dB, 64 = 0.0. `k` is 0..127, a turned knob between two
+ * whole values too (fx_run.h). */
+static inline float dq_cc_db12(float k) {
+    const float d = k - 64.0f;
+    return d * ((d < 0.0f) ? (12.0f / 64.0f) : (12.0f / 63.0f));
 }
-static inline float dq_cc_db24(uint8_t cc) {
-    uint8_t v = cc & 0x7Fu;
-    if (v == 64u) return 0.0f;
-    return (v < 64u) ? ((float)((int)v - 64) * (24.0f / 64.0f)) : ((float)((int)v - 64) * (24.0f / 63.0f));
-}
+static inline float dq_cc_db24(float k) { return 2.0f * dq_cc_db12(k); }
 
 void dyneq_cfg_default(dyneq_cfg_t *c) {
     static const dyneq_band_t k_def[DYNEQ_BANDS] = {
@@ -141,8 +137,8 @@ EXT_ITCM static void dq_update_coeffs(int slot_idx) {
     for (unsigned k = 0; k < DYNEQ_BANDS; k++) {
         const dyneq_band_t *s = &g_dq_cfg[slot_idx].band[k];
         dq_coef_t *c = &g_dq_co[slot_idx * DYNEQ_BANDS + k];
-        c->static_db = dq_cc_db12(s->gain_cc);
-        c->range_db  = dq_cc_db24(s->range_cc);
+        c->static_db = dq_cc_db12((float)s->gain_cc);
+        c->range_db  = dq_cc_db24((float)s->range_cc);
         c->active = ((s->flags & DYNEQ_BAND_ON) != 0u && (c->static_db != 0.0f || c->range_db != 0.0f)) ? 1u : 0u;
         c->thr_db  = -60.0f + (float)s->thr_cc * (60.0f / 127.0f);
         c->knee_db = 1.0f + 0.5f * (float)((s->flags >> DYNEQ_KNEE_SH) & 0x3Fu);
@@ -165,14 +161,14 @@ EXT_ITCM static void dq_update_coeffs(int slot_idx) {
     }
 }
 
-EXT_ITCM void dyneq_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+EXT_ITCM void dyneq_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_dq_co || slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     if (g_dq_dirty & (1u << slot_idx)) dq_update_coeffs(slot_idx);
 
     dq_slot_t *st = &g_dq_st[slot_idx];
-    const float amount = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
-    const float thr_off = dq_cc_db12(b->p[2]);
-    const float trim_db = dq_cc_db12(b->p[1]);
+    const float amount = b->k[0] * (1.0f / 127.0f);
+    const float thr_off = dq_cc_db12(b->k[2]);
+    const float trim_db = dq_cc_db12(b->k[1]);
     const float lvl_new = (f_abs(trim_db) < 0.05f) ? 1.0f : db_to_lin_approx(trim_db);
 
     float dl[DSP_BLOCK_SIZE], dr[DSP_BLOCK_SIZE];

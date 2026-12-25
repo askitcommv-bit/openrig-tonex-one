@@ -3,6 +3,7 @@
 #include "board.h"
 #include "cold.h"
 #include "dsp.h"
+#include "fs_opts.h"
 #include "ik125_tuner_text.h"
 #include "knob_pickup.h"
 #include "looper.h"
@@ -60,6 +61,7 @@ static uint16_t            g_btn_hold[IK125_NUM_BTNS];
 static uint8_t             g_btn_consumed[IK125_NUM_BTNS];
 static uint8_t             g_fs_chord_active   = 0u;
 static uint8_t             g_fs_chord_cd       = 0u;
+static fs_ik129_pend_t     g_fs_press_pend     = { 0xFFu, 0u };
 static uint8_t             g_prev_hw_fsb       = 0u;
 
 static uint8_t             g_bank              = 0u;
@@ -630,6 +632,39 @@ COLD_TEXT static void set_tuner_on(int on) {
     if (on) g_host.send_tuner_sysex();
 }
 
+COLD_TEXT static void ik125_activate_fs(dsp_state_t *st, uint8_t idx) {
+    uint8_t target_bank = g_bank_preview ? g_bank : (uint8_t)(st->active_slot / 3u);
+    uint8_t slot = (uint8_t)(target_bank * 3u + idx);
+    if (slot < DSP_NUM_SLOTS && dsp_slot_is_valid((int)slot)) {
+        if (slot == st->active_slot) {
+            int was_preview = (g_bank_preview != 0u);
+            g_bank_preview = 0u;
+            g_bank_preview_t = 0u;
+            if (was_preview && fs_active_action_sanitize(st->fs_active_action) != FS_ACTIVE_RELOAD) {
+                g_overlay_ticks = 0u;
+                return;
+            }
+            int dec = fs_ik129_active_decision(st->fs_active_action, st->bypass);
+            if (dec == FS_ACTIVE_DEC_TOGGLE_BYPASS || dec == FS_ACTIVE_DEC_UNBYPASS) {
+                toggle_bypass(st);
+            } else if (dec == FS_ACTIVE_DEC_RELOAD) {
+                g_edit_ticks = 0u;
+                g_param_enc_accel.valid = 0u;
+                knob_pickup_unlatch_all(g_pickup, IK125_NUM_KNOBS);
+                if (g_host.reload_slot_and_notify) g_host.reload_slot_and_notify((int)slot);
+                else g_host.select_slot_and_notify((int)slot);
+                set_overlay("RELOAD  ", 80u);
+            }
+        } else {
+            g_bank_preview = 0u;
+            g_bank_preview_t = 0u;
+            g_host.select_slot_and_notify((int)slot);
+        }
+    } else {
+        set_overlay(" EMPTY  ", 100u);
+    }
+}
+
 COLD_TEXT static void ik125_panel_ui_init_cold(const pedal_ui_host_t *host) {
     g_host = *host;
     g_ui_inited      = 1u;
@@ -648,6 +683,7 @@ COLD_TEXT static void ik125_panel_ui_init_cold(const pedal_ui_host_t *host) {
     g_boot_text_ticks = IK125_BOOT_TEXT_TICKS;
     g_fs_chord_active = 0u;
     g_fs_chord_cd     = 0u;
+    fs_ik129_pend_reset(&g_fs_press_pend);
     g_prev_hw_fsb    = 0u;
     for (unsigned i = 0u; i < IK125_NUM_KNOBS; i++) {
         g_prev_knobs[i]  = 0.5f;
@@ -1072,16 +1108,19 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
     int fs_a = (cur_btns[IK125_BTN_FS_A] == 0u);
     int fs_b = (cur_btns[IK125_BTN_FS_B] == 0u);
     int fs_c = (cur_btns[IK125_BTN_FS_C] == 0u);
-    int chord_ab = fs_a && fs_b && !fs_c;
-    int chord_bc = fs_b && fs_c && !fs_a;
+    int chord_ab = fs_a && fs_b && !fs_c && !g_btn_consumed[IK125_BTN_FS_A] && !g_btn_consumed[IK125_BTN_FS_B];
+    int chord_bc = fs_b && fs_c && !fs_a && !g_btn_consumed[IK125_BTN_FS_B] && !g_btn_consumed[IK125_BTN_FS_C];
+    int chords_ok = fs_ik129_chords_enabled(st->fs_trigger_mode, st->stomp_mode);
+    int chord_fired = 0;
 
-    if (chord_ab || chord_bc) {
+    if (chords_ok && (chord_ab || chord_bc)) {
         if (fs_a) g_btn_consumed[IK125_BTN_FS_A] = 1u;
         if (fs_b) g_btn_consumed[IK125_BTN_FS_B] = 1u;
         if (fs_c) g_btn_consumed[IK125_BTN_FS_C] = 1u;
         if (!g_fs_chord_active && g_fs_chord_cd == 0u) {
             g_fs_chord_active = 1u;
             g_fs_chord_cd     = 20u; /* 200 ms bounce guard */
+            chord_fired       = 1;
             if (tuner_state()->active) {
                 set_tuner_on(0);
             } else if (chord_ab) {
@@ -1094,8 +1133,34 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                 step_bank(+1);
             }
         }
-    } else if (!fs_a && !fs_b && !fs_c) {
+    } else if (!chords_ok || (!fs_a && !fs_b && !fs_c)) {
         g_fs_chord_active = 0u;
+    }
+
+    {
+        uint8_t cur_fs_mask = (uint8_t)((fs_a ? 1u : 0u) | (fs_b ? 2u : 0u) | (fs_c ? 4u : 0u));
+        uint8_t prev_fs_mask = (uint8_t)(((g_prev_btns[IK125_BTN_FS_A] == 0u) ? 1u : 0u) |
+                                         ((g_prev_btns[IK125_BTN_FS_B] == 0u) ? 2u : 0u) |
+                                         ((g_prev_btns[IK125_BTN_FS_C] == 0u) ? 4u : 0u));
+        uint8_t consumed_fs_mask = (uint8_t)((g_btn_consumed[IK125_BTN_FS_A] ? 1u : 0u) |
+                                             (g_btn_consumed[IK125_BTN_FS_B] ? 2u : 0u) |
+                                             (g_btn_consumed[IK125_BTN_FS_C] ? 4u : 0u));
+        uint8_t press_consume = 0u;
+        int press_fire = fs_ik129_press_step(&g_fs_press_pend, cur_fs_mask, prev_fs_mask,
+                                             consumed_fs_mask, st->fs_trigger_mode, st->stomp_mode,
+                                             tuner_state()->active, g_fs_chord_active,
+                                             chord_fired, &press_consume);
+        for (unsigned k = 0u; k < 3u; k++) {
+            if (press_consume & (1u << k)) g_btn_consumed[IK125_BTN_FS_A + k] = 1u;
+        }
+        if (press_fire >= 0) {
+            if (tuner_state()->active) {
+                set_tuner_on(0);
+                g_fs_chord_active = 1u; /* ignore skewed second switch until all FS release */
+            } else {
+                ik125_activate_fs(st, (uint8_t)press_fire);
+            }
+        }
     }
 
     for (unsigned i = 0u; i < IK125_NUM_BTNS; i++) {
@@ -1151,7 +1216,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                             char cl[9] = { 'C', 'L', 'R', ' ', 'L', (char)('1' + loop_idx), ' ', ' ', '\0' };
                             set_overlay(cl, 120u);
                         }
-                    } else if (g_btn_hold[i] == 120u) {
+                    } else if (fs_ik129_holds_enabled(st->fs_trigger_mode, st->stomp_mode) && g_btn_hold[i] == 120u) {
                         g_btn_consumed[i] = 1u;
                         if (i == IK125_BTN_FS_C) {
                             set_tuner_on(!tuner_state()->active);
@@ -1198,21 +1263,8 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                 } else if (i >= IK125_BTN_FS_A && i <= IK125_BTN_FS_C) {
                     if (tuner_state()->active) {
                         set_tuner_on(0);
-                    } else if (st->stomp_mode != 3u) {
-                        uint8_t idx = (uint8_t)(i - IK125_BTN_FS_A);
-                        uint8_t target_bank = g_bank_preview ? g_bank : (uint8_t)(st->active_slot / 3u);
-                        uint8_t slot = (uint8_t)(target_bank * 3u + idx);
-                        if (slot < DSP_NUM_SLOTS && dsp_slot_is_valid((int)slot)) {
-                            if (!g_bank_preview && slot == st->active_slot) {
-                                toggle_bypass(st);
-                            } else {
-                                g_bank_preview = 0u;
-                                g_bank_preview_t = 0u;
-                                g_host.select_slot_and_notify((int)slot);
-                            }
-                        } else {
-                            set_overlay(" EMPTY  ", 100u);
-                        }
+                    } else if (st->stomp_mode != 3u && st->fs_trigger_mode == FS_TRIG_RELEASE) {
+                        ik125_activate_fs(st, (uint8_t)(i - IK125_BTN_FS_A));
                     }
                 }
             }

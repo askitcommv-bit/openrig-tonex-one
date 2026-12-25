@@ -11,6 +11,9 @@
 #include "../fx.c"
 #include "../fx_plate.c" /* fx.c's ITCM section reaches the Studio Plate / Cloud tank */
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
+int cold_code_ready(void) { return 0; } /* no cold image on the PC: fx.c leaves fx_v16 alone */
 
 int g_ext_itcm = 0;     /* cold.h: the cold blob's ITCM part (no Studio Plate / Cloud here) */
 
@@ -44,7 +47,7 @@ static void run(const fx_block_t *b, const float *x, float *wet, int n) {
     float l[48], r[48];
     for (int o = 0; o < n; o += 48) {
         for (int i = 0; i < 48; i++) l[i] = r[i] = x[o + i];
-        fx_process_delay_trails(0, l, r, b, 1);
+        fx_process_delay_trails(0, l, r, still(b), 1);
         for (int i = 0; i < 48; i++) wet[o + i] = l[i] - x[o + i];
     }
 }
@@ -65,7 +68,7 @@ static void test_full_time_is_one_second_and_fits(void) {
     CHECK(fabsf(dly_time_ms(&lo) - 20.0f) < 0.01f);
     CHECK(fabsf(dly_time_ms(&hi) - 1000.0f) < 0.01f);
     CHECK(fx_delay_need(&hi, 0) <= DELAY_SDRAM_SAMPLES);
-    CHECK(g_dly[0].len == fx_delay_need(&hi, 0)); /* not cut short: every chunk plays 1 s */
+    CHECK(g_dly[0].len >= fx_delay_need(&hi, 0)); /* not cut short: every chunk plays 1 s */
 }
 
 static void test_a_rising_input_comes_back_falling(void) {

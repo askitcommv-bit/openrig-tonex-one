@@ -13,6 +13,9 @@
 #include "../fx.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
+int cold_code_ready(void) { return 0; } /* no cold image on the PC: fx.c leaves fx_v16 alone */
 
 int g_ext_itcm = 1;
 int sdram_ok(void) { return 0; }
@@ -40,7 +43,7 @@ static void run(fx_block_t *b, int blocks, float *out) {
     float l[48], r[48];
     for (int k = 0; k < blocks; k++) {
         for (int i = 0; i < 48; i++) l[i] = r[i] = 0.4f * sinf(6.2831853f * 220.0f * (float)(g_t + i) / 48000.0f);
-        fx_process_pitch(7, INST, l, r, b);
+        fx_process_pitch(7, INST, l, r, still(b));
         if (out) memcpy(out + k * 48, l, sizeof(l));
         g_t += 48;
     }
@@ -92,7 +95,7 @@ static void test_glides_up_and_back_down(void) {
     float l[48], r[48];
     for (int i = 0; i < 48; i++) l[i] = r[i] = 0.4f * sinf(6.2831853f * 220.0f * (float)(g_t + i) / 48000.0f);
     float d0 = l[5];
-    fx_process_pitch(7, INST, l, r, &b);
+    fx_process_pitch(7, INST, l, r, still(&b));
     CHECK(l[5] == d0);
     free(y);
 }
@@ -125,12 +128,12 @@ static void test_old_audio_is_never_heard(void) {
     float l[48], r[48], pk = 0.0f;
     for (int k = 0; k < 200; k++) {
         memset(l, 0, sizeof(l)); memset(r, 0, sizeof(r));
-        fx_process_pitch(7, INST, l, r, &b);
+        fx_process_pitch(7, INST, l, r, still(&b));
     }
     b.enabled = 1u;
     for (int k = 0; k < 100; k++) {
         memset(l, 0, sizeof(l)); memset(r, 0, sizeof(r));
-        fx_process_pitch(7, INST, l, r, &b);
+        fx_process_pitch(7, INST, l, r, still(&b));
         for (int i = 0; i < 48; i++) if (fabsf(l[i]) > pk) pk = fabsf(l[i]);
     }
     printf("  peak with silence in: %.5f\n", pk);
@@ -144,7 +147,7 @@ static void test_without_the_itcm_part_it_plays_dry(void) {
     fx_block_t b = { 1u, 7u, { interval(12), 10u, 10u, 127u } };
     float l[48], r[48];
     for (int i = 0; i < 48; i++) l[i] = r[i] = 0.1f * (float)i;
-    fx_process_pitch(7, INST, l, r, &b);
+    fx_process_pitch(7, INST, l, r, still(&b));
     for (int i = 0; i < 48; i++) CHECK(l[i] == 0.1f * (float)i);
     CHECK(!g_pitch[INST].glide_active);
     g_ext_itcm = 1;

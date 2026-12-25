@@ -22,7 +22,7 @@ pub enum Change {
     Lane { uid: u32, saved: Lane },
     /// Same blocks, different order.
     Order,
-    /// Wet cuts, kill dry, EQ bands or cuts, cab mics.
+    /// Wet cuts, kill dry, EQ bands or cuts, cab mics, a Delay's own settings.
     Settings { uid: u32 },
     Asset { uid: u32, role: String },
 }
@@ -66,6 +66,7 @@ impl ChainBlock {
             self.eq = None;
             self.eq_cut = None;
             self.mtap = None;
+            self.twin = None;
             self.sync = None;
             self.cab_mic = None;
             self.assets.clear();
@@ -83,6 +84,12 @@ impl ChainBlock {
         *self = src.clone();
         (self.uid, self.lane, self.enabled) = keep;
     }
+}
+
+/// What a Twin Echo's own settings play; `None` for every other model, which may keep them but has no use for them.
+fn twin_plays(b: &ChainBlock) -> Option<(u8, u8, u8)> {
+    let t = b.twin.unwrap_or_default();
+    (b.model == "delay.twin").then(|| (t.rate(), t.sat(), t.spacing()))
 }
 
 fn lane_rank(l: Lane) -> u8 {
@@ -197,7 +204,7 @@ impl Chain {
             if b.lane != s.lane && self.split.enabled {
                 out.push(Change::Lane { uid: b.uid, saved: s.lane });
             }
-            if b.tone != s.tone || b.eq != s.eq || b.eq_cut != s.eq_cut || b.cab_mic != s.cab_mic || b.mtap != s.mtap || b.sync != s.sync {
+            if b.tone != s.tone || b.eq != s.eq || b.eq_cut != s.eq_cut || b.cab_mic != s.cab_mic || b.mtap != s.mtap || twin_plays(b) != twin_plays(s) || b.sync != s.sync {
                 out.push(Change::Settings { uid: b.uid });
             }
             for a in &b.assets {
@@ -318,6 +325,26 @@ mod tests {
         assert_eq!(c.blocks[0].p, [5, 6, 7, 8]);
         c.set_model(1, "drive2.rc_booster", [40, 64, 64, 64]);
         assert_eq!(c.blocks[0].p, [40, 64, 64, 64]);
+    }
+
+    #[test]
+    fn the_twin_echos_settings_stay_within_delay_and_count_as_a_change() {
+        use crate::dsp::twin::{TwinCfg, RATE_DEFAULT, SAT_DEFAULT};
+        let mut c = chain(&["delay.twin"]);
+        let saved = c.clone();
+        c.blocks[0].twin = Some(TwinCfg { rate: RATE_DEFAULT, sat: SAT_DEFAULT, spacing: 90 });
+        assert_eq!(c.changes(&saved), [], "the defaults written out are the same sound");
+        c.blocks[0].twin = Some(TwinCfg { spacing: 2, ..Default::default() });
+        assert_eq!(c.changes(&saved), [Change::Settings { uid: 1 }]);
+        // another Delay keeps them, but doesn't play them
+        let reverse = chain(&["delay.reverse"]);
+        let mut kept = reverse.clone();
+        kept.blocks[0].twin = c.blocks[0].twin;
+        assert_eq!(kept.changes(&reverse), []);
+        c.set_model(1, "delay.tape", [9; 4]);
+        assert!(c.blocks[0].twin.is_some(), "still there when Twin Echo comes back");
+        c.set_model(1, "reverb.hall", [9; 4]);
+        assert!(c.blocks[0].twin.is_none());
     }
 
     #[test]

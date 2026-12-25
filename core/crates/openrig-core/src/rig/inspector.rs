@@ -33,8 +33,10 @@ struct ScrollAnchor {
     view_y: f32,
 }
 
-/// Draws every visible card in signal order. `scroll_to_selected` is cleared once the selected
-/// card has been scrolled into view.
+/// Draws every visible card in signal order. `scroll_to_selected`: a tile was clicked; its card is
+/// shown, also when "Active Only" would hide it, and scrolled into view, which clears this.
+/// `view.selected` must be the clicked tile already: an app that selects while it draws the flow
+/// has to update the view before it draws this.
 ///
 /// Scroll anchoring: the selected card (or, when it is off screen, the top card in view) keeps
 /// its place on screen when the cards above it change, e.g. on a preset switch where other blocks
@@ -68,7 +70,7 @@ pub fn show_inspector_stack(
         area = area.vertical_scroll_offset(y);
     }
     let keep = if filter == InspectorFilter::ActiveOnly {
-        super::flow::active_only_keep(ui.ctx(), view, "inspector")
+        super::flow::active_only_keep(ui.ctx(), view, "inspector", *scroll_to_selected)
     } else {
         super::flow::forget_active_only_keep(ui.ctx(), view, "inspector");
         None
@@ -824,14 +826,32 @@ pub fn typable_f32(
     to_value: impl Fn(f64) -> f32,
     style: impl Fn(String) -> RichText,
 ) -> bool {
+    let parse = |typed: &str| {
+        readout_number(&typed.replace(',', ".")).map(|(_, n)| to_value(n))
+    };
+    typable_f32_parse(ui, id_salt, width, value, range, fmt, parse, style)
+}
+
+/// [`typable_f32`] with its own parser for the typed text (e.g. "L 30" on a pan knob, "1.2 kHz").
+#[allow(clippy::too_many_arguments)]
+pub fn typable_f32_parse(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    fmt: impl Fn(f32) -> String,
+    parse: impl Fn(&str) -> Option<f32>,
+    style: impl Fn(String) -> RichText,
+) -> bool {
     let id = ui.id().with(id_salt).with("typable");
     let Some(typed) = typable_readout(ui, id, width, fmt(*value), &style) else {
         return false;
     };
-    let Some((_, n)) = readout_number(&typed.replace(',', ".")) else {
+    let Some(v) = parse(typed.trim()) else {
         return false;
     };
-    let v = to_value(n).clamp(*range.start(), *range.end());
+    let v = v.clamp(*range.start(), *range.end());
     let changed = v != *value;
     *value = v;
     changed
@@ -1080,6 +1100,25 @@ mod tests {
         );
         let back = frame(&ctx, &mut t, &preset_a, &mut no_scroll, sel);
         assert!((back - before).abs() < 1.0, "back to A: {before} -> {back}");
+    }
+
+    #[test]
+    fn active_only_shows_an_off_block_you_click_until_you_click_another() {
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let on = [true, false, true];
+        let (off, other) = (NodeId::Block(1), NodeId::Block(2));
+        // Selected, but not clicked: hidden (#60).
+        let shown = frame(&ctx, &mut t, &view(&on, off), &mut false, off);
+        assert!(shown.is_nan(), "an off block isn't shown by itself");
+        let mut scroll = true;
+        let shown = frame(&ctx, &mut t, &view(&on, off), &mut scroll, off);
+        assert!(shown.is_finite() && !scroll, "a click shows it");
+        let shown = frame(&ctx, &mut t, &view(&on, off), &mut scroll, off);
+        assert!(shown.is_finite(), "and it stays");
+        frame(&ctx, &mut t, &view(&on, other), &mut true, other);
+        let shown = frame(&ctx, &mut t, &view(&on, other), &mut false, off);
+        assert!(shown.is_nan(), "until another is clicked");
     }
 
     #[test]

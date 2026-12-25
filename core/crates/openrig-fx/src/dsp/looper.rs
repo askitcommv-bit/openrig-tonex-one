@@ -2753,9 +2753,9 @@ mod tests {
         let reader = h.reader();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
+        let (exported, first_export) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut out = Vec::new();
-            let mut ok = 0;
             while !stop2.load(Ordering::Relaxed) {
                 for i in 0..LOOPS {
                     match reader.export_loop(i, &mut out) {
@@ -2764,15 +2764,15 @@ mod tests {
                             if i == 0 {
                                 assert!(out == reference, "loop 1 changed under the export");
                             }
-                            ok += 1;
+                            let _ = exported.send(());
                         }
                         Err(ExportError::Busy | ExportError::Empty) => {}
                         Err(e) => panic!("{e}"),
                     }
                 }
             }
-            ok
         });
+        first_export.recv().unwrap(); // on a busy PC the thread may start late
         for k in 0..6 {
             h.send(LooperCmd::Tap(1 + (k % 2) as u8)).unwrap();
             run_sig(&mut lp, &mut f, 450);
@@ -2782,7 +2782,7 @@ mod tests {
             run_sig(&mut lp, &mut f, 30);
         }
         stop.store(true, Ordering::Relaxed);
-        assert!(worker.join().unwrap() > 0);
+        worker.join().unwrap();
     }
 
     #[test]

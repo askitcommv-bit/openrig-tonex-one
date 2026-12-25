@@ -64,7 +64,7 @@ static inline int near_ratio(float a, float b, float tol) {
     return a > 0.0f && b > 0.0f && a < b * (1.0f + tol) && b < a * (1.0f + tol);
 }
 
-COLD_TEXT void feedback_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int on) {
+COLD_TEXT void feedback_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int on) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     fb_state_t *st = &g_fb[slot_idx];
     const tuner_state_t *ts = tuner_state();
@@ -73,10 +73,10 @@ COLD_TEXT void feedback_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[D
     uint8_t sub   = fx_sub_model(b->model);
     int hold_mode = (sub & FEEDBACK_SUB_HOLD) != 0u;
     float harm    = (float)((sub & 3u) + 1u);
-    float lvl     = (float)b->p[0] * (1.0f / 127.0f);
-    float onset   = 100.0f * fast_exp2((float)b->p[1] * (5.0f / 127.0f));     /* ms */
-    float thr     = db_to_lin_approx(-12.0f - 48.0f * (float)b->p[2] * (1.0f / 127.0f));
-    float drift   = (float)b->p[3] * (1.0f / 127.0f);
+    float lvl     = b->k[0] * (1.0f / 127.0f);
+    float onset   = 100.0f * fast_exp2(b->k[1] * (5.0f / 127.0f));     /* ms */
+    float thr     = db_to_lin_approx(-12.0f - 48.0f * b->k[2] * (1.0f / 127.0f));
+    float drift   = b->k[3] * (1.0f / 127.0f);
     int held      = freeze_trigger_held();
 
     /* Levels: the clean input (string) and the signal here in the chain. A pick is a jump well

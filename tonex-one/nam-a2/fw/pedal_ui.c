@@ -1,4 +1,5 @@
 #include "pedal_ui.h"
+#include "fs_opts.h"
 #include "knob_pickup.h"
 #include "param_sysex.h"
 #include <string.h>
@@ -29,6 +30,7 @@ static uint32_t         g_stomp_hold_ticks;
 static int              g_stomp_mode_press;
 static uint8_t          g_stomp_cue;
 static uint8_t          g_hold_fast_fired; /* v1.6 Usability #2: >=250 ms hold action active/fired */
+static uint8_t          g_stomp_press_fired; /* Press-trigger mode fired tap/tuner on press edge */
 
 static int              g_prev_alt;
 static uint32_t         g_alt_hold_ticks;
@@ -152,6 +154,7 @@ void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_
     g_stomp_mode_press = 0;
     g_stomp_cue = STOMP_CUE_NONE;
     g_hold_fast_fired = 0u;
+    g_stomp_press_fired = 0u;
 
     g_prev_alt = initial_ctrl->alt_pressed;
     g_alt_hold_ticks = 0u;
@@ -307,6 +310,10 @@ static void draw_cues(int skip_leds) {
 }
 
 static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
+    /* The Cycle step that plays, when the lights show it; -1: they show the level, as in the other modes */
+    int cycle_step = (st->stomp_mode == 2u && st->ext_led_mode != 0u)
+                   ? fs_tonex_one_ext_led_step(st->ext_cycle_bank, st->ext_step, st->active_slot) : -1;
+
     if (tuner_state()->active) {
         const tuner_state_t *ts = tuner_state();
         uint8_t alt_pulse = (uint8_t)(((tick_count & 63u) < 32u) ? (tick_count & 31u) : (63u - (tick_count & 63u)));
@@ -340,8 +347,8 @@ static void draw_normal_leds(dsp_state_t *st, uint32_t tick_count) {
                 board_led_color_idx(LED_TREB, 2u);
             }
         }
-    } else if (st->stomp_mode == 2u && st->ext_led_mode != 0u) {
-        uint8_t step = st->ext_step;
+    } else if (cycle_step >= 0) {
+        uint8_t step = (uint8_t)cycle_step;
         uint8_t mask = 0u;
         uint8_t col  = st->ext_bank_colors[0];
         if (st->ext_led_mode == 1u) {
@@ -487,6 +494,59 @@ COLD_TEXT static void ui_sync_pickup(const dsp_state_t *st) {
     }
 }
 
+COLD_TEXT static void pedal_ui_run_stomp_tap(dsp_state_t *st) {
+    if (st->stomp_mode == 1u) {
+        st->bypass ^= 1u;
+        g_host.send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
+    } else if (st->stomp_mode == 4u) {
+        /* Mode 4 Pedalboard: tap cycles focused slot along chain_order (reverse if ALT layer) */
+        if (st->bypass) {
+            st->bypass = 0u;
+            g_host.send_param_report(PARAM_BYPASS, 0u);
+        } else {
+            uint8_t pos = pb_chain_pos(st, st->pb_focus);
+            uint8_t next_pos = st->alt_layer
+                ? (uint8_t)((pos + FX_NUM_BLOCKS - 1u) % FX_NUM_BLOCKS)
+                : (uint8_t)((pos + 1u) % FX_NUM_BLOCKS);
+            st->pb_focus = st->chain_order[next_pos] % FX_NUM_BLOCKS;
+            g_host.send_param_report(PARAM_PB_FOCUS, st->pb_focus);
+            g_flash_ticks[LED_ALT] = 8u;
+        }
+    } else if (st->stomp_mode == 2u) {
+        if (st->bypass) {
+            st->bypass = 0u;
+            g_host.send_param_report(PARAM_BYPASS, 0u);
+        } else if (st->ext_cycle_bank != FS_CYCLE_CUSTOM) {
+            int cand = fs_tonex_one_bank_next(st->active_slot, (uint8_t)DSP_NUM_SLOTS,
+                                              st->ext_cycle_bank, dsp_slot_is_valid);
+            if (cand >= 0) g_host.select_slot_and_notify(cand);
+        } else {
+            uint8_t cnt = (st->ext_count >= 2u && st->ext_count <= 16u) ? st->ext_count : 4u;
+            int switched = 0;
+            for (uint8_t step = 1u; step <= cnt; step++) {
+                uint8_t idx = (uint8_t)((st->ext_step + step) % cnt);
+                uint8_t cand = st->ext_slots[idx];
+                if (cand < DSP_NUM_SLOTS && dsp_slot_is_valid((int)cand)) {
+                    st->ext_step = idx;
+                    g_host.select_slot_and_notify((int)cand);
+                    switched = 1;
+                    break;
+                }
+            }
+            if (!switched) g_host.select_next_valid_slot();
+        }
+    } else {
+        if (st->bypass) {
+            st->bypass = 0u;
+            g_host.send_param_report(PARAM_BYPASS, 0u);
+        } else {
+            uint8_t target = (st->active_slot == st->ab_slot_a) ? st->ab_slot_b : st->ab_slot_a;
+            if (target < DSP_NUM_SLOTS && dsp_slot_is_valid((int)target)) g_host.select_slot_and_notify((int)target);
+            else g_host.select_next_valid_slot();
+        }
+    }
+}
+
 void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_leds) {
     dsp_state_t *st = dsp_state();
     board_controls_t eff = *raw;
@@ -594,6 +654,7 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
             g_stomp_hold_ticks = 0u;
             g_stomp_mode_press = 0;
             g_hold_fast_fired = 0u;
+            g_stomp_press_fired = 0u;
             if (!cur->alt_pressed && st->stomp_mode == 3u && !tuner_state()->active) {
                 looper_stomp_press(tick_count);
             }
@@ -602,8 +663,17 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
                 st->stomp_mode = fs_mode_next(st->stomp_mode, st->fs_mode_mask, st->fs_mode_order);
                 g_host.send_param_report(PARAM_STOMP_MODE, param_stomp_mode_value(st->stomp_mode));
                 g_alt_mode_changed = 1u;
+            } else if (st->fs_trigger_mode != FS_TRIG_RELEASE && st->stomp_mode != 3u) {
+                g_stomp_press_fired = 1u;
+                if (tuner_state()->active) {
+                    tuner_set_active(0);
+                    g_host.send_param_report(PARAM_TUNER, 0u);
+                    g_host.send_tuner_sysex();
+                } else {
+                    pedal_ui_run_stomp_tap(st);
+                }
             }
-        } else if (!g_stomp_mode_press && g_stomp_hold_ticks < 0xFFFFu) {
+        } else if (!g_stomp_mode_press && !g_stomp_press_fired && g_stomp_hold_ticks < 0xFFFFu) {
             g_stomp_hold_ticks++;
             if (st->stomp_mode == 3u && !tuner_state()->active) looper_stomp_hold(g_stomp_hold_ticks);
             /* v1.6 Usability #2: fast hold actions (>=250 ms) for Freeze(3), Tap(4), ToggleBlk(5), Stutter(6).
@@ -632,7 +702,7 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
             }
         }
         g_stomp_cue = STOMP_CUE_NONE;
-        if (!g_stomp_mode_press && !tuner_state()->active && st->stomp_mode != 3u) {
+        if (!g_stomp_mode_press && !g_stomp_press_fired && !tuner_state()->active && st->stomp_mode != 3u) {
             if (st->tuner_hold_en && g_stomp_hold_ticks >= 300u && st->stomp_hold_action <= 2u) {
                 g_stomp_cue = (st->stomp_hold_action == 1u) ? STOMP_CUE_BYPASS : STOMP_CUE_TUNER;
             } else if (!g_hold_fast_fired && g_stomp_hold_ticks >= 60u) {
@@ -643,7 +713,9 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
         }
     } else if (g_prev_stomp) {
         g_stomp_cue = STOMP_CUE_NONE;
-        if (g_hold_fast_fired) {
+        if (g_stomp_press_fired) {
+            g_stomp_press_fired = 0u;
+        } else if (g_hold_fast_fired) {
             uint8_t act = g_hold_fast_fired;
             if (act == 3u) freeze_set_trigger(0);
             else if (act == 6u) looper_stutter_set(0, st->bpm_x10);
@@ -677,52 +749,7 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
                 g_host.send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
             }
         } else {
-            if (st->stomp_mode == 1u) {
-                st->bypass ^= 1u;
-                g_host.send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
-            } else if (st->stomp_mode == 4u) {
-                /* Mode 4 Pedalboard: tap cycles focused slot along chain_order (reverse if ALT layer) */
-                if (st->bypass) {
-                    st->bypass = 0u;
-                    g_host.send_param_report(PARAM_BYPASS, 0u);
-                } else {
-                    uint8_t pos = pb_chain_pos(st, st->pb_focus);
-                    uint8_t next_pos = st->alt_layer
-                        ? (uint8_t)((pos + FX_NUM_BLOCKS - 1u) % FX_NUM_BLOCKS)
-                        : (uint8_t)((pos + 1u) % FX_NUM_BLOCKS);
-                    st->pb_focus = st->chain_order[next_pos] % FX_NUM_BLOCKS;
-                    g_host.send_param_report(PARAM_PB_FOCUS, st->pb_focus);
-                    g_flash_ticks[LED_ALT] = 8u;
-                }
-            } else if (st->stomp_mode == 2u) {
-                if (st->bypass) {
-                    st->bypass = 0u;
-                    g_host.send_param_report(PARAM_BYPASS, 0u);
-                } else {
-                    uint8_t cnt = (st->ext_count >= 2u && st->ext_count <= 16u) ? st->ext_count : 4u;
-                    int switched = 0;
-                    for (uint8_t step = 1u; step <= cnt; step++) {
-                        uint8_t idx = (uint8_t)((st->ext_step + step) % cnt);
-                        uint8_t cand = st->ext_slots[idx];
-                        if (cand < DSP_NUM_SLOTS && dsp_slot_is_valid((int)cand)) {
-                            st->ext_step = idx;
-                            g_host.select_slot_and_notify((int)cand);
-                            switched = 1;
-                            break;
-                        }
-                    }
-                    if (!switched) g_host.select_next_valid_slot();
-                }
-            } else {
-                if (st->bypass) {
-                    st->bypass = 0u;
-                    g_host.send_param_report(PARAM_BYPASS, 0u);
-                } else {
-                    uint8_t target = (st->active_slot == st->ab_slot_a) ? st->ab_slot_b : st->ab_slot_a;
-                    if (target < DSP_NUM_SLOTS && dsp_slot_is_valid((int)target)) g_host.select_slot_and_notify((int)target);
-                    else g_host.select_next_valid_slot();
-                }
-            }
+            pedal_ui_run_stomp_tap(st);
         }
     }
     g_prev_stomp = cur->stomp_pressed;

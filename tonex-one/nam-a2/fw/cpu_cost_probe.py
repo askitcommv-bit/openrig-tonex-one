@@ -30,6 +30,7 @@ NATIVE = {  # category -> its own slot (no override needed)
     1: FX_GATE, 2: FX_COMP, 3: FX_DRIVE, 4: FX_EQ, 5: FX_FILTER, 6: FX_MOD, 7: FX_MOD2, 8: FX_PITCH,
     9: FX_DELAY, 10: FX_REVERB,
 }
+TWIN_ECHO = 11  # the Delay's ninth type, by a number of its own (FX_MODEL_TWIN_ECHO, fx.h): last in the Delay's list
 OVERRIDE = [11, 12, 13, 14, 15]  # Acoustic, Freeze, Boost / Fuzz, Feedbacker, Ext (DynEQ + v1.6): in the Drive slot
 
 
@@ -79,7 +80,8 @@ def main():
             return round(max(0.0, m - base), 2)
 
         for cat, blk in NATIVE.items():
-            res["fx"][str(cat)] = [cost([(blk, sub)]) for sub in range(8)]
+            models = list(range(8)) + ([TWIN_ECHO] if blk == FX_DELAY else [])
+            res["fx"][str(cat)] = [cost([(blk, m)]) for m in models]
             print(f"cat {cat}: {res['fx'][str(cat)]}", flush=True)
         for cat in OVERRIDE:
             res["fx"][str(cat)] = [cost([(FX_DRIVE, (cat << 3) | sub)]) for sub in range(8)]

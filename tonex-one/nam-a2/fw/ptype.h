@@ -70,6 +70,10 @@ COLD_TEXT int  pt_switch_type(uint8_t block, uint8_t model, uint8_t flags, uint8
 /* 1 when `block` plays type `model` now (a MIDI-map LED), 0 when not, -1 for no such block. */
 COLD_TEXT int  pt_plays_type(uint8_t block, uint8_t model);
 
+/* What a controller's 0..127 makes of setting `idx` (MM_EX_*, midi_map.h) of a block that plays type `model`,
+ * or -1 when that type has no such setting (v1.4.15). */
+COLD_TEXT int  pt_extra_value(uint8_t block, uint8_t model, uint8_t idx, uint8_t cc);
+
 /* SysEx: records of `tag` (a slot or PT_SLOT_LIVE) as <block> <key> <len> <payload>..., starting
  * at the record numbered *cursor; writes at most `max` bytes, advances *cursor, returns the
  * bytes written. *cursor == pt_count(tag) once all are out. */

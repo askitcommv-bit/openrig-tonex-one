@@ -10,6 +10,9 @@
 #include "../fx.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
+int cold_code_ready(void) { return 0; } /* no cold image on the PC: fx.c leaves fx_v16 alone */
 
 int g_ext_itcm = 1;
 int sdram_ok(void) { return 0; }
@@ -31,7 +34,7 @@ static float measure_gain_db(int slot_idx, float freq_hz) {
             l[i] = r[i] = x;
             if (blk >= 60) in_sq += (double)x * (double)x;
         }
-        fx_process_eq(slot_idx, l, r, &b);
+        fx_process_eq(slot_idx, l, r, still(&b));
         if (blk >= 60) {
             for (int i = 0; i < 48; i++) out_sq += (double)l[i] * (double)l[i];
         }

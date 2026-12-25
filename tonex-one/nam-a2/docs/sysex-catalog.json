@@ -202,7 +202,7 @@
               "used": true
             },
             {
-              "label": "Blend",
+              "label": "Clean Blend",
               "short": "Blend",
               "default": 20,
               "used": true
@@ -324,7 +324,7 @@
               "used": true
             },
             {
-              "label": "Blend",
+              "label": "Clean Blend",
               "short": "Blend",
               "default": 0,
               "used": true
@@ -426,7 +426,7 @@
               "used": true
             },
             {
-              "label": "Blend",
+              "label": "Clean Blend",
               "short": "Blend",
               "default": 0,
               "used": true
@@ -2013,6 +2013,38 @@
               "label": "Tone",
               "short": "Tone",
               "default": 90,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 8,
+          "id": "delay.twin",
+          "name": "Twin Echo",
+          "short": "Twin Echo",
+          "params": [
+            {
+              "label": "Time",
+              "short": "Time",
+              "default": 52,
+              "used": true
+            },
+            {
+              "label": "Feedback",
+              "short": "Fdbk",
+              "default": 58,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 52,
+              "used": true
+            },
+            {
+              "label": "Mod Depth",
+              "short": "Mod",
+              "default": 40,
               "used": true
             }
           ]

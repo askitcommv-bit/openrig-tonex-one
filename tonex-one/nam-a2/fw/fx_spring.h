@@ -39,6 +39,7 @@ typedef struct {
     float    sp_bp_z1;
     float    sp_bp_z2;
     float    drip_slew;
+    float    mod_slew;
     uint8_t  disp_a_idx;
     uint8_t  disp_b_idx;
     uint8_t  active;

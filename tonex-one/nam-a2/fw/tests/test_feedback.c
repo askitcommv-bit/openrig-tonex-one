@@ -15,6 +15,7 @@ static int g_held;
 int freeze_trigger_held(void) { return g_held; }
 
 #include "../feedback.c"
+#include "still.h"
 
 static int g_failed;
 #define CHECK(cond) do { if (!(cond)) { printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); g_failed = 1; } } while (0)
@@ -59,7 +60,7 @@ static void run(const fx_block_t *b, const event_t *ev) {
         float l[BLK], r[BLK], dry[BLK];
         for (int j = 0; j < BLK; j++) l[j] = r[j] = dry[j] = g_in[i + j];
         tuner_process_48(dry);
-        if (on || feedback_ringing(0)) feedback_process(0, l, r, b, on);
+        if (on || feedback_ringing(0)) feedback_process(0, l, r, still(b), on);
         for (int j = 0; j < BLK; j++) {
             CHECK(l[j] == r[j]);
             g_y[i + j] = l[j] - g_in[i + j];

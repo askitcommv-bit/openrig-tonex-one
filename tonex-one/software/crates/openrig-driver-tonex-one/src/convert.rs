@@ -13,6 +13,7 @@ use openrig_fx::catalog;
 use openrig_fx::chain::{AssetRef as FxAssetRef, ChainBlock, Lane as FxLane};
 use openrig_fx::dsp::cab::CabMic;
 use openrig_fx::dsp::delay::{MtapTap, MtapUnit};
+use openrig_fx::dsp::twin::TwinCfg;
 use pod_midi::tonex::{
     fx_block_to_cat, fx_category_limit, fx_effective_block, fx_encode_model, fx_is_assignable,
     fx_sub_model, TonexCabMicCfg, TonexFxBlock, TonexFxState, TonexFxToneCfg, TonexMtapTap,
@@ -835,6 +836,20 @@ pub fn build_cpu_budget(
 
 /// Translate a device-neutral [`RigSnapshot`] (from Standalone or POD HD Pro) onto ToneX One's
 /// 14-slot chain, explicitly reporting any blocks dropped due to slot or DSP limits.
+/// A Twin Echo arrives with its four knobs and the default Mod Rate, Saturation and Spacing: says so when the
+/// block played others.
+fn twin_settings_lost(id: &str, src: &BlockState) -> Option<TranslationLoss> {
+    let twin: TwinCfg = serde_json::from_value(src.fx_block.as_ref()?.get("twin")?.clone()).ok()?;
+    let played = |t: TwinCfg| [t.rate(), t.sat(), t.spacing()];
+    let (played, plays) = (played(twin), played(TwinCfg::default()));
+    let lost: Vec<&str> = ["Mod Rate", "Saturation", "Spacing"].into_iter().zip(played.iter().zip(&plays)).filter(|(_, (a, b))| a != b).map(|(n, _)| n).collect();
+    (!lost.is_empty()).then(|| TranslationLoss {
+        severity: LossSeverity::Approximated,
+        subject: id.into(),
+        detail: format!("Twin Echo's {} went back to the default", lost.join(", ")),
+    })
+}
+
 pub fn translate_snapshot_to_tonex(snapshot: &RigSnapshot) -> Translation {
     let mut losses = Vec::new();
     let mut fx_blocks = pod_midi::tonex::default_fx_blocks();
@@ -1011,6 +1026,9 @@ pub fn translate_snapshot_to_tonex(snapshot: &RigSnapshot) -> Translation {
             };
             lanes[blk] = from_device_lane(src.lane);
             order.push(blk as u8);
+            if (cat, sub) == (pod_midi::tonex::FXCAT_DELAY, pod_midi::tonex::DELAY_TWIN) {
+                losses.extend(twin_settings_lost(id, src));
+            }
         }
     }
 
@@ -1202,6 +1220,55 @@ mod tests {
             .losses
             .iter()
             .any(|l| l.severity == LossSeverity::Approximated && l.subject == "Brit J-45 Nrm"));
+    }
+
+    /// Every effect type comes back from every slot as the type it went in as.
+    #[test]
+    fn a_twin_echos_settings_that_dont_cross_are_reported() {
+        let lost = |twin: Option<TwinCfg>| {
+            let block = BlockState {
+                id: 1,
+                lane: Lane::Post,
+                category_label: "DELAY".into(),
+                model: ModelRef::Fx { id: "delay.twin".into() },
+                on: true,
+                saved_on: true,
+                toggleable: true,
+                draggable: true,
+                params: Vec::new(),
+                tempo_div: None,
+                asset: None,
+                asset_note: None,
+                unsaved_types: Vec::new(),
+                fx_block: serde_json::to_value(ChainBlock { twin, ..ChainBlock::new(1, "delay.twin", [64; 4]) }).ok(),
+                saved_fx_block: None,
+                locked: None,
+                allowed_families: Vec::new(),
+                param_limits: Vec::new(),
+            };
+            let snap = RigSnapshot {
+                source_driver: "standalone".into(),
+                name: "Twin".into(),
+                notes: String::new(),
+                chain: ChainState { split: None, blocks: vec![block] },
+                globals: Vec::new(),
+            };
+            translate_snapshot_to_tonex(&snap).losses.into_iter().map(|l| l.detail).collect::<Vec<_>>()
+        };
+        assert!(lost(None).is_empty(), "never set");
+        assert!(lost(Some(TwinCfg { rate: 45, sat: 39, spacing: 0 })).is_empty(), "the defaults written out");
+        assert_eq!(lost(Some(TwinCfg { rate: 60, sat: 0, spacing: 2 })), ["Twin Echo's Mod Rate, Spacing went back to the default"]);
+    }
+
+    #[test]
+    fn every_effect_type_survives_every_slot() {
+        for &(cat, sub, id) in CATALOG_IDS.iter().filter(|e| e.0 != CAT_AMP && e.0 != CAT_CAB) {
+            for blk in (0..FX_NUM_BLOCKS).filter(|&b| fx_is_assignable(b)) {
+                let raw = encode_catalog_id_for_slot(blk, id).unwrap_or_else(|| panic!("{id} in slot {blk}"));
+                assert!(raw < 0x80, "{id} in slot {blk}: {raw}");
+                assert_eq!(block_cat_and_sub(blk, raw), (cat, sub), "{id} in slot {blk}");
+            }
+        }
     }
 
     #[test]

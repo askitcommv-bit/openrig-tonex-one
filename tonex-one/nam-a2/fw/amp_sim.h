@@ -30,6 +30,7 @@ enum {
 
 void amp_sim_init(void);
 void amp_sim_reset_all(void);
+void amp_sim_reset(int unit);
 
 /* Process 48-sample stereo block through built-in Amp Model (unit 0=AMP1, 1=AMP2).
  *   b->model: 1..16 (see enum above)
@@ -37,6 +38,6 @@ void amp_sim_reset_all(void);
  *   b->p[1]:  Master / Power-Amp Sag (0..127, auto-level compensated!)
  *   b->p[2]:  Tone / Presence Voice (0=Warm Dark, 64=Stock, 127=Bright Cut)
  *   b->p[3]:  Block Level (-12..+12 dB, 64=0 dB; note: NAM uses p[1]=Level, p[2]=Mix) */
-void amp_sim_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
+void amp_sim_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
 
 #endif /* TONEX_AMP_SIM_H */

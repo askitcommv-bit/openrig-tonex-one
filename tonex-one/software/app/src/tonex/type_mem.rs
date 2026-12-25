@@ -136,7 +136,7 @@ fn record_matches_defaults(snap: &SavedSnapshot, block: usize, key: u8, payload:
         if rest.len() < off + 2 {
             return false;
         }
-        let is_delay = fx_is_assignable(block) && (key >> 3) == pod_midi::tonex::FXCAT_DELAY;
+        let is_delay = fx_is_assignable(block) && pod_midi::tonex::fx_type_parts(key).0 == pod_midi::tonex::FXCAT_DELAY;
         let base_wet = if is_delay {
             [snap.fx_tone.dly_lo_cc & 0x7F, snap.fx_tone.dly_hi_cc & 0x7F]
         } else {
@@ -758,6 +758,24 @@ mod tests {
         back.fx_tone.rev_lo_cc = 40;
         assert_eq!(unsaved_types(&base, &back, |b| b == FX_REVERB), vec![(FX_REVERB as u8, hall_key)]);
         assert!(unsaved_types(&base, &base, |_| false).is_empty(), "nothing changed, nothing marked");
+    }
+
+    /// Its number has the Gate's place, but its wet cuts are the Delay's.
+    #[test]
+    fn a_twin_echo_only_tried_out_leaves_the_preset_clean() {
+        let mut base = mgr().live_snapshot();
+        (base.fx_tone.dly_lo_cc, base.fx_tone.rev_lo_cc) = (40, 70);
+        let twin = pod_midi::tonex::FX_MODEL_TWIN_ECHO;
+        let mut tried = base.clone();
+        tried.fx[FX_DELAY].model = twin;
+        tried.fx[FX_DELAY].p = pod_midi::tonex_models::type_default_params(FX_DELAY, twin).unwrap();
+        let mut back = base.clone();
+        back.type_mem = vec![capture_record(&tried, FX_DELAY, SEC_WET | SEC_KILL)];
+        assert_eq!(back.type_mem[0].key, twin);
+        assert!(effective_equal(&base, &back));
+        tried.fx[FX_DELAY].p[0] += 1;
+        back.type_mem = vec![capture_record(&tried, FX_DELAY, SEC_WET | SEC_KILL)];
+        assert!(!effective_equal(&base, &back), "a turned knob is a change");
     }
 
     #[test]

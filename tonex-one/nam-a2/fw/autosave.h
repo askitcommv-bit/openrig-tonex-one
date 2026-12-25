@@ -38,6 +38,8 @@ void     autosave_clear_saved_bits(const uint32_t bits[5]);
 void     autosave_note_edit(uint8_t slot);
 /* Call right before the active preset changes away from `from_slot`. */
 void     autosave_before_switch(uint8_t from_slot);
+/* Discard pending unsaved live edits on `slot` before reloading its saved state. */
+void     autosave_discard_live(uint8_t slot);
 
 /* The active preset `slot` was saved on the pedal by a controller's Save button: OpenRig takes it in
  * at its next connection, like an auto-save. */

@@ -36,7 +36,7 @@ def set_param_msg(param, value):
 
 
 def select_slot_msg(slot):
-    return H + [SELECT_SLOT, slot & 0x0F, 0xF7]
+    return H + [SELECT_SLOT, slot & 0x7F, *([slot >> 7] if slot > 15 else []), 0xF7]
 
 
 def set_param(out, param, value):
@@ -45,5 +45,5 @@ def set_param(out, param, value):
 
 
 def select_slot(out, slot):
-    """Selects preset `slot` 0..15 (an rtmidi MidiOut)."""
+    """Selects preset `slot`, 0-based; 16 and up need FW v1.4.0 (an rtmidi MidiOut)."""
     out.send_message(select_slot_msg(slot))

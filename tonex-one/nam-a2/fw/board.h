@@ -59,6 +59,11 @@ int board_led_sense(uint16_t out[BOARD_LED_SENSE_VALUES]);
 int board_led_detect_alt_order(void);
 /* What the last board_led_detect_alt_order read: 0, 1, 0x7F unclear, 0xFF never read. */
 uint32_t board_led_alt_detected(void);
+/* Knobs and switches. board_controls_begin starts reading the knobs, board_controls_ready returns 0 until
+ * they are in, then 1 with everything in `out`: neither waits, so audio runs on in between.
+ * board_read_controls does both and waits (~0.2 ms on the ToneX One). */
+void board_controls_begin(void);
+int board_controls_ready(board_controls_t *out);
 void board_read_controls(board_controls_t *out);
 void board_delay_ms(uint32_t ms);
 void board_reboot_to_sdp(void);

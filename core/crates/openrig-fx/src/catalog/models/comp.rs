@@ -37,7 +37,7 @@ const MODELS: [ModelSpec; 8] = [
         "Opto",
         "Opto Comp",
         "Demeter Compulator style optical: smooth and transparent, gain comes back fast then slowly.",
-        [sustain("Compression", "Comp", 30.0), p("Speed", "Speed", log_map(2000.0, 0.15, Unit::Ms)), knob("Blend", "Blend"), level("Level", 15.0)],
+        [sustain("Compression", "Comp", 30.0), p("Speed", "Speed", log_map(2000.0, 0.15, Unit::Ms)), knob("Clean Blend", "Blend"), level("Level", 15.0)],
     )
     .defaults([56, 48, 20, 56])
     .presets(&[preset("Always-On Smooth Opto", [52, 48, 20, 64])]),
@@ -92,7 +92,7 @@ const MODELS: [ModelSpec; 8] = [
         "Blend",
         "Blend Comp",
         "Keeley Compressor Plus / Wampler Ego / Xotic SP style: clean Ross-type squash with a dry Blend.",
-        [sustain("Sustain", "Sustain", 30.0), knob("Blend", "Blend"), tilt(8.0), level("Level", 15.0)],
+        [sustain("Sustain", "Sustain", 30.0), knob("Clean Blend", "Blend"), tilt(8.0), level("Level", 15.0)],
     )
     .defaults([64, 0, 64, 64])
     .presets(&[preset("Funk Parallel Squash", [90, 45, 72, 64])]),
@@ -131,7 +131,7 @@ const MODELS: [ModelSpec; 8] = [
         "Squeezer",
         "Squeezer",
         "Dan Armstrong Orange Squeezer style JFET: gentle, mid-forward, a little warm bloom.",
-        [sustain("Squeeze", "Squeeze", 24.0), p("Tone", "Tone", log_map(2500.0, 4.0, Unit::Hz)), knob("Blend", "Blend"), level("Level", 15.0)],
+        [sustain("Squeeze", "Squeeze", 24.0), p("Tone", "Tone", log_map(2500.0, 4.0, Unit::Hz)), knob("Clean Blend", "Blend"), level("Level", 15.0)],
     )
     .defaults([64, 64, 0, 64])
     .presets(&[preset("Orange Squeezer Jangle", [72, 80, 0, 64])]),

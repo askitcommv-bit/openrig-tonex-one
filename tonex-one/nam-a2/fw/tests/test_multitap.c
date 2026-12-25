@@ -13,6 +13,8 @@
 #include "../fx.c"
 #include "../fx_plate.c" /* fx.c's ITCM section reaches the Studio Plate / Cloud tank */
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
 
 int g_ext_itcm = 0;     /* cold.h: the cold blob's ITCM part (no Studio Plate / Cloud here) */
 
@@ -40,6 +42,7 @@ static void setup(void) {
     }
     g_dly_sdram_ok = 1u;
     dly_layout_reset();
+    g_dly[0].in_slew = 1.0f; /* on for a while: the input ramp of switching on is over */
 }
 
 static fx_block_t block(uint8_t time, uint8_t fb, uint8_t mix, uint8_t depth) {
@@ -57,7 +60,7 @@ static void run(const fx_block_t *b, const mtap_unit_t *u, int n, int imp, float
         for (int j = 0; j < BLK; j++) l[j] = r[j] = (imp && i + j == 0) ? 0.5f : 0.0f;
         float il[BLK], ir[BLK];
         memcpy(il, l, sizeof l); memcpy(ir, r, sizeof r);
-        fx_process_delay(0, l, r, b);
+        fx_process_delay(0, l, r, still(b));
         for (int j = 0; j < BLK && i + j < n; j++) {
             if (out_l) out_l[i + j] = l[j] - il[j];
             if (out_r) out_r[i + j] = r[j] - ir[j];
@@ -244,7 +247,7 @@ static void test_delay_ducking_ducks_while_playing_and_blooms_in_pauses(void) {
                 float x = (s < (int)(0.7f * SR)) ? 0.35f * sinf(6.2831853f * 330.0f * (float)s / SR) : 0.0f;
                 l[j] = r[j] = dry[j] = x;
             }
-            fx_process_delay(0, l, r, &b);
+            fx_process_delay(0, l, r, still(&b));
             for (int j = 0; j < BLK && i + j < n; j++) dst[i + j] = l[j] - dry[j];
         }
     }
@@ -284,7 +287,7 @@ static void run_noise(int pf, const fx_block_t *b, const mtap_unit_t *u, int n, 
         fx_set_delay_needs(fx_delay_need(b, 0), 0u);
         float l[BLK], r[BLK];
         for (int j = 0; j < BLK; j++) { l[j] = noise(); r[j] = noise(); }
-        fx_process_delay(0, l, r, b);
+        fx_process_delay(0, l, r, still(b));
         memcpy(out_l + i, l, sizeof l);
         memcpy(out_r + i, r, sizeof r);
     }

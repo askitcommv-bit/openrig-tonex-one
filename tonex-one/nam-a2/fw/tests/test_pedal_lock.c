@@ -48,6 +48,7 @@ static void h_cc(uint8_t cc, uint8_t v) {
 static void h_none(void) {}
 static void h_slot(int s) { (void)s; }
 static void h_knob(dsp_state_t *st, uint8_t k, float p, int f) { (void)st; (void)k; (void)p; (void)f; g_knob_calls++; }
+static float h_pos(const dsp_state_t *st, uint8_t k) { (void)st; (void)k; return 0.5f; }
 static uint8_t h_save(void) { g_saves++; return 1u; }
 static int h_ready(void) { return 0; }
 static void h_autosave(void) {}
@@ -82,7 +83,7 @@ static void reset(uint8_t stomp_mode, uint8_t lock) {
     g_knob_calls = g_saves = g_lock_reports = 0;
     g_last_lock_report = -1;
     g_tick = 1000u;
-    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_autosave, h_none, h_none, h_none };
+    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_pos, h_save, h_ready, h_autosave, h_none, h_none, h_none };
     pedal_ui_init(&h, &g_ctrl);
     run(100);
     g_lock_cue = 0u;
@@ -204,7 +205,7 @@ static void a_lock_change_from_midi_shows_on_the_lights(void) {
 static void powering_up_locked_blinks_red(void) {
     printf("powering_up_locked_blinks_red\n");
     reset(0u, 0u);                   /* the lock as last seen: off, as at power-up */
-    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_autosave, h_none, h_none, h_none };
+    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_pos, h_save, h_ready, h_autosave, h_none, h_none, h_none };
     g_st.pedal_lock = 1u;            /* read from the saved settings */
     pedal_ui_init(&h, &g_ctrl);
     CHECK(blinks(2u, 20));

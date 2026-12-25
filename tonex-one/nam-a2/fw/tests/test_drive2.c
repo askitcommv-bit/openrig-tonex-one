@@ -11,6 +11,8 @@
 #include "../fx.c"
 #include "../fx_plate.c" /* fx.c's ITCM section reaches the Studio Plate / Cloud tank */
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
 
 int g_ext_itcm = 0;     /* cold.h: the cold blob's ITCM part (no Studio Plate / Cloud here) */
 
@@ -41,7 +43,7 @@ static int run(const fx_block_t *b, double hz, double amp) {
     for (int i = 0; i < N; i += BLK) {
         float l[BLK], r[BLK];
         for (int j = 0; j < BLK; j++) l[j] = r[j] = (float)(amp * sin(PI2 * hz * (i + j) / SR));
-        fx_process_drive2(0, l, r, b);
+        fx_process_drive2(0, l, r, still(b));
         for (int j = 0; j < BLK; j++) { g_out[i + j] = l[j]; if (l[j] != r[j]) same = 0; }
     }
     return same;
@@ -170,7 +172,7 @@ static void nothing_runs_away(void) {
             for (int i = 0; i < SR / 4; i += BLK) {
                 float l[BLK], r[BLK];
                 for (int j = 0; j < BLK; j++) l[j] = r[j] = 2.0f * ((float)rand() / RAND_MAX - 0.5f);
-                fx_process_drive2(0, l, r, &b);
+                fx_process_drive2(0, l, r, still(&b));
                 for (int j = 0; j < BLK; j++) { CHECK(isfinite(l[j])); if (fabsf(l[j]) > peak) peak = fabsf(l[j]); }
             }
             CHECK(peak < 4.0f);

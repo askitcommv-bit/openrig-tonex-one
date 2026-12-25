@@ -3,6 +3,7 @@
 #include "codec.h"
 #include "qspi_ro.h"
 #include "led_fingerprint.h"
+#include "pot_scan.h"
 #include "sdram.h"
 #include "../deps/imxrt.h"
 
@@ -92,6 +93,8 @@ void board_delay_ms(uint32_t ms) {
     }
     PIT_TCTRL0 = 0;
 }
+
+static pot_scan_t g_pots;
 
 static uint16_t read_adc1(uint32_t ch) {
     IMXRT_ADC1.HC0 = ch;
@@ -258,6 +261,7 @@ COLD_TEXT int board_led_sense(uint16_t out[BOARD_LED_SENSE_VALUES]) {
         *p->dr &= ~p->mask;
         *p->gdir |= p->mask;
     }
+    if (g_pots.left) board_controls_begin(); /* the converter was taken from the knobs */
     return BOARD_LED_SENSE_VALUES;
 }
 
@@ -297,15 +301,37 @@ static inline float adc_pot_norm(uint16_t raw) {
     return (float)(raw - 16u) * (1.0f / 4063.0f);
 }
 
-void board_read_controls(board_controls_t *out) {
-    out->bass   = adc_pot_norm(read_adc1(10));
-    out->mid    = adc_pot_norm(read_adc1(9));
-    out->treble = adc_pot_norm(read_adc1(3));
-    out->volume = adc_pot_norm(read_adc1(4));
+static const uint8_t POT_CH[POT_COUNT] = { 10u, 9u, 3u, 4u }; /* BASS, MID, TREBLE, VOLUME */
+
+void board_controls_begin(void) {
+    pot_scan_begin(&g_pots, board_cycles());
+    IMXRT_ADC1.HC0 = POT_CH[0];
+}
+
+int board_controls_ready(board_controls_t *out) {
+    if (g_pots.left) {
+        const uint32_t now = board_cycles();
+        const int done = (int)(IMXRT_ADC1.HS & 1u);
+        if (!done && !pot_scan_late(&g_pots, now)) return 0;
+        if (pot_scan_next(&g_pots, done, (uint16_t)(IMXRT_ADC1.R0 & 0xFFFu), now)) {
+            IMXRT_ADC1.HC0 = POT_CH[pot_scan_at(&g_pots)];
+            return 0;
+        }
+    }
+    out->bass   = adc_pot_norm(g_pots.raw[0]);
+    out->mid    = adc_pot_norm(g_pots.raw[1]);
+    out->treble = adc_pot_norm(g_pots.raw[2]);
+    out->volume = adc_pot_norm(g_pots.raw[3]);
     /* Require both complementary SPDT stomp poles to agree for zero-false-trigger debouncing */
     out->stomp_pressed = (((GPIO2_PSR & (1u << 24)) == 0u) && ((GPIO1_PSR & (1u << 4)) != 0u)) ? 1 : 0;
     /* Physical ALT button on GPIO_SD_B1_04 (GPIO3_IO04, active-LOW with external pull-up) */
     out->alt_pressed   = ((GPIO3_PSR & (1u << 4)) == 0u) ? 1 : 0;
+    return 1;
+}
+
+void board_read_controls(board_controls_t *out) {
+    board_controls_begin();
+    while (!board_controls_ready(out)) {}
 }
 
 /* Visible halt for exceptions that must never return: an empty handler would return straight into the

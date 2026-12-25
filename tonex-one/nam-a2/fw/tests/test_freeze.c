@@ -34,11 +34,12 @@ static uint32_t g_sd_count;
 #define FRZ_SD(n) (g_sd_count += (uint32_t)(n))
 
 #include "../freeze.c"
+#include "still.h"
 
 /* Motion byte the tests pass to freeze_process (the preset's fx_tone.frz_motion_cc on the pedal) */
 static uint8_t g_motion_cc_test = 0u;
 static void freeze_set_motion(uint8_t cc) { g_motion_cc_test = cc; }
-#define freeze_process(l, r, b) freeze_process((l), (r), (b), g_motion_cc_test)
+#define freeze_process(l, r, b) freeze_process((l), (r), still(b), g_motion_cc_test)
 
 static int g_failed = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { printf("  FAIL %s:%d ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); g_failed = 1; } } while (0)

@@ -10,6 +10,7 @@ use crate::tonex::{TonexManager, UnsavedChanges};
 use eframe::egui;
 use openrig_core::rig::NodeId;
 use pod_midi::tonex::{fx_effective_block, CC_BASS, CC_GAIN, CC_MID, CC_TREBLE, CC_VOLUME, FX_CAB1, FX_CAB2, FX_DYNEQ, FX_EQ, FX_NAM1, FX_NAM2, FX_NUM_BLOCKS};
+use pod_midi::tonex_extras::{self, Extra};
 use std::sync::Arc;
 
 fn published_id() -> egui::Id {
@@ -74,16 +75,27 @@ pub fn saved_fx_tone(ctx: &egui::Context) -> Option<pod_midi::tonex::TonexFxTone
 
 /// Saved v1.6 per-block output level trim, when it differs from `live` (treating 0 as 64 unity).
 pub fn saved_v16_out_vol(ctx: &egui::Context, blk: usize, live: u8) -> Option<u8> {
-    let raw = current(ctx)?.v16_extras?.fx_out_vol.get(blk).copied()?.min(127);
-    let saved = if raw == 0 { 64 } else { raw };
+    let saved = crate::tonex::norm_fx_out_vol(current(ctx)?.v16_extras?.fx_out_vol.get(blk).copied()?);
     (saved != live).then_some(saved)
 }
 
-/// Saved v1.6 per-block extra parameter `idx`, when it differs from `live`.
-pub fn saved_v16_ext_p(ctx: &egui::Context, blk: usize, idx: usize, default_val: u8, live: u8) -> Option<u8> {
-    let raw = current(ctx)?.v16_extras?.fx_ext_p.get(blk)?.get(idx).copied()?.min(127);
-    let saved = if raw == 0 && default_val > 0 { default_val } else { raw };
-    (saved != live).then_some(saved)
+/// The settings of `blk`'s type of its own that don't play as the saved preset has them, with what the saved
+/// one plays: for the type `model` it plays now, so a type switched away from leaves nothing behind.
+fn changed_own(c: &UnsavedChanges, blk: usize, model: u8, live: [u8; 4]) -> Vec<(&'static Extra, u8)> {
+    let Some(saved) = c.v16_extras.as_ref().and_then(|v| v.fx_ext_p.get(blk)) else { return Vec::new() };
+    let saved_model = c.fx.get(blk).copied().flatten().map_or(model, |f| f.model);
+    let saved = tonex_extras::own_plays(blk, saved_model, *saved);
+    (0..tonex_extras::EXTRA_OWN)
+        .filter_map(|i| tonex_extras::of_block(blk, model, i))
+        .map(|e| (e, e.plays(saved[usize::from(e.idx)])))
+        .filter(|&(e, saved)| saved != e.plays(live[usize::from(e.idx)]))
+        .collect()
+}
+
+/// What setting `idx` of `blk`'s type of its own plays in the saved preset, when it differs from the live one.
+pub fn saved_own(ctx: &egui::Context, tonex: &TonexManager, blk: usize, idx: u8) -> Option<u8> {
+    let changed = changed_own(&*current(ctx)?, blk, tonex.fx[blk].model, tonex.v16_extras.fx_ext_p[blk]);
+    changed.into_iter().find(|(e, _)| e.idx == idx).map(|(_, saved)| saved)
 }
 
 /// Saved v1.4.4 Envelope / Level Trigger config, when it differs from `live`.
@@ -222,15 +234,9 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
                 {
                     out.push("Output Level".to_string());
                 }
-                let ext_changed = if eff == pod_midi::tonex::FX_DELAY {
-                    saved.fx_ext_p[b][1..4] != tonex.v16_extras.fx_ext_p[b][1..4]
-                } else {
-                    saved.fx_ext_p[b] != tonex.v16_extras.fx_ext_p[b]
-                };
-                if ext_changed {
-                    out.push("Extra params".to_string());
-                }
             }
+            let own = changed_own(&c, b, tonex.fx[b].model, tonex.v16_extras.fx_ext_p[b]);
+            out.extend(own.into_iter().map(|(e, _)| e.name.to_string()));
         }
         NodeId::Output => {
             if c.volume.is_some() {

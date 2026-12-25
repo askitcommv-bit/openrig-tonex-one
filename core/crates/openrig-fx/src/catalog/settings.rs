@@ -1,5 +1,6 @@
 //! Settings outside a block's four knobs, with the firmware's own formulas: Delay / Reverb wet
-//! cuts ([`crate::block::ToneCfg`]), EQ Low / High Cut and slopes ([`crate::block::EqCut`]),
+//! cuts ([`crate::block::ToneCfg`]), the Twin Echo's own
+//! ([`crate::dsp::twin::TwinCfg`]), EQ Low / High Cut and slopes ([`crate::block::EqCut`]),
 //! multi-band EQ bands ([`crate::block::EqExtCfg`]) and the built-in cab's dual-mic studio.
 
 use super::format::{Curve, Dec, Format, Map, Pow2, Special, Unit};
@@ -19,6 +20,17 @@ pub const WET_LOW_CUT: ParamSpec = ParamSpec::new("Low Cut", "Lo Cut", num(Curve
 pub const WET_HIGH_CUT: ParamSpec = ParamSpec::new("High Cut", "Hi Cut", num(Curve::Exp2 { base: 800.0, oct: 4.321_928, div: 126.0, pow2: Pow2::Fast }, Unit::Hz))
     .def(127)
     .special(&[Special::at(127, "Off")]);
+
+/// Twin Echo Mod Rate: 1..127 → 0.1 .. 10 Hz (`twin_read`). 0 = never set, which plays the default:
+/// a card shows [`crate::dsp::twin::TwinCfg::rate`] and never stores 0.
+pub const TWIN_RATE: ParamSpec = ParamSpec::new("Mod Rate", "Rate", num(Curve::Exp2 { base: 0.096_411_1, oct: 6.643_856, div: 126.0, pow2: Pow2::Fast }, Unit::Hz))
+    .def(crate::dsp::twin::RATE_DEFAULT)
+    .min(1);
+
+/// Twin Echo Saturation: 1..127 → 0 .. 100 %. 0 = never set, as in [`TWIN_RATE`].
+pub const TWIN_SATURATION: ParamSpec = ParamSpec::new("Saturation", "Sat", num(Curve::Lin { lo: -100.0 / 126.0, step: 100.0 / 126.0 }, Unit::Percent))
+    .def(crate::dsp::twin::SAT_DEFAULT)
+    .min(1);
 
 /// EQ block Low Cut: 0 = Off, 1..127 → 20 .. 600 Hz (`fx_set_eq_cut`).
 pub const EQ_LOW_CUT: ParamSpec = ParamSpec::new("Low Cut", "Lo Cut", num(Curve::Exp2 { base: 20.0, oct: 4.906_890_6, div: 127.0, pow2: Pow2::Fast }, Unit::Hz))
@@ -183,9 +195,11 @@ pub const MIC_DEFAULTS: [MicSetup; 2] = [
 ];
 
 /// Every setting above, for tests and generic UIs.
-pub const ALL: [(&str, &ParamSpec); 17] = [
+pub const ALL: [(&str, &ParamSpec); 19] = [
     ("wet_low_cut", &WET_LOW_CUT),
     ("wet_high_cut", &WET_HIGH_CUT),
+    ("twin_rate", &TWIN_RATE),
+    ("twin_saturation", &TWIN_SATURATION),
     ("eq_low_cut", &EQ_LOW_CUT),
     ("eq_high_cut", &EQ_HIGH_CUT),
     ("cut_slope", &CUT_SLOPE),

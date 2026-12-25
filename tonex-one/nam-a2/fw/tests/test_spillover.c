@@ -17,7 +17,7 @@
 #include "../fx.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
-#include "../sw_keep.h"
+#include "../fx_twin.c"
 #include "../spillover.h"
 
 int g_ext_itcm = 0;
@@ -36,13 +36,15 @@ typedef struct {
     fx_block_t  fx[FX_NUM_BLOCKS];
     uint8_t     order[FX_NUM_BLOCKS];
     mtap_cfg_t  mtap;
+    uint8_t     ext_p[FX_NUM_BLOCKS][4];
 } rig_t;
 
-static fx_block_t g_last_dly[FX_TIME_INSTANCES];
-static fx_block_t g_last_rev[FX_TIME_INSTANCES];
+static fx_run_t g_last_dly[FX_TIME_INSTANCES];
+static fx_run_t g_last_rev[FX_TIME_INSTANCES];
 static uint8_t    g_inst_map[FX_NUM_BLOCKS];
 static uint8_t    g_dly_pref;
 static uint8_t    g_rev_pref;
+static spill_t    g_tails;
 
 static void setup_fx_mem(void) {
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
@@ -61,11 +63,12 @@ static void setup_fx_mem(void) {
     fx_set_time_fx_level(1.0f);
     fx_set_tone_cfg(NULL);
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
-        g_last_dly[k] = (fx_block_t){ 0, 2u, { 16u, 50u, 80u, 64u } };
-        g_last_rev[k] = (fx_block_t){ 0, 0u, { 70u, 40u, 80u, 96u } };
+        fx_run_set(&g_last_dly[k], &(fx_block_t){ 0, 2u, { 16u, 50u, 80u, 64u } });
+        fx_run_set(&g_last_rev[k], &(fx_block_t){ 0, 0u, { 70u, 40u, 80u, 96u } });
     }
     g_dly_pref = 0u;
     g_rev_pref = 0u;
+    memset(&g_tails, 0, sizeof(g_tails));
 }
 
 static void init_base_rig(rig_t *r) {
@@ -77,10 +80,25 @@ static void init_base_rig(rig_t *r) {
     r->fx[FX_REVERB].model = (uint8_t)((FXCAT_MOD2  << 3) | 0u);
 }
 
-static void run_block(const rig_t *r, uint8_t trails_en, float l[DSP_BLOCK_SIZE], float r_ch[DSP_BLOCK_SIZE]) {
+static uint32_t no_clock(void) { return 0u; }
+
+/* A Delay / Reverb block as dsp.c runs it (run_time_fx) */
+static void run_time(int t, float *l, float *r, const fx_run_t *b, int on, uint8_t trails_en) {
+    if (trails_en && !spill_settled(&g_tails, t, on)) {
+        spill_play(&g_tails, t, l, r, b, on, on);
+    } else if (on) {
+        g_tails.ran |= (uint8_t)(1u << t);
+        spill_run(t, l, r, b, 1);
+    }
+}
+
+/* One block of `r`. behind: what the rest of the chain does with the sound after its Delays and Reverbs;
+ * env: the fade of a chain on its way out or in, from phase t0 to t1 (NULL, 1, 1: it plays). */
+static void run_chain(const rig_t *r, uint8_t trails_en, float l[DSP_BLOCK_SIZE], float r_ch[DSP_BLOCK_SIZE],
+                      float behind, const float *env, float t0, float t1) {
     spillover_assign_time_fx(r->fx, &r->mtap, trails_en, g_last_dly,
                              g_dly_pref, g_rev_pref, g_inst_map);
-    uint8_t dly_ran_mask = 0u, rev_ran_mask = 0u;
+    spill_begin(&g_tails, t0, t1);
     for (int step = 0; step < FX_NUM_BLOCKS; step++) {
         uint8_t blk = r->order[step];
         if (blk >= FX_NUM_BLOCKS) continue;
@@ -89,41 +107,30 @@ static void run_block(const rig_t *r, uint8_t trails_en, float l[DSP_BLOCK_SIZE]
         uint8_t inst = g_inst_map[blk];
         if (cat != FXCAT_DELAY && cat != FXCAT_REVERB) continue;
         if (inst == TIME_INST_NONE) continue;
-        if (fb->enabled) {
-            if (cat == FXCAT_DELAY) {
-                dly_ran_mask |= (uint8_t)(1u << inst);
-                g_last_dly[inst] = *fb;
-                fx_process_delay_trails(inst, l, r_ch, fb, 1);
-            } else {
-                rev_ran_mask |= (uint8_t)(1u << inst);
-                g_last_rev[inst] = *fb;
-                fx_process_reverb_trails(inst, l, r_ch, fb, 1);
-            }
-        }
-        /* Bypassed Delay/Reverb trails drain post-chain in spillover_finish_tails() (#100). */
+        fx_run_t *last = (cat == FXCAT_DELAY) ? &g_last_dly[inst] : &g_last_rev[inst];
+        if (fb->enabled) fx_run_set(last, fb);
+        if (fb->enabled && cat == FXCAT_DELAY) fx_delay_set_ext_p(inst, r->ext_p[blk]);
+        run_time(cat == FXCAT_DELAY ? SPILL_DELAY(inst) : SPILL_REVERB(inst), l, r_ch, last, fb->enabled, trails_en);
     }
-    spillover_finish_tails(trails_en, dly_ran_mask, rev_ran_mask, l, r_ch, g_last_dly, g_last_rev);
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        const float g = behind * (env ? env[i] : 1.0f);
+        l[i] *= g;
+        r_ch[i] *= g;
+    }
+    spillover_finish_tails(&g_tails, trails_en, l, r_ch, g_last_dly, g_last_rev, no_clock);
+}
+
+static void run_block(const rig_t *r, uint8_t trails_en, float l[DSP_BLOCK_SIZE], float r_ch[DSP_BLOCK_SIZE]) {
+    run_chain(r, trails_en, l, r_ch, 1.0f, NULL, 1.0f, 1.0f);
 }
 
 static void switch_preset(const rig_t *next, uint8_t trails_en) {
     if (trails_en) {
-        spillover_update_prefs(next->fx, trails_en, g_last_dly, g_last_rev,
+        spillover_update_prefs(next->fx, next->ext_p, trails_en, g_last_dly, g_last_rev,
                                &g_dly_pref, &g_rev_pref);
         spillover_assign_time_fx(next->fx, &next->mtap, trails_en, g_last_dly,
                                  g_dly_pref, g_rev_pref, g_inst_map);
-        sw_keep_in_t in;
-        memset(&in, 0, sizeof(in));
-        for (uint8_t b = 0; b < FX_NUM_BLOCKS; b++) {
-            uint8_t cat = fx_effective_cat(b, next->fx[b].model);
-            int sidx = fx_slot_index(b);
-            in.order[b]   = next->order[b];
-            in.enabled[b] = next->fx[b].enabled;
-            in.slot[b]    = (sidx >= 0) ? (uint8_t)sidx : SW_NO_SLOT;
-            in.inst[b]    = (cat == FXCAT_PITCH) ? g_inst_map[b] : SW_NO_INST;
-            in.kind[b]    = (cat == FXCAT_DELAY || cat == FXCAT_REVERB) ? SW_KIND_TIME : SW_KIND_PLAIN;
-        }
-        sw_keep_t k = sw_keep(&in);
-        fx_reset_pre_time_keep(k.slots, (uint8_t)(k.rings >> 4));
+        fx_reset_pre_time_keep(0u, 0u);
     } else {
         for (int k = 0; k < FX_TIME_INSTANCES; k++) {
             memset(g_dly_sdram_l[k], 0, DELAY_SDRAM_SAMPLES * sizeof(fxs_t));
@@ -319,11 +326,11 @@ static void test_f_delay_model_handoff(void) {
 }
 
 static void test_g_dual_instances_assign_0_and_1(void) {
-    printf("(g) 2 Reverbs / 2 Delays still assign inst 0 and inst 1\n");
+    printf("(g) 2 Reverbs / 2 Delays get both instances, the first one the preferred one\n");
     setup_fx_mem();
     rig_t r;
     init_base_rig(&r);
-    g_dly_pref = 1u;
+    g_dly_pref = 0u;
     g_rev_pref = 1u;
     r.fx[FX_COMP]   = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY  << 3) | 1u), { 10u, 50u, 50u, 64u } };
     r.fx[FX_DELAY]  = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY  << 3) | 2u), { 20u, 50u, 50u, 64u } };
@@ -331,7 +338,17 @@ static void test_g_dual_instances_assign_0_and_1(void) {
     r.fx[FX_REVERB] = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 1u), { 80u, 40u, 50u, 64u } };
     spillover_assign_time_fx(r.fx, &r.mtap, 1u, g_last_dly, g_dly_pref, g_rev_pref, g_inst_map);
     CHECK(g_inst_map[FX_COMP] == 0u && g_inst_map[FX_DELAY] == 1u, "2 Delays assigned 0 and 1");
-    CHECK(g_inst_map[FX_MOD] == 0u && g_inst_map[FX_REVERB] == 1u, "2 Reverbs assigned 0 and 1");
+    CHECK(g_inst_map[FX_MOD] == 1u && g_inst_map[FX_REVERB] == 0u, "2 Reverbs assigned 1 and 0");
+
+    /* A preset with one Delay, then one where that Delay is the second of two */
+    setup_fx_mem();
+    rig_t a;
+    init_base_rig(&a);
+    a.fx[FX_DELAY] = r.fx[FX_DELAY];
+    feed_burst(&a, 1u, 30);
+    switch_preset(&r, 1u);
+    CHECK(g_inst_map[FX_DELAY] == 0u && g_inst_map[FX_COMP] == 1u, "the one that rings plays on");
+    CHECK(spillover_in_the_way(r.fx, r.ext_p, g_dly_pref, g_rev_pref, g_last_dly, g_last_rev) == 0u, "nothing in the way");
 }
 
 static void test_h_rapid_abc_handoff(void) {
@@ -379,19 +396,12 @@ static void test_i_bypassed_delay_before_closed_gate(void) {
     a.fx[FX_DELAY] = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY << 3) | 2u), { 14u, 70u, 100u, 90u } };
     init_base_rig(&b);
     b.fx[FX_DELAY] = (fx_block_t){ 0u, (uint8_t)((FXCAT_DELAY << 3) | 2u), { 40u, 20u, 40u, 64u } };
-    /* Place FX_DELAY BEFORE FX_GATE in order. */
-    b.order[0] = FX_DELAY;
-    b.order[1] = FX_GATE;
-
     feed_burst(&a, 1u, 30);
     CHECK(fx_delay_has_tail(0), "preset A built active Delay tail");
 
     switch_preset(&b, 1u);
     CHECK(fx_delay_has_tail(0), "switch to bypassed Delay before gate kept tail");
 
-    /* Simulate Preset B block execution: bypassed Delay runs before closed Noise Gate
-     * (which zeros the buffer on silent guitar sidechain), then spillover_finish_tails()
-     * drains post-gate at the end of the chain. */
     float pk = 0.0f;
     double e = 0.0;
     const int bpm = 48 / DSP_BLOCK_SIZE;
@@ -399,25 +409,7 @@ static void test_i_bypassed_delay_before_closed_gate(void) {
         float l[DSP_BLOCK_SIZE], r_ch[DSP_BLOCK_SIZE];
         memset(l, 0, sizeof(l));
         memset(r_ch, 0, sizeof(r_ch));
-        spillover_assign_time_fx(b.fx, &b.mtap, 1u, g_last_dly, g_dly_pref, g_rev_pref, g_inst_map);
-        uint8_t dly_ran_mask = 0u, rev_ran_mask = 0u;
-        for (int step = 0; step < FX_NUM_BLOCKS; step++) {
-            uint8_t blk_id = b.order[step];
-            const fx_block_t *fb = &b.fx[blk_id];
-            uint8_t cat = fx_effective_cat(blk_id, fb->model);
-            uint8_t inst = g_inst_map[blk_id];
-            if (blk_id == FX_GATE) {
-                /* Closed Noise Gate kills everything before it. */
-                memset(l, 0, sizeof(l));
-                memset(r_ch, 0, sizeof(r_ch));
-                continue;
-            }
-            if ((cat == FXCAT_DELAY || cat == FXCAT_REVERB) && inst != TIME_INST_NONE && fb->enabled) {
-                if (cat == FXCAT_DELAY) { dly_ran_mask |= (uint8_t)(1u << inst); fx_process_delay_trails(inst, l, r_ch, fb, 1); }
-                else                    { rev_ran_mask |= (uint8_t)(1u << inst); fx_process_reverb_trails(inst, l, r_ch, fb, 1); }
-            }
-        }
-        spillover_finish_tails(1u, dly_ran_mask, rev_ran_mask, l, r_ch, g_last_dly, g_last_rev);
+        run_chain(&b, 1u, l, r_ch, 0.0f, NULL, 1.0f, 1.0f); /* a closed Noise Gate kills everything before it */
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             float av = fabsf(l[i]);
             if (av > pk) pk = av;
@@ -426,6 +418,213 @@ static void test_i_bypassed_delay_before_closed_gate(void) {
     }
     printf("  post-gate bypassed Delay tail peak=%.4f energy=%.4f\n", pk, e);
     CHECK(pk > 0.01f && e > 0.01, "delay tail survived untouched after closed Noise Gate");
+}
+
+/* The biggest step between two samples, against what a sine like the one that plays makes */
+static float g_was;
+static float block_jump(const float *l) {
+    float j = 0.0f;
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        j = fmaxf(j, fabsf(l[i] - g_was));
+        g_was = l[i];
+    }
+    return j;
+}
+
+static void tone(float *l, float *r, int blk, float level) {
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        l[i] = r[i] = level * sinf(0.02f * (float)(blk * DSP_BLOCK_SIZE + i));
+    }
+}
+
+static void test_j_tail_moves_behind_the_chain(void) {
+    printf("(j) a tail whose block sits ahead of an amp or in a split lane goes behind the chain without a step\n");
+    for (int how = 0; how < 3; how++) { /* 0: a preset switch, 1: the block off and on, 2: a switch back to the same Delay */
+        setup_fx_mem();
+        rig_t a, b;
+        init_base_rig(&a);
+        a.fx[FX_DELAY] = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY << 3) | 2u), { 14u, 70u, 100u, 90u } };
+        init_base_rig(&b);
+        if (how == 2) b.fx[FX_DELAY] = a.fx[FX_DELAY];
+        const float lane_a = 2.0f, lane_b = 0.4f; /* what each chain does with it after the Delay */
+        float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE], steady = 0.0f, worst = 0.0f, pk = 0.0f;
+        int blk = 0;
+        g_was = 0.0f;
+        for (; blk < 24000 / DSP_BLOCK_SIZE; blk++) {
+            tone(l, r, blk, 0.2f);
+            run_chain(&a, 1u, l, r, lane_a, NULL, 1.0f, 1.0f);
+            const float j = block_jump(l);
+            if (blk > 100) steady = fmaxf(steady, j);
+        }
+        if (how == 1) {
+            for (int part = 0; part < 2; part++) {
+                a.fx[FX_DELAY].enabled = (uint8_t)part;
+                for (int k = 0; k < 4800 / DSP_BLOCK_SIZE; k++, blk++) {
+                    tone(l, r, blk, 0.2f);
+                    run_chain(&a, 1u, l, r, lane_a, NULL, 1.0f, 1.0f);
+                    worst = fmaxf(worst, block_jump(l));
+                }
+            }
+        } else {
+            float t = 1.0f, env[DSP_BLOCK_SIZE];
+            while (t > 0.0f) { /* the fade, at the input too */
+                const float t0 = t;
+                (void)sw_fade_block(&t, SW_FADE_DOWN, env, DSP_BLOCK_SIZE);
+                tone(l, r, blk++, 0.2f);
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) { l[i] *= env[i]; r[i] *= env[i]; }
+                run_chain(&a, 1u, l, r, lane_a, env, t0, t);
+                worst = fmaxf(worst, block_jump(l));
+            }
+            for (int k = 0; k < 8; k++) { /* the commit: only the tails */
+                memset(l, 0, sizeof(l));
+                memset(r, 0, sizeof(r));
+                spill_begin(&g_tails, 0.0f, 0.0f);
+                spillover_finish_tails(&g_tails, 1u, l, r, g_last_dly, g_last_rev, no_clock);
+                worst = fmaxf(worst, block_jump(l));
+            }
+            switch_preset(&b, 1u);
+            for (int k = 0; k < 9600 / DSP_BLOCK_SIZE; k++) {
+                const float t0 = t;
+                (void)sw_fade_block(&t, SW_FADE_UP, env, DSP_BLOCK_SIZE);
+                memset(l, 0, sizeof(l));
+                memset(r, 0, sizeof(r));
+                run_chain(&b, 1u, l, r, lane_b, env, t0, t);
+                worst = fmaxf(worst, block_jump(l));
+                for (int i = 0; i < DSP_BLOCK_SIZE; i++) pk = fmaxf(pk, fabsf(l[i]));
+            }
+            CHECK(pk > 0.01f, "it rings on");
+        }
+        printf("  %d: biggest step %.5f, playing %.5f\n", how, worst, steady);
+        CHECK(worst < 1.6f * steady, "no step");
+    }
+}
+
+static void test_k_sent_out(void) {
+    printf("(k) a tail that has to go fades out without a step, and gives its instance back\n");
+    for (int rev = 0; rev < 2; rev++) {
+        setup_fx_mem();
+        rig_t a, b;
+        init_base_rig(&a);
+        if (rev) a.fx[FX_REVERB] = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 0u), { 90u, 40u, 100u, 96u } };
+        else     a.fx[FX_DELAY]  = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY << 3) | 2u), { 14u, 70u, 100u, 90u } };
+        init_base_rig(&b);
+        const int t = rev ? SPILL_REVERB(0) : SPILL_DELAY(0);
+        float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE], steady = 0.0f, worst = 0.0f;
+        for (int blk = 0; blk < 24000 / DSP_BLOCK_SIZE; blk++) {
+            tone(l, r, blk, 0.2f);
+            run_block(&a, 1u, l, r);
+        }
+        switch_preset(&b, 1u);
+        for (int k = 0; k < 20; k++) {
+            memset(l, 0, sizeof(l));
+            memset(r, 0, sizeof(r));
+            run_block(&b, 1u, l, r);
+            const float j = block_jump(l);
+            if (k) steady = fmaxf(steady, j);
+        }
+        CHECK(spill_behind(&g_tails) == 0u || spill_behind(&g_tails) == (1u << t), "behind the chain");
+        spill_send_out(&g_tails, (uint8_t)(1u << t), SPILL_OUT_MAX);
+        for (int k = 0; k < SPILL_OUT_MAX; k++) {
+            if (k == SPILL_OUT_MAX / 2) spill_send_out(&g_tails, (uint8_t)(1u << t), SPILL_OUT_MIN); /* in a hurry now */
+            memset(l, 0, sizeof(l));
+            memset(r, 0, sizeof(r));
+            run_block(&b, 1u, l, r);
+            worst = fmaxf(worst, block_jump(l));
+        }
+        printf("  %s: biggest step %.5f, ringing %.5f\n", rev ? "reverb" : "delay", worst, steady);
+        CHECK(worst < 2.0f * steady + 0.002f, "no step");
+        CHECK(!spill_has_tail(t), "it is gone");
+        CHECK(rev || g_dly[0].len == 0u, "and so is its part of the delay memory");
+        run_block(&b, 1u, l, r);
+        CHECK(!spill_has_tail(t) && g_tails.left[t] == 0u, "and it stays away");
+    }
+}
+
+static void test_l_in_the_way(void) {
+    printf("(l) tails that ring where a preset needs its own Delay or Reverb\n");
+    setup_fx_mem();
+    rig_t a, b;
+    init_base_rig(&a);
+    a.fx[FX_COMP]   = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY  << 3) | 1u), { 10u, 50u, 50u, 64u } };
+    a.fx[FX_DELAY]  = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY  << 3) | 2u), { 20u, 50u, 50u, 64u } };
+    a.fx[FX_REVERB] = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 1u), { 80u, 40u, 50u, 64u } };
+    feed_burst(&a, 1u, 30);
+    b = a;
+    CHECK(spillover_in_the_way(b.fx, b.ext_p, g_dly_pref, g_rev_pref, g_last_dly, g_last_rev) == 0u, "the same ones play on");
+    b.fx[FX_DELAY].p[1] = 90u;
+    CHECK(spillover_in_the_way(b.fx, b.ext_p, g_dly_pref, g_rev_pref, g_last_dly, g_last_rev) == 0u, "other feedback");
+    b.fx[FX_DELAY].p[0] = 21u;
+    CHECK(spillover_in_the_way(b.fx, b.ext_p, g_dly_pref, g_rev_pref, g_last_dly, g_last_rev) == (1u << SPILL_DELAY(1)), "another time");
+    b.fx[FX_DELAY].p[0] = 20u;
+    b.ext_p[FX_DELAY][3] = TWIN_1_2;
+    CHECK(spillover_in_the_way(b.fx, b.ext_p, g_dly_pref, g_rev_pref, g_last_dly, g_last_rev) == 0u, "a Spacing it doesn't have");
+    a.fx[FX_DELAY].model = b.fx[FX_DELAY].model = FX_MODEL_TWIN_ECHO;
+    feed_burst(&a, 1u, 30);
+    CHECK(spillover_in_the_way(a.fx, a.ext_p, g_dly_pref, g_rev_pref, g_last_dly, g_last_rev) == 0u, "the same Twin Echo");
+    CHECK(spillover_in_the_way(b.fx, b.ext_p, g_dly_pref, g_rev_pref, g_last_dly, g_last_rev) == (1u << SPILL_DELAY(1)), "another Spacing");
+    b.fx[FX_DELAY].enabled = 0u;
+    b.fx[FX_REVERB].model = (uint8_t)((FXCAT_REVERB << 3) | 0u);
+    CHECK(spillover_in_the_way(b.fx, b.ext_p, g_dly_pref, g_rev_pref, g_last_dly, g_last_rev) == (1u << SPILL_REVERB(0)), "another reverb");
+}
+
+static void test_n_ends_with_its_block(void) {
+    printf("(n) a tail in the way that only sounds in the chain ends with it, one behind it gets its fade\n");
+    for (int behind = 0; behind < 2; behind++) {
+        setup_fx_mem();
+        rig_t a, b;
+        init_base_rig(&a);
+        a.fx[FX_DELAY] = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY << 3) | 2u), { 14u, 70u, 100u, 90u } };
+        init_base_rig(&b);
+        float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE], env[DSP_BLOCK_SIZE], steady = 0.0f, worst = 0.0f, t = 1.0f;
+        int blk = 0, n = 0;
+        g_was = 0.0f;
+        for (; blk < 24000 / DSP_BLOCK_SIZE; blk++) {
+            tone(l, r, blk, 0.2f);
+            run_block(&a, 1u, l, r);
+            const float j = block_jump(l);
+            if (blk > 100) steady = fmaxf(steady, j);
+        }
+        const rig_t *now = &a;
+        if (behind) { /* its block is off: it rings behind the chain */
+            a.fx[FX_DELAY].enabled = 0u;
+            for (int k = 0; k < 1200 / DSP_BLOCK_SIZE; k++, blk++) {
+                tone(l, r, blk, 0.2f);
+                run_block(&a, 1u, l, r);
+                (void)block_jump(l);
+            }
+        }
+        spill_make_room(&g_tails, (uint8_t)(1u << SPILL_DELAY(0)), SPILL_OUT_MAX);
+        CHECK(g_tails.ends == (behind ? 0u : 1u), "ends");
+        while (t > 0.0f) {
+            const float t0 = t;
+            (void)sw_fade_block(&t, SW_FADE_DOWN, env, DSP_BLOCK_SIZE);
+            tone(l, r, blk++, 0.2f);
+            run_chain(now, 1u, l, r, 1.0f, env, t0, t);
+            worst = fmaxf(worst, block_jump(l));
+        }
+        for (; n < 100 && spill_has_tail(SPILL_DELAY(0)); n++) {
+            memset(l, 0, sizeof(l));
+            memset(r, 0, sizeof(r));
+            spill_begin(&g_tails, 0.0f, 0.0f);
+            spillover_finish_tails(&g_tails, 1u, l, r, g_last_dly, g_last_rev, no_clock);
+            worst = fmaxf(worst, block_jump(l));
+        }
+        printf("  %s: biggest step %.5f, playing %.5f, %d blocks after the fade\n", behind ? "behind" : "in the chain", worst, steady, n);
+        CHECK(worst < 1.6f * steady, "no step");
+        CHECK(n <= 1, "gone at the end of the fade");
+    }
+}
+
+static void test_m_too_much(void) {
+    printf("(m) no time for every tail: the costliest go, as few as it takes\n");
+    const uint32_t cost[SPILL_TAILS] = { 10u, 0u, 30u, 20u };
+    CHECK(spill_too_much(100u, 100u, cost) == 0u, "it fits");
+    CHECK(spill_too_much(130u, 100u, cost) == (1u << 2), "one");
+    CHECK(spill_too_much(131u, 100u, cost) == ((1u << 2) | (1u << 3)), "two");
+    CHECK(spill_too_much(999u, 100u, cost) == ((1u << 0) | (1u << 2) | (1u << 3)), "all that play");
+    CHECK(spill_out_blocks(110u, 100u, 300u) == 20 || SPILL_OUT_MAX < 20, "what the reserve allows");
+    CHECK(spill_out_blocks(200u, 100u, 300u) == SPILL_OUT_MIN, "at least a few blocks");
+    CHECK(spill_out_blocks(101u, 100u, 300000u) == SPILL_OUT_MAX, "never longer than needed");
 }
 
 int main(void) {
@@ -438,6 +637,11 @@ int main(void) {
     test_g_dual_instances_assign_0_and_1();
     test_h_rapid_abc_handoff();
     test_i_bypassed_delay_before_closed_gate();
+    test_j_tail_moves_behind_the_chain();
+    test_k_sent_out();
+    test_l_in_the_way();
+    test_m_too_much();
+    test_n_ends_with_its_block();
     printf(g_failed ? "test_spillover: FAILED\n" : "test_spillover: all passed\n");
     return g_failed;
 }

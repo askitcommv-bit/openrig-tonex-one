@@ -463,7 +463,7 @@ fn comprehensive_dsp_audio_analysis_all_distinct_engines() {
         assert!(oct_up_880 > -32.0, "pitch glide +12st lacked 880 Hz energy: {oct_up_880:.1} dBFS");
     }
 
-    // 16. DELAY (dsp/delay.rs: Crisp Digital + Reverse + 4-Tap)
+    // 16. DELAY (dsp/delay.rs: Crisp Digital + Reverse + 4-Tap + Twin Echo)
     {
         // Short 20 ms burst followed by 1.2 s silence to isolate echoes cleanly.
         let mut burst = sine_frames(880.0, 0.35, 960);
@@ -472,9 +472,11 @@ fn comprehensive_dsp_audio_analysis_all_distinct_engines() {
         let (dl, dr) = run_single_block("delay.digital", Some([50, 60, 64, 80]), &burst);
         let (rvl, rvr) = run_single_block("delay.reverse", Some([50, 50, 64, 100]), &burst);
         let (ml, mr) = run_single_block("delay.four_tap", Some([50, 60, 64, 90]), &burst);
+        let (tl, tr) = run_single_block("delay.twin", Some([50, 60, 64, 90]), &burst);
         assert_clean_audio("delay.digital", &dl, &dr);
         assert_clean_audio("delay.reverse", &rvl, &rvr);
         assert_clean_audio("delay.four_tap", &ml, &mr);
+        assert_clean_audio("delay.twin", &tl, &tr);
 
         let dig_echo_pk = peak(&dl[2_000..48_000]);
         let rev_echo_pk = peak(&rvl[2_000..48_000]);
@@ -486,6 +488,7 @@ fn comprehensive_dsp_audio_analysis_all_distinct_engines() {
         assert!(dig_echo_pk > 0.05, "digital delay produced no echo");
         assert!(rev_echo_pk > 0.05, "reverse delay produced no reversed echo");
         assert!(mtap_echo_pk > 0.05, "4-tap delay produced no echo");
+        assert!(peak(&tl[2_000..48_000]) > 0.05, "twin echo produced no echo");
     }
 
     // 17 & 18. REVERB: FDN Hall (dsp/reverb.rs) AND 32-bit Float Anti-Aliased Studio Plate (dsp/plate.rs)

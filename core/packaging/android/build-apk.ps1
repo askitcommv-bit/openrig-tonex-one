@@ -182,18 +182,20 @@ if ($JavaOnly) {
     # 16 KB pages: Android 15+ devices may use them; 4 KB devices load such libraries too.
     $pageFlag = "-Clink-arg=-Wl,-z,max-page-size=16384"
     $env:CARGO_ENCODED_RUSTFLAGS = if ($env:CARGO_ENCODED_RUSTFLAGS) { $env:CARGO_ENCODED_RUSTFLAGS + [char]0x1F + $pageFlag } else { $pageFlag }
-    $env:CARGO_PROFILE_RELEASE_STRIP = "symbols"
     $env:OPENRIG_ANDROID_VERSION = $versionName
     $env:OPENRIG_ANDROID_BUILD = "$build"
     $env:OPENRIG_ANDROID_COMMIT = $commit
     Push-Location $workspace
     try {
         $targets = foreach ($a in $abis) { @("-t", $a) }
-        cargo ndk @targets --platform $cfg.MinSdk -o $libDir build --release --locked -p $cfg.Crate --lib
-        if ($LASTEXITCODE -ne 0) { throw "cargo ndk build failed" }
+        # The library is asked for here, not in the app's Cargo.toml: there it would be made, unused,
+        # by every desktop build too (5 of its 13 minutes). Cargo then skips the profile's strip,
+        # so rustc is told itself (or the library keeps 5 MB of symbols).
+        cargo ndk @targets --platform $cfg.MinSdk -o $libDir rustc --release --locked -p $cfg.Crate --lib --crate-type cdylib -- -Cstrip=symbols
+        if ($LASTEXITCODE -ne 0) { throw "cargo ndk rustc failed" }
     } finally {
         Pop-Location
-        Remove-Item Env:CARGO_PROFILE_RELEASE_STRIP, Env:OPENRIG_ANDROID_VERSION, Env:OPENRIG_ANDROID_BUILD, Env:OPENRIG_ANDROID_COMMIT, Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+        Remove-Item Env:OPENRIG_ANDROID_VERSION, Env:OPENRIG_ANDROID_BUILD, Env:OPENRIG_ANDROID_COMMIT, Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
     }
 }
 $libs = @()

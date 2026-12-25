@@ -2,7 +2,8 @@
 //! switched to, its four default knob values and the settings besides the knobs it owns (wet cuts,
 //! Kill Dry, Gate sidechain, EQ cuts and bands, the cab's mic setup). The pedal uses it to start a
 //! type that was never used in a preset from that type's own defaults, and to know what to
-//! remember of each type (per-type settings).
+//! remember of each type (per-type settings). Then the settings each type has besides its knobs, as
+//! the MIDI map sets them ([`pod_midi::tonex_extras`], fw v1.4.15).
 //!
 //! Generated from core's effect catalogue (`openrig_fx::catalog`) through the app's explicit map
 //! ([`tonex_models::CATALOG_IDS`]), so the app's cards and the pedal's defaults can't drift. The
@@ -13,6 +14,8 @@
 //! ```
 
 use openrig_fx::catalog::{self, settings, EqPanel, ModelSpec, UiExtra};
+use pod_midi::tonex::{fx_type_byte, fx_type_parts};
+use pod_midi::tonex_extras;
 use pod_midi::tonex_models::{CAT_AMP, CAT_CAB, CATALOG_IDS};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -45,6 +48,12 @@ const EQ_PANELS: [EqPanel; 6] =
 
 fn spec(category: u8, model: u8) -> Option<&'static ModelSpec> {
     CATALOG_IDS.iter().find(|e| (e.0, e.1) == (category, model)).and_then(|e| catalog::model(e.2))
+}
+
+/// The types [`tonex_extras`] and `TT_FX` go through, each by its number (category << 3 | place in
+/// the row). The Delay's ninth has a number in the Gate's row.
+fn effect_types() -> impl Iterator<Item = (u8, u8)> {
+    (8..(FX_CATS + 1) * 8).map(fx_type_parts)
 }
 
 /// `{ p0, p1, p2, p3, flags, eq }` of one type.
@@ -99,12 +108,13 @@ fn header() -> String {
          #define TT_EQ_PANELS 7u\n\n\
          typedef struct {\n    uint8_t p[4];  /* default knobs */\n    uint8_t flags; /* TT_* */\n    uint8_t eq;    /* EQ panel */\n} tt_info_t;\n\n",
     );
-    let _ = writeln!(s, "/* [category FXCAT_GATE..FXCAT_EXT][sub-model 0..7]; row 0 is unused. */");
+    let _ = writeln!(s, "/* [category FXCAT_GATE..FXCAT_EXT][sub-model 0..7]; row 0 is unused.\n * The Delay's ninth type (FX_MODEL_TWIN_ECHO) has the place its number spells. */");
     let _ = writeln!(s, "TT_RO static const tt_info_t TT_FX[{}][8] = {{", FX_CATS + 1);
     for cat in 0..=FX_CATS {
         let _ = writeln!(s, "    {{ /* {cat} */");
         for sub in 0..8u8 {
-            let e = if cat == 0 { "{ { 0, 0, 0, 0 }, 0x00, 0 }".into() } else { entry(cat, sub) };
+            let (c, m) = fx_type_parts((cat << 3) | sub);
+            let e = if cat == 0 { "{ { 0, 0, 0, 0 }, 0x00, 0 }".into() } else { entry(c, m) };
             let _ = writeln!(s, "        {e},");
         }
         let _ = writeln!(s, "    }},");
@@ -137,6 +147,19 @@ fn header() -> String {
             }
         }
     }
+    s.push_str("};\n\n");
+    s.push_str(
+        "/* What a controller sets besides the knobs (MM_ACT_SET_FX_EXTRA): the types that have setting `idx`\n\
+         * (MM_EX_*, midi_map.h) and what 0..127 makes of it: `range` 0 = as it comes, 1 = from 1 (0 is\n\
+         * \"never set\"), else that many choices over the travel. */\n",
+    );
+    s.push_str("typedef struct {\n    uint8_t type;  /* category << 3 | sub-model, FX_MODEL_TWIN_ECHO */\n    uint8_t idx;\n    uint8_t range;\n} tt_extra_t;\n\n");
+    let _ = writeln!(s, "TT_RO static const tt_extra_t TT_EXTRA[] = {{");
+    for &(cat, sub, id) in CATALOG_IDS.iter().filter(|e| e.0 <= FX_CATS) {
+        for e in tonex_extras::of_type(cat, sub) {
+            let _ = writeln!(s, "    {{ {:3}u, {}u, {}u }}, /* {id}: {} */", fx_type_byte(cat, sub), e.idx, e.range.to_wire(), e.name);
+        }
+    }
     s.push_str("};\n\n#endif\n");
     s
 }
@@ -158,8 +181,18 @@ fn every_offered_type_has_a_row_and_amp_cab_models_fit() {
         assert!(catalog::model(id).is_some(), "{c}/{m} \"{id}\" is not in core's catalogue");
         match c {
             CAT_AMP | CAT_CAB => assert!(m < AMP_CAB_MODELS, "{c}/{m}: past the table"),
-            _ => assert!((1..=FX_CATS).contains(&c) && m < 8, "{c}/{m}: past the table"),
+            _ => assert!(effect_types().any(|t| t == (c, m)), "{c}/{m}: past the table"),
         }
+    }
+}
+
+/// A row in [`tonex_extras`] for a type no picker offers would never reach the pedal.
+#[test]
+fn every_extra_setting_belongs_to_a_type_the_app_offers() {
+    for (cat, sub) in effect_types() {
+        let offered = CATALOG_IDS.iter().any(|e| (e.0, e.1) == (cat, sub));
+        let named: Vec<_> = tonex_extras::of_type(cat, sub).collect();
+        assert!(offered || named.is_empty(), "{cat}/{sub}: {named:?}");
     }
 }
 

@@ -17,7 +17,8 @@ powershell -ExecutionPolicy Bypass -File core\packaging\android\build-apk.ps1 -A
 
 ## What it does
 
-1. **Native library:** `cargo ndk build --release --lib` for each ABI, with `--remap-path-prefix`
+1. **Native library:** `cargo ndk rustc --release --lib --crate-type cdylib` for each ABI (so the
+   app's Cargo.toml needs only `crate-type = ["rlib"]`, and desktop builds don't make it), with `--remap-path-prefix`
    (no local paths in the binary, see `../release-hygiene.ps1`), 16 KB ELF pages (Android 15+
    devices may use 16 KB pages) and stripped symbols. The version, build number and commit reach
    Rust as `OPENRIG_ANDROID_VERSION` / `_BUILD` / `_COMMIT` (read with `option_env!`).

@@ -79,6 +79,7 @@ fn ensure_connected_visuals(tonex: &mut TonexManager) {
         tonex.status = Some("Connected to ToneX One".into());
     }
     tonex.fw_ver = Some(crate::sdp::BUNDLED_FW_VER);
+    tonex.fs_opts_supported = true;
 }
 
 /// Applies the requested `OPENRIG_SHOT` scene once at startup (purely in memory).
@@ -213,11 +214,16 @@ pub fn apply(
         "duplicate" => {
             tonex.dup_modal = Some(DuplicateDraft {
                 src_slot: tonex.selected_slot,
-                dst_setlist: tonex.active_setlist,
-                name: "Lead Solo Boost".into(),
-                filter: String::new(),
+                to: openrig_core::rig::DuplicateTo {
+                    name: "Lead Solo Boost".into(),
+                    set_list: tonex.active_setlist,
+                    filter: String::new(),
+                },
             });
         }
+        "swap" => tonex.apply(crate::tonex::TonexIntent::OpenSwapModal(tonex.selected_slot)),
+        "restore-backup" => restore_backup(tonex),
+        "save-here" => tonex.save_here_prompt = Some(6),
         "fw-step1" => {
             fw_boot.open = true;
             fw_boot.sdp_present = true;
@@ -294,6 +300,9 @@ pub fn apply(
             fw_boot.risk_accepted = false;
         }
         "footswitch-cycle" => footswitch_cycle(tonex),
+        "footswitch-options-pedal" => footswitch_options_pedal(tonex),
+        "footswitch-options-bank" => footswitch_options_bank(tonex),
+        "footswitch-options-first" => footswitch_options_first(tonex),
         "cycle-preset-alt" => cycle_preset_alt(tonex),
         "pedalboard" => pedalboard(tonex),
         "pedal-lock" => pedal_lock(tonex),
@@ -474,6 +483,23 @@ pub fn apply(
             map.assign(Control::Note { channel: 0, note: 36 }, Target::TonexToggleBlock { block: FX_DRIVE });
             ui.demo_midi = Some(Router::new(map));
             crate::views::midi_menu::show_menu_open_for(ctx, Target::TonexFxParam { block: FX_DRIVE, pidx: 1 });
+        }
+        "level-midi" | "level-midi-list" => {
+            // v1.6.1: an expression pedal on a Delay's Output Level and wet cut, a knob on its Ducking.
+            use pod_midi::tonex_extras::{EXTRA_DUCKING, EXTRA_HIGH_CUT, EXTRA_OUTPUT_LEVEL};
+            tonex.fx[FX_DELAY].enabled = true;
+            tonex.selected_node = TonexSelection::Block(FX_DELAY);
+            tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
+            let mut map = MidiMap::default();
+            for (cc, idx) in [(11, EXTRA_OUTPUT_LEVEL), (11, EXTRA_HIGH_CUT), (22, EXTRA_DUCKING)] {
+                map.assign(Control::Cc { channel: 0, cc }, Target::TonexFxExtra { block: FX_DELAY, idx });
+            }
+            ui.demo_midi = Some(Router::new(map));
+            if scene == "level-midi" {
+                crate::views::midi_menu::show_menu_open_for(ctx, Target::TonexFxExtra { block: FX_DELAY, idx: EXTRA_OUTPUT_LEVEL });
+            } else {
+                ui.chrome.controllers_open = true;
+            }
         }
         "type-midi" => {
             // v1.4.87: right-click a type for its own key / MIDI button (Plate on CC 30, Spring on F5).
@@ -676,6 +702,15 @@ fn feature_scene(tonex: &mut TonexManager, scene: &str) -> Option<usize> {
             tonex.fx[FX_DELAY].p = [74, 30, 70, 90]; // ~400 ms, a little feedback
             FX_DELAY
         }
+        "fx-twin-echo" | "fx-twin-echo-old-fw" => {
+            tonex.fx[FX_DELAY].model = pod_midi::tonex::FX_MODEL_TWIN_ECHO;
+            tonex.fx[FX_DELAY].p = [52, 64, 58, 48];
+            tonex.v16_extras.fx_ext_p[FX_DELAY] = [0, 0, 60, 1]; // Rate never set, Saturation 47 %, 2/3
+            if scene.ends_with("old-fw") {
+                tonex.fw_ver = Some((1, 4, 15));
+            }
+            FX_DELAY
+        }
         "fx-cloud" => {
             tonex.fx[FX_REVERB].model = 6; // Cloud
             tonex.fx[FX_REVERB].p = [90, 50, 60, 127];
@@ -867,6 +902,9 @@ pub fn maintain(tonex: &mut TonexManager) {
             tonex.tuner_cents = 2;
         }
         "footswitch-cycle" => footswitch_cycle(tonex),
+        "footswitch-options-pedal" => footswitch_options_pedal(tonex),
+        "footswitch-options-bank" => footswitch_options_bank(tonex),
+        "footswitch-options-first" => footswitch_options_first(tonex),
         "cycle-preset-alt" => cycle_preset_alt(tonex),
         "pedalboard" => pedalboard(tonex),
         "pedal-lock" => pedal_lock(tonex),
@@ -918,6 +956,56 @@ fn footswitch_cycle(tonex: &mut TonexManager) {
     tonex.ext_led_mode = 2;
     tonex.ext_bank_colors = [0, 1, 3, 4];
     tonex.ext_slots[..5].copy_from_slice(&[0, 1, 2, 3, 3]);
+}
+
+/// "footswitch-options-pedal": TONEX Pedal footswitch drawer showing Switch Trigger + Active Preset Switch.
+fn footswitch_options_pedal(tonex: &mut TonexManager) {
+    tonex.board = Some(pod_midi::tonex::Board::ToneXPedal);
+    tonex.status = Some("Connected to ToneX Pedal".into());
+    tonex.show_hardware_drawer = true;
+    tonex.show_knob_drawer = false;
+    tonex.stomp_mode = 0;
+    tonex.fs_opts_supported = true;
+    tonex.fs_opts_cfg = pod_midi::tonex::TonexFsOptsCfg {
+        trigger_mode: pod_midi::tonex::FS_TRIG_PRESS_CHORD,
+        active_action: pod_midi::tonex::FS_ACTIVE_NO_BYPASS,
+        ext_cycle_bank: pod_midi::tonex::FS_CYCLE_CUSTOM,
+    };
+}
+
+/// "footswitch-options-bank": ToneX One footswitch drawer in Extended Cycle -> Current Bank (15 slots) + Press (Instant).
+fn footswitch_options_bank(tonex: &mut TonexManager) {
+    tonex.board = Some(pod_midi::tonex::Board::ToneXOne);
+    tonex.status = Some("Connected to ToneX One".into());
+    tonex.show_hardware_drawer = true;
+    tonex.show_knob_drawer = false;
+    tonex.stomp_mode = 2;
+    tonex.ext_led_mode = 1;
+    tonex.ext_bank_colors = [0, 2, 1, 3];
+    tonex.active_slot = 1;
+    tonex.selected_slot = 1;
+    tonex.fs_opts_supported = true;
+    tonex.fs_opts_cfg = pod_midi::tonex::TonexFsOptsCfg {
+        trigger_mode: pod_midi::tonex::FS_TRIG_PRESS_INSTANT,
+        active_action: pod_midi::tonex::FS_ACTIVE_BYPASS,
+        ext_cycle_bank: pod_midi::tonex::FS_CYCLE_CURRENT_BANK,
+    };
+}
+
+/// "restore-backup": "Import Full Backup…" with a backup of this app's own setlists, one preset edited since.
+fn restore_backup(tonex: &mut TonexManager) {
+    let file = std::env::temp_dir().join("backup-2026-12-23.txbackup");
+    if crate::tonex_bundle::export_full_backup(&file, tonex.build_full_backup_payload(false)).is_ok() {
+        tonex.fx[FX_DELAY].p[2] ^= 32; // an edit that isn't saved yet
+        tonex.apply(crate::tonex::TonexIntent::FilePicked(crate::tonex::PickedFile::ImportFullBackup(file.clone())));
+    }
+    let _ = std::fs::remove_file(file);
+}
+
+/// "footswitch-options-first": the same, through the first 4 slots of the bank only.
+fn footswitch_options_first(tonex: &mut TonexManager) {
+    footswitch_options_bank(tonex);
+    tonex.fs_opts_cfg.ext_cycle_bank = 4;
 }
 
 /// "cycle-preset-alt": Extended Cycle in 3-light mode (firmware v1.3.46+): Bass / Mid / Treble
@@ -997,6 +1085,7 @@ mod tests {
             ("fx-4tap", FX_DELAY, FX_DELAY, 6),
             ("fx-glide", FX_PITCH, FX_PITCH, 7),
             ("fx-reverse", FX_DELAY, FX_DELAY, 7),
+            ("fx-twin-echo", FX_DELAY, FX_DELAY, pod_midi::tonex::DELAY_TWIN),
             ("fx-cloud", FX_REVERB, FX_REVERB, 6),
             ("fx-acoustic", FX_FILTER, FX_ACOUSTIC, 4),
             ("fx-freeze", FX_MOD2, FX_FREEZE, 0),

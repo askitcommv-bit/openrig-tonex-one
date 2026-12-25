@@ -35,6 +35,9 @@ pub struct ParamSpec {
     pub short: &'static str,
     /// The model's default.
     pub default: u8,
+    /// Lowest value: 1 for a setting whose stored 0 means "never set" and plays the default, which a
+    /// controller's heel-down would jump to.
+    pub min: u8,
     /// Highest value (127 for knobs; settings such as a cut slope have fewer).
     pub max: u8,
     pub format: Format,
@@ -48,10 +51,14 @@ pub struct ParamSpec {
 
 impl ParamSpec {
     pub const fn new(label: &'static str, short: &'static str, format: Format) -> Self {
-        Self { label, short, default: 64, max: 127, format, special: &[], hidden: false, tempo: None }
+        Self { label, short, default: 64, min: 0, max: 127, format, special: &[], hidden: false, tempo: None }
     }
     pub const fn def(mut self, v: u8) -> Self {
         self.default = v;
+        self
+    }
+    pub const fn min(mut self, min: u8) -> Self {
+        self.min = min;
         self
     }
     pub const fn max(mut self, max: u8) -> Self {
@@ -71,13 +78,18 @@ impl ParamSpec {
         self
     }
 
+    /// The values it can be set to, for sliders and controllers alike.
+    pub fn values(&self) -> std::ops::RangeInclusive<u8> {
+        self.min..=self.max
+    }
+
     fn special_at(&self, v: u8) -> Option<&'static str> {
         self.special.iter().find(|s| s.covers(v)).map(|s| s.text)
     }
 
     /// The readout of `v` (at most [`MAX_READOUT_CHARS`] characters).
     pub fn format(&self, v: u8) -> String {
-        let v = v.min(self.max);
+        let v = v.clamp(self.min, self.max);
         match self.special_at(v) {
             Some(t) => t.to_string(),
             None => self.format.text(v),
@@ -87,13 +99,13 @@ impl ParamSpec {
     /// The value typed text stands for: an exact readout, a special word, a step name (or its
     /// unique start), else the nearest number, with unit suffixes ("1.2 s", "800 ms", "4k").
     pub fn parse(&self, text: &str) -> Option<u8> {
-        format::parse(&self.format, self.special, self.max, text, &|v| self.format(v))
+        format::parse(&self.format, self.special, self.values(), text, &|v| self.format(v))
     }
 
     /// The number `v` stands for in the readout's unit (steps: the step index); `None` where a
     /// special word replaces it.
     pub fn value(&self, v: u8) -> Option<f32> {
-        let v = v.min(self.max);
+        let v = v.clamp(self.min, self.max);
         if self.special_at(v).is_some() {
             return None;
         }
@@ -102,13 +114,13 @@ impl ParamSpec {
 
     /// Lowest and highest number the knob reaches (special words left out).
     pub fn range(&self) -> (f32, f32) {
-        (0..=self.max).filter_map(|v| self.value(v)).filter(|x| x.is_finite()).fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)))
+        self.values().filter_map(|v| self.value(v)).filter(|x| x.is_finite()).fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)))
     }
 
     /// The value whose number is nearest `x` (in the readout's unit): the exact inverse of
     /// [`ParamSpec::value`], clamped to the knob's range.
     pub fn value_for(&self, x: f32) -> u8 {
-        (0..=self.max)
+        self.values()
             .filter_map(|v| self.value(v).filter(|y| y.is_finite()).map(|y| (v, (y - x).abs())))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map_or(self.default, |(v, _)| v)
@@ -199,6 +211,10 @@ pub enum UiExtra {
     /// The 4-Tap delay's per-tap editor (time, level, pan, feedback share), stored in
     /// [`crate::chain::ChainBlock::mtap`].
     FourTap,
+    /// The Twin Echo's Mod Rate, Saturation and Spacing ([`settings::TWIN_RATE`],
+    /// [`settings::TWIN_SATURATION`], [`crate::dsp::twin::SPACINGS`]), stored in
+    /// [`crate::chain::ChainBlock::twin`].
+    TwinEcho,
     /// Slopes of the cab's Low / High Cut (knobs p0 / p1), stored in the mic setup's flags
     /// ([`crate::dsp::cab::CabMic::lo_slope`]).
     CabCutSlopes,
@@ -413,10 +429,11 @@ pub fn spec(f: Family, sub: u8) -> Option<&'static ModelSpec> {
 /// own (false: the firmware falls back to another model's code). `None` when it plays nothing
 /// (an amp model number past the last one passes audio through).
 ///
-/// Assignable families see only the low 3 bits of the sub-model, as the firmware does.
+/// Assignable families see only the low 3 bits of a sub-model that has no spec of its own, as the
+/// firmware does.
 pub fn resolve(f: Family, sub: u8) -> Option<(&'static ModelSpec, bool)> {
     let fam = family(f);
-    let sub = if f.fx_cat().is_some() { sub & 7 } else { sub };
+    let sub = if f.fx_cat().is_some() && fam.model(sub).is_none() { sub & 7 } else { sub };
     if let Some(m) = fam.model(sub) {
         return Some((m, true));
     }

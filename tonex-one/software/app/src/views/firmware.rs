@@ -677,7 +677,9 @@ pub fn show(
     let is_pedal = board == pod_midi::tonex::Board::ToneXPedal;
     let fw_ready_v24 = connected && tonex.is_fw_current();
     let fw_newer = connected && tonex.fw_newer_than_bundled();
-    let needs_v24_update = connected && !tonex.is_fw_current() && !fw_newer;
+    let needs_v24_update = tonex.needs_other_firmware();
+    let unknown = tonex.firmware_unknown();
+    let asking = tonex.firmware_asking();
     let prog = fw.snapshot();
     let reconnecting = !connected
         && prog
@@ -812,6 +814,10 @@ pub fn show(
                     format!("Connected ({ver})"),
                     Some(format!("Load {fw_label} in Step 1 first.")),
                 )
+            } else if asking {
+                (theme::CYAN, format!("{pedal} connected"), Some("Asking which firmware it runs…".into()))
+            } else if unknown {
+                (theme::WARN, format!("{pedal} connected"), Some("It doesn't say which firmware it runs. Load OpenRig's in Step 1.".into()))
             } else if reconnecting {
                 (
                     theme::CYAN,
@@ -879,7 +885,7 @@ pub fn show(
             } else {
                 CardTone::ActiveCyan
             };
-            let s1_can_click = !busy && !is_ble && (fw.sdp_present || connected || fw.stock.is_some());
+            let s1_can_click = !busy && !is_ble && !asking && (fw.sdp_present || connected || fw.stock.is_some());
             step_card(ui, s1_tone, |ui| {
                 let (badge, badge_col) = if fw_ready_v24 {
                     ("READY", theme::OK)
@@ -909,6 +915,8 @@ pub fn show(
                     format!("Booting {fw_label} to RAM…")
                 } else if reconnecting {
                     "Connecting over USB…".to_string()
+                } else if unknown {
+                    format!("Load {fw_label} in RAM")
                 } else if fw_newer {
                     format!("Load this app's older {fw_label} in RAM")
                 } else if needs_v24_update {
@@ -1411,7 +1419,50 @@ pub fn show(
 
 #[cfg(test)]
 mod tests {
-    use super::backup_disabled_reason;
+    use super::*;
+    use std::time::Duration;
+
+    /// Clicks Step 1's button in the Firmware window; whether it asked for the boot.
+    fn step_1_boots(tonex: &TonexManager) -> bool {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let size = egui::vec2(1400.0, 1000.0);
+        let layout = openrig_core::layout::Layout::classify(size, false);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("openrig_layout"), layout));
+        let mut fw = FirmwareBootState::new();
+        fw.open = true;
+        let mut out = Vec::new();
+        let mut time = 0.0;
+        let mut frame = |events| {
+            time += 0.1;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(time), events, ..Default::default() };
+            let full = ctx.run(input, |ctx| show(ctx, tonex, &mut fw, &mut out));
+            full.shapes.into_iter().find_map(|s| match s.shape {
+                Shape::Text(t) if t.galley.text().starts_with("Load v") => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            })
+        };
+        let mut at = None;
+        for _ in 0..5 {
+            at = frame(vec![]);
+        }
+        let pos = at.expect("Step 1's button");
+        let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for event in [Event::PointerMoved(pos), press(true), press(false)] {
+            frame(vec![event]);
+        }
+        out.iter().any(|i| matches!(i, Intent::FirmwareBootRam))
+    }
+
+    #[test]
+    fn step_1_waits_for_the_pedals_answer_but_not_forever() {
+        let mut tonex = TonexManager::new(egui::Context::default());
+        tonex.silent_for(Duration::ZERO);
+        assert!(!step_1_boots(&tonex));
+        tonex.silent_for(Duration::from_secs(6));
+        assert!(step_1_boots(&tonex));
+    }
 
     #[test]
     fn backup_disabled_reason_covers_all_states() {

@@ -15,6 +15,9 @@
 #include "../fx.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
+int cold_code_ready(void) { return 0; } /* no cold image on the PC: fx.c leaves fx_v16 alone */
 
 int g_ext_itcm = 1;
 int sdram_ok(void) { return 0; }
@@ -48,7 +51,7 @@ static void run(int copy, fx_block_t *b, float *out, double hz) {
             float env = (k % 700 < 600) ? 1.0f : 0.0f;              /* notes and gaps */
             l[i] = r[i] = env * (float)(0.3 * sin(ph) + 0.15 * sin(2.0 * ph) + 0.08 * sin(3.0 * ph)) + n;
         }
-        fx_process_pitch(9, INST, l, r, b);
+        fx_process_pitch(9, INST, l, r, still(b));
         memcpy(out + k * 48, l, sizeof(l));
     }
     g_sola_copy = 1;

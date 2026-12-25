@@ -418,6 +418,27 @@ static void boot_auth_independent_of_preset_load(void) {
     CHECK(pt_save_flash_bits(NULL) == 0, "ptype save refused when flash-boot auth cleared");
 }
 
+/* v1.4.15 (#158): what an expression pedal makes of a setting besides the knobs */
+static void a_controller_sets_what_the_type_has(void) {
+    const uint8_t tape = model_of(FXCAT_DRIVE2, 4), sag = model_of(FXCAT_DRIVE2, 5);
+    for (uint8_t b = 0; b < FX_NUM_BLOCKS; b++) {
+        CHECK(pt_extra_value(b, 0u, MM_EX_OUTPUT_LEVEL, 0u) == 1 && pt_extra_value(b, 0u, MM_EX_OUTPUT_LEVEL, 64u) == 64
+                  && pt_extra_value(b, 0u, MM_EX_OUTPUT_LEVEL, 127u) == 127,
+              "every block has an Output Level, and its heel is the lowest level, not 'never set' (0 dB)");
+    }
+    CHECK(pt_extra_value(FX_NUM_BLOCKS, 0u, MM_EX_OUTPUT_LEVEL, 64u) == -1, "no such block");
+    CHECK(pt_extra_value(FX_DRIVE, tape, 0u, 0u) == 0 && pt_extra_value(FX_DRIVE, tape, 0u, 127u) == 127, "Tape Hiss from none");
+    CHECK(pt_extra_value(FX_DRIVE, tape, 1u, 0u) == 0 && pt_extra_value(FX_DRIVE, tape, 1u, 64u) == 1
+              && pt_extra_value(FX_DRIVE, tape, 1u, 127u) == 2,
+          "Tape Mode: three choices over the travel");
+    CHECK(pt_extra_value(FX_DRIVE, sag, 1u, 0u) == 1, "Sag's Volume Collapse from 0 %, not its default 60 %");
+    CHECK(pt_extra_value(FX_DRIVE, 0u, 0u, 64u) == -1, "an Overdrive has none of its own");
+    CHECK(pt_extra_value(FX_DELAY, 0u, MM_EX_DUCKING, 9u) == 9 && pt_extra_value(FX_REVERB, 0u, MM_EX_DUCKING, 9u) == -1,
+          "only a Delay ducks");
+    CHECK(pt_extra_value(FX_DELAY, 0u, 0u, 9u) == -1, "a Delay's own byte 0 is Kill Dry, a switch with its own mapping");
+    CHECK(pt_extra_value(FX_NAM1, 3u, 0u, 64u) == -1 && pt_extra_value(FX_REVERB, 0u, 99u, 64u) == -1, "nothing there");
+}
+
 int main(void) {
     a_new_type_starts_from_its_own_defaults_and_the_old_one_is_remembered();
     the_same_type_is_no_switch_and_feedbacker_hold_is_a_mode();
@@ -432,6 +453,7 @@ int main(void) {
     a_full_store_forgets_the_oldest_saved_memory_first();
     empty_valid_v2_does_not_resurrect_legacy_v1();
     boot_auth_independent_of_preset_load();
+    a_controller_sets_what_the_type_has();
     if (!g_fail) printf("test_ptype: all passed\n");
     return g_fail;
 }

@@ -34,13 +34,14 @@ pub fn row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) 
 /// Items kept together in a [`row`] (they never wrap apart), centred on the row's line like
 /// the rest: a plain `ui.horizontal` there is a button-and-a-bit lower.
 pub fn group<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let size = egui::vec2(ui.available_size_before_wrap().x, button_height(ui));
-    ui.allocate_ui_with_layout(
-        size,
-        egui::Layout::left_to_right(egui::Align::Center),
-        add_contents,
-    )
-    .inner
+    whole(ui, "group", |ui| {
+        let size = egui::vec2(ui.available_size_before_wrap().x, button_height(ui));
+        ui.allocate_ui_with_layout(
+            size,
+            egui::Layout::left_to_right(egui::Align::Center),
+            add_contents,
+        )
+    })
 }
 
 /// A toolbar button: bold text in `color`.
@@ -48,6 +49,22 @@ pub fn pill(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
     ui.add(egui::Button::new(
         RichText::new(label).strong().size(11.5).color(color),
     ))
+}
+
+/// The A/B compare button, with its × while comparing (they never wrap apart). `listening_b` is the
+/// side that plays; `None` while not comparing. Returns the button and whether × was clicked.
+pub fn ab_compare(ui: &mut egui::Ui, listening_b: Option<bool>) -> (egui::Response, bool) {
+    group(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let (label, color) = match listening_b {
+            None => ("A/B", theme::MUTED),
+            Some(true) => ("B · Ref", theme::WARN),
+            Some(false) => ("A · Live", theme::OK),
+        };
+        let button = pill(ui, label, color);
+        let exit = listening_b.is_some() && ui.small_button("×").on_hover_text("Exit A/B Compare (keep current tone)").clicked();
+        (button, exit)
+    })
 }
 
 /// An on/off toolbar button: `on_color` when on, muted when off.
@@ -65,13 +82,36 @@ pub fn toggle_pill(
     )
 }
 
-/// Lays out `add_contents` from the right edge of the current row.
+/// Lays out `add_contents` from the right edge of the current row, or of the next one when what
+/// is already on this row leaves too little room.
 pub fn right_side<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ui.with_layout(
-        egui::Layout::right_to_left(egui::Align::Center),
-        add_contents,
-    )
-    .inner
+    whole(ui, "right_side", |ui| {
+        ui.with_layout(
+            egui::Layout::right_to_left(egui::Align::Center),
+            add_contents,
+        )
+    })
+}
+
+/// Draws `add` in one piece in a wrapping row: on the next line when it doesn't fit on this one.
+/// Its width is only known once drawn, so it is remembered from the frame before; the first time,
+/// and when it stops fitting, the frame is drawn again.
+fn whole<R>(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui) -> egui::InnerResponse<R>) -> R {
+    let id = ui.id().with((name, ui.next_auto_id()));
+    let room = ui.available_size_before_wrap().x;
+    let can_wrap = ui.layout().main_wrap() && room < ui.max_rect().width() - 0.5;
+    let too_wide = |width: f32| can_wrap && width > room + 0.5;
+    let next_line = ui.data(|d| d.get_temp(id)).is_some_and(too_wide);
+    if next_line {
+        ui.end_row();
+    }
+    let drawn = add(ui);
+    let width = drawn.response.rect.width();
+    ui.data_mut(|d| d.insert_temp(id, width));
+    if too_wide(width) != next_line {
+        ui.ctx().request_discard("toolbar: a group moved to another line");
+    }
+    drawn.inner
 }
 
 /// Colour for a DSP / CPU load percentage.
@@ -95,6 +135,22 @@ pub fn dsp_badge(ui: &mut egui::Ui, pct: u8, hover: &str) -> egui::Response {
             .color(load_color(pct)),
     )
     .on_hover_text(hover)
+}
+
+/// A strip over the page that says something the player should know now, with what `buttons` adds
+/// to do about it.
+pub fn notice_banner(ui: &mut egui::Ui, color: Color32, text: &str, buttons: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(color.gamma_multiply(0.14))
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(text).size(11.5).strong().color(color));
+                buttons(ui);
+            });
+        });
 }
 
 /// The red warning strip shown under the toolbar when the DSP is nearly out of headroom.
@@ -266,6 +322,48 @@ pub fn tuner_bar(ui: &mut egui::Ui, t: &TunerReadout) -> TunerBarResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A toolbar in a window `width` wide: where the last item before the right side ends, and the
+    /// right side's first item.
+    fn toolbar_at(width: f32) -> (egui::Rect, egui::Rect) {
+        let ctx = egui::Context::default();
+        let mut placed = None;
+        for _ in 0..3 {
+            let screen_rect = Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 300.0)));
+            let _ = ctx.run(egui::RawInput { screen_rect, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    toolbar(ui, |ui| {
+                        row(ui, |ui| {
+                            for name in ["Rig Active", "Trails: ON", "Tuner"] {
+                                let _ = pill(ui, name, theme::OK);
+                            }
+                            let last = group(ui, |ui| {
+                                let _ = pill(ui, "Tap", theme::OK);
+                                pill(ui, "120 BPM", theme::OK).rect
+                            });
+                            let right = right_side(ui, |ui| {
+                                let _ = ui.button("Disconnect");
+                                ui.button("Reload").rect
+                            });
+                            placed = Some((last, right));
+                        });
+                    });
+                });
+            });
+        }
+        placed.unwrap()
+    }
+
+    #[test]
+    fn what_doesnt_fit_goes_to_the_next_line_instead_of_on_top() {
+        let (last, right) = toolbar_at(900.0);
+        assert!((last.center().y - right.center().y).abs() < 1.0, "one line when there is room");
+        for width in [280.0, 330.0, 380.0, 430.0, 480.0] {
+            let (last, right) = toolbar_at(width);
+            assert!(!last.intersects(right), "{width}: {last:?} under {right:?}");
+            assert!(last.right() <= width && right.right() <= width, "{width}: past the window's edge");
+        }
+    }
 
     #[test]
     fn tuner_bar_shows_mute_button_and_emits_toggle_when_clicked() {

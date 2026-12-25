@@ -4,7 +4,7 @@ members = ["crates/pod-store", "crates/pod-device", "crates/pod-midi", "crates/t
 
 [workspace.package]
 edition = "2021"
-version = "1.6.0"
+version = "1.6.2"
 license = "MIT OR Apache-2.0"
 
 [workspace.lints.rust]
@@ -37,6 +37,22 @@ lto = "thin"
 # One codegen unit: smaller and faster code (v1.5.8 dropped it and the exe grew 445 KB).
 codegen-units = 1
 opt-level = 3
+
+# Except the crates that draw the window: in one unit they kept one processor core busy for ten
+# minutes. In 16 units the app takes the same processor time and is 3 % bigger (measured on OpenRig v2).
+[profile.release.package.tonex-one-software]
+codegen-units = 16
+
+[profile.release.package.openrig-core]
+codegen-units = 16
+
+# For checks (tests, clippy, screenshots): optimized like a release, without the slow last steps.
+# `cargo test --profile quick`; core/packaging/app-checks.ps1 runs them all.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
 
 [profile.dev.package."*"]
 opt-level = 2

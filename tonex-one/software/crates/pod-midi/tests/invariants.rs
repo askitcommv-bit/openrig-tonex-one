@@ -2,12 +2,14 @@
 
 use pod_midi::tonex::{
     crc32_ieee, delay_p0_for_ms_sdram, delay_split, delay_time_ms_sdram, encode_a2lite_namb,
-    fx_effective_block, fx_encode_model, fx_is_assignable, fx_slot_can_run, fx_sub_model,
-    nam_level_cc_for_db, pack_7bit_into, parse_incoming, parse_namb, unpack_7bit,
+    fx_block_to_cat, fx_cat_to_block, fx_effective_block, fx_encode_model, fx_is_assignable,
+    fx_slot_can_run, fx_sub_model, fx_type_byte, fx_type_parts, nam_level_cc_for_db,
+    pack_7bit_into, parse_incoming, parse_namb, type_key, unpack_7bit,
     TonexDynEqBand, TonexDynEqCfg, TonexEqBlockCut, TonexEqCutExt, TonexFxBlock, TonexKnobMap,
     TonexKnobTarget, TonexMtapCfg, TonexMtapTap, TonexMtapUnit, TonexNamCalCfg, TonexNamCalUnit,
-    TonexNamOutMode, A2LITE_WEIGHT_COUNT, DELAY_LINE_SAMPLES, DYNEQ_BANDS, FX_COMP, FX_DELAY,
-    FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER, FX_GATE, FX_MOD, FX_MOD2, FX_NUM_BLOCKS,
+    TonexNamOutMode, A2LITE_WEIGHT_COUNT, DELAY_LINE_SAMPLES, DELAY_TWIN, DYNEQ_BANDS,
+    FEEDBACK_HOLD, FXCAT_FEEDBACK, FXCAT_GATE, FX_COMP, FX_DELAY, FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER, FX_GATE, FX_MOD, FX_MOD2, FX_MODEL_TWIN_ECHO,
+    FX_NUM_BLOCKS,
     MOD2_ROTARY_MODEL, MTAP_LEVEL_MAX, MTAP_ORIGINAL, MTAP_TAPS,
 };
 use pod_midi::tonex_comp::{comp_model, COMP_MODELS};
@@ -54,6 +56,36 @@ fn pack_7bit_roundtrip_and_wire_cleanliness() {
     }
 }
 
+/// The Delay's ninth type is one number in every slot; every other number means what it always did.
+#[test]
+fn the_twin_echo_takes_one_free_number_and_moves_no_other() {
+    for blk in 0..FX_NUM_BLOCKS {
+        for m in 0..=127u8 {
+            let (eff, sub) = (fx_effective_block(blk, m), fx_sub_model(blk, m));
+            if !fx_is_assignable(blk) {
+                assert_eq!((eff, sub), (blk, m), "block {blk} model {m}");
+            } else if m == FX_MODEL_TWIN_ECHO {
+                assert_eq!((eff, sub), (FX_DELAY, DELAY_TWIN), "block {blk}");
+                assert_eq!(fx_encode_model(blk, FX_DELAY, DELAY_TWIN), m, "block {blk}");
+                assert_eq!(type_key(blk, m), m, "block {blk}");
+            } else {
+                assert_eq!((eff, sub), (fx_cat_to_block(m >> 3).unwrap_or(blk), m & 7), "block {blk} model {m}");
+                let own = fx_block_to_cat(eff).unwrap();
+                let hold = if own == FXCAT_FEEDBACK { FEEDBACK_HOLD } else { 0 };
+                let key = if own == FXCAT_GATE && sub > 2 { FXCAT_GATE << 3 } else { ((own << 3) | sub) & !hold };
+                assert_eq!(type_key(blk, m), key, "block {blk} model {m}");
+            }
+        }
+    }
+    for m in 0..=127u8 {
+        let (cat, sub) = fx_type_parts(m);
+        let type_less_gate = cat == FXCAT_GATE && sub > 2;
+        assert_eq!(fx_type_byte(cat, sub), if type_less_gate { FXCAT_GATE << 3 } else { m }, "{m}");
+    }
+    // a Gate's own slot can hold a 3: it plays the Classic Gate, not the Twin Echo that has 11 for its number
+    assert_eq!((type_key(FX_GATE, 3), type_key(FX_GATE, 11), type_key(FX_DRIVE, 12)), (8, 11, 8));
+}
+
 #[test]
 fn assignable_fx_encoding_bijection_exhaustive() {
     for blk in 0..FX_NUM_BLOCKS {
@@ -64,7 +96,8 @@ fn assignable_fx_encoding_bijection_exhaustive() {
             if !fx_slot_can_run(eff) {
                 continue;
             }
-            for sub in 0u8..8 {
+            // the Gate has three types, and what would be its fourth is the Twin Echo's number
+            for sub in 0u8..(if eff == FX_GATE { 3 } else { 8 }) {
                 let enc = fx_encode_model(blk, eff, sub);
                 assert!(enc < 0x80, "encoded model byte must be 7-bit clean: {enc:#x}");
                 assert_eq!(
@@ -336,7 +369,7 @@ fn type_default_params_covers_entire_catalog_with_7bit_values() {
         } else if cat == CAT_CAB {
             (pod_midi::tonex::FX_CAB1, model)
         } else {
-            (FX_EQ, (cat << 3) | (model & 7))
+            (FX_EQ, fx_type_byte(cat, model))
         };
         let p = type_default_params(blk, key)
             .unwrap_or_else(|| panic!("missing type_default_params for cat={cat} model={model}"));

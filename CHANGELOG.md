@@ -2,6 +2,46 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.2] - 2026-12-24 (Bundled Firmware v1.4.16 for the ToneX One, v1.4.14 for the TONEX Pedal)
+
+Everything since v1.6.0 (bundled firmware v1.4.14). v1.6.1 was a local test build and was not published.
+
+### New: on the pedal
+- **Preset changes without a click.** Two presets with the same capture change around it while the capture plays on. With different captures the new one warms up first, then the two cross over; with two captures in both presets, or with Trails off, a dip of about 10 ms is left. Turning a block or bypass on and off no longer clicks either. (highway11 #157, aaronflynt #160)
+- **Expression pedals and knobs sweep smoothly.** A knob that moves glides to its new value, without clicks or zipper noise. Drop Tune's Drop, the String Resonator's root, Galactic's Bigness, the Wet High Cut, a reverb's Modulation, the 10-band EQ's level, and the modes of Tape, Voltage Sag and the Micro Looper change quietly too. (bassyonke42 #170)
+- **Every slider on an effect can be mapped to MIDI or an expression pedal,** not only its four knobs: Output Level, the wet Low / High Cut, Ducking, and extras like Hiss, Shape or Drip. Right-click the slider. The pedal runs these without the computer too. (aaronflynt #158)
+- **One controller can move several settings of the same effect.** On the pedal, only the last one you mapped counted.
+- **The footswitch can react on press** instead of on release, so a preset changes right on the beat. Holding it then does nothing extra; the Looper keeps its own holds. (SeRo75 #162, AgenticElemental #165)
+- **Cycle through the bank you're in**, all 15 slots or only the first few. Empty slots are skipped. (aaronflynt #163, AgenticElemental #165)
+
+### New: effects and sound
+- **Twin Echo, a new Delay.** Two echoes in a row, the second repeating the first, so a few notes bloom into a pattern as dense as a reverb. Time, Feedback, Mix and Mod Depth are on the knobs; Mod Rate, Saturation and Spacing (3/4, 2/3, 1/2 or 0.62) on the card. It works with trails, tempo sync, ducking, Kill Dry and the wet cuts like the other delays. For players after that dual-echo sound. (Guitarcal on The Gear Forum)
+- **Drop Tune stays steady on full chords,** without the warble. (highway11 #169)
+- **Output Level on the effects that had no level yet:** Delay, Pitch, Filter / Wah and the simple EQs.
+
+### New: in the app
+- **Swap a preset with any slot of any setlist:** "Swap with..." in a preset's menu.
+- **Unsaved edits are named** where the app asks about them, so you know what you'd lose.
+
+### Fixed
+- **Changing the type of a Delay while it rings no longer clicks,** a tail that reaches its 10-second limit fades out, and sweeping the Wet Low Cut is quiet.
+- **Swapping presets:** the preset that's playing keeps all its unsaved edits, and a swap in a setlist the pedal isn't playing no longer changes the pedal.
+- **Reset, Undo and A/B play the capture they bring back.** After loading another capture, they put the old settings back while the new capture kept playing, often much louder, until you changed presets. An unsaved capture also comes back at its own level after a preset change or a restart, and a block you saved as off stays off.
+- **A cab IR loaded over a built-in cab is heard at once,** not only after a preset change, and changing a cab no longer clicks.
+- **"Save Current Rig Here" takes the captures and cabs along.** It stored only the settings, so an empty slot played without its NAM and cab. A slot that already holds a preset asks first. Duplicating a preset keeps its unsaved edits now. (splisp #167)
+- **Stereo sound from the computer no longer crackles in the rig.** With USB re-amp on, a stereo track or recording got a tiny burst at double level each time its right side passed zero. That was there from the first version.
+- **Edits are safe on a busy computer.** A computer that stalls for a moment no longer takes an old answer from the pedal for the preset you just picked.
+- **A knob in the EQ or NAM block no longer jumps back.** Now and then the app put the old value back right after you turned it, and could save that.
+- **The Micro Looper's Scrub no longer pops** when it jumps to another place in the loop or turns round.
+- **"Saved to pedal"** shows only once the pedal has confirmed it.
+- **Import Full Backup asks first:** it says what comes in and what goes, and keeps a copy of what was there.
+- **A button that needs the pedal's presets** reads them when they aren't in yet, and says how far it is.
+
+### Changed
+- **The compressors' "Blend" is called "Clean Blend":** turned up, more of the uncompressed sound comes through. Only the name changed. (danielrigler #171)
+- **Presets with Drop Tune sound a little different:** steadier on chords, with a new way of shifting. Play them once before a gig.
+- **The looper's longest loop is about 3 seconds shorter** on the ToneX One: Twin Echo needed the memory.
+
 ## [v1.6.0] - 2026-12-22 (Bundled Firmware v1.4.14)
 
 Everything since v1.5.20 (bundled firmware v1.3.83), tested in the pre-releases v1.6.0-rc.1 to rc.17.

@@ -110,7 +110,9 @@ pub fn show(
                         }
                     })
                     .unwrap_or_else(|| {
-                        if narrow {
+                        if tonex.firmware_unknown() {
+                            format!("{pedal} connected")
+                        } else if narrow {
                             format!("{pedal} offline")
                         } else {
                             format!("{pedal} not connected (plug in via USB-C)")

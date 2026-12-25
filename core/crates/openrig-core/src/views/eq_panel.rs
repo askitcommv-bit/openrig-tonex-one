@@ -614,14 +614,10 @@ pub fn show_multiband_eq_panel_saved(
     accent: Color32,
     saved: Option<&MultiBandEqCfg>,
 ) -> bool {
-    show_multiband_eq_panel_live(ui, id_salt, mode, cfg, accent, saved, None)
+    show_multiband_eq_panel_with(ui, id_salt, mode, cfg, accent, EqPanelApp { saved, ..Default::default() })
 }
 
-/// [`show_multiband_eq_panel_saved`] with the live signal (`crate::views::eq_spectrum`): `live`
-/// `Some` = the app can feed frames (the "Live signal" choice shows; `Some(None)` = none yet), its
-/// newest frame behind the parametric curve and as level columns behind the graphic faders.
-/// The app asks its device for frames while [`eq_spectrum::show`] is not `Off` and this panel is
-/// on screen.
+/// [`show_multiband_eq_panel_with`] for an app that adds only the live signal.
 pub fn show_multiband_eq_panel_live(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
@@ -631,6 +627,43 @@ pub fn show_multiband_eq_panel_live(
     saved: Option<&MultiBandEqCfg>,
     live: Option<Option<SpectrumFeed>>,
 ) -> bool {
+    show_multiband_eq_panel_with(ui, id_salt, mode, cfg, accent, EqPanelApp { saved, live, level_menu: None })
+}
+
+/// What an app adds to a control of the panel: called with the control's name and with its slider, for the
+/// app's own right-click menu and badge (mapping it to a key or a controller).
+pub type ControlMenu<'a> = &'a mut dyn FnMut(&mut egui::Ui, &egui::Response, ControlPart);
+
+/// Which part of a control a [`ControlMenu`] is called for. A badge goes behind the name only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlPart {
+    Name,
+    Slider,
+}
+
+/// What the app has for the panel beyond the EQ's own settings.
+#[derive(Default)]
+pub struct EqPanelApp<'a> {
+    /// The EQ as saved, see [`show_multiband_eq_panel_saved`].
+    pub saved: Option<&'a MultiBandEqCfg>,
+    /// The live signal (`crate::views::eq_spectrum`): `Some` = the app can feed frames (the "Live signal"
+    /// choice shows; `Some(None)` = none yet), its newest frame behind the parametric curve and as level
+    /// columns behind the graphic faders. The app asks its device for frames while [`eq_spectrum::show`] is
+    /// not `Off` and this panel is on screen.
+    pub live: Option<Option<SpectrumFeed<'a>>>,
+    pub level_menu: Option<ControlMenu<'a>>,
+}
+
+/// [`show_multiband_eq_panel`] with what the app adds to it.
+pub fn show_multiband_eq_panel_with(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    mode: EqPanelMode,
+    cfg: &mut MultiBandEqCfg,
+    accent: Color32,
+    app: EqPanelApp,
+) -> bool {
+    let EqPanelApp { saved, live, level_menu } = app;
     let prev = *cfg;
     let base_id = ui.make_persistent_id(id_salt);
     let saved = saved.filter(|s| **s != *cfg);
@@ -655,6 +688,7 @@ pub fn show_multiband_eq_panel_live(
             show_parametric_ui(ui, base_id, mode, cfg, accent, saved, spectrum);
         }
     }
+    show_eq_footer_controls(ui, cfg, saved, level_menu);
 
     if *cfg != prev {
         cfg.flags |= EQ_FLAG_VALID;
@@ -1201,7 +1235,6 @@ fn show_graphic_ui(
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
-    show_eq_footer_controls(ui, cfg, accent, saved);
 }
 
 fn show_parametric_ui(
@@ -1542,7 +1575,6 @@ fn show_parametric_ui(
     );
 
     ui.add_space(4.0);
-    show_eq_footer_controls(ui, cfg, accent, saved);
 }
 
 fn cut_label(hz: Option<f32>) -> String {
@@ -1694,9 +1726,14 @@ pub fn cut_sliders_saved(
 fn show_eq_footer_controls(
     ui: &mut egui::Ui,
     cfg: &mut MultiBandEqCfg,
-    _accent: Color32,
     saved: Option<&MultiBandEqCfg>,
+    mut level_menu: Option<ControlMenu>,
 ) {
+    let mut menu = |ui: &mut egui::Ui, r: &egui::Response, part| {
+        if let Some(m) = level_menu.as_mut() {
+            m(ui, r, part);
+        }
+    };
     cut_sliders_saved(ui, cfg, saved);
     let saved_lvl = saved.map(|s| s.level_cc).filter(|l| *l != cfg.level_cc);
     let saved_text = saved_lvl.map(|l| fmt_db(gain_cc_to_db(l)));
@@ -1704,13 +1741,14 @@ fn show_eq_footer_controls(
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 let lbl_w = (ui.available_width() - 148.0).clamp(72.0, 128.0);
-                crate::rig::unsaved::setting_label(
+                let name = crate::rig::unsaved::setting_label(
                     ui,
                     lbl_w,
                     "Output Level",
                     12.0,
                     saved_text.as_deref(),
                 );
+                menu(ui, &name, ControlPart::Name);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("Flat All")
@@ -1742,11 +1780,12 @@ fn show_eq_footer_controls(
                 apply_wheel_u8_distinct(ui, &mut r, &mut cfg.level_cc, 0..=127, |v| {
                     fmt_db(gain_cc_to_db(v))
                 });
+                menu(ui, &r, ControlPart::Slider);
             });
         });
     } else {
         crate::adaptive::row(ui, |ui| {
-            crate::rig::unsaved::setting_label(
+            let name = crate::rig::unsaved::setting_label(
                 ui,
                 128.0,
                 "Output Level",
@@ -1762,6 +1801,7 @@ fn show_eq_footer_controls(
             apply_wheel_u8_distinct(ui, &mut r, &mut cfg.level_cc, 0..=127, |v| {
                 fmt_db(gain_cc_to_db(v))
             });
+            menu(ui, &r, ControlPart::Slider);
             crate::rig::typable_u8(
                 ui,
                 "eq_level",
@@ -1771,6 +1811,7 @@ fn show_eq_footer_controls(
                 |v| fmt_db(gain_cc_to_db(v)),
                 |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED),
             );
+            menu(ui, &name, ControlPart::Name);
             if ui
                 .small_button("Flat All")
                 .on_hover_text("Reset all band gains and output level to 0.0 dB")

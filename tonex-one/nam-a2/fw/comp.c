@@ -54,7 +54,7 @@ typedef struct {
     float hp_hz;         /* high-pass on the wet signal (0 = off) */
 } voicing_t;
 
-static inline float t7(uint8_t v) { return (float)(v & 0x7Fu) * (1.0f / 127.0f); }
+static inline float t7(float v) { return v * (1.0f / 127.0f); }
 
 /* base * ratio^t, for log-scaled knobs */
 static inline float log_map(float base, float ratio, float t) {
@@ -80,13 +80,13 @@ static inline float curve_gr(const voicing_t *v, float lvl_db) {
 }
 
 /* Tone tilt knob: 64 = flat, 0 / 127 = -/+ max_db. */
-static inline float tilt_knob(uint8_t p, float max_db) {
-    return ((float)(p & 0x7Fu) - 64.0f) * (max_db / 63.0f);
+static inline float tilt_knob(float k, float max_db) {
+    return (k - 64.0f) * (max_db / 63.0f);
 }
 
 /* Output / Level knob of the pedal models, around the model's calibration. */
-static inline float pedal_out(float cal_db, uint8_t p3) {
-    return cal_db + ((float)(p3 & 0x7Fu) - 64.0f) * (OUT_RANGE_DB / 63.0f);
+static inline float pedal_out(float cal_db, float k3) {
+    return cal_db + (k3 - 64.0f) * (OUT_RANGE_DB / 63.0f);
 }
 
 /* Calibration: Output at noon gives about the bypassed level at noon drive for a picked note
@@ -99,8 +99,14 @@ static inline float pedal_out(float cal_db, uint8_t p3) {
 #define CAL_FET      (-5.8f)
 #define CAL_SQUEEZER (-6.2f)
 
-static void voice(uint8_t model, const uint8_t p[4], voicing_t *v) {
-    float t0 = t7(p[0]), t1 = t7(p[1]), t2 = t7(p[2]);
+/* A switch within a knob, thrown between the knob's step before `at` and `at` itself: 0..1 */
+static inline float over_step(float k, float at) {
+    const float x = k - (at - 1.0f);
+    return (x <= 0.0f) ? 0.0f : (x >= 1.0f) ? 1.0f : x;
+}
+
+static void voice(uint8_t model, const float k[4], voicing_t *v) {
+    float t0 = t7(k[0]), t1 = t7(k[1]), t2 = t7(k[2]);
     *v = (voicing_t){ 0 };
     v->det_c = 1.0f - coef_ms(20.0f);
     v->tilt_hz = 1500.0f;
@@ -121,24 +127,24 @@ static void voice(uint8_t model, const uint8_t p[4], voicing_t *v) {
         v->s_rel = coef_ctrl(log_map(2000.0f, 0.15f, t1));
         v->dry = t2;
         v->sat = 0.5f;
-        v->out_db = pedal_out(CAL_OPTO, p[3]);
+        v->out_db = pedal_out(CAL_OPTO, k[3]);
         break;
 
     case COMP_VCA: {
         /* Studio VCA: 6 dB knee, 1.5:1..20:1, full right = limiter with a slow tail; 0.3-60 ms
          * attack (slow lets the pick through before it clamps); auto release; auto makeup. */
         float ratio = 1.5f + 18.5f * t1 * t1;
-        int limit = (p[1] & 0x7Fu) >= 127u;
+        const float lim = over_step(k[1], 127.0f);
         v->thr1 = -10.0f - 40.0f * t0;
-        v->slope1 = limit ? 1.0f : (1.0f - 1.0f / ratio);
-        v->knee1 = limit ? 3.0f : 6.0f;
+        v->slope1 = 1.0f - (1.0f - lim) / ratio;
+        v->knee1 = 6.0f - 3.0f * lim;
         v->atk = coef_ctrl(log_map(0.3f, 200.0f, t2));
         v->rel = coef_ctrl(80.0f);
-        v->slow_frac = limit ? 0.7f : 0.6f;
+        v->slow_frac = 0.6f + 0.1f * lim;
         v->s_chg = coef_ctrl(300.0f);
-        v->s_rel = coef_ctrl(limit ? 1500.0f : 700.0f);
+        v->s_rel = coef_ctrl(700.0f + 800.0f * lim);
         v->auto_mk = 1u; v->ref_db = -20.0f; v->mk = 0.85f;
-        v->out_db = ((float)(p[3] & 0x7Fu) - 64.0f) * (12.0f / 63.0f);
+        v->out_db = (k[3] - 64.0f) * (12.0f / 63.0f);
         v->sat = 0.0f;
         break;
     }
@@ -155,7 +161,7 @@ static void voice(uint8_t model, const uint8_t p[4], voicing_t *v) {
         v->ota_k = 1.5f;
         v->lp_hz = log_map(4500.0f, 12000.0f / 4500.0f, t2);
         v->sat = 0.3f;
-        v->out_db = pedal_out(CAL_DYNA, p[3]);
+        v->out_db = pedal_out(CAL_DYNA, k[3]);
         break;
 
     case COMP_ROSS:
@@ -169,7 +175,7 @@ static void voice(uint8_t model, const uint8_t p[4], voicing_t *v) {
         v->ota_k = 0.8f;
         v->lp_hz = log_map(6000.0f, 14000.0f / 6000.0f, t2);
         v->sat = 0.2f;
-        v->out_db = pedal_out(CAL_ROSS, p[3]);
+        v->out_db = pedal_out(CAL_ROSS, k[3]);
         break;
 
     case COMP_BLEND:
@@ -182,8 +188,8 @@ static void voice(uint8_t model, const uint8_t p[4], voicing_t *v) {
         v->fb_rel = 1.0f - coef_ms(450.0f);
         v->ota_k = 0.3f;
         v->dry = t1;
-        v->tilt_db = tilt_knob(p[2], 8.0f); v->tilt_hz = 1800.0f;
-        v->out_db = pedal_out(CAL_BLEND, p[3]);
+        v->tilt_db = tilt_knob(k[2], 8.0f); v->tilt_hz = 1800.0f;
+        v->out_db = pedal_out(CAL_BLEND, k[3]);
         break;
 
     case COMP_CS3:
@@ -197,29 +203,31 @@ static void voice(uint8_t model, const uint8_t p[4], voicing_t *v) {
         v->slow_frac = 0.5f;
         v->s_chg = coef_ctrl(300.0f);
         v->s_rel = coef_ctrl(600.0f);
-        v->tilt_db = tilt_knob(p[2], 10.0f); v->tilt_hz = 2000.0f;
+        v->tilt_db = tilt_knob(k[2], 10.0f); v->tilt_hz = 2000.0f;
         v->sat = 0.5f;
-        v->out_db = pedal_out(CAL_CS3, p[3]);
+        v->out_db = pedal_out(CAL_CS3, k[3]);
         break;
 
     case COMP_FET: {
         /* Origin Cali76 (1176): Input drives into a fixed threshold; 4 / 8 / 12 / 20 / All;
          * 250 us attack, 50-1100 ms release; harmonics grow with gain reduction. */
-        static const float ratios[5] = { 4.0f, 8.0f, 12.0f, 20.0f, 20.0f };
+        static const float slopes[5] = { 1.0f - 1.0f / 4.0f, 1.0f - 1.0f / 8.0f, 1.0f - 1.0f / 12.0f,
+                                         1.0f - 1.0f / 20.0f, 1.0f - 1.0f / 20.0f };
         static const float knees[5]  = { 6.0f, 4.0f, 3.0f, 2.0f, 0.5f };
-        int zone = (int)((p[1] & 0x7Fu) * 5u / 128u);
-        int all  = (zone == 4);
+        const float all = over_step(k[1], 103.0f);
+        const float at  = over_step(k[1], 26.0f) + over_step(k[1], 52.0f) + over_step(k[1], 77.0f) + all;
+        const int   z   = (at < 4.0f) ? (int)at : 3;
         v->drive_db = 36.0f * t0;
-        v->thr1 = all ? -21.0f : -18.0f;
-        v->slope1 = 1.0f - 1.0f / ratios[zone];
-        v->knee1 = knees[zone];
-        v->det_gain_db = all ? 2.0f : 0.0f;
+        v->thr1 = -18.0f - 3.0f * all;
+        v->slope1 = slopes[z] + (at - (float)z) * (slopes[z + 1] - slopes[z]);
+        v->knee1 = knees[z] + (at - (float)z) * (knees[z + 1] - knees[z]);
+        v->det_gain_db = 2.0f * all;
         v->det_c = 1.0f - coef_ms(10.0f);
-        v->atk = coef_ctrl(all ? 0.15f : 0.25f);
+        v->atk = coef_ctrl(0.25f - 0.1f * all);
         v->rel = coef_ctrl(log_map(50.0f, 22.0f, t2));
-        v->sat = all ? 0.8f : 0.4f;
-        v->sat_gr = all ? 0.08f : 0.04f;
-        v->out_db = pedal_out(CAL_FET, p[3]);
+        v->sat = 0.4f + 0.4f * all;
+        v->sat_gr = 0.04f + 0.04f * all;
+        v->out_db = pedal_out(CAL_FET, k[3]);
         break;
     }
 
@@ -236,7 +244,7 @@ static void voice(uint8_t model, const uint8_t p[4], voicing_t *v) {
         v->dry = t2;
         v->even = 0.3f;
         v->sat = 0.6f;
-        v->out_db = pedal_out(CAL_SQUEEZER, p[3]);
+        v->out_db = pedal_out(CAL_SQUEEZER, k[3]);
         break;
     }
     if (v->knee1 < 0.1f) v->knee1 = 0.1f;
@@ -300,10 +308,10 @@ static inline float colour(const colour_t *c, float w, float *z1, float *z2) {
 }
 
 __attribute__((section(".itcm")))
-void comp_process(comp_state_t *st, uint8_t model, const uint8_t p[4], uint8_t hiss_guard,
+void comp_process(comp_state_t *st, uint8_t model, const float k[4], uint8_t hiss_guard,
                   float l[COMP_BLOCK], float r[COMP_BLOCK]) {
     voicing_t v;
-    voice(model, p, &v);
+    voice(model, k, &v);
 
     int mono = 1;
     float m_pk = 0.0f, m_e = 0.0f;

@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "../dyneq.c"
+#include "still.h"
 
 void *sdram_alloc(size_t bytes) { return calloc(1, bytes); }
 
@@ -38,7 +39,7 @@ static void run_sine(const fx_block_t *b, double hz, double amp, int blocks, dou
     for (int k = 0; k < blocks; k++) {
         float l[BLK], r[BLK], x[BLK];
         for (int i = 0; i < BLK; i++) { x[i] = (float)(amp * sin(*ph)); *ph += PI2 * hz / SR; l[i] = r[i] = x[i]; }
-        dyneq_process(0, l, r, b);
+        dyneq_process(0, l, r, still(b));
         if (k >= blocks - 20) for (int i = 0; i < BLK; i++) {
             if (fabs(x[i]) > ip) ip = fabs(x[i]);
             if (fabs(l[i]) > op) op = fabs(l[i]);
@@ -172,7 +173,7 @@ static void test_stereo_link(void) {
             l[i] = (float)(0.5 * sin(phl)); phl += PI2 * 108.0 / SR;
             r[i] = (float)(0.01 * sin(phr)); phr += PI2 * 108.0 / SR;
         }
-        dyneq_process(0, l, r, &b);
+        dyneq_process(0, l, r, still(&b));
         if (k >= 1180) for (int i = 0; i < BLK; i++) {
             if (fabs(r[i]) > op) op = fabs(r[i]);
         }
@@ -188,7 +189,7 @@ static void test_robust(void) {
     fresh(&c);
     fx_block_t b = blk(127, 64, 64);
     float l[BLK] = {0}, r[BLK] = {0};
-    for (int k = 0; k < 2000; k++) dyneq_process(0, l, r, &b);
+    for (int k = 0; k < 2000; k++) dyneq_process(0, l, r, still(&b));
     for (int i = 0; i < BLK; i++) CHECK(l[i] == 0.0f && r[i] == 0.0f);
 
     uint32_t s = 12345u;
@@ -210,7 +211,7 @@ static void test_robust(void) {
                 s = s * 1664525u + 1013904223u; nl[i] = ((float)((s >> 8) & 0xFFFF) / 32768.0f - 1.0f) * 0.7f;
                 s = s * 1664525u + 1013904223u; nr[i] = ((float)((s >> 8) & 0xFFFF) / 32768.0f - 1.0f) * 0.7f;
             }
-            dyneq_process(0, nl, nr, &rb);
+            dyneq_process(0, nl, nr, still(&rb));
             for (int i = 0; i < BLK; i++) {
                 if (!isfinite(nl[i]) || !isfinite(nr[i])) { CHECK(0); goto next; }
                 if (fabsf(nl[i]) > worst) worst = fabsf(nl[i]);
@@ -232,12 +233,12 @@ static void test_reset_and_bad_slot(void) {
     CHECK(dyneq_band_gain_db(0, 0) < -3.0);
     dyneq_reset_slot(0);
     float l[BLK] = {0}, r[BLK] = {0};
-    dyneq_process(0, l, r, &b);
+    dyneq_process(0, l, r, still(&b));
     CHECK(fabs(dyneq_band_gain_db(0, 0)) < 0.001);
     float one[BLK]; for (int i = 0; i < BLK; i++) one[i] = 0.25f;
     float two[BLK]; memcpy(two, one, sizeof one);
-    dyneq_process(-1, one, two, &b);
-    dyneq_process(99, one, two, &b);
+    dyneq_process(-1, one, two, still(&b));
+    dyneq_process(99, one, two, still(&b));
     CHECK(one[0] == 0.25f && two[0] == 0.25f);
     CHECK(fx_effective_cat(FX_EQ, FX_MODEL_DYNEQ) == FXCAT_EXT && fx_sub_model(FX_MODEL_DYNEQ) == FXEXT_DYNEQ);
     CHECK(fx_effective_cat(FX_NAM1, FX_MODEL_DYNEQ) == 0u);
@@ -260,8 +261,8 @@ static void test_blocks_keep_their_own_settings(void) {
             l0[i] = r0[i] = (float)(0.5 * sin(ph0)); ph0 += PI2 * 108.0 / SR;
             l5[i] = r5[i] = (float)(0.5 * sin(ph5)); ph5 += PI2 * 108.0 / SR;
         }
-        dyneq_process(0, l0, r0, &b);
-        dyneq_process(5, l5, r5, &b);
+        dyneq_process(0, l0, r0, still(&b));
+        dyneq_process(5, l5, r5, still(&b));
     }
     CHECK(dyneq_band_gain_db(0, 0) < -3.0);
     CHECK(fabs(dyneq_band_gain_db(5, 0)) < 0.001);

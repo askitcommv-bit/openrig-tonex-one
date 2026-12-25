@@ -2,7 +2,7 @@
 //! User favorites persist in `pod_store::data_dir()/tonex_fx_favorites.json`.
 
 use pod_midi::tonex::{
-    FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_EQ, FX_FILTER, FX_DRIVE2, FX_FEEDBACK, FX_FREEZE, FX_GATE, FX_MOD,
+    DELAY_TWIN,     FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_EQ, FX_FILTER, FX_DRIVE2, FX_FEEDBACK, FX_FREEZE, FX_GATE, FX_MOD,
     FX_MOD2, FX_NAM1, FX_NAM2, FX_PITCH, FX_REVERB,
 };
 use serde::{Deserialize, Serialize};
@@ -119,6 +119,7 @@ pub fn factory_presets(block: usize) -> &'static [FactoryFxPreset] {
             FactoryFxPreset { name: "Rockabilly Slapback",    model: 5, p: [64, 18, 54, 62] },
             FactoryFxPreset { name: "Backwards Swell",        model: 7, p: [74, 30, 70, 90] },
             FactoryFxPreset { name: "Long Reverse Wash",      model: 7, p: [127, 55, 80, 70] },
+            FactoryFxPreset { name: "Blooming Lead",          model: DELAY_TWIN, p: [52, 64, 58, 48] },
         ],
         FX_REVERB => &[
             FactoryFxPreset { name: "Lush Concert Hall",        model: 0, p: [74, 48, 42, 98] },

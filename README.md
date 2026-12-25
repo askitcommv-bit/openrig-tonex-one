@@ -31,11 +31,11 @@ Two pedals at once: start OpenRig twice, and each window takes its own pedal.
 Get the latest version from **[Releases](https://github.com/askitcommv-bit/openrig-tonex-one/releases/latest)**.
 
 **Windows**
-- `OpenRig-for-ToneX-One-v1.6.0.exe`
-- `OpenRig-for-ToneX-One-v1.6.0.exe.sha256`
+- `OpenRig-for-ToneX-One-v1.6.2.exe`
+- `OpenRig-for-ToneX-One-v1.6.2.exe.sha256`
 
 **macOS 11 or later (experimental)**: one universal app for Apple Silicon and Intel, built on GitHub's Mac runners. It is attached to the release a few minutes after it's published.
-- `OpenRig-for-ToneX-One-v1.6.0-macOS.dmg` (or `.zip`), each with a `.sha256`
+- `OpenRig-for-ToneX-One-v1.6.2-macOS.dmg` (or `.zip`), each with a `.sha256`
 - The app isn't notarized yet, so macOS refuses it the first time: open **System Settings -> Privacy & Security** and click **Open Anyway** once. The `.dmg` has a "Read Me First" with the steps.
 
 You might also need to run this command after you have allowed it in security settings;
@@ -45,8 +45,8 @@ xattr -cr "/Applications/OpenRig for ToneX One.app"
 ```
 
 **Android 10 or later (arm64-v8a)**: full app with phone and tablet layouts, USB-C / USB-OTG connection to the ToneX One pedal, Bluetooth LE MIDI for wireless controllers (such as M-VAVE Chocolate or OpenRig BT Midi on another device - USB-C still connects the pedal to the app), TONE3000 browser, AAudio DI looper/monitor, USB firmware Step 1 RAM boot + Steps 2/3 over USB MIDI, and in-app SHA-256 verified updates.
-- `OpenRig-for-ToneX-One-v1.6.0.apk`
-- `OpenRig-for-ToneX-One-v1.6.0.apk.sha256`
+- `OpenRig-for-ToneX-One-v1.6.2.apk`
+- `OpenRig-for-ToneX-One-v1.6.2.apk.sha256`
 
 **Linux**: build from source (below).
 
@@ -60,7 +60,7 @@ The Windows and macOS files (`.exe`, `.dmg` and `.zip`) are built by GitHub Acti
 gh attestation verify <file> --repo askitcommv-bit/openrig-tonex-one
 ```
 
-Windows Authenticode code signing is configured for free open-source signing via the **SignPath Foundation** once enrollment is active (earlier and pre-enrollment builds, including `v1.6.0`, are unsigned and may show a Windows SmartScreen or Smart App Control prompt). See the [Code signing policy](CODE_SIGNING_POLICY.md) for scope, roles, and verification details.
+The Windows file has no Authenticode signature yet, so SmartScreen or Smart App Control may show a prompt or block it. See the [Code signing policy](CODE_SIGNING_POLICY.md) for scope, roles, and verification details.
 
 ## Highlights
 
@@ -68,6 +68,8 @@ Windows Authenticode code signing is configured for free open-source signing via
 - **14-Block Freely Reorderable Signal Chain** — Drag & drop any block, right-click to **Copy / Paste** effects across presets, and freely **reassign any of the 10 FX slots** to Dynamics, Pitch/Octave, Filter/Wah, Drive, EQ, Mod 1, Mod 2/Rotary, Delay, or Reverb.
 - **Dual Amp & Dual Cab Studio** — Run real-time **NAM A2-Lite** neural captures (`.nam` / `.namb`) or **16 built-in 2×-oversampled tube & bass amp models**, paired with custom `.wav` IRs or **16 cabinets with an interactive Dual-Mic Studio**.
 - **2-Path Parallel Split & Merge** — Y-Split or Frequency Crossover routing with Path A/B Level, Stereo Pan, Phase 180°, and Blend.
+- **Click-Free Preset Changes and Knob Sweeps** — Presets that share a capture change around it while it plays on; others cross over once the new capture is ready. Knobs and expression pedals glide without zipper noise (new in v1.6.2).
+- **Nine Delays, Twin Echo Included** — Two echoes in a row, the second repeating the first, so a few notes bloom into a dense, reverb-like pattern (new in v1.6.2 for the ToneX One).
 - **Gapless Trails & Extended Footswitch Cycle** — Delay/reverb trails across preset switches, A/B, Stomp, and 2–16 slot Extended Cycle with 4-LED bank colors and long-press chromatic tuner.
 - **Low-Latency PC Audio Mirroring & Dry DI Looper (Windows)** — WASAPI Exclusive / `IAudioClient3` Shared monitoring with live Monitor Volume (`-24` to `+24 dB` soft-limited), USB Re-Amp send, and built-in PC Dry DI Riff Looper.
 - **Starter Pack: a Ready Setlist of NAM Captures** - Eighteen well-known full-rig captures from TONE3000, clean to metal and bass (six banks of three on the TONEX Pedal), with fitting effects and levels matched: as a setlist of their own, or, on firmware with 150 slots, into free banks of the setlist you have open. Find it in the **TONEX Setlists** panel: **... menu -> Starter pack... (TONE3000)**. It downloads with your own TONE3000 sign-in (nothing is shipped with the app); then **Push to Pedal**.
@@ -82,7 +84,7 @@ Windows Authenticode code signing is configured for free open-source signing via
 ## Repository Layout
 
 - [`tonex-one/software/`](tonex-one/software/) - Rust / `egui` desktop & Android editor (`OpenRig for ToneX One`)
-- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) - Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.4.14`)
+- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) - Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.4.16`; the TONEX Pedal image is `v1.4.14`)
 - [`core/`](core/) - Shared hardware-agnostic Rust crates (`openrig-core`, `openrig-audio`, `openrig-midi`, `openrig-usb`, `openrig-fx`, `openrig-nam`, `pod-tone3000`)
 
 ## Build from Source

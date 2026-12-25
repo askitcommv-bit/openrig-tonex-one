@@ -71,10 +71,9 @@ typedef struct {
     float    oct_air_lp;
     float    uni_hp_x;
     float    uni_hp_y;
+    float    tone, piezo; /* the knobs the body EQ was made for */
     uint8_t  designed;
     uint8_t  voice;
-    uint8_t  tone;
-    uint8_t  piezo;
 } acoustic_slot_t;
 
 /* Shared zero-wait time buffers in .noinit_itcm (~7.5 KB total, 0 DTCM / 0 OCRAM).
@@ -249,9 +248,9 @@ static void design_one(ac_bq_t *bq, const ac_band_def_t *def, float db) {
 }
 
 COLD_TEXT __attribute__((noinline))
-static void acoustic_design(acoustic_slot_t *s, uint8_t voice, uint8_t tone, uint8_t piezo) {
-    float t = ((float)tone - 64.0f) / 63.0f;
-    float z = (float)piezo * (1.0f / 127.0f);
+static void acoustic_design(acoustic_slot_t *s, uint8_t voice, float tone, float piezo) {
+    float t = (tone - 64.0f) / 63.0f;
+    float z = piezo * (1.0f / 127.0f);
     const ac_band_def_t *def = k_voice[voice];
     for (int i = 0; i < ACOUSTIC_BANDS; i++) {
         float db = def[i].db + def[i].tone * t + def[i].piezo * z;
@@ -323,14 +322,12 @@ static inline float ac_soft_limit(float x) {
     return (x < 0.0f) ? -y : y;
 }
 
-__attribute__((section(".itcm")))
-void acoustic_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+EXT_ITCM void acoustic_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS || !b) return;
     acoustic_slot_t *s = &g_ac[slot_idx];
     uint8_t voice = fx_sub_model(b->model);
     if (voice >= ACOUSTIC_VOICES) voice = 0u;
-    uint8_t tone = b->p[1] & 0x7Fu;
-    uint8_t piezo = b->p[2] & 0x7Fu;
+    const float tone = b->k[1], piezo = b->k[2];
     int is_12str = (voice >= 4u);
     int is_nylon = (voice == 3u);
 
@@ -358,16 +355,15 @@ void acoustic_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_S
     if (!s->designed) return;
 
     /* Body: dry electric at 0 -> full acoustic body early (default 110 ~ 95%). */
-    float t = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float t = b->k[0] * (1.0f / 127.0f);
     float mix = t * t * (3.0f - 2.0f * t);
     float dry = 1.0f - mix;
     float z = (float)piezo * (1.0f / 127.0f);
 
     float lvl = 1.0f;
-    uint8_t lv = b->p[3] & 0x7Fu;
-    if (lv != 64u) {
-        float db = (lv < 64u) ? ((float)((int)lv - 64) * (12.0f / 64.0f))
-                              : ((float)((int)lv - 64) * (12.0f / 63.0f));
+    const float lv = b->k[3] - 64.0f;
+    if (lv != 0.0f) {
+        float db = lv * ((lv < 0.0f) ? (12.0f / 64.0f) : (12.0f / 63.0f));
         lvl = db_to_lin_approx(db);
     }
     float wet_g = mix * lvl;

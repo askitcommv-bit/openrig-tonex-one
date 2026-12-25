@@ -6,6 +6,7 @@ use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use openrig_fx::catalog::{TempoDiv, TEMPO_DIVS};
 use openrig_fx::chain::AssetRef;
 use openrig_fx::dsp::delay::MtapUnit;
+use openrig_fx::dsp::twin::{TwinCfg, SPACINGS};
 
 /// A headless egui context with a clock.
 struct Harness {
@@ -612,6 +613,61 @@ fn the_unsaved_list_names_what_the_card_shows() {
         changes::list(&b, &other, Some(tape), false),
         vec!["Type".to_string(), "On/Off".into()],
         "another type says only that"
+    );
+}
+
+#[test]
+fn the_twin_echos_settings_edit_the_block_and_show_as_unsaved() {
+    let twin = catalog::model("delay.twin").unwrap();
+    let saved = ChainBlock::new(1, twin.id, twin.default_params());
+    let mut b = saved.clone();
+    let cctx = CardCtx {
+        saved: Some(&saved),
+        ..CardCtx::default()
+    };
+    let mut h = Harness::new();
+    let (_, _, out) = h.card(0.1, vec![], &mut b, &cctx, &mut ());
+    for text in ["Mod Rate", "0.50 Hz", "Saturation", "30%", "Spacing:"] {
+        assert!(text_at(&out, text).is_some(), "{text}");
+    }
+    for (i, (name, _)) in SPACINGS.iter().enumerate().rev() {
+        let at = text_at(&out, name).expect(name);
+        let (changed, _) = h.click_card(at, &mut b, &cctx, &mut ());
+        assert!(changed, "{name}");
+        assert_eq!(b.twin.unwrap().spacing, i as u8, "{name}");
+    }
+
+    // The far left of a slider is its lowest setting, not the 0 that plays the default
+    let (_, _, out) = h.card(0.1, vec![], &mut b, &cctx, &mut ());
+    for label in ["Mod Rate", "Saturation"] {
+        let y = text_at(&out, label).unwrap().y;
+        for x in 0..40 {
+            let at = egui::pos2(LABEL_W + 10.0 + x as f32, y);
+            h.click_card(at, &mut b, &cctx, &mut ());
+        }
+        let (first, _, _) = h.card(0.1, vec![], &mut b, &cctx, &mut ());
+        assert!(!first, "{label}: drawing it again edits nothing");
+    }
+    let t = b.twin.unwrap();
+    assert!(t.rate >= 1 && t.rate < 45 && t.sat >= 1 && t.sat < 39, "{t:?}");
+
+    b.twin = Some(TwinCfg {
+        rate: 45,
+        sat: 39,
+        spacing: 0,
+    });
+    assert!(
+        changes::list(&b, &saved, Some(twin), true).is_empty(),
+        "the defaults spelled out are the defaults"
+    );
+    b.twin = Some(TwinCfg {
+        rate: 1,
+        sat: 2,
+        spacing: 3,
+    });
+    assert_eq!(
+        changes::list(&b, &saved, Some(twin), true),
+        ["Mod Rate", "Saturation", "Spacing"]
     );
 }
 

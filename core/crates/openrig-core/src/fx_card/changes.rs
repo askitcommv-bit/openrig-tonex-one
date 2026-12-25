@@ -123,6 +123,16 @@ pub(crate) fn list(
     if b.mtap.unwrap_or_else(MtapUnit::legacy) != saved.mtap.unwrap_or_else(MtapUnit::legacy) {
         add("Taps");
     }
+    let (tw, stw) = (b.twin.unwrap_or_default(), saved.twin.unwrap_or_default());
+    if tw.rate() != stw.rate() {
+        add("Mod Rate");
+    }
+    if tw.sat() != stw.sat() {
+        add("Saturation");
+    }
+    if tw.spacing() != stw.spacing() {
+        add("Spacing");
+    }
     for kind in [AssetKind::Nam, AssetKind::Ir, AssetKind::Ir2] {
         let (a, sa) = (b.asset(kind.role()), saved.asset(kind.role()));
         if a.map(|x| (&x.sha256, &x.path, &x.name)) != sa.map(|x| (&x.sha256, &x.path, &x.name)) {

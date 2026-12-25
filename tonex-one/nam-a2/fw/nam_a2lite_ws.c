@@ -6,9 +6,10 @@
  *   - Cold setup functions placed in .text.boot (keeps ~2.4 KB of init/loader out of ITCM).
  *   - Pipeline-scheduled ws_pair2f_m7 (vldmia [z] before [pa], pre-load pb[0..1] into s30-s31).
  *   - Layer 0 ws_post2f_first_m7 skips memset(head) + head load/add.
- *   - Fused head seed (pass 0) + fused head_scale output write (pass 3). */
+ *   - Fused head seed (pass 0) + fused head_scale output write (pass 3).
+ *   - nam_a2lite_prewarm works the state at rest out instead of playing silence (nam_rest.h). */
 
-#include "../deps/tone3000-embedded/engines/cortex-m7/a2lite/nam_a2lite.h"
+#include "nam_rest.h"
 #include <string.h>
 
 #if defined(__GNUC__) && defined(__ARM_ARCH_7EM__) && defined(__ARM_FEATURE_FMA) && defined(__thumb2__)
@@ -685,17 +686,50 @@ void nam_a2lite_process(nam_a2lite_t *inst, const float *const *input, float *co
     ws_copy_cols(inst->la0_hbuf, inst->la0_hbuf + nf * 3, 15u);
 }
 
-NAM_WS_SETUP_SEC void nam_a2lite_prewarm(nam_a2lite_t *inst) {
-    float zero[NAM_A2LITE_MAX_BUFFER_SIZE], out[NAM_A2LITE_MAX_BUFFER_SIZE];
-    const float *in_ptrs[1] = { zero };
-    float *out_ptrs[1] = { out };
-    memset(zero, 0, sizeof(zero));
-    for (int done = 0; done < NAM_A2LITE_PREWARM_SAMPLES;) {
-        int n = NAM_A2LITE_PREWARM_SAMPLES - done;
-        if (n > NAM_A2LITE_MAX_BUFFER_SIZE) n = NAM_A2LITE_MAX_BUFFER_SIZE;
-        nam_a2lite_process(inst, in_ptrs, out_ptrs, n);
-        done += n;
+void nam_rest_begin(nam_rest_t *j) {
+    memset(j, 0, sizeof(*j)); /* in silence the first layer sees zeros */
+}
+
+/* Layer `l` with the column j->in in all of its memory: what it hands on, and its share of the head */
+NAM_WS_SETUP_SEC static void ws_rest_layer(const nam_a2lite_layer_t *d, nam_rest_t *j) {
+    const int l = j->layer, K = (l == 14 || l == 15) ? 15 : 6;
+    const float silence = 0.0f;
+    const float *tap[15];
+    for (int k = 0; k < K; k++) tap[k] = j->in;
+    ws_layer_scalar(d->w, K, tap, &silence, j->head, j->in, (l < 22) ? j->out : NULL, l == 0, 0, 1);
+}
+
+NAM_WS_SETUP_SEC int nam_rest_step(nam_a2lite_t *inst, nam_rest_t *j, int max_cols) {
+    while (j->layer < 23u) {
+        if (max_cols <= 0) return 0;
+        nam_a2lite_layer_t *d = &inst->la0_layers[j->layer];
+        const int cols = d->cols + NAM_A2LITE_MAX_BUFFER_SIZE; /* the ring and its mirror */
+        if (j->col == 0) ws_rest_layer(d, j);
+        int n = cols - j->col;
+        if (n > max_cols) n = max_cols;
+        max_cols -= n;
+        const float c0 = j->in[0], c1 = j->in[1], c2 = j->in[2];
+        float *p = (float *)d->rb + j->col * 3;
+        for (int i = 0; i < n; i++, p += 3) {
+            p[0] = c0;
+            p[1] = c1;
+            p[2] = c2;
+        }
+        j->col = (int16_t)(j->col + n);
+        if (j->col < cols) return 0;
+        d->wp  = 0;
+        j->col = 0;
+        j->layer++;
+        memcpy(j->in, j->out, sizeof(j->in));
     }
+    for (int i = 0; i < 15; i++) memcpy(&inst->la0_hbuf[i * 3], j->head, sizeof(j->head));
+    return 1;
+}
+
+NAM_WS_SETUP_SEC void nam_a2lite_prewarm(nam_a2lite_t *inst) {
+    nam_rest_t j;
+    nam_rest_begin(&j);
+    while (!nam_rest_step(inst, &j, 4096)) { }
 }
 
 NAM_WS_SETUP_SEC static void ws_ld_conv(float *dst, const float **src, int cin, int cout, int taps) {

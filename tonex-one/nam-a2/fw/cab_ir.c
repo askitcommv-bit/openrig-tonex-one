@@ -1,4 +1,5 @@
 #include "cab_ir.h"
+#include "dsp_math.h"
 #include <stddef.h>
 
 extern void *memset(void *dst, int c, size_t n);
@@ -117,7 +118,11 @@ typedef struct {
     cab_bq_t      lp_bq[2];
     float         hp_z[2][2];
     float         lp_z[2][2];
-    uint8_t       cut_p0, cut_p1, cut_slopes, cut_valid;
+    float         hp_mix, lp_mix; /* each cut's share, 0 = off: a filter that stops or starts at once clicks */
+    float         cut_lo, cut_hi; /* where the knobs stood when the cuts were made */
+    uint8_t       cut_slopes, cut_valid;
+    float         gain;        /* the level last played, moved smoothly to a new one; < 0: take it at once */
+    float         align_d;     /* the align delay last played, in samples */
     cab_mic_cfg_t mic_cfg;
     uint8_t       loaded_model;
     uint8_t       has_custom;
@@ -630,6 +635,7 @@ void cab_ir_init(void) {
     g_long_mode = 0u;
     g_cab[0].part0 = 0u;             g_cab[0].nparts = CAB_NUM_PARTS;
     g_cab[1].part0 = CAB_NUM_PARTS;  g_cab[1].nparts = CAB_NUM_PARTS;
+    g_cab[0].gain = g_cab[1].gain = -1.0f;
     cab_ir_default_mic(&g_cab[0].mic_cfg, 0);
     cab_ir_default_mic(&g_cab[1].mic_cfg, 1);
     cab_ir_load_builtin(0, CAB_MODEL_MESA_412_V30);
@@ -658,6 +664,7 @@ void cab_ir_reset(int unit) {
     memset(e->hp_z, 0, sizeof(e->hp_z));
     memset(e->lp_z, 0, sizeof(e->lp_z));
     e->cut_valid = 0u;
+    e->gain      = -1.0f;
 }
 
 void cab_ir_reset_all(void) {
@@ -920,14 +927,31 @@ static void cab_design_cut(cab_bq_t sec[2], float fc, int hp, uint8_t slope, int
     }
 }
 
+#define CAB_HP_OFF 1u   /* Low Cut knob: off up to here */
+#define CAB_LP_OFF 126u /* High Cut knob: off from here */
+
+/* One block's step of a cut's share, ~5 ms from end to end */
+static inline float cab_cut_mix(float m, int on) {
+    const float step = (float)DSP_BLOCK_SIZE * (1.0f / 240.0f);
+    if (on) return (m + step < 1.0f) ? m + step : 1.0f;
+    return (m > step) ? m - step : 0.0f;
+}
+
+/* A cut that has faded out: cleared and off. After its last block, which still plays it. */
+static inline void cab_cut_gone(cab_bq_t bq[2], float z[2][2]) {
+    bq[0].active = bq[1].active = 0u;
+    z[0][0] = z[0][1] = z[1][0] = z[1][1] = 0.0f;
+}
+
 __attribute__((optimize("Os")))
-static void cab_update_cuts(cab_engine_t *e, uint8_t p0, uint8_t p1, uint8_t slopes) {
-    float fc_hp = 20.0f * cab_pow2((float)p0 * (3.9069f / 127.0f));
-    float fc_lp = 2000.0f * cab_pow2((float)p1 * (3.170f / 127.0f));
-    cab_design_cut(e->hp_bq, fc_hp, 1, slopes & 3u, p0 > 1u);
-    cab_design_cut(e->lp_bq, fc_lp, 0, (slopes >> 2) & 3u, p1 < 126u);
-    e->cut_p0     = p0;
-    e->cut_p1     = p1;
+static void cab_update_cuts(cab_engine_t *e, const fx_run_t *b, int hp_on, int lp_on, uint8_t slopes) {
+    float fc_hp = 20.0f * cab_pow2(b->k[0] * (3.9069f / 127.0f));
+    float fc_lp = 2000.0f * cab_pow2(b->k[1] * (3.170f / 127.0f));
+    /* A cut turned off keeps its last filter while it fades out */
+    if (hp_on || e->hp_mix == 0.0f) cab_design_cut(e->hp_bq, fc_hp, 1, slopes & 3u, hp_on);
+    if (lp_on || e->lp_mix == 0.0f) cab_design_cut(e->lp_bq, fc_lp, 0, (slopes >> 2) & 3u, lp_on);
+    e->cut_lo     = b->k[0];
+    e->cut_hi     = b->k[1];
     e->cut_slopes = slopes;
     e->cut_valid  = 1u;
 }
@@ -997,7 +1021,7 @@ static inline void cab_fdl_mac_range(uint32_t p0, uint32_t np, uint32_t pos,
 }
 
 __attribute__((section(".itcm")))
-void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
     cab_engine_t *e = &g_cab[unit];
     if (e->nparts == 0u) return; /* unit 1 while unit 0 runs a long IR: audio passes through */
@@ -1123,23 +1147,38 @@ void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], 
     rfft128_inv(g_acc_re, g_acc_im, g_time_out);
 #endif
 
-    float p_lvl = (float)b->p[2] * (1.0f / 127.0f);
-    float p_dly = (float)b->p[3] * (1.0f / 127.0f);
+    float p_lvl = b->k[2] * (1.0f / 127.0f);
 
-    float gain  = cab_pow2((p_lvl - 0.5f) * 4.0f);
-    float dly_s = p_dly * 240.0f;
+    const float gain_tgt = cab_pow2((p_lvl - 0.5f) * 4.0f);
+    const int hp_on = b->p[0] > CAB_HP_OFF, lp_on = b->p[1] < CAB_LP_OFF;
+    if (e->gain < 0.0f) {
+        e->gain   = gain_tgt;
+        e->hp_mix = hp_on ? 1.0f : 0.0f;
+        e->lp_mix = lp_on ? 1.0f : 0.0f;
+        e->align_d = b->k[3] * (240.0f / 127.0f);
+    }
+    float gain = e->gain;
+    e->gain = dsp_gain_step(gain, gain_tgt);
+    const float dgain = (e->gain - gain) * (1.0f / (float)DSP_BLOCK_SIZE);
 
     uint8_t slopes = (e->mic_cfg.reserved >> CAB_FLAG_LO_SLOPE_SH) & 0x0Fu;
-    if (!e->cut_valid || e->cut_p0 != b->p[0] || e->cut_p1 != b->p[1] || e->cut_slopes != slopes) {
-        cab_update_cuts(e, b->p[0], b->p[1], slopes);
+    if (!e->cut_valid || e->cut_lo != b->k[0] || e->cut_hi != b->k[1] || e->cut_slopes != slopes) {
+        cab_update_cuts(e, b, hp_on, lp_on, slopes);
     }
+    const float per_smp = 1.0f / (float)DSP_BLOCK_SIZE;
+    float hp_m = e->hp_mix, lp_m = e->lp_mix;
     int do_hp0 = e->hp_bq[0].active, do_hp1 = e->hp_bq[1].active;
     int do_lp0 = e->lp_bq[0].active, do_lp1 = e->lp_bq[1].active;
-    int do_dly = (b->p[3] > 0u);
+
+    e->hp_mix = cab_cut_mix(hp_m, hp_on);
+    e->lp_mix = cab_cut_mix(lp_m, lp_on);
+    const float dhp = (e->hp_mix - hp_m) * per_smp, dlp = (e->lp_mix - lp_m) * per_smp;
 
     uint32_t wr = e->align_wr;
-    uint32_t d_int = (uint32_t)dly_s;
-    float    d_frc = dly_s - (float)d_int;
+    float    dly_s = e->align_d;
+    e->align_d = b->k[3] * (240.0f / 127.0f);
+    const float ddly = (e->align_d - dly_s) * per_smp;
+    const int   do_dly = dly_s > 0.0f || e->align_d > 0.0f;
 
     for (uint32_t i = 0u; i < (uint32_t)DSP_BLOCK_SIZE; i++) {
 #if CAB_NUPC
@@ -1150,28 +1189,35 @@ void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], 
 #endif
 
         if (do_hp0) {
-            y = cab_bq_step(&e->hp_bq[0], e->hp_z[0], y);
-            if (do_hp1) y = cab_bq_step(&e->hp_bq[1], e->hp_z[1], y);
+            float c = cab_bq_step(&e->hp_bq[0], e->hp_z[0], y);
+            if (do_hp1) c = cab_bq_step(&e->hp_bq[1], e->hp_z[1], c);
+            hp_m += dhp;
+            y += hp_m * (c - y);
         }
         if (do_lp0) {
-            y = cab_bq_step(&e->lp_bq[0], e->lp_z[0], y);
-            if (do_lp1) y = cab_bq_step(&e->lp_bq[1], e->lp_z[1], y);
+            float c = cab_bq_step(&e->lp_bq[0], e->lp_z[0], y);
+            if (do_lp1) c = cab_bq_step(&e->lp_bq[1], e->lp_z[1], c);
+            lp_m += dlp;
+            y += lp_m * (c - y);
         }
+        gain += dgain;
         y *= gain;
 
+        e->align_buf[wr & CAB_ALIGN_MASK] = y;
         if (do_dly) {
-            e->align_buf[wr & CAB_ALIGN_MASK] = y;
+            dly_s += ddly;
+            const uint32_t d_int = (dly_s > 0.0f) ? (uint32_t)dly_s : 0u;
+            const float    d_frc = dly_s - (float)d_int;
             uint32_t r0 = (wr - d_int) & CAB_ALIGN_MASK;
             uint32_t r1 = (wr - d_int - 1u) & CAB_ALIGN_MASK;
             y = e->align_buf[r0] * (1.0f - d_frc) + e->align_buf[r1] * d_frc;
-            wr++;
-        } else {
-            e->align_buf[wr & CAB_ALIGN_MASK] = y;
-            wr++;
         }
+        wr++;
 
         l[i] = y;
         r[i] = y;
     }
     e->align_wr = wr;
+    if (do_hp0 && e->hp_mix == 0.0f) cab_cut_gone(e->hp_bq, e->hp_z);
+    if (do_lp0 && e->lp_mix == 0.0f) cab_cut_gone(e->lp_bq, e->lp_z);
 }

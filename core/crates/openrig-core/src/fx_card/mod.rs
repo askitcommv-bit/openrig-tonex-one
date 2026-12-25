@@ -169,10 +169,12 @@ pub enum SettingKey {
     /// Mic 1 / Mic 2 blend, or IR 1 / IR 2 blend in a dual IR mix (the same setting).
     MicBlend,
     RoomMix,
+    TwinRate,
+    TwinSaturation,
 }
 
 impl SettingKey {
-    pub const ALL: [SettingKey; 8] = [
+    pub const ALL: [SettingKey; 10] = [
         SettingKey::WetLowCut,
         SettingKey::WetHighCut,
         SettingKey::Mic1Pos,
@@ -181,6 +183,8 @@ impl SettingKey {
         SettingKey::Mic2Dist,
         SettingKey::MicBlend,
         SettingKey::RoomMix,
+        SettingKey::TwinRate,
+        SettingKey::TwinSaturation,
     ];
 
     pub fn label(self) -> &'static str {
@@ -193,6 +197,8 @@ impl SettingKey {
             SettingKey::Mic2Dist => "Mic 2 Distance",
             SettingKey::MicBlend => "Mic Blend",
             SettingKey::RoomMix => "Room",
+            SettingKey::TwinRate => "Mod Rate",
+            SettingKey::TwinSaturation => "Saturation",
         }
     }
 }
@@ -561,6 +567,9 @@ impl<'a> Card<'a> {
 
         if self.has(UiExtra::ShimmerInterval) {
             extras::shimmer_interval(self, ui);
+        }
+        if self.has(UiExtra::TwinEcho) {
+            extras::twin_echo(self, ui);
         }
         if self.has(UiExtra::FourTap) {
             mtap::editor(self, ui);

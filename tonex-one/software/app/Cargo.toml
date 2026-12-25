@@ -5,11 +5,11 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
-# The app itself: rlib for the desktop binary and tests, cdylib for the Android APK
-# (libtonex_one_software.so via core/packaging/android/build-apk.ps1).
+# The app itself, for the desktop binary and tests. The Android library (cdylib) is made only by the
+# APK scripts (`cargo ndk rustc --crate-type cdylib`): listed here, every desktop build would make one too.
 [lib]
 name = "tonex_one_software"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 path = "src/lib.rs"
 
 # The program is "openrig-tonex-one": with the library above, "tonex-one-software" made both

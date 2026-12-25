@@ -434,12 +434,12 @@ pub(crate) fn leading_number(s: &str) -> Option<(String, f64, String)> {
 /// the value whose readout it is, else a special word or a step name (a unique start is
 /// enough: "maj" → "Major"), else the value whose number is nearest (with unit suffixes:
 /// "1.2 s", "800ms", "4k", "4.3 kHz").
-pub(crate) fn parse(format: &Format, specials: &[Special], max: u8, text: &str, show: &dyn Fn(u8) -> String) -> Option<u8> {
+pub(crate) fn parse(format: &Format, specials: &[Special], values: std::ops::RangeInclusive<u8>, text: &str, show: &dyn Fn(u8) -> String) -> Option<u8> {
     let t = text.trim().to_lowercase();
     if t.is_empty() {
         return None;
     }
-    if let Some(v) = (0..=max).find(|&v| show(v).to_lowercase() == t) {
+    if let Some(v) = values.clone().find(|&v| show(v).to_lowercase() == t) {
         return Some(v);
     }
     let is_special = |v: u8| specials.iter().any(|s| s.covers(v));
@@ -447,7 +447,7 @@ pub(crate) fn parse(format: &Format, specials: &[Special], max: u8, text: &str, 
         return Some(s.lo);
     }
     if let Format::Steps { .. } = format {
-        let hits: Vec<u8> = (0..=max).filter(|&v| !is_special(v) && show(v).to_lowercase().starts_with(&t)).collect();
+        let hits: Vec<u8> = values.clone().filter(|&v| !is_special(v) && show(v).to_lowercase().starts_with(&t)).collect();
         if let Some(&first) = hits.first() {
             let same = hits.iter().all(|&v| show(v) == show(first));
             if same {
@@ -457,7 +457,7 @@ pub(crate) fn parse(format: &Format, specials: &[Special], max: u8, text: &str, 
     }
     let (_, n, suffix) = leading_number(&t)?;
     let x = n as f32 * format.suffix_scale(&suffix);
-    (0..=max)
+    values
         .filter(|&v| !is_special(v))
         .filter_map(|v| format.typed_number(v).map(|y| (v, (y - x).abs())))
         .min_by(|a, b| a.1.total_cmp(&b.1))

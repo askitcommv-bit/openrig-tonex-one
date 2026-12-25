@@ -255,6 +255,7 @@ COLD_TEXT void plate_setup(plate_t *P, int kind) {
     P->shim_lp[0][0] = P->shim_lp[0][1] = P->shim_lp[1][0] = P->shim_lp[1][1] = 0.0f;
     P->shim_wr = 0u;
     P->shim_iv = 0xFFu;
+    P->mod_slew = -1.0f;
     P->mode = (uint8_t)(kind + 1);
 }
 
@@ -265,7 +266,8 @@ EXT_ITCM void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
     const float damp  = P->damp_lo + damping * P->damp_span;
     const float dd2   = (dec + 0.15f > 0.5f) ? 0.5f : ((dec + 0.15f < 0.25f) ? 0.25f : dec + 0.15f);
     const float g1 = P->in_g1, g2 = P->in_g2, bw = P->bw;
-    const float exc = (mod_cc == 0u) ? P->mod_exc : (((float)((mod_cc & 0x7Fu) - 1u) * (1.0f / 126.0f)) * 16.0f);
+    const float exc_to = (mod_cc == 0u) ? P->mod_exc : (((float)((mod_cc & 0x7Fu) - 1u) * (1.0f / 126.0f)) * 16.0f);
+    float exc = (P->mod_slew < 0.0f) ? exc_to : P->mod_slew;
     const float out_scale = 0.6f * P->out_g;
     float bw_lp = P->bw_lp, dl = P->damp_l, dr = P->damp_r;
     float tl = P->tail_l, tr = P->tail_r, pl = P->prev_l, pr = P->prev_r;
@@ -315,6 +317,7 @@ EXT_ITCM void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
             fl += amt * gy0;
             fr += amt * gy1;
         }
+        exc += 0.0014f * (exc_to - exc); /* 30 ms: it is a length, so a step is a click */
         float a = x + dec * fr;
         float b = x + dec * fl;
         a = pl_allpass_mod(&P->ap1, fast_mem, a, -0.70f, P->mod_base1 + exc * lfo_sin(lfo1));
@@ -354,6 +357,7 @@ EXT_ITCM void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
     P->aa_in_z1 = iz1; P->aa_in_z2 = iz2;
     P->aa_ol_z1 = olz1; P->aa_ol_z2 = olz2;
     P->aa_or_z1 = orz1; P->aa_or_z2 = orz2;
+    P->mod_slew = exc;
     P->lfo1 = lfo1; P->lfo3 = lfo3;
     P->shim_wr = (uint16_t)(swr & SHIM_MASK);
     P->shim_ph[0] = sph0; P->shim_ph[1] = sph1;

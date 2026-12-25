@@ -4,6 +4,9 @@
  * inverts them to find the p0 for a beat division, so the two can never disagree.
  * Header-only and pure, so the host tests check them. The expressions are the ones fx.c always
  * used, operand for operand, so the audio is bit-identical (v1.3.52 moved them here).
+ *
+ * `k` is a knob as it is right now, between two whole values while it is on its way (fx_run.h); `p0` is
+ * the setting itself, for a time that is gone to in one go.
  */
 #ifndef FX_CURVES_H
 #define FX_CURVES_H
@@ -29,13 +32,13 @@ static inline float fx_curve_delay_ms(uint8_t sub, uint8_t p0, int sdram) {
 }
 
 /* Mod (Chorus, Tri-Chorus, Flanger, Jet, Pitch Vibrato = mode 4) Rate. */
-static inline float fx_curve_mod_hz(uint8_t mode, uint8_t p0) {
-    return 0.12f + ((float)p0 * ((mode == 4u ? 8.5f : 5.5f) / 127.0f));
+static inline float fx_curve_mod_hz(uint8_t mode, float k0) {
+    return 0.12f + (k0 * ((mode == 4u ? 8.5f : 5.5f) / 127.0f));
 }
 
 /* Lo-Fi / Glitch Delay Time: 20..1500 ms quadratic curve (exact inverse: t = sqrt((ms - 20) / 1480)). */
-static inline float fx_curve_lofi_delay_ms(uint8_t p0) {
-    float t = (float)p0 * (1.0f / 127.0f);
+static inline float fx_curve_lofi_delay_ms(float k0) {
+    float t = k0 * (1.0f / 127.0f);
     return 20.0f + 1480.0f * t * t;
 }
 
@@ -45,21 +48,21 @@ static inline float fx_curve_lofi_delay_ms(uint8_t p0) {
 #define FX_MOD2_SLICER 6u
 
 /* Mod 2 LFO rate (every Mod 2 model but the Rotary). */
-static inline float fx_curve_mod2_lfo_hz(uint8_t mode, uint8_t p0) {
+static inline float fx_curve_mod2_lfo_hz(uint8_t mode, float k0) {
     if (mode == FX_MOD2_SLICER) {
-        return 0.5f + ((float)p0 * (11.5f / 127.0f));
+        return 0.5f + (k0 * (11.5f / 127.0f));
     }
-    return 0.15f + ((float)p0 * ((mode == 3u || mode == 4u ? 10.5f : 6.5f) / 127.0f));
+    return 0.15f + (k0 * ((mode == 3u || mode == 4u ? 10.5f : 6.5f) / 127.0f));
 }
 
 /* Rotary horn speed. */
-static inline float fx_curve_rotary_horn_hz(uint8_t p0) {
-    return 0.8f + ((float)p0 * (7.2f / 127.0f));
+static inline float fx_curve_rotary_horn_hz(float k0) {
+    return 0.8f + (k0 * (7.2f / 127.0f));
 }
 
 /* Mod 2 Rate as the player hears it: the LFO, or the Rotary's horn. */
-static inline float fx_curve_mod2_hz(uint8_t mode, uint8_t p0) {
-    return (mode == FX_MOD2_ROTARY) ? fx_curve_rotary_horn_hz(p0) : fx_curve_mod2_lfo_hz(mode, p0);
+static inline float fx_curve_mod2_hz(uint8_t mode, float k0) {
+    return (mode == FX_MOD2_ROTARY) ? fx_curve_rotary_horn_hz(k0) : fx_curve_mod2_lfo_hz(mode, k0);
 }
 
 /* #95 Audio Log MIX taper for Delay / Reverb / Plate (v1.6, PRESET_V2_FLAG_LOG_MIX).
@@ -67,9 +70,9 @@ static inline float fx_curve_mod2_hz(uint8_t mode, uint8_t p0) {
  *   u <= 0.20      -> -90 dB .. -50 dB (smooth ramp from 0 below u=0.05)
  *   0.20 < u <= .5 -> -50 dB .. -20 dB
  *   0.50 < u <= 1  -> -20 dB ..   0 dB */
-static inline float fx_curve_time_mix_log(uint8_t cc) {
-    if (cc == 0u) return 0.0f;
-    float u = (float)cc * (1.0f / 127.0f);
+static inline float fx_curve_time_mix_log(float k) {
+    if (k <= 0.0f) return 0.0f;
+    float u = k * (1.0f / 127.0f);
     float db;
     if (u <= 0.20f) {
         db = -90.0f + (u * (1.0f / 0.20f)) * 40.0f;
@@ -121,22 +124,19 @@ static inline float fx_curve_drive_unity_cal(int is_drive2, uint8_t sub) {
 }
 
 /* #84 Audio-taper unity output scaling: 0 = silent, 64 = unity_gain (0 dB), 127 = +15 dB boost. */
-static inline float fx_curve_drive_unity_lvl(uint8_t lvl_cc, float unity_gain) {
-    lvl_cc &= 0x7Fu;
-    if (lvl_cc == 0u) return 0.0f;
-    if (lvl_cc <= 64u) {
-        float t = (float)lvl_cc * (1.0f / 64.0f);
+static inline float fx_curve_drive_unity_lvl(float k, float unity_gain) {
+    if (k <= 64.0f) {
+        float t = k * (1.0f / 64.0f);
         return unity_gain * t * t;
     }
-    float db = (float)(lvl_cc - 64u) * (15.0f / 63.0f);
+    float db = (k - 64.0f) * (15.0f / 63.0f);
     return unity_gain * db_to_lin_approx(db);
 }
 
 /* Noise Gate / Expander threshold curve: p0=0..31 -> -96..-65 dB, p0=32..127 -> -65..-20 dB. */
-static inline float fx_curve_gate_thresh_db(uint8_t p0) {
-    p0 &= 0x7Fu;
-    if (p0 < 32u) return -96.0f + (float)p0 * (31.0f / 32.0f);
-    return -65.0f + (float)(p0 - 32u) * (45.0f / 95.0f);
+static inline float fx_curve_gate_thresh_db(float k0) {
+    if (k0 < 32.0f) return -96.0f + k0 * (31.0f / 32.0f);
+    return -65.0f + (k0 - 32.0f) * (45.0f / 95.0f);
 }
 
 #endif /* FX_CURVES_H */

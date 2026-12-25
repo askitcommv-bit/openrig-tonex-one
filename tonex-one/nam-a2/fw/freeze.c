@@ -657,7 +657,7 @@ EXT_ITCM FRZ_SMALL static void frz_silence(void) {
     g_lp_l = g_lp_r = 0.0f;
 }
 
-EXT_ITCM static void freeze_process_core(float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, uint8_t motion_cc) {
+EXT_ITCM static void freeze_process_core(float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, uint8_t motion_cc) {
     motion_cc &= 0x7Fu;
     g_motion = (motion_cc == 0u) ? 0.25f : (float)(motion_cc - 1u) * (1.0f / 126.0f);
     uint8_t mode = fx_sub_model(b->model) & 1u; /* 0 = Latch, 1 = Momentary */
@@ -764,14 +764,14 @@ EXT_ITCM static void freeze_process_core(float l[DSP_BLOCK_SIZE], float r[DSP_BL
     frz_render_channel(0u, accl);
     if (st > 0.0f) frz_render_channel(1u, accr);
 
-    float pad_lvl = (float)b->p[0] * (1.5f / 127.0f) * (1.0f / 32767.0f);
-    float rise_ms = 5.0f  * frz_exp2((float)b->p[1] * (8.2288f / 127.0f));
-    float fall_ms = 20.0f * frz_exp2((float)b->p[2] * (7.2288f / 127.0f));
+    float pad_lvl = b->k[0] * (1.5f / 127.0f) * (1.0f / 32767.0f);
+    float rise_ms = 5.0f  * frz_exp2(b->k[1] * (8.2288f / 127.0f));
+    float fall_ms = 20.0f * frz_exp2(b->k[2] * (7.2288f / 127.0f));
     float rise_c  = 1.0f / (rise_ms * 48.0f);
     float fall_c  = 1.0f / (fall_ms * 48.0f);
     if (rise_c > 0.2f) rise_c = 0.2f;
     if (fall_c > 0.2f) fall_c = 0.2f;
-    float tn   = (float)b->p[3] * (1.0f / 127.0f);
+    float tn   = b->k[3] * (1.0f / 127.0f);
     float lp_c = 0.07f + tn * tn * 0.88f;
 
     float env = g_env, lpl = g_lp_l, lpr = g_lp_r;
@@ -792,7 +792,7 @@ EXT_ITCM static void freeze_process_core(float l[DSP_BLOCK_SIZE], float r[DSP_BL
     g_lp_r = lpr;
 }
 
-void freeze_process(float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, uint8_t motion_cc) {
+void freeze_process(float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, uint8_t motion_cc) {
     if (!g_ring[0] || !g_ring[1] || !g_ring[2] || !g_lvl[2] || !ext_itcm_ready()) return;
     freeze_process_core(l, r, b, motion_cc);
 }

@@ -15,6 +15,8 @@
 #include "../fx.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
 
 int g_ext_itcm = 1;
 int sdram_ok(void) { return 0; }
@@ -46,7 +48,7 @@ static void run(const fx_block_t *b, int blocks, float (*x)(int), float *wl, flo
         for (int i = 0; i < 48; i++) l[i] = r[i] = x ? x(*t + i) : 0.0f;
         float d[48];
         memcpy(d, l, sizeof(d));
-        fx_process_reverb_trails(0, l, r, b, 1);
+        fx_process_reverb_trails(0, l, r, still(b), 1);
         for (int i = 0; i < 48; i++) {
             if (wl) wl[k * 48 + i] = l[i] - d[i];
             if (wr) wr[k * 48 + i] = r[i] - d[i];

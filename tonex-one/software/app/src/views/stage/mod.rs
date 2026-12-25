@@ -149,6 +149,12 @@ pub fn footswitch(tonex: &TonexManager) -> Footswitch {
 }
 
 pub(super) fn cycle_slots(tonex: &TonexManager) -> Vec<usize> {
+    if let Some(limit) = tonex.fs_opts_cfg.bank_cycle_limit() {
+        let total = tonex.slot_count();
+        let bank_start = ((tonex.active_slot as usize) / crate::tonex::BANK_SIZE) * crate::tonex::BANK_SIZE;
+        let bank_end = (bank_start + limit).min(total);
+        return (bank_start..bank_end).collect();
+    }
     let count = (tonex.ext_count as usize).clamp(2, NUM_SLOTS);
     tonex.ext_slots[..count].iter().map(|&s| s as usize).collect()
 }
@@ -4134,5 +4140,33 @@ mod tests {
                 "tuner bar moved/resized: baseline={r_unlocked:?}, got={r:?}"
             );
         }
+    }
+
+    #[test]
+    fn stage_cycle_current_bank_stays_within_active_bank() {
+        let ctx = egui::Context::default();
+        let mut m = TonexManager::new(ctx);
+        m.pedal_total_slots = 150;
+        m.stomp_mode = 2;
+        m.fs_opts_cfg.ext_cycle_bank = pod_midi::tonex::FS_CYCLE_CURRENT_BANK;
+        m.setlists[m.active_setlist].slots.resize_with(150, crate::tonex::TonexPreset::default);
+        for s in [0usize, 15, 18, 29, 30] {
+            m.setlists[m.active_setlist].slots[s].name = format!("Slot {}", s + 1);
+        }
+        m.active_slot = 15;
+        assert_eq!(super::neighbour_slot(&m, true), Some(18));
+        assert_eq!(super::neighbour_slot(&m, false), Some(29));
+        m.active_slot = 29;
+        assert_eq!(super::preset_step(&m, true), Some(15));
+
+        // First 4 Slots of Bank 02 (slots 15..=18) skips slot 29 and enters at 15 from outside range
+        m.fs_opts_cfg.ext_cycle_bank = 4;
+        m.active_slot = 15;
+        assert_eq!(super::neighbour_slot(&m, true), Some(18));
+        assert_eq!(super::neighbour_slot(&m, false), Some(18));
+        m.active_slot = 18;
+        assert_eq!(super::neighbour_slot(&m, true), Some(15));
+        m.active_slot = 29;
+        assert_eq!(super::neighbour_slot(&m, true), Some(15));
     }
 }

@@ -28,8 +28,8 @@ fn firmware_switch(f: Family) -> Vec<Option<u8>> {
         Family::Mod2 => assignable(7, |_| 5),
         // fx_process_pitch: 2, 3, 5, 6, 7 explicit, 4 whammy, else ratio (m == 0 ? 0.5 : 2.0).
         Family::Pitch => assignable(8, |_| 1),
-        // fx_process_delay_trails: 7 = Reverse (v1.3.53; before it ran the plain path).
-        Family::Delay => assignable(8, |s| s),
+        // fx_process_delay_trails: 7 = Reverse (v1.3.53; before it ran the plain path), 8 = Twin Echo.
+        Family::Delay => (0..9u8).map(Some).collect(),
         // fx_process_reverb_trails: 0..7 explicit (7 Shimmer Plate since v1.3.71).
         Family::Reverb => assignable(8, |s| s),
         // acoustic_process: voice >= 6 -> 0.
@@ -62,7 +62,10 @@ fn every_firmware_case_has_exactly_one_spec_and_resolve_follows_the_firmware() {
             assert_eq!(table.get(m.sub as usize).copied().flatten(), Some(m.sub), "{} points at a sub the firmware doesn't run", m.id);
         }
     }
-    // Assignable families see only the low 3 bits, as the firmware does.
+    // Assignable families see only the low 3 bits, as the firmware does, but for the Delay's ninth.
+    assert_eq!(resolve(Family::Delay, 8).map(|(m, e)| (m.id, e)), Some(("delay.twin", true)));
+    assert_eq!(resolve(Family::Delay, 8 + 1).map(|(m, e)| (m.id, e)), Some(("delay.pingpong", true)));
+    assert_eq!(resolve(Family::Reverb, 8).map(|(m, e)| (m.id, e)), Some(("reverb.hall", true)));
     assert_eq!(resolve(Family::Drive, 8 + 6).map(|(m, e)| (m.id, e)), Some(("drive.sd1", true)));
     assert_eq!(resolve(Family::Freeze, 3).map(|(m, e)| (m.id, e)), Some(("freeze.micro_looper", true)));
     assert_eq!(resolve(Family::Freeze, 4).map(|(m, e)| (m.id, e)), Some(("freeze.latch", false)));
@@ -103,7 +106,7 @@ const IDS: &[&str] = &[
     "pitch.octave_down", "pitch.octave_up", "pitch.organ", "pitch.detune", "pitch.whammy", "pitch.drop", "pitch.harmonizer",
     "pitch.glide",
     "delay.tape", "delay.pingpong", "delay.digital", "delay.bbd", "delay.mod", "delay.slapback", "delay.four_tap",
-    "delay.reverse",
+    "delay.reverse", "delay.twin",
     "reverb.hall", "reverb.plate", "reverb.spring", "reverb.room", "reverb.shimmer", "reverb.studio_plate", "reverb.cloud", "reverb.shimmer_plate",
     "acoustic.dreadnought", "acoustic.jumbo", "acoustic.parlor", "acoustic.nylon", "acoustic.dread12", "acoustic.jumbo12",
     "freeze.latch", "freeze.momentary", "freeze.auto_swell", "freeze.micro_looper",
@@ -146,9 +149,9 @@ fn model_counts() {
     let counts: Vec<(Family, usize)> = families().iter().map(|f| (f.family, f.models.len())).collect();
     use Family::*;
     #[rustfmt::skip]
-    let want = vec![(Gate, 3), (Comp, 8), (Drive, 7), (Drive2, 6), (Feedback, 8), (Eq, 8), (Ext, 7), (Filter, 5), (Mod, 5), (Mod2, 7), (Pitch, 8), (Delay, 8), (Reverb, 8), (Acoustic, 6), (Freeze, 4), (Amp, 16), (Cab, 17), (Nam, 1)];
+    let want = vec![(Gate, 3), (Comp, 8), (Drive, 7), (Drive2, 6), (Feedback, 8), (Eq, 8), (Ext, 7), (Filter, 5), (Mod, 5), (Mod2, 7), (Pitch, 8), (Delay, 9), (Reverb, 8), (Acoustic, 6), (Freeze, 4), (Amp, 16), (Cab, 17), (Nam, 1)];
     assert_eq!(counts, want);
-    assert_eq!(models().count(), 132);
+    assert_eq!(models().count(), 133);
 }
 
 /// Every knob of every model and every setting outside the knobs.
@@ -173,11 +176,11 @@ fn readouts_fit_the_value_box() {
 #[test]
 fn typed_readouts_round_trip() {
     for (name, p) in all_params() {
-        for v in 0..=p.max {
+        for v in p.values() {
             let s = p.format(v);
             let back = p.parse(&s).unwrap_or_else(|| panic!("{name}: {s:?} doesn't parse"));
             assert_eq!(p.format(back), s, "{name} {v}");
-            let unique = (0..=p.max).filter(|&u| p.format(u) == s).count() == 1;
+            let unique = p.values().filter(|&u| p.format(u) == s).count() == 1;
             if unique {
                 assert_eq!(back, v, "{name}: {s:?}");
             }
@@ -190,7 +193,7 @@ fn typed_readouts_round_trip() {
 #[test]
 fn value_for_inverts_value() {
     for (name, p) in all_params() {
-        for v in 0..=p.max {
+        for v in p.values() {
             if let Some(x) = p.value(v).filter(|x| x.is_finite()) {
                 let u = p.value_for(x);
                 assert_eq!(p.value(u), Some(x), "{name} {v}");
@@ -307,6 +310,15 @@ fn firmware_formula_spot_checks() {
     assert_eq!(knob("feedback.fundamental", 3).format(127), "100%");
     assert_eq!(settings::EQ_BAND_GAIN.format(64), "0.0 dB");
     assert_eq!(settings::EQ_BAND_FREQ.format(127), "20.0 kHz");
+    assert_eq!(knob("delay.twin", 0).format(127), "2.00 s");
+    assert_eq!(knob("delay.twin", 1).format(127), "96%");
+    assert_eq!(knob("delay.twin", 3).format(127), "100%");
+    let twin = |p: &ParamSpec| [1, p.default, 127].map(|v| p.format(v));
+    assert_eq!(twin(&settings::TWIN_RATE), ["0.10 Hz", "0.50 Hz", "10.0 Hz"]);
+    assert_eq!(twin(&settings::TWIN_SATURATION), ["0%", "30%", "100%"]);
+    for p in [&settings::TWIN_RATE, &settings::TWIN_SATURATION] {
+        assert_eq!((p.values(), p.parse("0"), p.format(0)), (1..=127, Some(1), p.format(1)), "{}: never the 0 that plays the default", p.label);
+    }
     assert_eq!(settings::WET_LOW_CUT.format(0), "Off");
     assert_eq!(settings::WET_LOW_CUT.format(127), "1.00 kHz");
     assert_eq!(settings::WET_HIGH_CUT.format(126), "16.0 kHz");
@@ -324,7 +336,7 @@ fn defaults_presets_and_names() {
         assert!(!m.name.is_empty() && !m.short.is_empty(), "{}", m.id);
         assert!(m.blurb.ends_with('.') && m.blurb.len() < 120, "{}: {:?}", m.id, m.blurb);
         for (i, p) in m.params.iter().enumerate() {
-            assert!(p.default <= p.max, "{} p{i}", m.id);
+            assert!(p.values().contains(&p.default), "{} p{i}", m.id);
             assert!(p.short.chars().count() <= 8, "{} p{i}: {:?}", m.id, p.short);
             assert_eq!(p.hidden, p.label == "Unused", "{} p{i}", m.id);
         }
@@ -339,7 +351,7 @@ fn defaults_presets_and_names() {
         }
     }
     for (n, p) in settings::ALL {
-        assert!(p.default <= p.max, "{n}");
+        assert!(p.values().contains(&p.default), "{n}");
     }
     for m in settings::MIC_DEFAULTS {
         assert!(m.mic1_type <= settings::MIC1_TYPE.max && m.mic2_type <= settings::MIC2_TYPE.max);

@@ -4,10 +4,10 @@ This document describes the code signing and build provenance policy for **OpenR
 
 ## Code Signing & Certificate
 
-Free open-source Windows code signing is configured for [SignPath.io](https://signpath.io/), using a certificate issued by the **SignPath Foundation** (`https://signpath.org/`).
+Windows release executables are **not code-signed yet**. The project applied for a free open-source certificate from the **SignPath Foundation** (`https://signpath.org/`) and was not accepted for now (December 2026); it can apply again later.
 
-- Once SignPath Foundation enrollment is active, official Windows release executables are signed by the SignPath Foundation (publisher shown as **SignPath Foundation**).
-- Releases built prior to enrollment, or when SignPath signing credentials are not configured in the repository, remain unsigned.
+- Windows SmartScreen or Smart App Control may warn about, or block, an unsigned file.
+- The build workflow is ready to sign as soon as a certificate is available. This page will then name the publisher shown by Windows.
 
 ## Scope
 

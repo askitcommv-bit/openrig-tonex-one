@@ -37,6 +37,7 @@ typedef struct {
     plate_line_t ap3, d3, ap4, d4;       /* right half: ap3/ap4/d4 in fast_mem, d3 in slow_mem */
     uint16_t     tap_l[7], tap_r[7];     /* output taps, in 24 kHz samples */
     float        mod_base1, mod_base3, mod_exc;
+    float        mod_slew;               /* the excursion it plays with (< 0: not playing yet) */
     uint32_t     lfo1, lfo3, lfo1_inc, lfo3_inc;
     float        in_g1, in_g2, bw;       /* input diffusion coefficients, input bandwidth */
     float        dec_lo, dec_span, damp_lo, damp_span;

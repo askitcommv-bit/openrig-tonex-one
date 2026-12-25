@@ -1,6 +1,6 @@
 //! The catalogue's extras that aren't big panels: NAM / IR loaders and the loaded file, the gate
-//! key source, the Freeze trigger, Drop Tune steps, the Shimmer Plate's interval, Kill Dry, wet
-//! cuts and compressor meters.
+//! key source, the Freeze trigger, Drop Tune steps, the Shimmer Plate's interval, the Twin
+//! Echo's settings, Kill Dry, wet cuts and compressor meters.
 
 use super::knob::setting_row;
 use super::{AssetKind, Card, CardAction, MapTarget, SettingKey, LABEL_W};
@@ -11,6 +11,7 @@ use crate::widgets::step_u8_distinct;
 use eframe::egui::{self, RichText, Sense};
 use openrig_fx::block::{ToneCfg, SHIMMER_INTERVALS, TONE_FLAG_GATE_SC, TONE_FLAG_KILL_DRY};
 use openrig_fx::catalog::{settings, Family, ParamSpec, UiExtra};
+use openrig_fx::dsp::twin::SPACINGS;
 use std::path::PathBuf;
 
 /// Full scale of the compressor's Gain meter each way, dB.
@@ -295,6 +296,69 @@ pub(crate) fn shimmer_interval(card: &mut Card, ui: &mut egui::Ui) {
     });
 }
 
+/// The Twin Echo's Mod Rate, Saturation and Spacing.
+pub(crate) fn twin_echo(card: &mut Card, ui: &mut egui::Ui) {
+    let cur = card.block.twin.unwrap_or_default();
+    let saved = card.saved().map(|s| s.twin.unwrap_or_default());
+    let mut new = cur;
+
+    let mut rate = cur.rate();
+    let (moved, _) = setting_row(
+        card,
+        ui,
+        "twin_rate",
+        settings::TWIN_RATE.label,
+        &settings::TWIN_RATE,
+        &mut rate,
+        saved.map(|s| s.rate()),
+        None,
+        Some(MapTarget::Setting(SettingKey::TwinRate)),
+    );
+    if moved {
+        new.rate = rate;
+    }
+    let mut sat = cur.sat();
+    let (moved, _) = setting_row(
+        card,
+        ui,
+        "twin_sat",
+        settings::TWIN_SATURATION.label,
+        &settings::TWIN_SATURATION,
+        &mut sat,
+        saved.map(|s| s.sat()),
+        None,
+        Some(MapTarget::Setting(SettingKey::TwinSaturation)),
+    );
+    if moved {
+        new.sat = sat;
+    }
+
+    let was = saved.map(|s| s.spacing()).filter(|s| *s != cur.spacing());
+    ui.horizontal_wrapped(|ui| {
+        let col = if was.is_some() {
+            unsaved::UNSAVED
+        } else {
+            theme::MUTED
+        };
+        let l = inline_label(ui, RichText::new("Spacing:").size(11.5).color(col));
+        if let Some(s) = was {
+            l.on_hover_text(format!("Saved: {}", SPACINGS[s as usize].0));
+        }
+        let mut v = cur.spacing();
+        for (i, (name, hover)) in SPACINGS.iter().enumerate() {
+            ui.selectable_value(&mut v, i as u8, *name)
+                .on_hover_text(*hover);
+        }
+        if v != cur.spacing() {
+            new.spacing = v;
+        }
+    });
+    if new != cur {
+        card.block.twin = Some(new);
+        card.changed = true;
+    }
+}
+
 /// The Freeze button: a latching Freeze sends a press per click; a momentary one sends press and
 /// release as the button is held and let go.
 pub(crate) fn freeze_trigger(card: &mut Card, ui: &mut egui::Ui, momentary: bool) {
@@ -374,7 +438,7 @@ pub(crate) fn trigger_words(f: Option<Family>) -> TriggerWords {
 fn step_middle(p: &ParamSpec, v: u8) -> u8 {
     let text = p.format(v);
     let (mut lo, mut hi) = (v, v);
-    while lo > 0 && p.format(lo - 1) == text {
+    while lo > p.min && p.format(lo - 1) == text {
         lo -= 1;
     }
     while hi < p.max && p.format(hi + 1) == text {
@@ -385,7 +449,7 @@ fn step_middle(p: &ParamSpec, v: u8) -> u8 {
 
 /// The value one readout step from `v` (`dir` = -1 / +1), in the middle of that step.
 pub(crate) fn step(p: &ParamSpec, v: u8, dir: i32) -> u8 {
-    let t = step_u8_distinct(v, 0..=p.max, dir, |x| p.format(x));
+    let t = step_u8_distinct(v, p.values(), dir, |x| p.format(x));
     if p.format(t) == p.format(v) {
         v
     } else {

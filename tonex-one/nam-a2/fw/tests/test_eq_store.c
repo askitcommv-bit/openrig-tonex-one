@@ -10,7 +10,10 @@
 #include "../fx.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
+#include "../fx_twin.c"
 #include "../eq_store.c"
+#include "still.h"
+int cold_code_ready(void) { return 0; } /* no cold image on the PC: fx.c leaves fx_v16 alone */
 
 int g_ext_itcm = 0;
 static int g_fail;
@@ -87,7 +90,7 @@ static float measure_eq_db(int sidx, uint8_t sub_model, float hz) {
             l[i] = r[i] = x;
             if (blk >= 60) in_e += (double)x * (double)x;
         }
-        fx_process_eq(sidx, l, r, &b);
+        fx_process_eq(sidx, l, r, still(&b));
         if (blk >= 60) {
             for (int i = 0; i < 48; i++) out_e += (double)l[i] * (double)l[i];
         }

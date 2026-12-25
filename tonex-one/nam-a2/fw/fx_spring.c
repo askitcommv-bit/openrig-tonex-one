@@ -111,6 +111,7 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
     if (drip_tgt < 0.0f) drip_tgt = 0.0f;
     if (drip_tgt > 1.0f) drip_tgt = 1.0f;
     if (!s->drip_init) {
+        s->mod_slew = -1.0f;
         s->drip_slew = drip_tgt;
         s->drip_init = 1u;
     }
@@ -124,6 +125,7 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
     /* Modulation excursion: 0 = default 8.5 smp, 1..127 = 0.0..18.7 smp (< SP_MOD_PAD = 32). */
     float mod_exc = (mod_cc == 0u) ? 8.5f : (((float)((mod_cc & 0x7Fu) - 1u) * (1.0f / 126.0f)) * 18.7f);
     if (mod_exc > 28.0f) mod_exc = 28.0f;
+    float mod_s = (s->mod_slew < 0.0f) ? mod_exc : s->mod_slew;
 
     /* Tank LP: tone_n = 0 bright (lp_c = 0.78), tone_n = 1 warmer (lp_c = 0.32). */
     float lp_c = 0.78f - 0.46f * tone_n;
@@ -150,6 +152,7 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
 
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         /* Per-sample ~5 ms Drip slew to avoid clicks when sweeping drip_cc. */
+        mod_s += 0.0007f * (mod_exc - mod_s); /* 30 ms: the springs' length, so a step is a click */
         float dd = drip_tgt - drip_s;
         if (dd < 1e-5f && dd > -1e-5f) drip_s = drip_tgt;
         else drip_s += 0.00416f * dd;
@@ -209,7 +212,7 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
             uint32_t ph = s->lfo_ph[k] + k_lfo_inc[k];
             s->lfo_ph[k] = ph;
 
-            float dly = (float)k_line_len[k] + mod_exc * sp_lfo_sin(ph);
+            float dly = (float)k_line_len[k] + mod_s * sp_lfo_sin(ph);
             uint32_t di = (uint32_t)dly;
             float fr = dly - (float)di;
             uint32_t r0 = (idx >= di) ? (idx - di) : (idx + cap - di);
@@ -269,4 +272,5 @@ EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLO
     s->sp_bp_z1 = sp_bp_z1;
     s->sp_bp_z2 = sp_bp_z2;
     s->drip_slew = drip_s;
+    s->mod_slew = mod_s;
 }

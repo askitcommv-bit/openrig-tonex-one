@@ -418,6 +418,31 @@ static void a_type_button_names_its_block(void) {
           "a type button takes presses");
 }
 
+/* v1.4.15 (#158): Output Level and the other settings besides the knobs. One expression pedal can move
+ * several settings of a block: arg1 is part of what such a mapping does, not how. */
+static void one_pedal_moves_several_settings_of_a_block(void) {
+    midi_map_entry_t map[5];
+    uint8_t n = 0;
+    const midi_map_entry_t level = { MM_TYPE_CC, 0u, 11u, MM_ACT_SET_FX_EXTRA, 8u, MM_EX_OUTPUT_LEVEL };
+    const midi_map_entry_t low = { MM_TYPE_CC, 0u, 11u, MM_ACT_SET_FX_EXTRA, 8u, MM_EX_LOW_CUT };
+    const midi_map_entry_t mix = { MM_TYPE_CC, 0u, 11u, MM_ACT_SET_FX_PARAM, 8u, 2u };
+    const midi_map_entry_t decay = { MM_TYPE_CC, 0u, 11u, MM_ACT_SET_FX_PARAM, 8u, 0u };
+    CHECK(midi_map_put(map, &n, 5u, &level) == 0 && midi_map_put(map, &n, 5u, &low) == 1
+              && midi_map_put(map, &n, 5u, &mix) == 2 && midi_map_put(map, &n, 5u, &decay) == 3 && n == 4u,
+          "four settings of one reverb on one CC");
+    CHECK(midi_map_put(map, &n, 5u, &low) == 1 && midi_map_put(map, &n, 5u, &mix) == 2 && n == 4u,
+          "the same setting again updates it");
+    for (uint8_t i = 0; i < 4u; i++) {
+        CHECK(midi_map_is_continuous(map[i].action) && midi_map_press_mode(&map[i]) == MM_PRESS_ANY,
+              "every value counts: the setting's number is no tap or hold");
+    }
+    const midi_map_entry_t trails = { MM_TYPE_CC, 0u, 11u, MM_ACT_TOGGLE_TRAILS, 0u, 0u };
+    midi_map_entry_t trails_hold = trails;
+    trails_hold.arg1 = (uint8_t)(MM_PRESS_HOLD << MM_ARG1_PRESS_SHIFT);
+    CHECK(midi_map_put(map, &n, 5u, &trails) == 4 && midi_map_put(map, &n, 5u, &trails_hold) == 4 && n == 5u,
+          "a button on hold is still that button");
+}
+
 /* #42: MM_ACT_FREEZE_TRIGGER with PC / MMC (press-only) vs CC / Note (press + release). */
 static uint8_t g_frz_pressed, g_frz_edge, g_frz_frozen;
 static int g_frz_flashes;
@@ -562,6 +587,7 @@ int main(void) {
     tap_and_hold_on_one_button();
     tap_tempo_is_a_button_on_the_press();
     a_type_button_names_its_block();
+    one_pedal_moves_several_settings_of_a_block();
     freeze_trigger_handles_pc_mmc_and_cc_note();
     press_mappings_still_run_at_once();
     several_buttons_are_timed_apart();

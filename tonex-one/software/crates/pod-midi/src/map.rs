@@ -140,6 +140,9 @@ pub enum Target {
     TonexDiPlay,
     TonexParam { cc: u8 },
     TonexFxParam { block: usize, pidx: usize },
+    /// A block's setting besides its type's four knobs: Output Level, a wet cut, the Tape's Hiss... (`idx`,
+    /// [`crate::tonex_extras`]; continuous, firmware v1.4.15+, pedal MIDI map action 28).
+    TonexFxExtra { block: usize, idx: u8 },
     TonexTogglePanel { panel: String },
     /// Looper loop `index` (0..2): select it and tap the stomp on it (record, play, mute, play).
     /// Index 3 in all four looper targets = every loop at once (tap: stop all / start all).
@@ -235,6 +238,7 @@ impl Target {
                 | Target::TonexDiPlay
                 | Target::TonexParam { .. }
                 | Target::TonexFxParam { .. }
+                | Target::TonexFxExtra { .. }
                 | Target::TonexTogglePanel { .. }
                 | Target::TonexLoopTap { .. }
                 | Target::TonexLoopStop { .. }
@@ -268,6 +272,7 @@ impl Target {
             Target::Param { .. }
                 | Target::TonexParam { .. }
                 | Target::TonexFxParam { .. }
+                | Target::TonexFxExtra { .. }
                 | Target::TonexSplitBlend
                 | Target::TonexLoopLevel { .. }
                 | Target::TonexLoopTone { .. }
@@ -369,6 +374,10 @@ impl Target {
                 None => format!("ToneX param {cc}"),
             },
             Target::TonexFxParam { block, pidx } => format!("ToneX {} · param {}", block_name(*block), pidx + 1),
+            Target::TonexFxExtra { block, idx } => {
+                let name = crate::tonex_extras::shared_name(*idx).map_or_else(|| format!("extra {}", idx + 1), str::to_string);
+                format!("ToneX {} · {name}", block_name(*block))
+            }
             _ => "External target".into(),
         }
     }

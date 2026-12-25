@@ -34,10 +34,9 @@ const COLD_FLASH_MAX: usize = 0x4_0000;
 /// OCRAM image must stay inside this window (fw link_fw.ld; v1.3.53+ uses its whole 136 KB flash
 /// slot). Past it is the USB DMA region.
 const OCRAM_IMAGE_MAX: usize = 0x2_2000;
-pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 4, 14);
-pub const BUNDLED_FW_VERSION: &str = "v1.4.14";
-/// Both images' own label: a test build's carries its board build (`fw_version.h` FW_BOARD_BUILD).
-const BUNDLED_IMAGE_VERSION: &str = "v1.4.14";
+/// The ToneX One's firmware. The TONEX Pedal's may be another version: [`TONEX_PEDAL_FW`] has its own.
+pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 4, 16);
+pub const BUNDLED_FW_VERSION: &str = "v1.4.16";
 
 /// Compiled ToneX One Open Firmware binary (`nam-a2/fw/build/tonex_nam_a2.bin`) bundled in RAM.
 pub const BUNDLED_FW_BIN: &[u8] = include_bytes!("../../../assets/firmware/tonex_nam_a2.bin");
@@ -84,7 +83,7 @@ pub const TONEX_ONE_FW: FirmwareImage = FirmwareImage {
     pedal: "ToneX One",
     ver: BUNDLED_FW_VER,
     board_build: 0,
-    version: BUNDLED_IMAGE_VERSION,
+    version: BUNDLED_FW_VERSION,
     fw_bin: BUNDLED_FW_BIN,
     cold_bin: BUNDLED_COLD_BIN,
     namb_bin: BUNDLED_NAMB_BIN,
@@ -95,11 +94,12 @@ pub const TONEX_ONE_FW: FirmwareImage = FirmwareImage {
 /// installs on it too. It drives nothing
 /// pedal-specific, and writes no flash, until its own PCM1863 answered, so a wrong pick in loader
 /// mode leaves a ToneX One silent (at most its LEDs flicker during the check).
+/// Still v1.4.14: nobody has tried v1.4.15 on this pedal yet.
 pub const TONEX_PEDAL_FW: FirmwareImage = FirmwareImage {
     pedal: "ToneX Pedal",
-    ver: BUNDLED_FW_VER,
+    ver: (1, 4, 14),
     board_build: 0,
-    version: BUNDLED_IMAGE_VERSION,
+    version: "v1.4.14",
     fw_bin: include_bytes!("../../../assets/firmware/tonex_pedal.bin"),
     cold_bin: include_bytes!("../../../assets/firmware/tonex_pedal.cold.bin"),
     namb_bin: BUNDLED_NAMB_BIN,

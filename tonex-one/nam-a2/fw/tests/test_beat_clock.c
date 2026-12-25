@@ -36,8 +36,10 @@ float tuner_tracked_hz(void) { return 0.0f; }
 #include "../dyneq.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
+#include "../fx_twin.c"
 #include "../fx.c"
 #include "../fx_v16.c"
+#include "still.h"
 
 static int g_checks = 0;
 static int g_fails  = 0;
@@ -112,7 +114,7 @@ static void test_trem_sync_2min(void) {
 
             for (int blk = 0; blk < max_blocks; blk++) {
                 for (int i = 0; i < DSP_BLOCK_SIZE; i++) { l[i] = 1.0f; r[i] = 1.0f; }
-                fx_process_mod2(9, l, r, &b);
+                fx_process_mod2(9, l, r, still(&b));
                 fx_beat_tick();
                 for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
                     int on = (l[i] > 0.5f) ? 1 : 0;
@@ -167,7 +169,7 @@ static void test_trem_peak_on_beat_one(void) {
                     float s = (mode == 4) ? sinf(2.0f * 3.14159265f * 100.0f * (float)(blk * DSP_BLOCK_SIZE + i) / 48000.0f) : 1.0f;
                     l[i] = s; r[i] = s;
                 }
-                fx_process_mod2(9, l, r, &b);
+                fx_process_mod2(9, l, r, still(&b));
                 fx_beat_tick();
                 if (blk >= settle_blocks && blk < settle_blocks + win_blocks) {
                     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -199,25 +201,25 @@ static void test_non_trem_no_phase_jump(void) {
     float l[DSP_BLOCK_SIZE] = { 0 }, r[DSP_BLOCK_SIZE] = { 0 };
     for (int i = 0; i < 10; i++) {
         g_mod1_pool_idx = 1u;
-        fx_process_mod(4, l, r, &b_cho);
-        fx_process_mod2(9, l, r, &b_ph);
+        fx_process_mod(4, l, r, still(&b_cho));
+        fx_process_mod2(9, l, r, still(&b_ph));
         fx_beat_tick();
     }
     uint32_t ph_cho = slot_st(4)->mod_phase;
     uint32_t ph_ph  = slot_st(9)->mod2_phase;
     fx_beat_one();
     g_mod1_pool_idx = 1u;
-    fx_process_mod(4, l, r, &b_cho);
-    fx_process_mod2(9, l, r, &b_ph);
+    fx_process_mod(4, l, r, still(&b_cho));
+    fx_process_mod2(9, l, r, still(&b_ph));
     CHECK(slot_st(4)->mod_phase > ph_cho, "chorus does not jump back to 0 on Beat One");
     CHECK(slot_st(9)->mod2_phase > ph_ph, "phaser does not jump back to 0 on Beat One");
 
     g_rotary_pool_idx = 1u;
-    fx_process_mod2(9, l, r, &b_rot);
+    fx_process_mod2(9, l, r, still(&b_rot));
     uint32_t ph_rot = slot_st(9)->mod2_phase;
     fx_beat_one();
     g_rotary_pool_idx = 1u;
-    fx_process_mod2(9, l, r, &b_rot);
+    fx_process_mod2(9, l, r, still(&b_rot));
     CHECK(slot_st(9)->mod2_phase > ph_rot, "rotary does not jump back to 0 on Beat One");
 }
 
@@ -234,7 +236,7 @@ static void test_slicer_beat_one(void) {
     g_beat_phase = 0x55555555u;
     fx_beat_one();
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) { l[i] = 1.0f; r[i] = 1.0f; }
-    fx_v16_process_slicer(9, l, r, &b);
+    fx_v16_process_slicer(9, l, r, still(&b));
     CHECK(l[0] > 0.2f && g_v16->slicer[9].phase > 0.0f && g_v16->slicer[9].phase < 0.05f,
           "slicer locks to step 0 on Beat One");
 }
@@ -265,7 +267,7 @@ static void test_slicer_unlocked_sync_2min(void) {
 
         for (int blk = 0; blk < max_blocks; blk++) {
             for (int i = 0; i < DSP_BLOCK_SIZE; i++) { l[i] = 1.0f; r[i] = 1.0f; }
-            fx_v16_process_slicer(9, l, r, &b);
+            fx_v16_process_slicer(9, l, r, still(&b));
             uint32_t cur_ph = g_v16->slicer[9].phase_u32;
             if (cur_ph < prev_ph) {
                 int smp = (blk + 1) * DSP_BLOCK_SIZE;

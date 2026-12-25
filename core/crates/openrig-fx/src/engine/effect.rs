@@ -15,6 +15,8 @@ pub struct Settings {
     pub eq_cut: EqCut,
     /// 4-Tap per-tap settings.
     pub taps: Option<dsp::delay::MtapUnit>,
+    /// Twin Echo Mod Rate, Saturation and Spacing.
+    pub twin: dsp::twin::TwinCfg,
     /// Exact delay time (tempo sync without the 128-step knob); `None` = the Time knob.
     pub time_ms: Option<f32>,
     /// Cab microphones / dual-IR mix.
@@ -30,7 +32,7 @@ impl Settings {
             (Some(div), Some(bpm)) if bpm.is_finite() && bpm > 0.0 => Some(div.ms(bpm)),
             _ => None,
         };
-        Self { tone: b.tone.unwrap_or_default(), eq: b.eq.unwrap_or_default(), eq_cut: b.eq_cut.unwrap_or_default(), taps: b.mtap.map(|t| t.sanitized()), time_ms, cab_mic: b.cab_mic.unwrap_or_default() }
+        Self { tone: b.tone.unwrap_or_default(), eq: b.eq.unwrap_or_default(), eq_cut: b.eq_cut.unwrap_or_default(), taps: b.mtap.map(|t| t.sanitized()), twin: b.twin.unwrap_or_default(), time_ms, cab_mic: b.cab_mic.unwrap_or_default() }
     }
 
     /// Every value brought into the range the firmware accepts.
@@ -40,6 +42,7 @@ impl Settings {
             eq: self.eq.sanitized(),
             eq_cut: self.eq_cut.sanitized(),
             taps: self.taps.map(|t| t.sanitized()),
+            twin: self.twin.sanitized(),
             time_ms: self.time_ms.filter(|ms| ms.is_finite()).map(|ms| ms.clamp(1.0, 2000.0)),
             cab_mic: self.cab_mic.sanitized(),
         }
@@ -210,6 +213,7 @@ struct DelayFx(dsp::delay::Delay);
 impl Effect for DelayFx {
     fn process(&mut self, l: &mut Buf, r: &mut Buf, b: &FxBlock, s: &Settings, ctx: &BlockCtx) {
         self.0.set_time_override_ms(s.time_ms);
+        self.0.set_twin(&s.twin);
         self.0.process(l, r, b, &s.tone, s.taps.as_ref(), ctx);
         self.0.background_step(DELAY_BG_SAMPLES);
     }

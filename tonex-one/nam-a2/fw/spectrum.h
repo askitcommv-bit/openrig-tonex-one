@@ -8,8 +8,8 @@
  * a full-scale sine. Nothing runs, and nothing is sent, while no one asks.
  *
  * The capture runs from ITCM (EXT_ITCM: callers check ext_itcm_ready()); the incremental analysis
- * runs from L1 I-cached SDRAM (COLD_TEXT: callers check cold_code_ready()); the rings and the FFT
- * workspace live in .noinit_itcm. The analysis itself is pure, so the host tests run it.
+ * runs from L1 I-cached SDRAM (COLD_TEXT: callers check cold_code_ready()); the FFT workspace lives in
+ * DTCM, the rings in .noinit_itcm (TONEX Pedal: DTCM too). The analysis itself is pure, so the host tests run it.
  */
 #ifndef SPECTRUM_H
 #define SPECTRUM_H

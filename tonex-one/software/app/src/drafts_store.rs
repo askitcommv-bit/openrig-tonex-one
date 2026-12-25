@@ -95,12 +95,15 @@ mod tests {
             store.store(&file_with(i % 16, &format!("edit {i}")));
         }
         store.store_now(&file_with(1, "Dirty (unsaved)"));
-        let (_, back) = DraftStore::open(path.clone());
+        let kept = || DraftStore::open(path.clone()).1;
+        let newest = || kept().setlists.first().is_some_and(|s| s.slots[0].preset.name == "Dirty (unsaved)");
+        crate::eventually("the newest drafts are on disk", newest);
+        let back = kept();
         assert_eq!(back.setlists[0].slots[0].slot, 1);
         assert_eq!(back.setlists[0].slots[0].preset.name, "Dirty (unsaved)");
 
         store.store_now(&DraftFile::default());
-        assert!(!path.exists());
+        crate::eventually("no drafts, no file", || !path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

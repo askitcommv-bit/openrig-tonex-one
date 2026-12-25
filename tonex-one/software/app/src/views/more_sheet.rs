@@ -53,7 +53,10 @@ pub fn show(
         let pedal = tonex
             .fw_version_label()
             .map(|ver| format!("{name} connected · firmware {ver}"))
-            .unwrap_or_else(|| format!("{name} not connected (plug it in over USB-C)"));
+            .unwrap_or_else(|| match tonex.firmware_unknown() {
+                true => format!("{name} connected"),
+                false => format!("{name} not connected (plug it in over USB-C)"),
+            });
         ui.label(RichText::new(pedal).size(12.5).color(if connected { theme::OK } else { theme::MUTED }));
 
         // One row for every controller: it opens the Controllers panel (MIDI, Bluetooth, keys).

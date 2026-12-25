@@ -18,6 +18,13 @@ Edit the README **here**, never only in a clone of the public repo, or the next 
 
 ## Publishing a release (as done for v1.4.65)
 
+**Steps 1, 2 and 4 in one go, from Windows** (used for v1.6.0): `scripts/mirror_snapshot.py <clone>` puts
+the committed state of core, this repo and `nam-a2-v16` into a fresh clone of the public repo, keeping
+each file's line endings there. Then: scan it (step 3), commit as the public identity (never the
+personal e-mail: check `git log -1 --format='%an <%ae>'`), push `main`, wait for **Linux tests** to
+pass on that commit, **read the GitHub issues opened since you started** (v1.6.0 went out 42 minutes
+after #157 reported a stutter in its firmware), and only then create the release (step 5). The steps below say what goes in and why.
+
 1. Export clean LF snapshots with `git -c core.autocrlf=false archive`:
    - `core`: `crates/openrig-core`, `crates/openrig-audio`, `crates/openrig-midi`, `crates/openrig-fx`,
      `crates/openrig-nam` (openrig-core needs openrig-midi, and its `fx` card needs openrig-fx, which

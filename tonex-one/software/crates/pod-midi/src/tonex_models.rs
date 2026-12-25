@@ -38,8 +38,18 @@ pub const PITCH_MODELS: [&str; 8] = [
     "Intelligent Harmonizer",
     "Pitch Glide",
 ];
-pub const DELAY_MODELS: [&str; 8] =
-    ["Tape Stereo", "Ping-Pong", "Crisp Digital", "Analog BBD", "Modulated Delay", "Slapback", "4-Tap Modulated", "Reverse"];
+/// The Twin Echo (index [`crate::tonex::DELAY_TWIN`]) is the one whose index isn't its byte.
+pub const DELAY_MODELS: [&str; 9] = [
+    "Tape Stereo",
+    "Ping-Pong",
+    "Crisp Digital",
+    "Analog BBD",
+    "Modulated Delay",
+    "Slapback",
+    "4-Tap Modulated",
+    "Reverse",
+    "Twin Echo",
+];
 pub const REVERB_MODELS: [&str; 8] =
     ["Hall", "Plate", "Spring", "Studio Room", "Ambient Shimmer (+1 Oct)", "Studio Plate", "Cloud", "Shimmer Plate"];
 pub const ACOUSTIC_MODELS: [&str; 6] = ["Dreadnought", "Jumbo", "Parlor", "Nylon", "12-String Dread", "12-String Jumbo"];
@@ -258,6 +268,7 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_DELAY, 5, "delay.slapback"),
     (FXCAT_DELAY, 6, "delay.four_tap"),
     (FXCAT_DELAY, 7, "delay.reverse"),
+    (FXCAT_DELAY, crate::tonex::DELAY_TWIN, "delay.twin"),
     (FXCAT_REVERB, 0, "reverb.hall"),
     (FXCAT_REVERB, 1, "reverb.plate"),
     (FXCAT_REVERB, 2, "reverb.spring"),
@@ -378,9 +389,9 @@ pub fn block_slot_name(blk: usize) -> Option<String> {
 /// A type's name for labels: "Reverb: Plate", "Amp: Twin Reverb '65", "Cab: ..." (`block` the
 /// slot, `model` its model byte).
 pub fn type_name(block: usize, model: u8) -> String {
-    use crate::tonex::{fx_effective_block, fx_is_assignable};
+    use crate::tonex::{fx_effective_block, fx_is_assignable, fx_sub_model};
     let (category, sub) = if fx_is_assignable(block) {
-        (fx_block_to_cat(fx_effective_block(block, model)).unwrap_or(0), model & 0x07)
+        (fx_block_to_cat(fx_effective_block(block, model)).unwrap_or(0), fx_sub_model(block, model))
     } else {
         (block_default_category(block).unwrap_or(0), model & 0x7F)
     };
@@ -409,7 +420,7 @@ pub fn block_default_category(blk: usize) -> Option<u8> {
 /// record, resolved directly from `openrig_fx::catalog`.
 pub fn type_default_params(block: usize, key: u8) -> Option<[u8; 4]> {
     let (cat, model) = if crate::tonex::fx_is_assignable(block) {
-        (key >> 3, key & 7)
+        crate::tonex::fx_type_parts(key)
     } else if block == FX_NAM1 || block == FX_NAM2 {
         (CAT_AMP, key & 0x7F)
     } else if block == FX_CAB1 || block == FX_CAB2 {

@@ -484,7 +484,7 @@ pub fn flow_blocks_choice(ui: &mut egui::Ui, view: &FlowView) {
     let mut active = crate::ui_prefs::flow_active_only(&ctx, view.id_salt);
     let was = active;
     let keep = if active {
-        active_only_keep(&ctx, view, "flow")
+        active_only_keep(&ctx, view, "flow", false)
     } else {
         None
     };
@@ -557,7 +557,7 @@ pub fn show_signal_flow_with(
     density: FlowDensity,
 ) -> FlowMetrics {
     if crate::ui_prefs::flow_active_only(ui.ctx(), view.id_salt) {
-        let keep = active_only_keep(ui.ctx(), view, "flow");
+        let keep = active_only_keep(ui.ctx(), view, "flow", false);
         let (active, hidden) = view.active_only(keep);
         if hidden > 0 {
             return draw_flow(ui, &active, host, density);
@@ -574,14 +574,19 @@ fn keep_id(view: &FlowView, scope: &'static str) -> egui::Id {
 
 /// The off block "Active Only" keeps drawing in `scope` ("flow", "inspector"): see
 /// [`FlowView::active_only_keep`]. Remembered from frame to frame, so calling it again in the
-/// same frame gives the same answer.
+/// same frame gives the same answer. `clicked`: the selected block was just clicked, so it is kept
+/// even if it was off already.
 pub(crate) fn active_only_keep(
     ctx: &egui::Context,
     view: &FlowView,
     scope: &'static str,
+    clicked: bool,
 ) -> Option<BlockId> {
     let id = keep_id(view, scope);
-    let prev = ctx.data(|d| d.get_temp::<Option<BlockId>>(id)).flatten();
+    let prev = match view.selected {
+        Some(NodeId::Block(block)) if clicked => Some(block),
+        _ => ctx.data(|d| d.get_temp::<Option<BlockId>>(id)).flatten(),
+    };
     let keep = view.active_only_keep(prev);
     ctx.data_mut(|d| d.insert_temp(id, keep));
     keep
@@ -1446,13 +1451,21 @@ fn arrow(ui: &mut egui::Ui, height: f32) {
 /// A labelled live level bar for a card header ("Guitar In", "Rig Out"), as the INPUT and OUTPUT
 /// cards show it.
 pub fn level_meter(ui: &mut egui::Ui, label: &str, peak: f32, active: bool) {
+    let size = vec2(104.0, 11.0);
+    let text = egui::WidgetText::from(egui::RichText::new(label).size(11.0).color(theme::MUTED));
+    let text = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontId::proportional(11.0));
+    let width = text.size().x + ui.spacing().item_spacing.x + size.x;
     let add = |ui: &mut egui::Ui| {
-        ui.label(egui::RichText::new(label).size(11.0).color(theme::MUTED));
-        let (rect, _) = ui.allocate_exact_size(vec2(104.0, 11.0), egui::Sense::hover());
+        ui.label(text);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         paint_inline_vu(ui.painter(), rect, peak, active);
     };
-    // On phones, paint straight into the card's wrapping header so the meter wraps under the title.
+    // On phones, paint straight into the card's wrapping header so the meter wraps under the title,
+    // with its name.
     if crate::layout::get(ui.ctx()).compact() {
+        if ui.layout().main_wrap() && ui.available_size_before_wrap().x < width {
+            ui.end_row();
+        }
         add(ui);
     } else {
         ui.horizontal(add);

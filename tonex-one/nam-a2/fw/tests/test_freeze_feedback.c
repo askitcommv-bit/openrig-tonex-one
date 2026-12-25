@@ -30,6 +30,7 @@ int g_ext_itcm = 1;
 #include "../freeze.c"
 #include "../feedback.c"
 #include "../midi_map.h"
+#include "still.h"
 
 static int g_failed = 0;
 #define CHECK(cond) do { \
@@ -76,7 +77,7 @@ static void feed_audio(int blocks, double hz, float amp,
             float fl[48], fr[48];
             memcpy(fl, l, sizeof(fl));
             memcpy(fr, r, sizeof(fr));
-            freeze_process(fl, fr, frz_blk, 32u);
+            freeze_process(fl, fr, still(frz_blk), 32u);
             for (int i = 0; i < 48; i++) {
                 float dl = fl[i] - l[i];
                 float dr = fr[i] - r[i];
@@ -87,7 +88,7 @@ static void feed_audio(int blocks, double hz, float amp,
             float bl[48], br[48];
             memcpy(bl, l, sizeof(bl));
             memcpy(br, r, sizeof(br));
-            feedback_process(0, bl, br, fb_blk, fb_on);
+            feedback_process(0, bl, br, still(fb_blk), fb_on);
             for (int i = 0; i < 48; i++) {
                 float d = bl[i] - l[i];
                 fb_sq += (double)d * d;

@@ -126,6 +126,6 @@ int  cab_ir_switch_step(void);
  *   b->p[1]:  High Cut LPF (2.0..18.0 kHz)
  *   b->p[2]:  Level (-12..+12 dB, 64=0 dB)
  *   b->p[3]:  Align Delay (0.0..5.0 ms for dual-cab phase alignment / stereo width) */
-void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b);
+void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
 
 #endif /* TONEX_CAB_IR_H */

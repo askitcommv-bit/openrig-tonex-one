@@ -151,7 +151,8 @@ fn every_family_runs_clean() {
         let (fam, sub) = id.split_once('.')?;
         Some((Family::from_key(fam)?, sub.parse().ok()?))
     }
-    for sub in 0..8u8 {
+    // The Delay's ninth sub-model is the last; the other families see its low 3 bits.
+    for sub in 0..9u8 {
         let mut c = Chain::default();
         for (i, f) in Family::ALL.iter().enumerate() {
             if matches!(f, Family::Nam | Family::Cab) {
@@ -178,6 +179,33 @@ fn every_family_runs_clean() {
         assert_eq!(n, 0, "sub {sub}: allocations on the audio thread");
         assert!(peak <= 1.0, "sub {sub}: limiter let {peak} through");
     }
+}
+
+/// A Twin Echo's own settings reach its sound, from the chain and from an edit while it plays, and
+/// come back from the preset file.
+#[test]
+fn twin_echo_settings_are_heard_and_saved() {
+    use openrig_fx::dsp::twin::TwinCfg;
+    let rig = |twin: Option<TwinCfg>| {
+        let mut b = ChainBlock::new(1, "delay.twin", [20, 0, 127, 0]);
+        b.twin = twin;
+        Chain { blocks: vec![b], ..Chain::default() }
+    };
+    let locate = &openrig_fx::catalog::locate;
+    let play = |c: &Chain, then: Option<&Chain>| {
+        let (mut e, h) = ChainEngine::new();
+        h.set_chain(c, locate);
+        if let Some(c) = then {
+            h.edit_chain(c, locate);
+        }
+        (0..400).flat_map(|k| run(&mut e, k, if k < 20 { 0.3 } else { 0.0 }).0).collect::<Vec<f32>>()
+    };
+    let half = rig(Some(TwinCfg { rate: 100, sat: 90, spacing: 2 }));
+    let plain = play(&rig(None), None);
+    assert!(play(&half, None) != plain, "from the chain");
+    assert!(play(&rig(None), Some(&half)) != plain, "from an edit");
+    assert_eq!(Chain::from_json(&half.to_json()).unwrap(), half);
+    assert!(!rig(None).to_json().contains("twin\":"), "nothing set, nothing written");
 }
 
 /// The looper records after the chain and keeps playing on silence; the tuner mute pauses it

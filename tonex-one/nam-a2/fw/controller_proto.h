@@ -198,7 +198,7 @@ COLD_TEXT int proto_params_msg(uint8_t out[PROTO_PARAMS_LEN], const uint8_t valu
 /* The record of block `id` running `b`. engine_ready: amp = its NAM engine has a capture, cab = its
  * custom IR is loaded (ignored for effects and built-in models, which are always loaded). long_ir:
  * cab 1 holds a long IR. Effects report their effective category (fx_effective_cat) and sub-model
- * (bits 0..2 of the model byte); amps category 32, cabs 33, with the block's model byte as is
+ * (fx_sub_model: 0..7, or 8 for the Delay's Twin Echo); amps category 32, cabs 33, with the block's model byte as is
  * (0 = capture / custom IR, 1..16 = built-in models). */
 COLD_TEXT void proto_block_record(uint8_t rec[PROTO_BLOCK_REC_LEN], uint8_t id, const fx_block_t *b,
                                   int engine_ready, int long_ir);

@@ -30,9 +30,10 @@ pub(crate) fn setting_row(
     limit: Option<&KnobLimit>,
     target: Option<MapTarget>,
 ) -> (bool, RowRects) {
-    let before = (*value).min(p.max);
+    let before = (*value).clamp(p.min, p.max);
     let mut v = before;
-    let lim = limit.map_or(p.max, |l| l.max.min(p.max));
+    let lim = limit.map_or(p.max, |l| l.max.clamp(p.min, p.max));
+    let at = |v: u8| v.saturating_sub(p.min) as f32 / (p.max - p.min).max(1) as f32;
     let saved = saved.filter(|s| *s != before);
     let mut changed = false;
     let mut rects = RowRects {
@@ -44,12 +45,12 @@ pub(crate) fn setting_row(
         let lbl = unsaved::setting_label(ui, LABEL_W, label, 12.0, saved_text.as_deref());
         // primary_slider keeps the widget enabled (right-click menus open) while ignoring
         // non-primary buttons.
-        let mut r = ui.add(rig::primary_slider(ui, &mut v, 0..=p.max).show_value(false));
+        let mut r = ui.add(rig::primary_slider(ui, &mut v, p.values()).show_value(false));
         if let Some(s) = saved {
-            unsaved::saved_tick(ui, &r, s as f32 / p.max.max(1) as f32);
+            unsaved::saved_tick(ui, &r, at(s));
         }
         rig::reset_on_double_click(ui, &mut r, &mut v, p.default.min(lim));
-        apply_wheel_u8_distinct(ui, &mut r, &mut v, 0..=p.max, |x| p.format(x));
+        apply_wheel_u8_distinct(ui, &mut r, &mut v, p.values(), |x| p.format(x));
         if r.changed() && !rig::slider_change_is_primary(ui, &r) {
             v = before;
         }
@@ -61,7 +62,7 @@ pub(crate) fn setting_row(
             let hr = rect.height() / 2.5; // egui's slider handle radius: the rail ends this far in
             let x = egui::lerp(
                 (rect.left() + hr)..=(rect.right() - hr),
-                lim as f32 / p.max as f32,
+                at(lim),
             );
             let painter = ui.painter();
             painter.rect_filled(
@@ -90,7 +91,7 @@ pub(crate) fn setting_row(
             ("v", &id),
             READOUT_W,
             &mut v,
-            0..=lim,
+            p.min..=lim,
             |x| p.format(x),
             |t| p.parse(t),
             |t: String| RichText::new(t).monospace().size(11.5).color(theme::MUTED),

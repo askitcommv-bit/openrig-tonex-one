@@ -57,7 +57,7 @@ static void test_free_engine_holding_capture(void) {
 }
 
 static void test_reloads(void) {
-    printf("reload at 0.0 only when needed: two NAMs playing, both engines busy, or committing\n");
+    printf("reload at 0.0 only when needed: two new NAMs, both engines busy, or committing\n");
     nam_plan_in_t in = base();
     in.want[0] = in.audible[0] = in.want[1] = in.audible[1] = 1u;
     CHECK(nam_plan(&in).path == NAM_PLAN_RELOAD);
@@ -71,6 +71,23 @@ static void test_reloads(void) {
 
     in = base();
     in.committing = 1u;
+    CHECK(nam_plan(&in).path == NAM_PLAN_RELOAD);
+}
+
+static void test_two_nams(void) {
+    printf("two NAMs in the new preset: one plays on, the other warms in the free engine\n");
+    nam_plan_in_t in = base();
+    in.want[0] = in.audible[0] = in.want[1] = in.audible[1] = 1u;
+    in.heard[0] = in.holds[0][0] = 1u;
+    nam_plan_t p = nam_plan(&in);
+    CHECK(p.path == NAM_PLAN_PREWARM && p.warm_eng == 1u && p.warm_load);
+    CHECK(p.eng_of[0] == 0u && p.eng_of[1] == 1u && !p.late[0] && !p.late[1]);
+    in.holds[1][1] = 1u;
+    p = nam_plan(&in);
+    CHECK(p.path == NAM_PLAN_PREWARM && p.warm_eng == 1u && !p.warm_load);
+    in.heard[1] = 1u;                  /* both play on */
+    CHECK(nam_plan(&in).path == NAM_PLAN_FADE);
+    in.holds[1][1] = 0u;               /* both engines busy, one with another capture */
     CHECK(nam_plan(&in).path == NAM_PLAN_RELOAD);
 }
 
@@ -109,7 +126,14 @@ static void test_every_combination(void) {
             for (int k = 0; k < 2; k++) {
                 if (u >= 0 && (!in.heard[k] || in.holds[k][u])) free_or_on = 1;
             }
-            int needed = in.committing || (in.audible[0] && in.audible[1]) || (u >= 0 && !free_or_on);
+            if (in.audible[0] && in.audible[1]) {
+                free_or_on = 0;
+                for (int e = 0; e < 2; e++) { /* unit 0 on engine e: both play on, or one does and the other's engine is free */
+                    const int on0 = in.heard[e] && in.holds[e][0], on1 = in.heard[e ^ 1] && in.holds[e ^ 1][1];
+                    if ((on0 && on1) || (on0 && !in.heard[e ^ 1]) || (on1 && !in.heard[e])) free_or_on = 1;
+                }
+            }
+            int needed = in.committing || (u >= 0 && !free_or_on);
             CHECK(needed);
             continue;
         }
@@ -119,9 +143,9 @@ static void test_every_combination(void) {
             if (in.audible[k]) {
                 uint8_t e = p.eng_of[k];
                 /* heard engine only when it plays this capture on (then no warm-up) */
-                if (in.heard[e]) CHECK(in.holds[e][k] && p.path == NAM_PLAN_FADE);
+                if (in.heard[e]) CHECK(in.holds[e][k] && p.warm_eng != e);
                 if (p.path == NAM_PLAN_FADE) CHECK(in.heard[e] && in.holds[e][k]);
-                if (p.path == NAM_PLAN_PREWARM) CHECK(p.warm_eng == e && !in.heard[e] && p.warm_load == !in.holds[e][k]);
+                if (p.path == NAM_PLAN_PREWARM && !in.heard[e]) CHECK(p.warm_eng == e && p.warm_load == !in.holds[e][k]);
                 CHECK(!p.late[k]);
             } else {
                 CHECK(p.late[k] == in.want[k]);
@@ -138,6 +162,7 @@ int main(void) {
     test_same_capture_plays_on();
     test_free_engine_holding_capture();
     test_reloads();
+    test_two_nams();
     test_all_off();
     test_every_combination();
     printf(g_failed ? "nam_plan: FAILED\n" : "nam_plan: all passed\n");

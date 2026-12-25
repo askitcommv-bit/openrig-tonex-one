@@ -6,38 +6,54 @@
 //! 6 4-Tap Modulated (the original taps at 25/50/75/100 % of Time, or the preset's own per-tap
 //! settings, [`MtapUnit`]), 7 Reverse (fw v1.3.53: each chunk of Time played backwards by two
 //! read heads half a chunk apart, raised-cosine windows summing to one; the line holds twice the
-//! Time).
+//! Time), 8 Twin Echo ([`super::twin`]: its first echo has a line of its own).
 //! Knobs: p0 Time (20..2000 ms on a 0.2 t + 0.8 t² curve, Reverse 20..1000 ms; Slapback 35..150 ms linear),
 //! p1 Feedback (0..85 %, Slapback 0..35 %), p2 Mix (0..85 %), p3 Tone / Mod Depth.
 //!
 //! Memory follows the firmware's SDRAM bookkeeping exactly: the ring length is the current time
-//! plus a margin, samples past a "dirty" mark are known to be silent, growing clears only what may
-//! hold old echoes, and [`Delay::background_step`] tidies memory the delay gave up, so a delay that
-//! starts later clears little or nothing inside an audio block.
+//! plus a margin (the Twin Echo always has the whole ring), samples past a "dirty" mark are known to
+//! be silent, growing clears only what may hold old echoes, and [`Delay::background_step`] tidies
+//! memory the delay gave up, so a delay that starts later clears little or nothing inside an audio
+//! block.
 
 use crate::block::{BlockCtx, FxBlock, ToneCfg};
+use super::twin::{self, Twin, TwinCfg};
 use crate::math::{f_abs, fast_exp2, fast_tanh, fxs_ld, fxs_st, lfo_sin_approx, one_pole_alpha, Buf, Fxs};
 
 /// Ring samples beyond the delay time: modulation swing + interpolation (`DLY_MARGIN`).
 pub const DLY_MARGIN: u32 = 128;
-/// Each instance's ring: 2000 ms at 48 kHz + the 128-sample margin (`DELAY_SDRAM_SAMPLES`).
-pub const DELAY_SDRAM_SAMPLES: u32 = 96_128;
+/// Each instance's ring: 2000 ms at 48 kHz + the widest modulation (Twin Echo: 7.5 ms)
+/// (`DELAY_SDRAM_SAMPLES`).
+pub const DELAY_SDRAM_SAMPLES: u32 = 96_512;
 const RING: usize = DELAY_SDRAM_SAMPLES as usize;
 const ZERO: Fxs = Fxs::ZERO;
 
 /// The delay time a block's knobs stand for, in ms (firmware `dly_time_ms`, SDRAM curve). This is
 /// the one place Time is derived from the knobs; [`Delay::set_time_override_ms`] replaces it.
 pub fn time_ms(b: &FxBlock) -> f32 {
-    if b.sub & 7 == 5 {
+    let sub = sub_model(b.sub);
+    if sub == 5 {
         return 35.0 + (b.p[0] as f32 * (115.0 / 127.0)); // Slapback: 35..150 ms
     }
     let t = b.p[0] as f32 * (1.0 / 127.0);
     // Reverse needs twice its Time in the line, so its knob spans 20..1000 ms
-    20.0 + (if b.sub & 7 == REVERSE { 980.0 } else { 1980.0 }) * (0.20 * t + 0.80 * t * t)
+    20.0 + (if sub == REVERSE { 980.0 } else { 1980.0 }) * (0.20 * t + 0.80 * t * t)
 }
 
 /// Sub-model 7: Reverse.
 pub const REVERSE: u8 = 7;
+/// Sub-model 8: Twin Echo ([`super::twin`]).
+pub const TWIN: u8 = 8;
+
+/// The sub-model a number plays: the Twin Echo by its own, any other by its low 3 bits
+/// (`fx_sub_model`).
+pub fn sub_model(sub: u8) -> u8 {
+    if sub == TWIN {
+        TWIN
+    } else {
+        sub & 7
+    }
+}
 
 /// Ring samples a delay of `ms` needs (firmware `fx_delay_need`).
 pub fn need_for_ms(ms: f32) -> u32 {
@@ -48,6 +64,16 @@ pub fn need_for_ms(ms: f32) -> u32 {
 pub fn reverse_need_for_ms(ms: f32) -> u32 {
     ((ms * 48.0) as u32) * 2 + DLY_MARGIN
 }
+
+/// Echo 2's time in the Twin Echo, in samples: 20 and 2000 ms.
+const TWIN_SHORTEST: u32 = 960;
+const TWIN_LONGEST: u32 = 96_000;
+
+/// A tail ends after 10 s at the latest, fading out over 50 ms (`DLY_TRAILS_MAX`, `DLY_TRAILS_OUT`).
+const TRAILS_MAX: u32 = 10_000;
+const TRAILS_OUT: f32 = 48.0 / 2400.0;
+/// One block of the 5 ms the echoes take to fade out or in around a change of type (`DLY_TURN`).
+const TURN: f32 = 48.0 / 240.0;
 
 /// Taps of the 4-Tap Modulated delay (`MTAP_TAPS`).
 pub const MTAP_TAPS: usize = 4;
@@ -276,6 +302,20 @@ pub fn wet_hi_cut_coef(cc: u8) -> f32 {
     }
 }
 
+/// The Wet Cuts on one side of a block of repeats, with each filter's memory.
+fn wet_cuts(x: &mut Buf, lo_c: f32, hp: &mut f32, hi_c: f32, hc: &mut f32) {
+    for w in x {
+        if lo_c > 0.0 {
+            *hp += lo_c * (*w - *hp);
+            *w -= *hp;
+        }
+        if hi_c < 0.999 {
+            *hc += hi_c * (*w - *hc);
+            *w = *hc;
+        }
+    }
+}
+
 /// In-range index into a ring (the firmware's indices are always below the ring length; the
 /// clamp only keeps the audio path panic-free).
 #[inline(always)]
@@ -297,7 +337,7 @@ pub struct Delay {
     hc_l: f32,
     hc_r: f32,
     /// 4-Tap feedback path when taps send different shares (LP, Low Cut, High Cut, L/R).
-    /// Like the firmware, only a full reset zeroes these (a clear or a restart keeps them).
+    /// The Twin Echo's first echo uses the cuts' memory.
     flp_l: f32,
     flp_r: f32,
     fhp_l: f32,
@@ -320,6 +360,28 @@ pub struct Delay {
     lo_c: f32,
     hi_c: f32,
     mtap: MtapRt,
+    /// The type that plays on the line, with the knobs and the Time it plays, and whether one goes over to
+    /// another (`dly_turn`).
+    kind: u8,
+    knobs: FxBlock,
+    ms: f32,
+    turning: bool,
+    /// How far the echoes are faded out: 0 = heard, 1 = silent.
+    out: f32,
+    /// How much of the dry signal Kill Dry takes, its step per sample in this block, and how far a change of
+    /// it is (0..1).
+    cut: f32,
+    dcut: f32,
+    cut_ph: f32,
+    /// Another type played into the ring that rings now: its echoes may lie anywhere in it, so it keeps its
+    /// whole length.
+    whole: bool,
+    twin: Twin,
+    /// The Twin Echo's settings as last given; `twin` has the ones it plays.
+    twin_set: TwinCfg,
+    /// The Twin Echo's first echo, left / right. Never cleared: [`Twin`] knows how much of it is its own.
+    twin_l: Vec<Fxs>,
+    twin_r: Vec<Fxs>,
     /// Exact delay time replacing [`time_ms`] (tempo sync outside parity).
     time_override_ms: Option<f32>,
 }
@@ -331,9 +393,16 @@ impl Default for Delay {
 }
 
 impl Delay {
-    /// Allocates the 2 x 96 128-sample half-float ring (384 KB), silent.
+    /// Allocates the 2 x 96 512-sample half-float ring (386 KB), silent, and the Twin Echo's second
+    /// line (289 KB).
     pub fn new() -> Self {
-        Self { buf_l: vec![ZERO; RING], buf_r: vec![ZERO; RING], ..Self::state0() }
+        Self {
+            buf_l: vec![ZERO; RING],
+            buf_r: vec![ZERO; RING],
+            twin_l: vec![ZERO; twin::LINE],
+            twin_r: vec![ZERO; twin::LINE],
+            ..Self::state0()
+        }
     }
 
     /// What `fx_reset_state` does for this instance: clears what may hold echoes, zeroes the state.
@@ -343,9 +412,28 @@ impl Delay {
         self.buf_r[..d].fill(ZERO);
         let buf_l = std::mem::take(&mut self.buf_l);
         let buf_r = std::mem::take(&mut self.buf_r);
-        // the 4-Tap runtime and a time override are settings, kept like the firmware's g_mtap
+        let twin_l = std::mem::take(&mut self.twin_l);
+        let twin_r = std::mem::take(&mut self.twin_r);
+        // the 4-Tap runtime, the Twin Echo's settings and a time override are settings, kept like
+        // the firmware's g_mtap
         let (mtap, time_override_ms) = (self.mtap, self.time_override_ms);
-        *self = Self { buf_l, buf_r, mtap, time_override_ms, ..Self::state0() };
+        let twin_set = self.twin_set;
+        *self = Self { buf_l, buf_r, twin_l, twin_r, mtap, twin_set, time_override_ms, ..Self::state0() };
+    }
+
+    /// Fills both lines of the Twin Echo's first echo with loud noise, as the pedal's memory has at power-up.
+    #[cfg(test)]
+    pub(super) fn fill_own_lines(&mut self) {
+        for (i, x) in self.twin_l.iter_mut().chain(&mut self.twin_r).enumerate() {
+            *x = fxs_st(if i % 7 < 3 { 0.9 } else { -0.9 });
+        }
+    }
+
+    /// Takes over the smoothed Mix, Feedback and ducking of `d`, which a Delay switched off keeps.
+    #[cfg(test)]
+    pub(super) fn start_with_the_mix_of(&mut self, d: &Delay) {
+        (self.mix_slew, self.fb_slew) = (d.mix_slew, d.fb_slew);
+        (self.duck_env, self.duck_gain) = (d.duck_env, d.duck_gain);
     }
 
     /// The zeroed state (`memset(g_dly, 0)`) without a ring.
@@ -381,6 +469,19 @@ impl Delay {
             lo_c: 0.0,
             hi_c: 1.0,
             mtap: MtapRt::default(),
+            kind: 0,
+            knobs: FxBlock::default(),
+            ms: 0.0,
+            turning: false,
+            out: 0.0,
+            cut: 0.0,
+            dcut: 0.0,
+            cut_ph: 0.0,
+            whole: false,
+            twin: Twin::default(),
+            twin_set: TwinCfg::default(),
+            twin_l: Vec::new(),
+            twin_r: Vec::new(),
             time_override_ms: None,
         }
     }
@@ -395,9 +496,11 @@ impl Delay {
         self.clear_req = true;
     }
 
-    /// The block is off and silent this step (the firmware's need 0): gives up its ring, so the
-    /// next start begins clean. Call instead of `process` when the engine doesn't run it.
+    /// The block is off this step, and silent or without trails (the firmware's need 0): lets go of its echoes
+    /// and gives up its ring, so the next start begins clean. Call instead of `process` when the engine doesn't
+    /// run it (`fx_delay_let_go`).
     pub fn idle(&mut self) {
+        self.drain_blocks = 0;
         self.resize(0);
     }
 
@@ -445,14 +548,10 @@ impl Delay {
             if self.len == 0 {
                 self.wr = 0;
                 self.mod_ph = 0;
-                self.lp_l = 0.0;
-                self.lp_r = 0.0;
-                self.hp_l = 0.0;
-                self.hp_r = 0.0;
-                self.hc_l = 0.0;
-                self.hc_r = 0.0;
+                self.forget();
                 self.drain_blocks = 0;
                 self.trails_age = 0;
+                self.whole = false;
                 self.silent = true; // [0, len) is cleared below or was never dirty
             }
             let to = if len < self.dirty { len } else { self.dirty };
@@ -466,6 +565,17 @@ impl Delay {
         self.len = len;
     }
 
+    /// The filters forget what they heard, and the Twin Echo its first line. A change of type is over,
+    /// too (`dly_forget`).
+    fn forget(&mut self) {
+        (self.lp_l, self.lp_r) = (0.0, 0.0);
+        (self.hp_l, self.hp_r, self.hc_l, self.hc_r) = (0.0, 0.0, 0.0, 0.0);
+        (self.fhp_l, self.fhp_r, self.fhc_l, self.fhc_r) = (0.0, 0.0, 0.0, 0.0);
+        self.twin.on = false;
+        self.turning = false;
+        (self.out, self.dcut) = (0.0, 0.0);
+    }
+
     /// `dly_clear_inst`
     fn clear_inst(&mut self) {
         if self.len > 0 && !self.silent {
@@ -474,18 +584,16 @@ impl Delay {
         self.silent = true;
         self.wr = 0;
         self.mod_ph = 0;
-        self.lp_l = 0.0;
-        self.lp_r = 0.0;
-        self.hp_l = 0.0;
-        self.hp_r = 0.0;
-        self.hc_l = 0.0;
-        self.hc_r = 0.0;
+        self.forget();
+        self.flp_l = 0.0;
+        self.flp_r = 0.0;
         self.mix_slew = 0.0;
         self.fb_slew = 0.0;
         self.duck_env = 0.0;
         self.duck_gain = 1.0;
         self.drain_blocks = 0;
         self.trails_age = 0;
+        self.whole = false;
         self.clear_req = false;
     }
 
@@ -505,15 +613,207 @@ impl Delay {
         self.time_override_ms = ms;
     }
 
-    /// Ring samples this delay needs for `b` with its current 4-Tap settings (`fx_delay_need`).
-    fn need(&self, b: &FxBlock, ms: f32) -> u32 {
-        if b.sub & 7 == 6 && self.mtap.custom {
-            return self.mtap.longest(ms) as u32 + DLY_MARGIN;
+    /// The Twin Echo's settings besides the knobs (`fx_delay_set_ext_p`).
+    pub fn set_twin(&mut self, cfg: &TwinCfg) {
+        self.twin_set = cfg.sanitized();
+    }
+
+    /// Ring samples type `kind` needs with its current 4-Tap settings (`fx_delay_need`).
+    fn need(&self, kind: u8, ms: f32) -> u32 {
+        match kind {
+            _ if self.whole => DELAY_SDRAM_SAMPLES,
+            6 if self.mtap.custom => self.mtap.longest(ms) as u32 + DLY_MARGIN,
+            REVERSE => reverse_need_for_ms(ms),
+            TWIN => DELAY_SDRAM_SAMPLES,
+            _ => need_for_ms(ms),
         }
-        if b.sub & 7 == REVERSE {
-            return reverse_need_for_ms(ms);
+    }
+
+    /// Wet ducking (v1.3.67): follows the dry input's peak and turns down only the echoes that are
+    /// heard, never the feedback. Echoes on their way out (`out`) go down by the same gain. Returns
+    /// the gain the block starts with and its step per sample (`dly_duck`).
+    fn duck(&mut self, l: &Buf, r: &Buf, duck_cc: u8, input_en: bool, tl_inv: f32) -> (f32, f32) {
+        let mut duck_g = if self.duck_gain > 0.0 || self.out > 0.0 { self.duck_gain } else { 1.0 };
+        let mut duck_tgt = 1.0;
+        if duck_cc > 0 {
+            let mut blk_pk = 0.0f32;
+            if input_en {
+                for i in 0..48 {
+                    blk_pk = blk_pk.max(f_abs(l[i])).max(f_abs(r[i]));
+                }
+            }
+            let mut env = self.duck_env;
+            env += (if blk_pk > env { 0.25 } else { 0.012 }) * (blk_pk - env);
+            self.duck_env = env;
+            let excess = env * tl_inv - 0.012;
+            if excess > 0.0 {
+                let depth = duck_cc as f32 * (0.94 / 127.0);
+                duck_tgt = 1.0 - depth * (excess / (excess + 0.032));
+            }
+        } else if duck_g < 0.9999 {
+            self.duck_env *= 0.9;
+        } else {
+            self.duck_env = 0.0;
+            duck_g = 1.0;
         }
-        need_for_ms(ms)
+        if self.out > 0.0 {
+            duck_tgt *= twin::fade_shape(1.0 - self.out);
+        }
+        (duck_g, (duck_tgt - duck_g) * (1.0 / 48.0))
+    }
+
+    /// Does the line still ring after this block? `quiet_blocks`: how long it may sound silent
+    /// between echoes (`dly_rings`).
+    fn rings(&mut self, input_en: bool, in_pk: f32, wet_pk: f32, quiet_blocks: u32, tl: f32) {
+        if input_en {
+            self.trails_age = 0;
+            if in_pk > 0.0005 * tl || wet_pk > 0.0004 * tl {
+                self.drain_blocks = quiet_blocks;
+            } else if self.drain_blocks > 0 {
+                self.drain_blocks -= 1;
+            }
+        } else {
+            if wet_pk > 0.0004 * tl {
+                self.drain_blocks = quiet_blocks;
+            } else if self.drain_blocks > 0 {
+                self.drain_blocks -= 1;
+            }
+            self.trails_age = self.trails_age.saturating_add(1);
+            if self.trails_age > TRAILS_MAX {
+                if self.out >= 1.0 {
+                    self.clear_req = true;
+                } else {
+                    self.out += TRAILS_OUT;
+                }
+            }
+        }
+    }
+
+    /// Every type makes its echoes in its own way, so while the Delay rings the ones it plays fade out first,
+    /// in 5 ms, and the new type's fade in. A silent Delay goes over at once. Returns the type that plays this
+    /// block (`dly_turn`).
+    fn turn(&mut self, kind: u8) -> u8 {
+        let rings = self.drain_blocks > 0;
+        if rings && self.out < 1.0 {
+            self.out = (self.out + TURN).min(1.0);
+            self.turning = true;
+            return self.kind;
+        }
+        self.forget();
+        (self.flp_l, self.flp_r) = (0.0, 0.0);
+        self.kind = kind;
+        self.turning = rings;
+        self.out = if rings { 1.0 - TURN } else { 0.0 };
+        self.whole = rings;
+        if rings && self.len < DELAY_SDRAM_SAMPLES {
+            self.unroll();
+        }
+        kind
+    }
+
+    /// Lays the ring out from its oldest sample to its newest, so that it can grow to its whole length
+    /// without a gap in what it holds. The oldest 5 ms fade in, because before them is silence now. The
+    /// firmware's ring has the whole length from the start.
+    fn unroll(&mut self) {
+        let (len, wr) = (self.len as usize, self.wr as usize);
+        for b in [&mut self.buf_l, &mut self.buf_r] {
+            if wr < len {
+                b[..len].rotate_left(wr);
+            }
+            for (i, x) in b[..len].iter_mut().take(240).enumerate() {
+                *x = fxs_st(twin::fade_shape(i as f32 * (1.0 / 240.0)) * fxs_ld(*x));
+            }
+        }
+        self.wr = self.len;
+    }
+
+    /// Kill Dry of the new type: the dry signal goes there in 5 ms from the start of the change
+    /// (`dly_turn_dry`).
+    fn turn_dry(&mut self, to: f32) {
+        self.cut_ph += (to - self.cut_ph).clamp(-TURN, TURN);
+        self.dcut = (twin::fade_shape(self.cut_ph) - self.cut) * (1.0 / 48.0);
+    }
+
+    /// What the block put into the line fades out and in with the echoes, from `out0` to `out`: the two types
+    /// put different things into it, and a step there is a click one Time later (`dly_turn_line`).
+    fn turn_line(&mut self, out0: f32) {
+        let g0 = twin::fade_shape(1.0 - out0);
+        let dg = (twin::fade_shape(1.0 - self.out) - g0) * (1.0 / 48.0);
+        let (len, own) = (self.len as usize, twin::written(&self.twin) as usize);
+        let fade = |b: &mut [Fxs], wr: usize| {
+            let (len, mut g) = (b.len(), g0);
+            for i in 0..48 {
+                g += dg;
+                let x = &mut b[(wr + len - 48 + i) % len];
+                *x = fxs_st(g * fxs_ld(*x));
+            }
+        };
+        fade(&mut self.buf_l[..len], self.wr as usize);
+        fade(&mut self.buf_r[..len], self.wr as usize);
+        if self.kind == TWIN {
+            fade(&mut self.twin_l, own);
+            fade(&mut self.twin_r, own);
+        }
+        self.cut += self.dcut * 48.0;
+        if self.out == 0.0 {
+            self.turning = false;
+        }
+    }
+
+    /// The Twin Echo ([`super::twin`]): a Delay whose echoes come from two lines
+    /// (`dly_twin_trails`).
+    fn twin_trails(&mut self, l: &mut Buf, r: &mut Buf, b: &FxBlock, tone: &ToneCfg, ms: f32, ctx: &BlockCtx) {
+        let input_en = ctx.input_en;
+        let len = self.len as usize;
+        // Tempo sync reaches below the knob's shortest time, where an echo would be due within the
+        // block that is being read
+        let time = ((ms * 48.0) as u32).clamp(TWIN_SHORTEST, TWIN_LONGEST);
+        let (mut duck_g, duck_step) = self.duck(l, r, tone.dly_duck_cc, input_en, ctx.time_lvl_inv);
+
+        let mut one = twin::Line { b: [&mut self.twin_l, &mut self.twin_r], wr: 0, heard: 0 };
+        let mut two = twin::Line { b: [&mut self.buf_l[..len], &mut self.buf_r[..len]], wr: self.wr, heard: self.len };
+        let mut wet: twin::Wet = [[[0.0; 48]; 2]; 2];
+        twin::read(&mut self.twin, &mut one, &two, time, b.p[3] as f32 * (1.0 / 127.0), &mut wet);
+        // The Wet Cuts sit in both feedbacks. Echo 1 has the filter memory of a 4-Tap's second path.
+        let (lo_c, hi_c) = (self.lo_c, self.hi_c);
+        let [[l1, r1], [l2, r2]] = &mut wet;
+        wet_cuts(l1, lo_c, &mut self.fhp_l, hi_c, &mut self.fhc_l);
+        wet_cuts(r1, lo_c, &mut self.fhp_r, hi_c, &mut self.fhc_r);
+        wet_cuts(l2, lo_c, &mut self.hp_l, hi_c, &mut self.hc_l);
+        wet_cuts(r2, lo_c, &mut self.hp_r, hi_c, &mut self.hc_r);
+
+        let fb_tgt = b.p[1] as f32 * (0.96 / 127.0);
+        let mix_tgt = b.p[2] as f32 * (1.00 / 127.0);
+        let mut cut = self.cut;
+        let fb0 = self.fb_slew;
+        let (mut mix, mut fb) = (self.mix_slew, fb0);
+        let (mut in_pk, mut wet_pk) = (0.0f32, 0.0f32);
+        let (mut in_l, mut in_r) = ([0.0f32; 48], [0.0f32; 48]);
+        for i in 0..48 {
+            mix += 0.008 * (mix_tgt - mix);
+            fb += 0.008 * (fb_tgt - fb);
+            duck_g += duck_step;
+            if input_en {
+                in_l[i] = l[i];
+                in_r[i] = r[i];
+            }
+            in_pk = in_pk.max(f_abs(in_l[i])).max(f_abs(in_r[i]));
+            for echo in &wet {
+                wet_pk = wet_pk.max(f_abs(echo[0][i])).max(f_abs(echo[1][i]));
+            }
+            cut += self.dcut;
+            let dry_g = if input_en { 1.0 - cut } else { 1.0 };
+            let w_mix = twin::OUT * mix * duck_g;
+            l[i] = l[i] * dry_g + (wet[0][0][i] + wet[1][0][i]) * w_mix;
+            r[i] = r[i] * dry_g + (wet[0][1][i] + wet[1][1][i]) * w_mix;
+        }
+        twin::write(&mut self.twin, &mut one, &mut two, &in_l, &in_r, &wet, fb0, fb, ctx.time_lvl);
+
+        self.wr = two.wr;
+        self.mix_slew = mix;
+        self.fb_slew = fb;
+        self.duck_gain = duck_g;
+        self.rings(input_en, in_pk, wet_pk, twin::longest(&self.twin) / 48 + 32, ctx.time_lvl);
     }
 
     /// One 48-sample block (`fx_set_mtap` + `fx_set_delay_needs` + `fx_process_delay_trails`).
@@ -529,27 +829,67 @@ impl Delay {
         ctx: &BlockCtx,
     ) {
         self.update_cuts(tone);
-        self.mtap.set(taps);
-        let ms = match self.time_override_ms {
-            Some(ms) => ms,
-            None => time_ms(b),
-        };
-        self.resize(self.need(b, ms));
         if self.clear_req {
             self.clear_inst();
         }
+        let new = sub_model(b.sub);
+        let other = new != self.kind;
+        let ringing = self.drain_blocks > 0;
+        // the type that fades out before another takes over keeps the knobs and settings it played with
+        if !(other && ringing && self.out < 1.0) {
+            self.mtap.set(taps);
+            self.twin.set = self.twin_set;
+            self.knobs = *b;
+            self.ms = self.time_override_ms.unwrap_or_else(|| time_ms(b));
+        }
+        let (knobs, ms) = (self.knobs, self.ms);
+        let b = &knobs;
+        let input_en = ctx.input_en;
+        let out0 = self.out;
+        let mode = if !other {
+            self.kind = new;
+            self.whole &= ringing;
+            if out0 > 0.0 && self.trails_age <= TRAILS_MAX {
+                self.out = (out0 - TURN).max(0.0);
+            }
+            new
+        } else if ringing || input_en {
+            self.turn(new)
+        } else {
+            new
+        };
+        self.resize(self.need(mode, ms));
         if self.len < DLY_MARGIN {
             return; // owns no ring right now
         }
-        let input_en = ctx.input_en;
         if !input_en && self.drain_blocks == 0 {
             return;
         }
         self.silent = false;
+        let tone_s = tone.sanitized();
+        let kill = if tone_s.kill_dry() { 1.0 } else { 0.0 };
+        if self.turning {
+            self.turn_dry(kill);
+        } else {
+            (self.cut, self.cut_ph, self.dcut) = (kill, kill, 0.0);
+        }
+        if mode == TWIN {
+            self.twin_trails(l, r, b, &tone_s, ms, ctx);
+        } else {
+            self.line_trails(l, r, b, &tone_s, mode, ms, ctx);
+        }
+        if self.turning {
+            self.turn_line(out0);
+        }
+    }
+
+    /// The eight types that play on one line (`dly_line_trails`).
+    #[allow(clippy::too_many_arguments)]
+    fn line_trails(&mut self, l: &mut Buf, r: &mut Buf, b: &FxBlock, tone_s: &ToneCfg, mode: u8, ms: f32, ctx: &BlockCtx) {
+        let input_en = ctx.input_en;
         let (tl, tl_inv) = (ctx.time_lvl, ctx.time_lvl_inv);
         let len = self.len;
 
-        let mode = b.sub & 7;
         let mt = self.mtap;
         let mt_custom = mode == 6 && mt.custom;
         let time_smp = ms * 48.0;
@@ -571,8 +911,7 @@ impl Delay {
         let mix_tgt = b.p[2] as f32 * (1.00 / 127.0);
         let p3 = b.p[3] as f32 * (1.0 / 127.0);
         let pingpong = mode == 1;
-        let tone_s = tone.sanitized();
-        let kill_dry = tone_s.kill_dry() && input_en;
+        let mut cut = self.cut;
         let lo_c = self.lo_c;
         let hi_c = self.hi_c;
         let lp_c = match mode {
@@ -590,6 +929,7 @@ impl Delay {
             0.0
         };
 
+        let (mut duck_g, duck_step) = self.duck(l, r, tone_s.dly_duck_cc, input_en, tl_inv);
         let dl = &mut self.buf_l[..];
         let dr = &mut self.buf_r[..];
         let mut wr = self.wr;
@@ -629,34 +969,6 @@ impl Delay {
         let (mut flp_l, mut flp_r) = (self.flp_l, self.flp_r);
         let (mut fhp_l, mut fhp_r) = (self.fhp_l, self.fhp_r);
         let (mut fhc_l, mut fhc_r) = (self.fhc_l, self.fhc_r);
-
-        let mut duck_g = if self.duck_gain > 0.0 { self.duck_gain } else { 1.0 };
-        let duck_step = if tone_s.dly_duck_cc > 0 {
-            let mut blk_pk = 0.0f32;
-            if input_en {
-                for i in 0..48 {
-                    blk_pk = blk_pk.max(f_abs(l[i])).max(f_abs(r[i]));
-                }
-            }
-            let mut env = self.duck_env;
-            env += (if blk_pk > env { 0.25 } else { 0.012 }) * (blk_pk - env);
-            self.duck_env = env;
-            let excess = env * tl_inv - 0.012;
-            let duck_tgt = if excess > 0.0 {
-                let depth = tone_s.dly_duck_cc as f32 * (0.94 / 127.0);
-                1.0 - depth * (excess / (excess + 0.032))
-            } else {
-                1.0
-            };
-            (duck_tgt - duck_g) * (1.0 / 48.0)
-        } else if duck_g < 0.9999 {
-            self.duck_env *= 0.9;
-            (1.0 - duck_g) * (1.0 / 48.0)
-        } else {
-            self.duck_env = 0.0;
-            duck_g = 1.0;
-            0.0
-        };
 
         for i in 0..48 {
             mix += 0.008 * (mix_tgt - mix);
@@ -824,13 +1136,10 @@ impl Delay {
             }
 
             let w_mix = mix * duck_g;
-            if kill_dry {
-                l[i] = wl * w_mix;
-                r[i] = wrs * w_mix;
-            } else {
-                l[i] = dry_l + wl * w_mix;
-                r[i] = dry_r + wrs * w_mix;
-            }
+            cut += self.dcut;
+            let dry_g = if input_en { 1.0 - cut } else { 1.0 };
+            l[i] = dry_l * dry_g + wl * w_mix;
+            r[i] = dry_r * dry_g + wrs * w_mix;
 
             wr += 1;
             if wr >= len {
@@ -855,23 +1164,7 @@ impl Delay {
         self.mix_slew = mix;
         self.fb_slew = fb;
 
-        if input_en {
-            self.trails_age = 0;
-            if in_pk > 0.0005 * tl || wet_pk > 0.0004 * tl {
-                self.drain_blocks = dly_blocks;
-            } else if self.drain_blocks > 0 {
-                self.drain_blocks -= 1;
-            }
-        } else {
-            self.trails_age = self.trails_age.wrapping_add(1);
-            if self.trails_age > 10_000 {
-                self.drain_blocks = 0;
-            } else if wet_pk > 0.0004 * tl {
-                self.drain_blocks = dly_blocks;
-            } else if self.drain_blocks > 0 {
-                self.drain_blocks -= 1;
-            }
-        }
+        self.rings(input_en, in_pk, wet_pk, dly_blocks, tl);
     }
 }
 
@@ -999,7 +1292,8 @@ mod tests {
         let t = |sub, p0| time_ms(&FxBlock::new(sub, [p0, 0, 0, 0]));
         assert_eq!(t(0, 0), 20.0);
         assert_eq!(t(0, 127), 2000.0);
-        assert_eq!(need_for_ms(time_ms(&FxBlock::new(0, [127, 0, 0, 0]))), DELAY_SDRAM_SAMPLES);
+        assert_eq!(need_for_ms(time_ms(&FxBlock::new(0, [127, 0, 0, 0]))), 96_128);
+        assert_eq!((t(TWIN, 0), t(TWIN, 127)), (20.0, 2000.0));
         assert_eq!(t(5, 0), 35.0);
         assert!((t(5, 127) - 150.0).abs() < 1e-3);
     }
@@ -1071,7 +1365,7 @@ mod tests {
     fn no_settings_is_the_original() {
         let b = FxBlock::new(MODEL_4TAP, [40, 0, 127, 0]);
         let d = Delay::new();
-        assert_eq!(d.need(&b, time_ms(&b)), need_for_ms(time_ms(&b)));
+        assert_eq!(d.need(b.sub, time_ms(&b)), need_for_ms(time_ms(&b)));
         assert!(!d.mtap.custom);
     }
 
@@ -1093,7 +1387,7 @@ mod tests {
         let u = one_tap(true, (300.0f32 * 16383.0 / MTAP_FREE_MS_MAX + 0.5) as u16, 0, 127, 0);
         let (l, _, d) = run_taps(&b, Some(&u), 24_000, true);
         assert!((argmax(&l) as i32 - 300 * 48).abs() <= 4);
-        assert!(d.need(&b, time_ms(&b)) < (time_ms(&b) * 48.0) as u32); // sized for 300 ms
+        assert!(d.need(b.sub, time_ms(&b)) < (time_ms(&b) * 48.0) as u32); // sized for 300 ms
     }
 
     #[test]

@@ -16,6 +16,9 @@
 #include "../fx.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
+int cold_code_ready(void) { return 0; } /* no cold image on the PC: fx.c leaves fx_v16 alone */
 
 int g_ext_itcm = 1;
 int sdram_ok(void) { return 0; }
@@ -69,7 +72,7 @@ static int run_pitch(int fast, uint32_t seed, float *ol, float *or_) {
         }
         float l[48], r[48];
         source(k, l, r);
-        fx_process_pitch(9, 1, l, r, &b);
+        fx_process_pitch(9, 1, l, r, still(&b));
         memcpy(ol + k * 48, l, sizeof l);
         memcpy(or_ + k * 48, r, sizeof r);
     }

@@ -81,6 +81,19 @@ fn android_main(app: openrig_core::android::AndroidApp) {
 }
 
 #[cfg(test)]
+mod test_data;
+
+/// Waits for a file another thread writes: how long that takes is up to the disk.
+#[cfg(test)]
+pub(crate) fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "never happened: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
 mod data_dir_tests {
     use openrig_core::RigModule;
 

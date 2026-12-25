@@ -154,8 +154,7 @@ fn desktop_bar(
                     controllers_button(ui, midi, controllers, chrome, tight_touch);
                     pedals_button(ui, tonex);
 
-                    let fw_update_available =
-                        connected && !tonex.is_fw_current() && !tonex.fw_newer_than_bundled();
+                    let fw_update_available = tonex.needs_other_firmware();
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if layout.touch && adaptive::more_button(ui, layout).clicked() {
@@ -184,8 +183,9 @@ fn desktop_bar(
                             let cur = tonex
                                 .fw_version_label()
                                 .unwrap_or_else(|| "an older version".into());
+                            let new = tonex.bundled_fw().map_or(BUNDLED_FW_VERSION, |fw| fw.version);
                             format!(
-                                "Newer firmware {BUNDLED_FW_VERSION} available (pedal runs {cur}) - click to update"
+                                "Newer firmware {new} available (pedal runs {cur}) - click to update"
                             )
                         } else {
                             "Boot OpenRig Firmware to RAM (RAM only), back up stock firmware, or manage custom firmware"

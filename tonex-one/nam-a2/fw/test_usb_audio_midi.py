@@ -239,6 +239,7 @@ def test_audio_loopback(wo_id: int, wi_id: int):
     mid = samples[4800:16800] if len(samples) >= 16800 else samples
     peak = max(abs(x) for x in mid) if mid else 0.0
     rms = math.sqrt(sum(x * x for x in mid) / max(1, len(mid)))
+    assert rms > 1e-5, "the pedal sends digital silence"
     # Measure 220 Hz fundamental vs 440/660 Hz harmonics (proves live nonlinear NAM A2-Lite amp processing!)
     def goertzel(sig, freq):
         c_re = sum(x * math.cos(2 * math.pi * freq * i / sr) for i, x in enumerate(sig))

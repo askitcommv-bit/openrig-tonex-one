@@ -16,6 +16,7 @@ volatile uint8_t  g_beat_held = 0u;
 uint8_t           g_fx_beat_cycles[FX_ASSIGNABLE_SLOTS];
 
 #include "../fx_v16.c"
+#include "still.h"
 
 /* Minimal mock SDRAM allocator for host testing */
 static uint8_t g_mock_sdram[4u * 1024u * 1024u];
@@ -32,18 +33,18 @@ void *sdram_alloc(size_t bytes) {
 
 static void run_fx(int id, int sidx, float l[48], float r[48], const fx_block_t *b) {
     switch (id) {
-    case 0:  fx_v16_process_slicer(sidx, l, r, b); break;
-    case 1:  fx_v16_process_bitcrusher(sidx, l, r, b); break;
-    case 2:  fx_v16_process_tape(sidx, l, r, b); break;
-    case 3:  fx_v16_process_sag(sidx, l, r, b); break;
-    case 4:  fx_v16_process_auto_swell(sidx, l, r, b); break;
-    case 5:  fx_v16_process_grabber(sidx, l, r, b, 0); break;
-    case 6:  fx_v16_process_aw_galactic(sidx, l, r, b); break;
-    case 7:  fx_v16_process_aw_cybercity(sidx, l, r, b); break;
-    case 8:  fx_v16_process_lofi_delay(sidx, l, r, b); break;
-    case 9:  fx_v16_process_lofi_reverb(sidx, l, r, b); break;
-    case 10: fx_v16_process_resonator(sidx, l, r, b); break;
-    case 11: fx_v16_process_fb_looper(sidx, l, r, b); break;
+    case 0:  fx_v16_process_slicer(sidx, l, r, still(b)); break;
+    case 1:  fx_v16_process_bitcrusher(sidx, l, r, still(b)); break;
+    case 2:  fx_v16_process_tape(sidx, l, r, still(b)); break;
+    case 3:  fx_v16_process_sag(sidx, l, r, still(b)); break;
+    case 4:  fx_v16_process_auto_swell(sidx, l, r, still(b)); break;
+    case 5:  fx_v16_process_grabber(sidx, l, r, still(b), 0); break;
+    case 6:  fx_v16_process_aw_galactic(sidx, l, r, still(b)); break;
+    case 7:  fx_v16_process_aw_cybercity(sidx, l, r, still(b)); break;
+    case 8:  fx_v16_process_lofi_delay(sidx, l, r, still(b)); break;
+    case 9:  fx_v16_process_lofi_reverb(sidx, l, r, still(b)); break;
+    case 10: fx_v16_process_resonator(sidx, l, r, still(b)); break;
+    case 11: fx_v16_process_fb_looper(sidx, l, r, still(b)); break;
     default: assert(0);
     }
 }
@@ -169,7 +170,7 @@ static void check_sag_collapse_and_recover(void) {
         float l[48], r[48];
         for (int i = 0; i < 48; i++) { l[i] = 0.9f; r[i] = 0.9f; }
         fx_v16_begin_block();
-        fx_v16_process_sag(0, l, r, &b);
+        fx_v16_process_sag(0, l, r, still(&b));
     }
     float rail_sagged = g_v16->sag[0].v_rail;
     if (!(rail_sagged < 0.70f)) {
@@ -180,7 +181,7 @@ static void check_sag_collapse_and_recover(void) {
     for (int blk = 0; blk < 300; blk++) {
         float l[48] = {0}, r[48] = {0};
         fx_v16_begin_block();
-        fx_v16_process_sag(0, l, r, &b);
+        fx_v16_process_sag(0, l, r, still(&b));
     }
     float rail_rec = g_v16->sag[0].v_rail;
     if (!(rail_rec > rail_sagged + 0.25f)) {
@@ -240,7 +241,7 @@ static void check_tape_positive_phase(void) {
             l[i] = x; r[i] = x; dry[i] = x;
         }
         fx_v16_begin_block();
-        fx_v16_process_tape(0, l, r, &b);
+        fx_v16_process_tape(0, l, r, still(&b));
         if (blk >= 6) {
             for (int i = 0; i < 48; i++) corr += (double)(l[i] * dry[i]);
         }
@@ -267,7 +268,7 @@ static void check_grabber_forward_progression(void) {
             l[i] = x; r[i] = x;
         }
         fx_v16_begin_block();
-        fx_v16_process_grabber(0, l, r, &b, 0);
+        fx_v16_process_grabber(0, l, r, still(&b), 0);
         if (blk >= 35) {
             for (int i = 0; i < 48; i++) {
                 delta_live += fabsf(l[i] - prev);
@@ -294,7 +295,7 @@ static void check_grabber_forward_progression(void) {
             l[i] = x; r[i] = x;
         }
         fx_v16_begin_block();
-        fx_v16_process_grabber(0, l, r, &bl, 0);
+        fx_v16_process_grabber(0, l, r, still(&bl), 0);
     }
     /* Toggle latch ON (freeze_rec = 1) */
     int pos_steps = 0, neg_steps = 0;
@@ -302,7 +303,7 @@ static void check_grabber_forward_progression(void) {
     for (int blk = 0; blk < 12; blk++) {
         float l[48] = {0}, r[48] = {0};
         fx_v16_begin_block();
-        fx_v16_process_grabber(0, l, r, &bl, 1);
+        fx_v16_process_grabber(0, l, r, still(&bl), 1);
         if (blk >= 1) {
             for (int i = 0; i < 48; i++) {
                 float d = l[i] - p_out;
@@ -332,7 +333,7 @@ static void check_slicer_rate_and_quant(void) {
     fx_block_t b = { 1, 0, { p0, 127, 127, 0 } };
     float l[48] = {0}, r[48] = {0};
     fx_v16_begin_block();
-    fx_v16_process_slicer(0, l, r, &b);
+    fx_v16_process_slicer(0, l, r, still(&b));
     float expected = 48.0f * hz * 0.25f * (1.0f / 48000.0f);
     float actual = g_v16->slicer[0].phase;
     if (fabsf(actual - expected) > expected * 0.05f) {
@@ -359,7 +360,7 @@ static void check_stepped_dirty_reset(void) {
     float l[48] = { 0.5f }, r[48] = { 0.5f };
     fx_block_t b = { 1, 0, { 100, 100, 0, 127 } };
     fx_v16_begin_block();
-    fx_v16_process_aw_galactic(0, l, r, &b);
+    fx_v16_process_aw_galactic(0, l, r, still(&b));
     assert(g_v16->dirty_mask != 0u);
 
     reg = 0u; off = 0u;
@@ -392,7 +393,7 @@ static void check_galactic_brightness_and_size(void) {
                 l[i] = x; r[i] = x;
             }
             fx_v16_begin_block();
-            fx_v16_process_aw_galactic(0, l, r, &b);
+            fx_v16_process_aw_galactic(0, l, r, still(&b));
             if (blk >= 40) {
                 for (int i = 0; i < 48; i++) acc += (double)(l[i] * l[i]);
             }
@@ -416,7 +417,7 @@ static void check_galactic_brightness_and_size(void) {
             float l[48] = {0}, r[48] = {0};
             if (blk == 0) { l[0] = 0.8f; r[0] = 0.8f; }
             fx_v16_begin_block();
-            fx_v16_process_aw_galactic(0, l, r, &b);
+            fx_v16_process_aw_galactic(0, l, r, still(&b));
             double e = 0.0;
             for (int i = 0; i < 48; i++) e += (double)(l[i] * l[i]);
             tail[big_idx][blk] = (float)e;
@@ -439,15 +440,15 @@ static void check_sticky_instance_ownership(void) {
 
     /* Slot 0 and Slot 1 both claim galactic instances */
     fx_v16_begin_block();
-    fx_v16_process_aw_galactic(0, l, r, &b);
-    fx_v16_process_aw_galactic(1, l, r, &b);
+    fx_v16_process_aw_galactic(0, l, r, still(&b));
+    fx_v16_process_aw_galactic(1, l, r, still(&b));
     int8_t inst0 = g_v16->slot_inst[V16_POOL_GALACTIC][0];
     int8_t inst1 = g_v16->slot_inst[V16_POOL_GALACTIC][1];
     assert(inst0 >= 0 && inst1 >= 0 && inst0 != inst1);
 
     /* Disable slot 0 for a block: slot 1 MUST keep its exact same instance */
     fx_v16_begin_block();
-    fx_v16_process_aw_galactic(1, l, r, &b);
+    fx_v16_process_aw_galactic(1, l, r, still(&b));
     assert(g_v16->slot_inst[V16_POOL_GALACTIC][1] == inst1);
     printf("  sticky ownership OK (slot0=%d, slot1 kept %d)\n", inst0, inst1);
 }
@@ -468,7 +469,7 @@ static void check_lofi_reverb_rt60_and_damp(void) {
                 for (int i = 0; i < 48; i++) l[i] = r[i] = 0.4f * sinf(0.05f * (float)(blk * 48 + i));
             }
             fx_v16_begin_block();
-            fx_v16_process_lofi_reverb(0, l, r, &b);
+            fx_v16_process_lofi_reverb(0, l, r, still(&b));
             if (blk >= 800 && blk < 1000) {
                 for (int i = 0; i < 48; i++) { acc += (double)(l[i] * l[i]); cnt++; }
             }
@@ -494,7 +495,7 @@ static void check_lofi_reverb_rt60_and_damp(void) {
                 l[i] = r[i] = x;
             }
             fx_v16_begin_block();
-            fx_v16_process_lofi_reverb(0, l, r, &b);
+            fx_v16_process_lofi_reverb(0, l, r, still(&b));
             if (blk >= 110 && blk < 180) {
                 for (int i = 0; i < 48; i++) {
                     dacc += (double)fabsf(l[i] - prev);
@@ -522,7 +523,7 @@ static void check_sag_erratic_chaos(void) {
             l[i] = r[i] = x;
         }
         fx_v16_begin_block();
-        fx_v16_process_sag(0, l, r, &b);
+        fx_v16_process_sag(0, l, r, still(&b));
         assert(g_v16->sag[0].hit_scale == 1.0f);
         assert(g_v16->sag[0].sputter_env == 0.0f);
     }
@@ -542,7 +543,7 @@ static void check_sag_erratic_chaos(void) {
                 l[i] = r[i] = x;
             }
             fx_v16_begin_block();
-            fx_v16_process_sag(0, l, r, &b);
+            fx_v16_process_sag(0, l, r, still(&b));
             for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
                 assert(isfinite(l[i]) && isfinite(r[i]));
                 assert(fabsf(l[i]) <= 1.501f && fabsf(r[i]) <= 1.501f);
@@ -569,7 +570,7 @@ static void check_sag_erratic_chaos(void) {
                 l[i] = r[i] = 0.80f * sinf(0.04f * (float)(blk * DSP_BLOCK_SIZE + i));
             }
             fx_v16_begin_block();
-            fx_v16_process_sag(0, l, r, &b);
+            fx_v16_process_sag(0, l, r, still(&b));
             for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
                 assert(isfinite(l[i]) && isfinite(r[i]));
                 assert(fabsf(l[i]) <= 1.501f && fabsf(r[i]) <= 1.501f);
@@ -592,14 +593,14 @@ static void check_sag_erratic_chaos(void) {
                 l[i] = r[i] = 0.85f * sinf(0.05f * (float)(blk * DSP_BLOCK_SIZE + i));
             }
             fx_v16_begin_block();
-            fx_v16_process_sag(0, l, r, &bs);
+            fx_v16_process_sag(0, l, r, still(&bs));
         }
         double acc = 0.0;
         int cnt = 0;
         for (int blk = 0; blk < 12000 * bpm; blk++) {
             float l[DSP_BLOCK_SIZE] = {0}, r[DSP_BLOCK_SIZE] = {0};
             fx_v16_begin_block();
-            fx_v16_process_sag(0, l, r, &bs);
+            fx_v16_process_sag(0, l, r, still(&bs));
             if (blk >= 11000 * bpm) {
                 for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
                     acc += (double)(l[i] * l[i]);
@@ -628,7 +629,7 @@ static void check_sag_erratic_chaos(void) {
                 l[i] = r[i] = 0.75f * sinf(0.05f * (float)(blk * DSP_BLOCK_SIZE + i));
             }
             fx_v16_begin_block();
-            fx_v16_process_sag(0, l, r, &bs);
+            fx_v16_process_sag(0, l, r, still(&bs));
         }
         fx_v16_set_ext_p(0, ep_lo);
         for (int blk = 0; blk < 20 * bpm; blk++) {
@@ -637,7 +638,7 @@ static void check_sag_erratic_chaos(void) {
                 l[i] = r[i] = 0.75f * sinf(0.05f * (float)(blk * DSP_BLOCK_SIZE + i));
             }
             fx_v16_begin_block();
-            fx_v16_process_sag(0, l, r, &bs);
+            fx_v16_process_sag(0, l, r, still(&bs));
             assert(g_v16->sag[0].hit_scale == 1.0f);
             assert(g_v16->sag[0].sputter_env == 0.0f);
         }
@@ -662,7 +663,7 @@ static void check_sag_volume_collapse(void) {
                 l[i] = r[i] = x;
             }
             fx_v16_begin_block();
-            fx_v16_process_sag(0, l, r, &b);
+            fx_v16_process_sag(0, l, r, still(&b));
             if (blk >= 30) {
                 for (int i = 0; i < 48; i++) { acc += (double)(l[i] * l[i]); cnt++; }
             }
@@ -684,7 +685,7 @@ static void check_tape_latency_and_vhs_bounds(void) {
         float l[48] = {0}, r[48] = {0};
         l[0] = r[0] = 0.8f;
         fx_v16_begin_block();
-        fx_v16_process_tape(0, l, r, &b);
+        fx_v16_process_tape(0, l, r, still(&b));
         int pk_l = 0, pk_r = 0;
         for (int i = 1; i < 48; i++) {
             if (fabsf(l[i]) > fabsf(l[pk_l])) pk_l = i;
@@ -704,7 +705,7 @@ static void check_tape_latency_and_vhs_bounds(void) {
             l[i] = r[i] = 0.5f * sinf(0.05f * (float)(blk * 48 + i));
         }
         fx_v16_begin_block();
-        fx_v16_process_tape(0, l, r, &bv);
+        fx_v16_process_tape(0, l, r, still(&bv));
         for (int i = 0; i < 48; i++) {
             assert(isfinite(l[i]) && isfinite(r[i]) && fabsf(l[i]) < 2.0f && fabsf(r[i]) < 2.0f);
         }
@@ -722,7 +723,7 @@ static void check_tape_latency_and_vhs_bounds(void) {
             l[i] = r[i] = 0.4f * sinf(0.03f * (float)(blk * 48 + i));
         }
         fx_v16_begin_block();
-        fx_v16_process_tape(0, l, r, &bs);
+        fx_v16_process_tape(0, l, r, still(&bs));
         for (int i = 0; i < 48; i++) {
             assert(isfinite(l[i]) && isfinite(r[i]));
             float dy = fabsf(l[i] - prev_s);
@@ -733,6 +734,45 @@ static void check_tape_latency_and_vhs_bounds(void) {
     if (max_dy >= 0.12f) fprintf(stderr, "FAIL tape sweep max_dy=%.5f\n", max_dy);
     assert(max_dy < 0.12f);
     printf("  tape latency & VHS max wf + sweep OK (pk <= 4 smp @ wf=0, max_dy=%.4f)\n", max_dy);
+}
+
+/* Another root or chord while the strings ring: no click, and it is there within 15 ms (found by
+ * fw/exp_sweep_probe.py: +35 dB above 6 kHz). */
+static void check_resonator_retunes_quietly(void) {
+    fx_v16_reset_all();
+    fx_v16_set_preset_flags(0u);
+    uint8_t ep[4] = { 0, 0, 0, 0 };
+    fx_v16_set_ext_p(0, ep);
+    fx_block_t b = { 1, 0, { 110, 0, 40, 127 } };
+    float y1 = 0.0f, y2 = 0.0f, still_d2 = 0.0f, tuned_d2 = 0.0f, ph = 0.0f;
+    const int per100ms = 4800 / DSP_BLOCK_SIZE;
+    for (int blk = 0; blk < 30 * per100ms; blk++) {
+        int part = blk / per100ms, in = blk % per100ms;
+        if (part >= 10 && in == 0) {
+            if (part & 1) b.p[1] = (uint8_t)((part * 37) % 128);
+            else { ep[0] = (uint8_t)((part / 2) % 6); fx_v16_set_ext_p(0, ep); }
+        }
+        float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            l[i] = r[i] = 0.3f * sinf(ph);
+            ph += 2.0f * 3.14159265f * 147.0f / 48000.0f;
+            if (ph > 6.2831853f) ph -= 6.2831853f;
+        }
+        fx_v16_begin_block();
+        run_fx(10, 0, l, r, &b);
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            float d2 = fabsf(l[i] - 2.0f * y1 + y2);
+            y2 = y1; y1 = l[i];
+            if (part >= 2 && part < 10 && d2 > still_d2) still_d2 = d2;
+            if (part >= 10 && d2 > tuned_d2) tuned_d2 = d2;
+        }
+        if (part >= 10 && in * DSP_BLOCK_SIZE >= 720) {
+            const v16_res_st_t *st = &g_v16->res[v16_pick_inst(V16_POOL_RESONATOR, 0)];
+            assert(st->note == ((uint32_t)b.p[1] * 23u + 63u) / 127u && st->chord == ep[0] && st->ring == 1.0f);
+        }
+    }
+    printf("  resonator: sharpest corner %.5f ringing, %.5f retuned\n", still_d2, tuned_d2);
+    if (tuned_d2 > 0.0005f) { fprintf(stderr, "FAIL the resonator clicks when it is retuned\n"); exit(1); }
 }
 
 int main(void) {
@@ -764,6 +804,7 @@ int main(void) {
     check_stepped_dirty_reset();
     check_galactic_brightness_and_size();
     check_sticky_instance_ownership();
+    check_resonator_retunes_quietly();
 
     printf("ALL test_v16_new_fx CHECKS PASSED!\n");
     return 0;

@@ -4,14 +4,14 @@
 /* Compressor block (FW v1.3.8): eight models voiced after classic compressors.
  *
  *   model  name (style of)                    engine          p0           p1        p2        p3
- *   0      Opto (Demeter Compulator)          optical         Compression  Speed     Blend     Level
+ *   0      Opto (Demeter Compulator)          optical         Compression  Speed     Clean Bl. Level
  *   1      VCA Studio (127 Ratio = limiter)   studio VCA      Threshold    Ratio     Attack    Level
  *   2      Dyna (MXR Dyna Comp)               OTA feedback    Sensitivity  Attack    Tone      Output
  *   3      Ross (Ross Compressor)             OTA feedback    Sustain      Attack    Tone      Level
- *   4      Blend (Keeley C+ / Ego / Xotic SP) OTA feedback    Sustain      Blend     Tone      Level
+ *   4      Blend (Keeley C+ / Ego / Xotic SP) OTA feedback    Sustain      Clean Bl. Tone      Level
  *   5      CS-3 (Boss CS-3)                   VCA pedal       Sustain      Attack    Tone      Level
  *   6      FET (Origin Cali76)                FET             Input        Ratio     Release   Output
- *   7      Squeezer (Dan Armstrong Orange Sq) JFET            Squeeze      Tone      Blend     Level
+ *   7      Squeezer (Dan Armstrong Orange Sq) JFET            Squeeze      Tone      Clean Bl. Level
  *
  * Models 0..2 keep the slots of the pre-1.3.8 Optical / VCA Punch / Dyna-Squish, and p0 (how
  * hard) and p3 (output) keep their meaning, so saved presets stay recognisable.
@@ -58,7 +58,7 @@ typedef struct {
 } comp_state_t;
 
 void  comp_reset(comp_state_t *st);
-void  comp_process(comp_state_t *st, uint8_t model, const uint8_t p[4], uint8_t hiss_guard,
+void  comp_process(comp_state_t *st, uint8_t model, const float k[4], uint8_t hiss_guard,
                    float l[COMP_BLOCK], float r[COMP_BLOCK]);
 
 #endif /* TONEX_COMP_H */

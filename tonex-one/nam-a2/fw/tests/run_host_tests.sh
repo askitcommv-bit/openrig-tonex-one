@@ -7,6 +7,7 @@ dir=$(cd "$(dirname "$0")" && pwd)
 out=${TMPDIR:-/tmp}/openrig-fw-tests-$$
 trap 'rm -rf "$out"' EXIT INT TERM
 mkdir -p "$out"
+cd "$dir" # some tests read a source file or a capture next to them
 # test_tempmon.c defines HOST_TEST locally to exclude the TEMPMON registers.
 for t in "$dir"/test_*.c; do
     name=$(basename "$t" .c)

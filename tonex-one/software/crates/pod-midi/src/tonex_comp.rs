@@ -18,7 +18,7 @@ pub const COMP_MODELS: [CompModel; 8] = [
     CompModel {
         name: "Opto",
         short: "Opto Comp",
-        knobs: ["Compression", "Speed", "Blend", "Level"],
+        knobs: ["Compression", "Speed", "Clean Blend", "Level"],
         blurb: "Demeter Compulator style optical: smooth and transparent, gain comes back fast then slowly.",
         defaults: [64, 48, 0, 64],
     },
@@ -46,7 +46,7 @@ pub const COMP_MODELS: [CompModel; 8] = [
     CompModel {
         name: "Blend",
         short: "Blend Comp",
-        knobs: ["Sustain", "Blend", "Tone", "Level"],
+        knobs: ["Sustain", "Clean Blend", "Tone", "Level"],
         blurb: "Keeley Compressor Plus / Wampler Ego / Xotic SP style: clean Ross-type squash with a dry Blend.",
         defaults: [64, 0, 64, 64],
     },
@@ -67,7 +67,7 @@ pub const COMP_MODELS: [CompModel; 8] = [
     CompModel {
         name: "Squeezer",
         short: "Squeezer",
-        knobs: ["Squeeze", "Tone", "Blend", "Level"],
+        knobs: ["Squeeze", "Tone", "Clean Blend", "Level"],
         blurb: "Dan Armstrong Orange Squeezer style JFET: gentle, mid-forward, a little warm bloom.",
         defaults: [64, 64, 0, 64],
     },

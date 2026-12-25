@@ -5,6 +5,8 @@
 
 #include <stdint.h>
 
+#include "dsp_block.h"
+
 #if defined(__GNUC__)
 #define DSP_ALWAYS_INLINE __attribute__((always_inline))
 #else
@@ -56,5 +58,13 @@ static inline float lin_to_db_approx(float x)  { return 6.0205999f * fast_log2(x
 
 /* One-pole smoothing coefficient for a time constant in ms at 48 kHz. */
 static inline float coef_ms(float ms) { return 1.0f / (1.0f + ms * 48.0f); }
+
+/* A gain one block further on its way to `tgt` (~2.6 ms, the pace of the preset volume), ending exactly
+ * on it. The caller ramps the samples in between. */
+static inline float dsp_gain_step(float g, float tgt) {
+    const float d = tgt - g;
+    if (f_abs(d) <= 1e-5f + 1e-4f * f_abs(tgt)) return tgt;
+    return g + d * ((float)DSP_BLOCK_SIZE / ((float)DSP_BLOCK_SIZE + 125.0f));
+}
 
 #endif /* TONEX_DSP_MATH_H */

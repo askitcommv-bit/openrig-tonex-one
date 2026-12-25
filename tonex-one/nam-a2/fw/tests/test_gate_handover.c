@@ -12,6 +12,9 @@
 #include "../fx.c"
 #include "../fx_plate.c" /* fx.c's ITCM section reaches the Studio Plate / Cloud tank */
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
+int cold_code_ready(void) { return 0; } /* no cold image on the PC: fx.c leaves fx_v16 alone */
 
 int g_ext_itcm = 0;     /* cold.h: the cold blob's ITCM part (no Studio Plate / Cloud here) */
 
@@ -48,7 +51,7 @@ static float hiss(int slot, const fx_block_t *b, int blocks) {
             float n = ((float)(seed >> 8) * (1.0f / 8388608.0f) - 1.0f) * NOISE;
             l[i] = n; r[i] = -n;
         }
-        fx_process_gate(slot, l, r, b);
+        fx_process_gate(slot, l, r, still(b));
         if (k == blocks - 1)
             for (int i = 0; i < 48; i++) { float a = fabsf(l[i]); if (a > worst) worst = a; }
     }
@@ -116,7 +119,7 @@ static void a_note_after_the_switch_still_opens_it(void) {
     float l[48], r[48];
     for (int k = 0; k < 3; k++) {
         for (int i = 0; i < 48; i++) { l[i] = 0.3f * sinf((float)(k * 48 + i) * 0.06f); r[i] = l[i]; }
-        fx_process_gate(0, l, r, &b);
+        fx_process_gate(0, l, r, still(&b));
     }
     float pk = 0.0f;
     for (int i = 0; i < 48; i++) if (fabsf(l[i]) > pk) pk = fabsf(l[i]);

@@ -1,4 +1,4 @@
-/* Host unit tests for clickless Delay / Reverb switching (FX_CLICKLESS_BLOCKS, fw/fx.c), built with the
+/* Host unit tests for clickless Delay / Reverb switching (fw/fx.c), built with the
  * host gcc: sh fw/tests/run_host_tests.sh
  * A step in the input of a delay line or reverb comes back in every echo. A steady 200 Hz tone with
  * harmonics plays, the block's input goes off and on again, and the output's third difference (a jump
@@ -8,10 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FX_CLICKLESS_BLOCKS 1
 #include "../fx.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
 
 int g_ext_itcm = 0;
 int sdram_ok(void) { return 1; }
@@ -35,7 +36,7 @@ static float d3_peak(int from, int to) {
     return m;
 }
 
-typedef void (*proc_fn)(int, float *, float *, const fx_block_t *, int);
+typedef void (*proc_fn)(int, float *, float *, const fx_run_t *, int);
 
 /* dB of the largest jump from the switch on, over steady playing */
 static float run(proc_fn proc, const fx_block_t *b) {
@@ -47,7 +48,7 @@ static float run(proc_fn proc, const fx_block_t *b) {
             for (int h = 1; h <= 20; h++) x += sinf(2.0f * 3.14159265f * (float)(h * n) / 240.0f) / (float)h;
             l[i] = r[i] = 0.15f * x;
         }
-        proc(0, l, r, b, k < OFF_AT || k >= ON_AT);
+        proc(0, l, r, still(b), k < OFF_AT || k >= ON_AT);
         memcpy(&g_out[k * 48], l, sizeof l);
     }
     float steady = d3_peak((OFF_AT - 250) * 48, OFF_AT * 48 - 4);

@@ -157,7 +157,12 @@ pub fn get(ctx: &egui::Context) -> Layout {
 /// Classifies the window for this frame (the shell calls it before the app draws). Touch styling
 /// is applied the first time touch is seen.
 pub(crate) fn publish(ctx: &egui::Context) {
-    let layout = Layout::classify(ctx.screen_rect().size(), touch_input());
+    set(ctx, Layout::classify(ctx.screen_rect().size(), touch_input()));
+}
+
+/// Lays the app out as `layout`. The shell does this for the real window; tests of a phone or
+/// tablet screen do it themselves.
+pub fn set(ctx: &egui::Context, layout: Layout) {
     let before = ctx.data(|d| d.get_temp::<Layout>(id()));
     if before != Some(layout) {
         if layout.touch && before.is_none_or(|b| !b.touch) {

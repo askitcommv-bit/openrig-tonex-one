@@ -648,7 +648,10 @@ impl RigModule for TonexOneRig {
         } else {
             views::panes::show_editor(ctx, layout, shell, &mut self.tonex, router, &mut self.ui.chrome, &mut out);
             views::tonex::show_duplicate_dialog(ctx, &mut self.tonex, &mut out);
+            views::tonex::show_swap_dialog(ctx, &mut self.tonex, &mut out);
             views::tonex::show_clear_slot_popup(ctx, &self.tonex, &mut out);
+            views::tonex::show_save_here_popup(ctx, &self.tonex, &mut out);
+            views::tonex::show_restore_popup(ctx, &self.tonex, &mut out);
             views::tonex::show_pull_popup(ctx, &self.tonex, &mut out);
             views::tonex::show_notes_dialog(ctx, &mut self.tonex, &mut out);
         }
@@ -785,6 +788,10 @@ impl TonexOneRig {
                 "Connect directly over USB-C to load, back up, restore, or install firmware."
                     .to_string(),
             );
+            return;
+        }
+        if let Some(why) = self.tonex.firmware_not_heard() {
+            self.fw_boot.fail(why.to_string());
             return;
         }
         self.fw_boot.confirm_install = false;

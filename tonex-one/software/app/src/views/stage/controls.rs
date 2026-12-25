@@ -839,11 +839,7 @@ fn push_fx_tone_entries(
 }
 
 fn eq_visible_bands(block: usize, model: u8, cfg: &openrig_core::views::eq_panel::MultiBandEqCfg) -> usize {
-    let sub = if block == FX_EQ {
-        model & 7
-    } else {
-        (model & 7) + 4
-    };
+    let sub = pod_midi::tonex::fx_sub_model(block, model) + if block == FX_EQ { 0 } else { 4 };
     match sub {
         4 => 3,
         7 => 5,

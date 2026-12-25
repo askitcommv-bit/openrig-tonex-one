@@ -9,6 +9,7 @@
 
 #include "../dyneq.c"
 #include "../dyneq_presets.h"
+#include "still.h"
 
 void *sdram_alloc(size_t bytes) { return calloc(1, bytes); }
 
@@ -76,7 +77,7 @@ static double tone_gain(int p, double hz, double amp, int blocks) {
     for (int k = 0; k < blocks; k++) {
         float l[BLK], r[BLK], x[BLK];
         for (int i = 0; i < BLK; i++) { x[i] = (float)(amp * sin(ph)); ph += PI2 * hz / SR; l[i] = r[i] = x[i]; }
-        dyneq_process(0, l, r, &b);
+        dyneq_process(0, l, r, still(&b));
         if (k >= blocks - 20) for (int i = 0; i < BLK; i++) {
             if (fabs(x[i]) > ip) ip = fabs(x[i]);
             if (fabs(l[i]) > op) op = fabs(l[i]);
@@ -128,7 +129,7 @@ static void test_quiet_is_bit_exact(void) {
                 ph1 += PI2 * 108.0 / SR; ph2 += PI2 * 686.0 / SR; ph3 += PI2 * 6400.0 / SR;
                 l[i] = r[i] = x[i];
             }
-            dyneq_process(0, l, r, &b);
+            dyneq_process(0, l, r, still(&b));
             for (int i = 0; i < BLK; i++) if (l[i] != x[i] || r[i] != x[i]) same = 0;
         }
         CHECK(same);

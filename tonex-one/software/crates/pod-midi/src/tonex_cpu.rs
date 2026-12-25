@@ -10,7 +10,7 @@
 //! skips pitch/feedback tracking. Percent of the 1 ms audio block.
 
 use crate::tonex::{
-    fx_effective_block, fx_sub_model, TonexFxBlock, FX_ACOUSTIC, FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY,
+    fx_effective_block, fx_sub_model, TonexFxBlock, DELAY_TWIN, FX_ACOUSTIC, FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY,
     FX_DRIVE, FX_DRIVE2, FX_DYNEQ, FX_EQ, FX_FEEDBACK, FX_FILTER, FX_FREEZE, FX_GATE, FX_MOD, FX_MOD2, FX_NAM1,
     FX_NAM2, FX_NUM_BLOCKS, FX_PITCH, FX_REVERB,
 };
@@ -23,14 +23,19 @@ pub const NAM_CAPTURE: f32 = 30.9;
 pub const CAB: f32 = 6.0;
 /// A 2048-sample IR: twice the partitions, the same FFTs (scaled 1.75x from the 1024 cost).
 pub const CAB_LONG: f32 = 10.5;
+/// A Twin Echo: two lines, twice the reads of a Modulated Delay. Measured on the pedal (a 4-Tap: 5.0).
+const TWIN_ECHO: f32 = 6.0;
 /// Delay, Reverb and Pitch each have memory for two blocks; a third one doesn't run.
 const TIME_INSTANCES: usize = 2;
 
 /// Built-in amps (NAM block model 1..=16).
 const AMP_BUILTIN: [f32; 16] = [5.0, 6.0, 4.4, 7.0, 6.0, 7.0, 7.0, 7.0, 9.0, 8.0, 8.0, 9.0, 9.0, 8.0, 6.0, 7.0];
 
-/// An effect block by its type and sub-model (the firmware's sub-models 0..=7).
+/// An effect block by its type and sub-model (the firmware's sub-models 0..=7, and the Delay's ninth).
 fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
+    if (eff_blk, sub) == (FX_DELAY, DELAY_TWIN) {
+        return TWIN_ECHO;
+    }
     let s = (sub & 7) as usize;
     let row: [f32; 8] = match eff_blk {
         FX_GATE => [1.0; 8],
@@ -43,7 +48,8 @@ fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
         // 6 = Slicer (FW v1.4.2 live probe)
         FX_MOD2 => [2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0],
         // 6 = Harmonizer retains 5.5 % active-playing value (silent probe read 2.38 without pitch tracking)
-        FX_PITCH => [2.0, 2.0, 3.8, 4.0, 2.0, 2.0, 5.5, 2.0],
+        // 5 = Drop Tune, with a chord playing (FW v1.4.15)
+        FX_PITCH => [2.0, 2.0, 3.8, 4.0, 2.0, 2.9, 5.5, 2.0],
         FX_DELAY => [5.0, 3.0, 3.0, 4.0, 3.0, 2.8, 5.1, 3.1], // 6 = 4-Tap Modulated (5.1 % on v1.4.2), 7 = Reverse
         // 4 = Ambient Shimmer (10.1 % with #116 longer/fuller shimmer); 5, 6 = Studio Plate, Cloud; 7 = Shimmer Plate
         FX_REVERB => [7.0, 7.0, 7.0, 7.0, 10.1, 3.0, 3.4, 4.9],
@@ -186,6 +192,8 @@ mod tests {
         let mut fx = [TonexFxBlock::default(); FX_NUM_BLOCKS];
         fx[FX_MOD2] = block(true, fx_encode_model(FX_MOD2, FX_DELAY, 6)); // 4-Tap in Mod 2's slot
         assert_eq!(estimate(&fx, [false, false], false).parts, vec![(FX_MOD2, FX_DELAY, 5.1)]);
+        fx[FX_MOD2] = block(true, fx_encode_model(FX_MOD2, FX_DELAY, DELAY_TWIN));
+        assert_eq!(estimate(&fx, [false, false], false).parts, vec![(FX_MOD2, FX_DELAY, TWIN_ECHO)]);
     }
 
     #[test]

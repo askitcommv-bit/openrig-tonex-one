@@ -193,6 +193,13 @@ int board_led_sense(uint16_t out[BOARD_LED_SENSE_VALUES]) {
     return BOARD_LED_SENSE_VALUES;
 }
 
+void board_controls_begin(void) {} /* no knobs on this board: the panel reads its own */
+
+int board_controls_ready(board_controls_t *out) {
+    board_read_controls(out);
+    return 1;
+}
+
 void board_read_controls(board_controls_t *out) {
     out->bass = 0.5f;
     out->mid = 0.5f;

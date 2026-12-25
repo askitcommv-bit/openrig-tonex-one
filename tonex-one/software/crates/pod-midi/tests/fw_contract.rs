@@ -7,6 +7,7 @@
 
 use pod_midi::map::{Control, Target, ANY_CHANNEL};
 use pod_midi::tonex::{self, PedalErrorCode};
+use pod_midi::tonex_extras;
 use pod_midi::tonex_flash::{
     COLD_MAX_LEN, COLD_OFFSET, FW_MAX_LEN, FW_SLOT_OFFSET, FW_SLOT_SIZE,
 };
@@ -508,6 +509,18 @@ fn c_usize(env: &BTreeMap<String, i64>, k: &str) -> usize {
     usize::try_from(v).unwrap_or_else(|_| panic!("{k} = {v} out of usize range"))
 }
 
+/// The app offers the Twin Echo from the first firmware that has it, never from one still to come.
+#[test]
+fn the_twin_echo_is_offered_from_a_firmware_that_exists() {
+    let Some(fw) = find_fw_dir() else {
+        return;
+    };
+    let env = parse_headers(&fw, &["fx.h", "fw_version.h"]);
+    let tree = (c_u8(&env, "FW_VERSION_MAJOR"), c_u8(&env, "FW_VERSION_MINOR"), c_u8(&env, "FW_VERSION_PATCH"));
+    assert_eq!(c_u8(&env, "FX_MODEL_TWIN_ECHO"), tonex::FX_MODEL_TWIN_ECHO, "this firmware has the type");
+    assert!(tonex::TWIN_ECHO_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::TWIN_ECHO_FW);
+}
+
 #[test]
 fn c_headers_and_rust_protocol_constants_match_exactly() {
     let Some(fw) = find_fw_dir() else {
@@ -519,6 +532,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
             "cold.h",
             "qspi_ro.h",
             "fx.h",
+            "fx_twin.h",
             "dyneq.h",
             "param_sysex.h",
             "midi_map.h",
@@ -735,6 +749,11 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("FXEXT_RESONATOR", tonex::FXEXT_RESONATOR),
         ("FXEXT_FB_LOOPER", tonex::FXEXT_FB_LOOPER),
         ("FX_MODEL_DYNEQ", tonex::FX_MODEL_DYNEQ),
+        ("FXDLY_TWIN", tonex::DELAY_TWIN),
+        ("FX_MODEL_TWIN_ECHO", tonex::FX_MODEL_TWIN_ECHO),
+        ("TWIN_RATE_DEFAULT", tonex::TWIN_RATE_DEFAULT),
+        ("TWIN_SAT_DEFAULT", tonex::TWIN_SAT_DEFAULT),
+        ("TWIN_SPACINGS", openrig_fx::dsp::twin::SPACINGS.len() as u8),
         ("LANE_PRE", tonex::LANE_PRE),
         ("LANE_A", tonex::LANE_A),
         ("LANE_B", tonex::LANE_B),
@@ -814,6 +833,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("MM_ACT_SET_BLOCK_TYPE", Some(tonex::PEDAL_ACT_SET_BLOCK_TYPE)),
         ("MM_ACT_TOGGLE_KNOB_LOCK", Some(tonex::PEDAL_ACT_KNOB_LOCK)),
         ("MM_ACT_BEAT_ONE", tonex::pedal_map_entry(&Target::TonexBeatOne).map(|e| e.0)),
+        ("MM_ACT_SET_FX_EXTRA", tonex::pedal_map_entry(&Target::TonexFxExtra { block: 0, idx: 0 }).map(|e| e.0)),
     ];
     let c_acts: BTreeSet<&str> = env
         .keys()
@@ -827,6 +847,19 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         Some(PEDAL_ACT_BEAT_ONE),
         "Target::TonexBeatOne action ID drifted from PEDAL_ACT_BEAT_ONE"
     );
+    // What MM_ACT_SET_FX_EXTRA's arg1 means
+    let extras: BTreeMap<&str, u8> = [
+        ("MM_EX_OUTPUT_LEVEL", tonex_extras::EXTRA_OUTPUT_LEVEL),
+        ("MM_EX_LOW_CUT", tonex_extras::EXTRA_LOW_CUT),
+        ("MM_EX_HIGH_CUT", tonex_extras::EXTRA_HIGH_CUT),
+        ("MM_EX_DUCKING", tonex_extras::EXTRA_DUCKING),
+        ("MM_EX_MOTION", tonex_extras::EXTRA_MOTION),
+        ("MM_EX_INTERVAL", tonex_extras::EXTRA_INTERVAL),
+    ]
+    .into();
+    let c_extras: BTreeMap<&str, u8> =
+        env.keys().filter(|k| k.starts_with("MM_EX_")).map(|k| (k.as_str(), c_u8(&env, k))).collect();
+    assert_eq!(c_extras, extras, "MM_EX_* drifted from tonex_extras::EXTRA_*");
     let mut seen_acts = BTreeSet::new();
     for &(c_name, rust_opt) in act_checks {
         let c_val = c_u8(&env, c_name);

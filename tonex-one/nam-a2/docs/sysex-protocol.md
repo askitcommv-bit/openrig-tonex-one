@@ -328,7 +328,7 @@ parameter names of every model are in `sysex-catalog.json`, next to this documen
 | 6 | Mod 1 | 0 Stereo Chorus, 1 Tri-Chorus, 2 Classic Flanger, 3 Jet Thru-Zero Flanger, 4 Pitch Vibrato |
 | 7 | Mod 2 | 0 4-Stage Phaser, 1 8-Stage Phaser, 2 Uni-Vibe, 3 Optical Tremolo, 4 Harmonic Tremolo, 5 Rotary Speaker |
 | 8 | Pitch | 0 Octave Down (-1), 1 Octave Up, 2 Organ (-1 & +1), 3 Detune Doubler, 4 Whammy Pitch, 5 Drop Tune, 6 Harmonizer |
-| 9 | Delay | 0 Tape Stereo, 1 Ping-Pong, 2 Crisp Digital, 3 Analog BBD, 4 Modulated Delay, 5 Slapback, 6 4-Tap |
+| 9 | Delay | 0 Tape Stereo, 1 Ping-Pong, 2 Crisp Digital, 3 Analog BBD, 4 Modulated Delay, 5 Slapback, 6 4-Tap, 7 Reverse, 8 Twin Echo |
 | 10 | Reverb | 0 Hall, 1 Plate, 2 Spring, 3 Studio Room, 4 Ambient Shimmer (+1 Oct) |
 | 11 | Acoustic Sim | 0 Dreadnought, 1 Jumbo, 2 Parlor, 3 Nylon, 4 12-String Dread, 5 12-String Jumbo |
 | 12 | Audio Freeze | 0 Latch (Tap to Hold), 1 Momentary (Hold to Sustain) |
@@ -336,6 +336,10 @@ parameter names of every model are in `sysex-catalog.json`, next to this documen
 | 14 | Feedbacker | bits 0–1 harmonic (fundamental, octave, octave + fifth, two octaves), bit 2 Hold |
 | 32 | Amp | 0 NAM capture, 1–16 built-in amps |
 | 33 | Cab | 0 custom IR, 1–16 built-in cabs |
+
+Some messages pack both into one byte, `category << 3 | model` (the type switches `0x18`-`0x1A` and MIDI map
+action 25). A category has room for eight models there, so the Twin Echo goes by a number no Gate uses: **11**
+(not `9 << 3 | 8` = 80, which is the Hall reverb).
 
 `sysex-catalog.json` is generated from OpenRig's effect catalog by a test that fails when the file
 is stale, so the two can't drift. A controller that meets a category or model it
@@ -480,6 +484,12 @@ host  F0 7D 4E 32 29 05 F7                                                SUBSCR
   editor roles; SET operations (`op = 1`) require the editor role (`ERROR` code 2 otherwise). Stored
   slots `>= 127` use the stateless `0x6A <lo7> <hi7>` envelope (editor role required) on send and append trailing
   `<slot_hi7>` on reply (`0x7F` unwrapped = live preset; `0x7F` with `hi7 = 0` = stored slot 127).
+- firmware v1.4.15 (still 1.0): `0x6B 0x09`, the footswitch options. A program change or a value sent
+  by a controller plays without a click: presets cross over, knobs glide for about 20 ms. The pedal's
+  own MIDI mappings can move a block's settings besides its four knobs (MIDI map action 28,
+  `MM_ACT_SET_FX_EXTRA`: `arg0` = block, `arg1` = 0-3 the type's own extra settings, 4 Output Level,
+  5 Wet Low Cut, 6 Wet High Cut, 7 Ducking, 8 Freeze Motion, 9 Shimmer Interval; ignored when the type
+  has no such setting). Nothing new for controllers to send.
 
 ## 5. v1.6 Multiplexed Channel (`0x6B` -> `0x53`)
 
@@ -495,6 +505,8 @@ All messages use the standard header `F0 7D 4E 32 6B <sub> ... F7` and reply wit
 | `0x05` | Footswitch Mode Order & Mask (global) | `<op 0=get\|1=set> [<mask 1..0x1F> <ord0..ord4>]` | `<mask> <ord0..ord4>` |
 | `0x06` | Footswitch Hold Action & Arg (global) | `<op 0=get\|1=set> [<action 0..7> <arg0 0..127>]` | `<action> <arg0>` |
 | `0x07` | Bulk GET all v1.6 preset extras | `<slot\|0x7F>` | `<slot_lo7> <flags_lo7> <flags_hi7> <looper_pos> <14 x fx_out_vol> <56 B fx_ext_p[14][4]> [<slot_hi7>]` |
+| `0x08` | Envelope trigger (firmware v1.4.4) | `<op 0=get\|1=set> <slot\|0x7F> [<11 B env_trig_cfg_t>]` | `<slot_lo7> <11 B env_trig_cfg_t> [<slot_hi7>]` |
+| `0x09` | Footswitch options (global, firmware v1.4.15) | `<op 0=get\|1=set> [<trigger 0..2> <active 0..2> <cycle 0..15>]` | `<trigger> <active> <cycle>` |
 
 Flag bits (`preset_v2_flags`):
 - `0x01`: `PRESET_V2_FLAG_LOG_MIX` (audio log wet mix taper on Delay/Reverb/Plate)
@@ -505,6 +517,18 @@ Flag bits (`preset_v2_flags`):
   `FX_TONE_FLAG_KILL_DRY`, `1`=explicit OFF, `2`=explicit ON).
 - `fx_ext_p[blk][1]` on `FX_REVERB` Spring (`v1.4.8`, `#76`): surf drip intensity (`0`=default 75%,
   `1..127`=0..100%).
+- `fx_ext_p[blk][1..3]` on the Twin Echo (Delay type 8, `v1.4.16`): `[1]` Mod Rate (`0`=default 0.5 Hz,
+  `1..127`=0.1..10 Hz), `[2]` Saturation (`0`=default 30%, `1..127`=0..100%), `[3]` Spacing, the first echo's
+  place in the second's time (`0`=3/4, `1`=2/3, `2`=1/2, `3`=0.62; anything higher plays 3/4).
+
+Footswitch options (`0x09`); older firmware answers `ERROR` code 1 (unknown command):
+- `trigger`: `0`=when a footswitch is let go, `1`=on press, after the 40 ms in which A+B or B+C can still come
+  together (TONEX Pedal; on a ToneX One the same as `2`), `2`=on press, at once. With `1` and `2` the hold
+  actions are off, but for the Looper's.
+- `active` (TONEX Pedal), what the switch of the preset that plays does: `0`=bypass on/off, `1`=nothing (it only
+  ends a bypass), `2`=play the saved preset again, unsaved edits gone.
+- `cycle`, what Extended Cycle steps through on a ToneX One: `0`=its list, `1` (or `15`)=the filled presets of the
+  bank of 15 that plays, `2..14`=those in the first 2..14 slots of that bank.
 
 Hold actions (`0x06`): `0`=Tuner (3 s), `1`=Bypass (3 s), `2`=Clear Looper (3 s), `3`=Freeze
 momentary (>=250 ms), `4`=Tap Tempo (>=250 ms), `5`=Toggle Block (`arg0` = `0..13`, >=250 ms),

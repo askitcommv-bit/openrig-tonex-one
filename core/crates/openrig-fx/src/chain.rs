@@ -104,6 +104,9 @@ pub struct ChainBlock {
     /// 4-Tap Delay per-tap times, feedback shares, pans and levels (`None` = the original taps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtap: Option<crate::dsp::delay::MtapUnit>,
+    /// Twin Echo Mod Rate, Saturation and Spacing (`None` = its defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twin: Option<crate::dsp::twin::TwinCfg>,
     /// Tempo sync of the model's tempo knob: a note value id (`"1/8d"`), `None` = free.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<String>,
@@ -133,6 +136,7 @@ impl ChainBlock {
             eq: None,
             eq_cut: None,
             mtap: None,
+            twin: None,
             sync: None,
             cab_mic: None,
             assets: Vec::new(),

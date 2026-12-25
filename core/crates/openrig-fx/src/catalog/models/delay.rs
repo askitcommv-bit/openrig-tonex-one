@@ -28,7 +28,7 @@ const fn delay(sub: u8, id: &'static str, name: &'static str, short: &'static st
     ModelSpec::new(Family::Delay, sub, id, name, short, blurb, [TIME, FEEDBACK, MIX, p3]).extras(EXTRAS)
 }
 
-const MODELS: [ModelSpec; 8] = [
+const MODELS: [ModelSpec; 9] = [
     delay(
         0,
         "delay.tape",
@@ -103,6 +103,17 @@ const MODELS: [ModelSpec; 8] = [
     .extras(EXTRAS)
     .defaults([68, 30, 70, 90])
     .presets(&[preset("Backwards Swell", [68, 30, 70, 90])]),
+    delay(
+        8,
+        "delay.twin",
+        "Twin Echo",
+        "Twin Echo",
+        "Two echoes in a row, the second repeating the first: a few notes bloom into a pattern as dense as a reverb.",
+        p("Mod Depth", "Mod", KNOB),
+    )
+    .extras(Extras { ui: &[UiExtra::TwinEcho], ..EXTRAS })
+    .defaults([52, 58, 52, 40])
+    .presets(&[preset("Blooming Lead", [52, 64, 58, 48])]),
 ];
 
 pub(super) const FAMILY: FamilySpec =

@@ -8,7 +8,7 @@ use eframe::egui::{self, RichText};
 use openrig_fx::catalog::{self, ModelSpec};
 
 /// Families with at most this many models pick them with chips, larger ones with a list.
-const CHIP_MAX: usize = 8;
+const CHIP_MAX: usize = 9;
 
 /// The effect type ComboBox (header).
 pub(crate) fn type_combo(card: &mut Card, ui: &mut egui::Ui) {

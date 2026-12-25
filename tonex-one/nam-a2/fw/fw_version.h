@@ -6,12 +6,12 @@
 
 #define FW_VERSION_MAJOR 1u
 #define FW_VERSION_MINOR 4u
-#define FW_VERSION_PATCH 14u
+#define FW_VERSION_PATCH 16u
 
 /* A board's own test build (PING byte 24): the full-size TONEX Pedal's pre-releases were
  * "v1.3.74-pedal.1" .. "pedal.9". 0 = a release build, as v1.3.75 is on both pedals (it reports a
  * higher version than every pedal.N, so their apps offer it as an update). Count up again from the
- * last one used (9 on the TONEX Pedal, 8 on the ToneX One) for a new test build; never reuse one. */
+ * last one used (10 on the TONEX Pedal, 23 on the ToneX One) for a new test build; never reuse one. */
 #define FW_BOARD_BUILD 0u
 
 #endif

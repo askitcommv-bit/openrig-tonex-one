@@ -9,7 +9,7 @@ use crate::math::Buf;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FxBlock {
     pub enabled: bool,
-    /// Sub-model 0..7 within the family (amp sims and cabs: the model number).
+    /// Sub-model 0..7 within the family, 8 the Delay's ninth (amp sims and cabs: the model number).
     pub sub: u8,
     pub p: [u8; 4],
 }

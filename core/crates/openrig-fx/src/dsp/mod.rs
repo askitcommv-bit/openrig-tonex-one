@@ -16,6 +16,7 @@ pub mod mod2;
 pub mod pitch;
 pub mod plate;
 pub mod delay;
+pub mod twin;
 pub mod reverb;
 pub mod acoustic;
 pub mod freeze;

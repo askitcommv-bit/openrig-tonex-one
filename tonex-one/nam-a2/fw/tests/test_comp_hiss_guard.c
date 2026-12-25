@@ -15,6 +15,9 @@
 #include "../fx.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
+int cold_code_ready(void) { return 0; } /* no cold image on the PC: fx.c leaves fx_v16 alone */
 
 int g_ext_itcm = 0;
 int sdram_ok(void) { return 0; }
@@ -33,6 +36,7 @@ static int g_failed;
 static float amp_db(double db) { return (float)pow(10.0, db / 20.0); }
 
 static double measure_comp_gain_db(uint8_t model, const uint8_t p[4], uint8_t hiss_guard, double in_db) {
+    const float k[4] = { p[0], p[1], p[2], p[3] };
     comp_state_t st;
     comp_reset(&st);
     float amp = amp_db(in_db);
@@ -45,7 +49,7 @@ static double measure_comp_gain_db(uint8_t model, const uint8_t p[4], uint8_t hi
             l[i] = r[i] = x;
             if (blk >= 450) in_e += (double)x * (double)x;
         }
-        comp_process(&st, model, p, hiss_guard, l, r);
+        comp_process(&st, model, k, hiss_guard, l, r);
         if (blk >= 450) {
             for (int i = 0; i < (int)COMP_BLOCK; i++) {
                 CHECK(isfinite(l[i]) && isfinite(r[i]), "non-finite sample");
@@ -75,7 +79,7 @@ static double measure_fx_comp_gain_db(uint8_t model, const uint8_t p[4], uint8_t
             l[i] = r[i] = x;
             if (blk >= 450) in_e += (double)x * (double)x;
         }
-        fx_process_comp(fx_slot_index(FX_COMP), l, r, &b);
+        fx_process_comp(fx_slot_index(FX_COMP), l, r, still(&b));
         if (blk >= 450) {
             for (int i = 0; i < 48; i++) out_e += (double)l[i] * (double)l[i];
         }

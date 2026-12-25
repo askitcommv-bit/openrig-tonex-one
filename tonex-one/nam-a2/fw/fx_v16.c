@@ -180,6 +180,14 @@ COLD_RODATA static const uint32_t k_lfr_dlen_l[4] = {
  * State structs (allocated in SDRAM)
  * ------------------------------------------------------------------------- */
 
+/* A setting that can't slide to its next value (another mode, another place to read a delay line) goes over in
+ * V16_OVER samples: `at` plays and `to` takes its place. A value that comes meanwhile waits its turn. */
+typedef struct {
+    uint8_t  at, to;
+    uint8_t  on;   /* it has played: the first value is just there */
+    uint16_t left; /* samples to go */
+} v16_over_t;
+
 typedef struct {
     float    phase;
     uint32_t phase_u32;
@@ -204,6 +212,7 @@ typedef struct {
     float    wow_ph, flt_ph;
     float    wow_d_sm, flt_d_sm;
     float    gate_env;
+    v16_over_t voice;
     uint32_t wr;
     uint32_t rng;
     int16_t  buf_l[V16_TAPE_LEN];
@@ -223,6 +232,7 @@ typedef struct {
     uint32_t rng;
     uint16_t sputter_cnt;
     uint8_t  above_trig;
+    v16_over_t mode;
 } v16_sag_st_t;
 
 typedef struct {
@@ -243,6 +253,10 @@ typedef struct {
     float    dir;
     uint8_t  latched;
     uint8_t  prev_trig;
+    uint8_t  frozen;
+    uint16_t seam;     /* samples recorded since it last stood still, up to V16_GRAB_SEAM */
+    uint16_t hop;      /* Scrub jumped or turned round: samples until only the new way sounds */
+    float    from, from_dir; /* where it was, going on as before */
     uint32_t rng;
     int16_t  buf_l[V16_GRAB_LEN];
     int16_t  buf_r[V16_GRAB_LEN];
@@ -255,6 +269,7 @@ typedef struct {
     float    damp_l[4], damp_r[4];
     float    dc_xl, dc_yl, dc_xr, dc_yr;
     float    lfo_ph;
+    v16_over_t big;
     int16_t  ap0_l[V16_GAL_AP0], ap0_r[V16_GAL_AP0];
     int16_t  ap1_l[V16_GAL_AP1], ap1_r[V16_GAL_AP1];
     int16_t  ap2_l[V16_GAL_AP2], ap2_r[V16_GAL_AP2];
@@ -310,6 +325,7 @@ typedef struct {
     float    lfo_ph;
     float    sr_ph;
     float    hold_l, hold_r;
+    v16_over_t pre;
     int16_t  pd_l[V16_LFR_PD_LEN], pd_r[V16_LFR_PD_LEN];
     int16_t  ap0_l[V16_LFR_AP0],   ap0_r[V16_LFR_AP0];
     int16_t  ap1_l[V16_LFR_AP1],   ap1_r[V16_LFR_AP1];
@@ -324,6 +340,8 @@ typedef struct {
     float    lp_l[V16_RES_STRINGS];
     float    lp_r[V16_RES_STRINGS];
     float    dc_xl, dc_yl, dc_xr, dc_yr;
+    float    ring;        /* 1: the strings ring freely, 0: muted, the moment they get another tuning */
+    uint8_t  note, chord; /* what they are tuned to */
     int16_t  buf_l[V16_RES_STRINGS][V16_RES_MAX_LEN];
     int16_t  buf_r[V16_RES_STRINGS][V16_RES_MAX_LEN];
 } v16_res_st_t;
@@ -335,6 +353,7 @@ typedef struct {
     float    svf_lp_r, svf_bp_r;
     float    dc_in_xl, dc_in_yl, dc_in_xr, dc_in_yr;
     float    dc_out_xl, dc_out_yl, dc_out_xr, dc_out_yr;
+    v16_over_t mode;
     int16_t  buf_l[V16_FBL_LEN];
     int16_t  buf_r[V16_FBL_LEN];
 } v16_fbl_st_t;
@@ -450,9 +469,9 @@ V16_INLINE float v16_dc(float x, float *zx, float *zy) {
     return y;
 }
 
-V16_INLINE float v16_mix_gain(uint8_t cc, uint16_t flags) {
-    if (flags & V16_LOG_MIX_BIT) return fx_curve_time_mix_log(cc);
-    return (float)(cc & 0x7Fu) * (1.0f / 127.0f);
+V16_INLINE float v16_mix_gain(float k, uint16_t flags) {
+    if (flags & V16_LOG_MIX_BIT) return fx_curve_time_mix_log(k);
+    return k * (1.0f / 127.0f);
 }
 
 /* Conditional-wrap linear ring read (no integer division / modulo). */
@@ -494,6 +513,34 @@ V16_INLINE float v16_allpass_step(int16_t *buf, uint32_t len, uint32_t *pos, flo
     if (p >= len) p = 0u;
     *pos = p;
     return v16_san(y);
+}
+
+#define V16_OVER 480u /* 10 ms, a whole number of audio blocks */
+
+/* One audio block of `s` on its way to `want`. While it goes over (returns 1), w is the share of s->to. */
+V16_INLINE int v16_go_over(v16_over_t *s, uint8_t want, float w[DSP_BLOCK_SIZE]) {
+    if (!s->on) {
+        s->on = 1u;
+        s->to = want;
+        s->left = 0u;
+    }
+    if (s->left == 0u) {
+        s->at = s->to;
+        if (s->at == want) return 0;
+        s->to = want;
+        s->left = V16_OVER;
+    }
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        const float t = (float)(V16_OVER - s->left + (uint32_t)i + 1u) * (1.0f / (float)V16_OVER);
+        w[i] = t * t * (3.0f - 2.0f * t);
+    }
+    s->left = (uint16_t)(s->left - (uint16_t)DSP_BLOCK_SIZE);
+    return 1;
+}
+_Static_assert(V16_OVER % DSP_BLOCK_SIZE == 0u, "v16_go_over ends with an audio block");
+
+V16_INLINE float v16_between(float a, float b, float w) {
+    return a + (b - a) * w;
 }
 
 V16_INLINE int v16_slot_ok(int sidx) {
@@ -818,13 +865,13 @@ COLD_TEXT void fx_v16_set_preset_flags(uint16_t flags) {
  *    p0=Rate (0.5..12.0 Hz quarter-note), p1=Depth, p2=Mix,
  *    p3=Pattern(0..15), ext[0]=Attack/Duty Shape
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SLICER);
     v16_slicer_st_t *st = &g_v16->slicer[sidx];
-    float hz = fx_curve_mod2_hz(FX_MOD2_SLICER, b->p[0]); /* 0.5..12.0 Hz */
-    float depth = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
-    float mix   = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
+    float hz = fx_curve_mod2_hz(FX_MOD2_SLICER, b->k[0]); /* 0.5..12.0 Hz */
+    float depth = b->k[1] * (1.0f / 127.0f);
+    float mix   = b->k[2] * (1.0f / 127.0f);
     uint8_t pat = (uint8_t)(((uint32_t)(b->p[3] & 0x7Fu) * 15u + 63u) / 127u);
     if (pat > 15u) pat = 15u;
     uint8_t shape_cc = g_v16->ext_p[sidx][0];
@@ -868,23 +915,23 @@ COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_BLOCK_SIZE], float r[
  * 2. Bitcrusher (FXCAT_DRIVE2, sub 3)
  *    p0=Bit Depth, p1=Sample Rate, p2=Mix, p3=Post LPF, ext[0]=Clock Jitter
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_bitcrusher(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_bitcrusher(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_BITCRUSH);
     v16_bitcrush_st_t *st = &g_v16->bitcrush[sidx];
-    float bits_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float bits_n = b->k[0] * (1.0f / 127.0f);
     float bits   = 16.0f - bits_n * 14.0f;
     float levels = v16_exp2(bits - 1.0f);
     if (levels < 1.0f) levels = 1.0f;
     float inv_levels = 1.0f / levels;
 
-    float sr_n = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float sr_n = b->k[1] * (1.0f / 127.0f);
     float target_sr = 48000.0f * v16_exp2(-sr_n * 6.32f);
     if (target_sr < 600.0f) target_sr = 600.0f;
     float base_inc = target_sr * V16_INV_SR;
 
-    float mix = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
-    float fc_n = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    float mix = b->k[2] * (1.0f / 127.0f);
+    float fc_n = b->k[3] * (1.0f / 127.0f);
     float fc_hz = 600.0f * v16_exp2(fc_n * 4.737f);
     float lp_c = v16_clamp(V16_TWO_PI * fc_hz * V16_INV_SR, 0.01f, 0.85f);
     float jitter = (float)(g_v16->ext_p[sidx][0] & 0x7Fu) * (1.0f / 127.0f);
@@ -928,29 +975,53 @@ COLD_TEXT void fx_v16_process_bitcrusher(int sidx, float l[DSP_BLOCK_SIZE], floa
  *    p0=Drive/Saturation, p1=Wow/Flutter, p2=HF Rolloff, p3=Mix,
  *    ext[0]=Hiss/Crackle, ext[1]=Voicing (0=Studio, 1=Cassette, 2=VHS)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+typedef struct {
+    float drive, bump, slew, hf_c, wow, flutter;
+} v16_tape_voice_t;
+
+COLD_TEXT static v16_tape_voice_t v16_tape_voice(uint8_t voice, float drv_n, float wf_n, float hf_n) {
+    v16_tape_voice_t v;
+    v.drive = 1.0f + drv_n * ((voice == 0u) ? 2.4f : (voice == 1u) ? 3.5f : 4.6f);
+    v.bump = (voice == 0u) ? 0.14f : (voice == 1u) ? 0.22f : 0.28f;
+    v.slew = (voice == 0u) ? (0.80f - drv_n * 0.45f)
+           : (voice == 1u) ? (0.55f - drv_n * 0.32f)
+           : (0.40f - drv_n * 0.24f);
+    const float hf_hz = (voice == 0u) ? (4500.0f + hf_n * 11500.0f)
+                      : (voice == 1u) ? (2600.0f + hf_n * 8400.0f)
+                      : (1600.0f + hf_n * 5400.0f);
+    v.hf_c = v16_clamp(V16_TWO_PI * hf_hz * V16_INV_SR, 0.05f, 0.85f);
+    v.wow = wf_n * ((voice == 0u) ? 14.0f : (voice == 1u) ? 32.0f : 56.0f);
+    v.flutter = wf_n * ((voice == 0u) ? 4.5f  : (voice == 1u) ? 11.0f : 22.0f);
+    return v;
+}
+
+COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_TAPE);
     v16_tape_st_t *st = &g_v16->tape[sidx];
-    float drv_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
-    float wf_n  = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
-    float hf_n  = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
-    float mix   = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    float drv_n = b->k[0] * (1.0f / 127.0f);
+    float wf_n  = b->k[1] * (1.0f / 127.0f);
+    float hf_n  = b->k[2] * (1.0f / 127.0f);
+    float mix   = b->k[3] * (1.0f / 127.0f);
     float hiss_n = (float)(g_v16->ext_p[sidx][0] & 0x7Fu) * (1.0f / 127.0f);
     uint8_t voice = g_v16->ext_p[sidx][1];
     if (voice > 2u) voice = 0u;
 
-    float drive = 1.0f + drv_n * ((voice == 0u) ? 2.4f : (voice == 1u) ? 3.5f : 4.6f);
-    float head_bump_amt = (voice == 0u) ? 0.14f : (voice == 1u) ? 0.22f : 0.28f;
-    float max_slew = (voice == 0u) ? (0.80f - drv_n * 0.45f)
-                   : (voice == 1u) ? (0.55f - drv_n * 0.32f)
-                   : (0.40f - drv_n * 0.24f);
-    float hf_hz = (voice == 0u) ? (4500.0f + hf_n * 11500.0f)
-                : (voice == 1u) ? (2600.0f + hf_n * 8400.0f)
-                : (1600.0f + hf_n * 5400.0f);
-    float hf_c = v16_clamp(V16_TWO_PI * hf_hz * V16_INV_SR, 0.05f, 0.85f);
-    float wow_depth = wf_n * ((voice == 0u) ? 14.0f : (voice == 1u) ? 32.0f : 56.0f);
-    float flt_depth = wf_n * ((voice == 0u) ? 4.5f  : (voice == 1u) ? 11.0f : 22.0f);
+    float w[DSP_BLOCK_SIZE];
+    const int going = v16_go_over(&st->voice, voice, w);
+    v16_tape_voice_t v = v16_tape_voice(st->voice.at, drv_n, wf_n, hf_n);
+    if (going) {
+        const v16_tape_voice_t to = v16_tape_voice(st->voice.to, drv_n, wf_n, hf_n);
+        const float share = w[DSP_BLOCK_SIZE - 1];
+        v.drive   = v16_between(v.drive, to.drive, share);
+        v.bump    = v16_between(v.bump, to.bump, share);
+        v.slew    = v16_between(v.slew, to.slew, share);
+        v.hf_c    = v16_between(v.hf_c, to.hf_c, share);
+        v.wow     = v16_between(v.wow, to.wow, share);
+        v.flutter = v16_between(v.flutter, to.flutter, share);
+    }
+    const float drive = v.drive, head_bump_amt = v.bump, max_slew = v.slew, hf_c = v.hf_c;
+    const float wow_depth = v.wow, flt_depth = v.flutter;
     float wow_d_sm  = (st->wow_d_sm >= 0.0f && st->wow_d_sm <= 64.0f) ? st->wow_d_sm : 0.0f;
     float flt_d_sm  = (st->flt_d_sm >= 0.0f && st->flt_d_sm <= 32.0f) ? st->flt_d_sm : 0.0f;
     float wow_inc = 0.6f * V16_INV_SR;
@@ -1037,20 +1108,24 @@ COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DS
  * 4. Voltage Sag / Env Follower (FXCAT_DRIVE2, sub 5)
  *    p0=Trigger, p1=Sag Amount, p2=Recovery (10..800 ms exp), p3=Mix,
  *    ext[0]: 0=Voltage Sag, 1=Env Filter, 2=Blowup Fuzz/Gate
+ *    Another mode: down to the dry sound, over, and back up.
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SAG);
     v16_sag_st_t *st = &g_v16->sag[sidx];
-    float trig_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float trig_n = b->k[0] * (1.0f / 127.0f);
     float trig   = 0.02f + trig_n * 0.60f;
-    float sag_amt = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
-    float rec_t  = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
+    float sag_amt = b->k[1] * (1.0f / 127.0f);
+    float rec_t  = b->k[2] * (1.0f / 127.0f);
     float rec_ms = 10.0f * v16_exp2(6.3219f * rec_t); /* 10..800 ms exp */
     float rec_c  = v16_coef_ms(rec_ms);
-    float mix    = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    float mix    = b->k[3] * (1.0f / 127.0f);
     uint8_t mode = g_v16->ext_p[sidx][0];
     if (mode > 2u) mode = 0u;
+    float w[DSP_BLOCK_SIZE];
+    const int going = v16_go_over(&st->mode, mode, w);
+    mode = st->mode.at;
     uint8_t col_cc = g_v16->ext_p[sidx][1] & 0x7Fu;
     float collapse = (col_cc == 0u) ? 0.60f : ((float)(col_cc - 1u) * (1.0f / 126.0f));
     uint8_t chaos_cc = g_v16->ext_p[sidx][2] & 0x7Fu;
@@ -1118,6 +1193,12 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
         }
 
         float yl = xl, yr = xr;
+        float wet = mix;
+        if (going) {
+            const float g = 1.0f - 2.0f * w[i];
+            wet = mix * g * g;
+            if (g <= 0.0f) mode = st->mode.to;
+        }
         if (mode == 0u) {
             float bias = (1.0f - vr) * 0.18f * sag_amt;
             float head = 0.15f + 0.85f * vr;
@@ -1165,8 +1246,8 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
             yl = v16_dc(yl, &st->dc_x_l, &st->dc_y_l);
             yr = v16_dc(yr, &st->dc_x_r, &st->dc_y_r);
         }
-        l[i] = xl * (1.0f - mix) + v16_clamp(yl, -1.5f, 1.5f) * mix;
-        r[i] = xr * (1.0f - mix) + v16_clamp(yr, -1.5f, 1.5f) * mix;
+        l[i] = xl * (1.0f - wet) + v16_clamp(yl, -1.5f, 1.5f) * wet;
+        r[i] = xr * (1.0f - wet) + v16_clamp(yr, -1.5f, 1.5f) * wet;
     }
     st->env = env;
     st->v_rail = vr;
@@ -1183,17 +1264,17 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
  *    p0=Sensitivity, p1=Attack (20..2000 ms exp), p2=Tone LPF, p3=Mix,
  *    ext[0]=Curve (0=Violin Exp, 1=Linear, 2=S-Curve)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_auto_swell(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_auto_swell(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SWELL);
     v16_swell_st_t *st = &g_v16->swell[sidx];
-    float sens = 0.01f + (1.0f - (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f)) * 0.25f;
-    float atk_t = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float sens = 0.01f + (1.0f - b->k[0] * (1.0f / 127.0f)) * 0.25f;
+    float atk_t = b->k[1] * (1.0f / 127.0f);
     float atk_ms = 20.0f * v16_exp2(6.6439f * atk_t); /* 20..2000 ms exp */
     float atk_inc = 1.0f / (atk_ms * 48.0f);
-    float tone_hz = 800.0f * v16_exp2(((float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f)) * 4.32f);
+    float tone_hz = 800.0f * v16_exp2((b->k[2] * (1.0f / 127.0f)) * 4.32f);
     float lp_c = v16_clamp(V16_TWO_PI * tone_hz * V16_INV_SR, 0.02f, 0.85f);
-    float mix = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    float mix = b->k[3] * (1.0f / 127.0f);
     uint8_t curve = g_v16->ext_p[sidx][0];
     if (curve > 2u) curve = 0u;
 
@@ -1239,21 +1320,59 @@ COLD_TEXT void fx_v16_process_auto_swell(int sidx, float l[DSP_BLOCK_SIZE], floa
  *    p0=Length(15..1000 ms exp), p1=Clock/Pitch(0.5x..2x), p2=Scrub/Slip,
  *    p3=Mix, ext[0]=Mode (0=Auto-Grab, 1=Continuous Slip, 2=Latch trig_held)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b, int trig_held) {
+/* Recording goes on after a stand-still: what was there and what comes don't fit together, and the loop would play
+ * that jump. The old end fades out and the new start fades in. */
+#define V16_GRAB_SEAM 144u /* 3 ms */
+V16_INLINE float v16_seam_gain(uint32_t n) {
+    const float t = (float)n * (1.0f / (float)V16_GRAB_SEAM);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+COLD_TEXT static void v16_grab_end_fade(v16_grab_st_t *st, uint32_t wr) {
+    for (uint32_t n = 0u; n < V16_GRAB_SEAM; n++) {
+        wr = wr ? wr - 1u : V16_GRAB_LEN - 1u;
+        const float g = v16_seam_gain(n);
+        st->buf_l[wr] = (int16_t)((float)st->buf_l[wr] * g);
+        st->buf_r[wr] = (int16_t)((float)st->buf_r[wr] * g);
+    }
+}
+
+/* One sample further round the loop; 1: it went past an end. */
+V16_INLINE int v16_grab_on(float *d, float step, float len) {
+    *d += step;
+    if (*d >= 0.0f && *d < len) return 0;
+    if (*d < 0.0f) *d += len;
+    if (*d >= len) *d -= len;
+    if (*d < 0.0f || *d >= len) *d = 0.0f;
+    return 1;
+}
+
+/* The loop at `d1`: two heads half a loop apart, each silent (triangle crossfade) where it goes past an end */
+V16_INLINE void v16_grab_heads(const v16_grab_st_t *st, uint32_t wr, float d1, float len, float inv_len, float *l, float *r) {
+    float d2 = d1 + 0.5f * len;
+    if (d2 >= len) d2 -= len;
+    const float t = d1 * inv_len;
+    const float w1 = (t < 0.5f) ? (t * 2.0f) : ((1.0f - t) * 2.0f);
+    const float w2 = 1.0f - w1;
+    *l = v16_read_ring_lin(st->buf_l, V16_GRAB_LEN, wr, d1) * w1 + v16_read_ring_lin(st->buf_l, V16_GRAB_LEN, wr, d2) * w2;
+    *r = v16_read_ring_lin(st->buf_r, V16_GRAB_LEN, wr, d1) * w1 + v16_read_ring_lin(st->buf_r, V16_GRAB_LEN, wr, d2) * w2;
+}
+
+COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int trig_held) {
     int inst = v16_pick_inst(V16_POOL_GRABBER, sidx);
     if (inst < 0 || !b) return;
     v16_grab_st_t *st = &g_v16->grab[inst];
-    float len_t = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float len_t = b->k[0] * (1.0f / 127.0f);
     float len_ms = 15.0f * v16_exp2(6.0589f * len_t); /* 15..1000 ms exp */
     uint32_t target_len = (uint32_t)(len_ms * 48.0f);
     if (target_len < 720u) target_len = 720u;
     if (target_len >= V16_GRAB_LEN) target_len = V16_GRAB_LEN - 2u;
     st->loop_len = target_len;
 
-    float pitch_n = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float pitch_n = b->k[1] * (1.0f / 127.0f);
     float rate = v16_exp2((pitch_n - 0.5f) * 2.0f); /* 0.5x .. 2.0x */
-    float scrub = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
-    float mix = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    float scrub = b->k[2] * (1.0f / 127.0f);
+    float mix = b->k[3] * (1.0f / 127.0f);
     uint8_t mode = g_v16->ext_p[sidx][0];
     if (mode > 2u) mode = 0u;
 
@@ -1266,7 +1385,6 @@ COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r
     uint32_t wr = st->wr;
     float d1 = st->d1;
     float len_f = (float)target_len;
-    float half_f = len_f * 0.5f;
     float inv_len = 1.0f / len_f;
     if (d1 >= len_f) d1 = 0.0f;
 
@@ -1295,38 +1413,48 @@ COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r
         prev_env += (env - prev_env) * 0.005f;
 
         if (!freeze_rec) {
-            st->buf_l[wr] = v16_f2q15(xl);
-            st->buf_r[wr] = v16_f2q15(xr);
+            if (st->frozen) {
+                v16_grab_end_fade(st, wr);
+                st->seam = 0u;
+            }
+            float g = 1.0f;
+            if (st->seam < V16_GRAB_SEAM) g = v16_seam_gain(st->seam++);
+            st->buf_l[wr] = v16_f2q15(xl * g);
+            st->buf_r[wr] = v16_f2q15(xr * g);
             wr++;
             if (wr >= V16_GRAB_LEN) wr = 0u;
         }
+        st->frozen = (uint8_t)freeze_rec;
 
         /* Explicit delay d1 behind wr:
          * read_idx = wr - 1 - d1 advances by +(rate * dir) per sample!
          *   freeze_rec == 0: d1_inc = 1.0 - rate * dir (live slip / forward delay)
          *   freeze_rec == 1: d1_inc = 0.0 - rate * dir (forward loop when dir=+1) */
-        d1 += (freeze_rec ? 0.0f : 1.0f) - rate * dir;
-        if (d1 < 0.0f || d1 >= len_f) {
-            if (d1 < 0.0f) d1 += len_f;
-            if (d1 >= len_f) d1 -= len_f;
-            if (d1 < 0.0f || d1 >= len_f) d1 = 0.0f;
-            if (scrub > 0.25f) {
-                float rval = v16_noise(&rng) * 0.5f + 0.5f;
-                if (rval < scrub * 0.45f) dir = -dir;
-                if (rval > 1.0f - scrub * 0.5f) d1 = rval * (len_f - 2.0f);
-            }
+        const float rec = freeze_rec ? 0.0f : 1.0f;
+        if (st->hop) {
+            st->hop--;
+            (void)v16_grab_on(&st->from, rec - rate * st->from_dir, len_f);
         }
-        float d2 = d1 + half_f;
-        if (d2 >= len_f) d2 -= len_f;
-
-        /* Triangle crossfade: w1=0 at d1 wrap boundaries (0, len_f), w1=1 at midpoint */
-        float t = d1 * inv_len;
-        float w1 = (t < 0.5f) ? (t * 2.0f) : ((1.0f - t) * 2.0f);
-        float w2 = 1.0f - w1;
-        float wl = v16_read_ring_lin(st->buf_l, V16_GRAB_LEN, wr, d1) * w1
-                 + v16_read_ring_lin(st->buf_l, V16_GRAB_LEN, wr, d2) * w2;
-        float wr_s = v16_read_ring_lin(st->buf_r, V16_GRAB_LEN, wr, d1) * w1
-                   + v16_read_ring_lin(st->buf_r, V16_GRAB_LEN, wr, d2) * w2;
+        if (v16_grab_on(&d1, rec - rate * dir, len_f) && scrub > 0.25f && !st->hop) {
+            const float rval = v16_noise(&rng) * 0.5f + 0.5f;
+            const int turn = rval < scrub * 0.45f, jump = rval > 1.0f - scrub * 0.5f;
+            if (turn || jump) {
+                st->from = d1;
+                st->from_dir = dir;
+                st->hop = V16_GRAB_SEAM;
+            }
+            if (turn) dir = -dir;
+            if (jump) d1 = rval * (len_f - 2.0f);
+        }
+        float wl, wr_s;
+        v16_grab_heads(st, wr, d1, len_f, inv_len, &wl, &wr_s);
+        if (st->hop) {
+            float ol, or;
+            v16_grab_heads(st, wr, st->from, len_f, inv_len, &ol, &or);
+            const float g = v16_seam_gain(st->hop);
+            wl = v16_between(wl, ol, g);
+            wr_s = v16_between(wr_s, or, g);
+        }
 
         l[i] = xl * (1.0f - mix) + v16_clamp(wl, -1.5f, 1.5f) * mix;
         r[i] = xr * (1.0f - mix) + v16_clamp(wr_s, -1.5f, 1.5f) * mix;
@@ -1344,36 +1472,52 @@ COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r
  * 7. Airwindows Galactic-inspired Reverb (FXCAT_EXT, sub 1, MIT)
  *    p0=Replace/Decay, p1=Brightness (higher=brighter), p2=Detune/Vibrato,
  *    p3=Mix (log taper), ext[0]=Bigness/Size (0=default 64, 1..127 -> 0.45..1.0x)
+ *    Another size is another place to read the lines: a second read head fades in.
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+typedef struct {
+    float    vib; /* depth of the vibrato, in samples */
+    uint32_t tap_l[4], tap_r[4];
+} v16_gal_size_t;
+
+COLD_TEXT static v16_gal_size_t v16_gal_size(uint8_t cc, float det_n) {
+    v16_gal_size_t z;
+    const float big = (cc == 0u) ? (64.0f / 127.0f) : ((float)(cc & 0x7Fu) * (1.0f / 127.0f));
+    const float scale = 0.45f + big * 0.55f;
+    z.vib = det_n * 28.0f * (0.5f + big * 0.8f);
+    for (int k = 0; k < 4; k++) {
+        uint32_t tl = (uint32_t)((float)k_gal_dlen_l[k] * scale);
+        if (tl < 64u) tl = 64u;
+        if (tl > k_gal_dlen_l[k]) tl = k_gal_dlen_l[k];
+        z.tap_l[k] = tl;
+        z.tap_r[k] = tl + V16_GAL_R_OFF;
+    }
+    return z;
+}
+
+/* What went into a line of `len` `tap` samples ago; p is where it writes next */
+V16_INLINE float v16_line_ago(const int16_t *line, uint32_t len, uint32_t p, uint32_t tap) {
+    int32_t i = (int32_t)p - (int32_t)tap;
+    if (i < 0) i += (int32_t)len;
+    return v16_q152f(line[i]);
+}
+
+COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_GALACTIC, sidx);
     if (inst < 0 || !b) return;
     v16_gal_st_t *st = &g_v16->gal[inst];
-    float dec_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float dec_n = b->k[0] * (1.0f / 127.0f);
     float fb = 0.55f + dec_n * 0.41f;
     /* Higher p1 = brighter (higher LPF cutoff coefficient) */
-    float damp = 0.12f + ((float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f)) * 0.72f;
-    float det_n = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
-    float mix = v16_mix_gain(b->p[3], g_v16->preset_flags);
-    uint8_t big_cc = g_v16->ext_p[sidx][0];
-    float big = (big_cc == 0u) ? (64.0f / 127.0f) : ((float)(big_cc & 0x7Fu) * (1.0f / 127.0f));
-    float size_scale = 0.45f + big * 0.55f;
-    float vib_depth = det_n * 28.0f * (0.5f + big * 0.8f);
+    float damp = 0.12f + (b->k[1] * (1.0f / 127.0f)) * 0.72f;
+    float det_n = b->k[2] * (1.0f / 127.0f);
+    float mix = v16_mix_gain(b->k[3], g_v16->preset_flags);
+    float w[DSP_BLOCK_SIZE];
+    const int going = v16_go_over(&st->big, g_v16->ext_p[sidx][0], w);
+    const v16_gal_size_t at = v16_gal_size(st->big.at, det_n), to = v16_gal_size(st->big.to, det_n);
     float lfo_inc = (0.28f + det_n * 0.65f) * V16_INV_SR;
 
     int16_t *dl[4] = { st->d0_l, st->d1_l, st->d2_l, st->d3_l };
     int16_t *dr[4] = { st->d0_r, st->d1_r, st->d2_r, st->d3_r };
-    uint32_t tap_l[4], tap_r[4];
-    for (int k = 0; k < 4; k++) {
-        uint32_t tl = (uint32_t)((float)k_gal_dlen_l[k] * size_scale);
-        if (tl < 64u) tl = 64u;
-        if (tl > k_gal_dlen_l[k]) tl = k_gal_dlen_l[k];
-        tap_l[k] = tl;
-        uint32_t tr = tl + V16_GAL_R_OFF;
-        uint32_t max_r = k_gal_dlen_l[k] + V16_GAL_R_OFF;
-        if (tr > max_r) tr = max_r;
-        tap_r[k] = tr;
-    }
 
     uint32_t vib_p = st->vib_p;
     float lfo_ph = st->lfo_ph;
@@ -1399,12 +1543,12 @@ COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_BLOCK_SIZE], flo
         for (int k = 0; k < 4; k++) {
             uint32_t ll = k_gal_dlen_l[k];
             uint32_t lr = ll + V16_GAL_R_OFF;
-            int32_t rl = (int32_t)st->d_pl[k] - (int32_t)tap_l[k];
-            if (rl < 0) rl += (int32_t)ll;
-            int32_t rr = (int32_t)st->d_pr[k] - (int32_t)tap_r[k];
-            if (rr < 0) rr += (int32_t)lr;
-            float sl = v16_q152f(dl[k][rl]);
-            float sr = v16_q152f(dr[k][rr]);
+            float sl = v16_line_ago(dl[k], ll, st->d_pl[k], at.tap_l[k]);
+            float sr = v16_line_ago(dr[k], lr, st->d_pr[k], at.tap_r[k]);
+            if (going) {
+                sl = v16_between(sl, v16_line_ago(dl[k], ll, st->d_pl[k], to.tap_l[k]), w[i]);
+                sr = v16_between(sr, v16_line_ago(dr[k], lr, st->d_pr[k], to.tap_r[k]), w[i]);
+            }
             st->damp_l[k] += (sl - st->damp_l[k]) * damp;
             st->damp_r[k] += (sr - st->damp_r[k]) * damp;
             ol[k] = v16_san(st->damp_l[k]);
@@ -1437,6 +1581,7 @@ COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_BLOCK_SIZE], flo
         vib_p = (vib_p + 1u) & V16_GAL_VIB_MASK;
         lfo_ph += lfo_inc;
         if (lfo_ph >= 1.0f) lfo_ph -= 1.0f;
+        const float vib_depth = going ? v16_between(at.vib, to.vib, w[i]) : at.vib;
         float dl_v = 64.0f + vib_depth * v16_sin01(lfo_ph);
         float dr_v = 64.0f + vib_depth * v16_sin01(lfo_ph + 0.25f);
         wet_l = v16_read_ring_pow2_lin(st->vib_l, V16_GAL_VIB_MASK, vib_p, dl_v);
@@ -1456,14 +1601,14 @@ COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_BLOCK_SIZE], flo
  *    p0=Regen/Decay, p1=Tone/Distance (higher=brighter), p2=Atmosphere/Air,
  *    p3=Mix (log taper), ext[0]=Voicing (0=kCyberCity Neon Space, 1=kRockstar Airy Hall)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_CYBERCITY, sidx);
     if (inst < 0 || !b) return;
     v16_cyb_st_t *st = &g_v16->cyb[inst];
-    float reg_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
-    float tone_n = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
-    float air_n = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
-    float mix = v16_mix_gain(b->p[3], g_v16->preset_flags);
+    float reg_n = b->k[0] * (1.0f / 127.0f);
+    float tone_n = b->k[1] * (1.0f / 127.0f);
+    float air_n = b->k[2] * (1.0f / 127.0f);
+    float mix = v16_mix_gain(b->k[3], g_v16->preset_flags);
     uint8_t voice = g_v16->ext_p[sidx][0] ? 1u : 0u;
 
     float fb = (voice == 0u) ? (0.48f + reg_n * 0.44f) : (0.52f + reg_n * 0.42f);
@@ -1555,15 +1700,15 @@ COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_BLOCK_SIZE], fl
  *    ext[0]=Pitch Interval (0=0 st, 1..127 -> -12..+12 st centered at 64),
  *    ext[1]=Flutter/Degrad
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_LOFI_DLY, sidx);
     if (inst < 0 || !b) return;
     v16_lfd_st_t *st = &g_v16->lfd[inst];
-    float dly_ms = fx_curve_lofi_delay_ms(b->p[0] & 0x7Fu);
+    float dly_ms = fx_curve_lofi_delay_ms(b->k[0]);
     float target_dly = v16_clamp(dly_ms * 48.0f, 960.0f, (float)(V16_LFD_LEN - 4u));
-    float fb = ((float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f)) * 0.94f;
+    float fb = (b->k[1] * (1.0f / 127.0f)) * 0.94f;
     uint8_t mode_cc = b->p[2] & 0x7Fu;
-    float mix = v16_mix_gain(b->p[3], g_v16->preset_flags);
+    float mix = v16_mix_gain(b->k[3], g_v16->preset_flags);
     uint8_t intv_cc = g_v16->ext_p[sidx][0] & 0x7Fu;
     int semi = 0;
     if (intv_cc != 0u) {
@@ -1654,20 +1799,26 @@ COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], floa
 /* -------------------------------------------------------------------------
  * 10. Lo-Fi Reverb (FXCAT_EXT, sub 4)
  *     p0=Decay(0.4..10 s), p1=Warp/Flutter, p2=Crush/Grit, p3=Mix (log taper),
- *     ext[0]=Pre-delay (0..120 ms)
+ *     ext[0]=Pre-delay (0..120 ms); another one: a second read head fades in
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+V16_INLINE float v16_lfr_pre(uint8_t cc) {
+    const float ms = ((float)(cc & 0x7Fu) * (1.0f / 127.0f)) * 118.0f;
+    return v16_clamp(ms * 48.0f, 1.0f, (float)(V16_LFR_PD_LEN - 2u));
+}
+
+COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_LOFI_REV, sidx);
     if (inst < 0 || !b) return;
     v16_lfr_st_t *st = &g_v16->lfr[inst];
-    float dec_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float dec_n = b->k[0] * (1.0f / 127.0f);
     float t60_s = 0.4f + dec_n * 9.6f;
     float fb = v16_clamp(v16_exp2(-0.55985f / t60_s), 0.25f, 0.975f);
-    float warp = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
-    float crush = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
-    float mix = v16_mix_gain(b->p[3], g_v16->preset_flags);
-    float pd_ms = ((float)(g_v16->ext_p[sidx][0] & 0x7Fu) * (1.0f / 127.0f)) * 118.0f;
-    float pd_s = v16_clamp(pd_ms * 48.0f, 1.0f, (float)(V16_LFR_PD_LEN - 2u));
+    float warp = b->k[1] * (1.0f / 127.0f);
+    float crush = b->k[2] * (1.0f / 127.0f);
+    float mix = v16_mix_gain(b->k[3], g_v16->preset_flags);
+    float w[DSP_BLOCK_SIZE];
+    const int going = v16_go_over(&st->pre, g_v16->ext_p[sidx][0], w);
+    const float pd_s = v16_lfr_pre(st->pre.at), pd_to = v16_lfr_pre(st->pre.to);
     float damp = 0.72f - crush * 0.45f;
     float lfo_inc = (0.4f + warp * 2.4f) * V16_INV_SR;
     float sr_inc = 0.25f + (1.0f - crush) * 0.70f;
@@ -1685,6 +1836,10 @@ COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_BLOCK_SIZE], flo
         if (++pd_p >= V16_LFR_PD_LEN) pd_p = 0u;
         float pl = v16_read_ring_lin(st->pd_l, V16_LFR_PD_LEN, pd_p, pd_s);
         float pr = v16_read_ring_lin(st->pd_r, V16_LFR_PD_LEN, pd_p, pd_s);
+        if (going) {
+            pl = v16_between(pl, v16_read_ring_lin(st->pd_l, V16_LFR_PD_LEN, pd_p, pd_to), w[i]);
+            pr = v16_between(pr, v16_read_ring_lin(st->pd_r, V16_LFR_PD_LEN, pd_p, pd_to), w[i]);
+        }
 
         /* 2 input allpass diffusers with independent L/R positions */
         pl = v16_allpass_step(st->ap0_l, V16_LFR_AP0, &st->ap_pl[0], pl, 0.55f);
@@ -1749,23 +1904,41 @@ COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_BLOCK_SIZE], flo
  * 11. Sympathetic String Resonator (FXCAT_EXT, sub 5)
  *     p0=Decay, p1=Root Note (C2..B3), p2=Damping, p3=Mix,
  *     ext[0]=Chord Voicing (0..5)
+ *     Another root or chord: the strings are muted for V16_RES_MUTE_S, tuned, and let go again. Tuned
+ *     while they ring they would click, and the click would ring on.
  *     Inverted loop: outer s=0..5, inner i=0..47 for cache & register locality.
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+#define V16_RES_MUTE_S 0.006f
+
+COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_RESONATOR, sidx);
     if (inst < 0 || !b) return;
     v16_res_st_t *st = &g_v16->res[inst];
-    float dec_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float dec_n = b->k[0] * (1.0f / 127.0f);
     float fb = 0.75f + dec_n * 0.244f;
     if (fb > 0.995f) fb = 0.995f;
     uint32_t note = ((uint32_t)(b->p[1] & 0x7Fu) * 23u + 63u) / 127u;
     if (note > 23u) note = 23u;
-    float damp = 0.15f + (1.0f - (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f)) * 0.72f;
-    float mix = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    float damp = 0.15f + (1.0f - b->k[2] * (1.0f / 127.0f)) * 0.72f;
+    float mix = b->k[3] * (1.0f / 127.0f);
     uint8_t chord = g_v16->ext_p[sidx][0];
     if (chord > 5u) chord = 0u;
 
-    float base_hz = k_res_root_hz[note];
+    float ring = v16_clamp(st->ring, 0.0f, 1.0f);
+    if (ring == 0.0f) {
+        st->note = (uint8_t)note;
+        st->chord = chord;
+    }
+    int retune = st->note != note || st->chord != chord;
+    const float step = (retune ? -1.0f : 1.0f) / (V16_RES_MUTE_S * V16_SR);
+    float g[DSP_BLOCK_SIZE]; /* an S-curve: no corner to hear */
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        ring = v16_clamp(ring + step, 0.0f, 1.0f);
+        g[i] = ring * ring * (3.0f - 2.0f * ring);
+    }
+    st->ring = ring;
+
+    float base_hz = k_res_root_hz[st->note];
     float sum_l[DSP_BLOCK_SIZE], sum_r[DSP_BLOCK_SIZE];
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         sum_l[i] = 0.0f;
@@ -1773,7 +1946,7 @@ COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float
     }
 
     for (int s = 0; s < V16_RES_STRINGS; s++) {
-        float freq = base_hz * v16_exp2((float)k_res_chords[chord][s] * (1.0f / 12.0f));
+        float freq = base_hz * v16_exp2((float)k_res_chords[st->chord][s] * (1.0f / 12.0f));
         float dly = v16_clamp(V16_SR / freq, 8.0f, (float)(V16_RES_MAX_LEN - 4u));
         uint32_t id_s = (uint32_t)dly;
         float frac_s = dly - (float)id_s;
@@ -1792,8 +1965,8 @@ COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float
             float sl1 = v16_q152f(bl[i1]);
             float sr0 = v16_q152f(br[i0]);
             float sr1 = v16_q152f(br[i1]);
-            float dl = sl0 + (sl1 - sl0) * frac_s;
-            float dr = sr0 + (sr1 - sr0) * frac_s;
+            float dl = (sl0 + (sl1 - sl0) * frac_s) * g[i];
+            float dr = (sr0 + (sr1 - sr0) * frac_s) * g[i];
             lp_l += (dl - lp_l) * damp;
             lp_r += (dr - lp_r) * damp;
             bl[wr] = v16_f2q15(v16_tanh(xl * 0.18f + lp_l * fb));
@@ -1824,31 +1997,51 @@ COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float
  *     Mandatory safety chain inside loop AND at output:
  *       DC blocker (0.995) + rational tanh + hard clamp [-0.95, +0.95] + NaN guard
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+typedef struct {
+    float q, drv, pol, bp; /* resonance, drive, polarity and how much of the band-pass goes round */
+} v16_fbl_mode_t;
+
+COLD_TEXT static v16_fbl_mode_t v16_fbl_mode(uint8_t mode, float flt_n) {
+    v16_fbl_mode_t m;
+    m.q   = (mode == 2u) ? 0.25f : 0.65f;
+    m.drv = 1.0f + flt_n * ((mode == 2u) ? 2.5f : 1.5f);
+    m.pol = (mode == 1u) ? -1.0f : 1.0f;
+    m.bp  = (mode == 2u) ? 0.35f : 0.0f;
+    return m;
+}
+
+COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_FB_LOOPER, sidx);
     if (inst < 0 || !b) return;
     v16_fbl_st_t *st = &g_v16->fbl[inst];
-    float fb_n = (float)(b->p[0] & 0x7Fu) * (1.0f / 127.0f);
+    float fb_n = b->k[0] * (1.0f / 127.0f);
     float fb = fb_n * 0.99f;
-    float t_n = (float)(b->p[1] & 0x7Fu) * (1.0f / 127.0f);
+    float t_n = b->k[1] * (1.0f / 127.0f);
     float len_ms = 2.0f * v16_exp2(t_n * 7.965f);
     float target_len = v16_clamp(len_ms * 48.0f, 96.0f, (float)(V16_FBL_LEN - 4u));
-    float flt_n = (float)(b->p[2] & 0x7Fu) * (1.0f / 127.0f);
-    float mix = (float)(b->p[3] & 0x7Fu) * (1.0f / 127.0f);
+    float flt_n = b->k[2] * (1.0f / 127.0f);
+    float mix = b->k[3] * (1.0f / 127.0f);
     uint8_t mode = g_v16->ext_p[sidx][0];
     if (mode > 2u) mode = 0u;
 
     float fc_hz = 250.0f * v16_exp2(flt_n * 4.9f);
     float f = v16_clamp(V16_TWO_PI * fc_hz * V16_INV_SR, 0.02f, 0.55f);
-    float q = (mode == 2u) ? 0.25f : 0.65f;
-    float drv = 1.0f + flt_n * ((mode == 2u) ? 2.5f : 1.5f);
-    float pol = (mode == 1u) ? -1.0f : 1.0f;
+    float w[DSP_BLOCK_SIZE];
+    const int going = v16_go_over(&st->mode, mode, w);
+    const v16_fbl_mode_t at = v16_fbl_mode(st->mode.at, flt_n), to = v16_fbl_mode(st->mode.to, flt_n);
+    float q = at.q, drv = at.drv, pol = at.pol, bp = at.bp;
 
     uint32_t wr = st->wr;
     float sl = v16_san(st->smooth_len);
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float xl = v16_san(l[i]);
         float xr = v16_san(r[i]);
+        if (going) {
+            q   = v16_between(at.q, to.q, w[i]);
+            drv = v16_between(at.drv, to.drv, w[i]);
+            pol = v16_between(at.pol, to.pol, w[i]);
+            bp  = v16_between(at.bp, to.bp, w[i]);
+        }
         sl += (target_len - sl) * 0.004f;
         float rd_l = v16_read_ring_lin(st->buf_l, V16_FBL_LEN, wr, sl);
         float rd_r = v16_read_ring_lin(st->buf_r, V16_FBL_LEN, wr, sl);
@@ -1863,8 +2056,8 @@ COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float
         st->svf_bp_r = v16_san(st->svf_bp_r + f * hpr);
         st->svf_lp_r = v16_san(st->svf_lp_r + f * st->svf_bp_r);
 
-        float fb_l = (mode == 2u) ? (st->svf_lp_l + 0.35f * st->svf_bp_l) : st->svf_lp_l;
-        float fb_r = (mode == 2u) ? (st->svf_lp_r + 0.35f * st->svf_bp_r) : st->svf_lp_r;
+        float fb_l = st->svf_lp_l + bp * st->svf_bp_l;
+        float fb_r = st->svf_lp_r + bp * st->svf_bp_r;
 
         fb_l = v16_clamp(v16_tanh(v16_dc(fb_l, &st->dc_in_xl, &st->dc_in_yl) * drv), -0.95f, 0.95f);
         fb_r = v16_clamp(v16_tanh(v16_dc(fb_r, &st->dc_in_xr, &st->dc_in_yr) * drv), -0.95f, 0.95f);

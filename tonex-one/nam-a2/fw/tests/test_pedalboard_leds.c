@@ -48,6 +48,7 @@ static void h_cc(uint8_t cc, uint8_t v) { (void)cc; (void)v; }
 static void h_none(void) {}
 static void h_slot(int s) { (void)s; }
 static void h_knob(dsp_state_t *st, uint8_t k, float p, int f) { (void)st; (void)k; (void)p; (void)f; }
+static float h_pos(const dsp_state_t *st, uint8_t k) { (void)st; (void)k; return 0.5f; }
 static uint8_t h_save(void) { return 1u; }
 static int h_ready(void) { return 0; }
 
@@ -73,7 +74,7 @@ static void reset(void) {
         g_st.fx[i].enabled = 1u;
     }
     g_tick = 1000u;
-    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_save, h_ready, h_none, h_none, h_none, h_none };
+    pedal_ui_host_t h = { h_cc, h_none, h_none, h_slot, h_none, h_none, h_knob, h_pos, h_save, h_ready, h_none, h_none, h_none, h_none };
     pedal_ui_init(&h, &g_ctrl);
     run(100);
 }

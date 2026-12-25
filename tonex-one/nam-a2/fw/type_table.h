@@ -23,7 +23,8 @@ typedef struct {
     uint8_t eq;    /* EQ panel */
 } tt_info_t;
 
-/* [category FXCAT_GATE..FXCAT_EXT][sub-model 0..7]; row 0 is unused. */
+/* [category FXCAT_GATE..FXCAT_EXT][sub-model 0..7]; row 0 is unused.
+ * The Delay's ninth type (FX_MODEL_TWIN_ECHO) has the place its number spells. */
 TT_RO static const tt_info_t TT_FX[16][8] = {
     { /* 0 */
         { { 0, 0, 0, 0 }, 0x00, 0 },
@@ -39,7 +40,7 @@ TT_RO static const tt_info_t TT_FX[16][8] = {
         { {  38,  32,  24,   0 }, 0x09, 0 },
         { {  62,  18,  12,   0 }, 0x09, 0 },
         { {  58,  92,  24,  18 }, 0x09, 0 },
-        { { 0, 0, 0, 0 }, 0x00, 0 },
+        { {  52,  58,  52,  40 }, 0x07, 0 },
         { { 0, 0, 0, 0 }, 0x00, 0 },
         { { 0, 0, 0, 0 }, 0x00, 0 },
         { { 0, 0, 0, 0 }, 0x00, 0 },
@@ -238,6 +239,103 @@ TT_RO static const uint8_t TT_EQ_START[TT_EQ_PANELS][32] = {
     { 8, 64, 50, 21, 64, 50, 34, 64, 50, 46, 64, 50, 59, 64, 50, 72, 64, 50, 85, 64, 50, 97, 64, 50, 110, 64, 50, 123, 64, 50, 64, 64 }, /* Parametric10 */
     { 8, 64, 50, 21, 64, 50, 34, 64, 50, 46, 64, 50, 59, 64, 50, 72, 64, 50, 85, 64, 50, 97, 64, 50, 110, 64, 50, 123, 64, 50, 64, 64 }, /* Graphic10 */
     { 25, 64, 50, 46, 64, 50, 67, 64, 50, 86, 64, 50, 107, 64, 50, 72, 64, 50, 85, 64, 50, 97, 64, 50, 110, 64, 50, 123, 64, 50, 64, 64 }, /* Graphic5Mesa */
+};
+
+/* What a controller sets besides the knobs (MM_ACT_SET_FX_EXTRA): the types that have setting `idx`
+* (MM_EX_*, midi_map.h) and what 0..127 makes of it: `range` 0 = as it comes, 1 = from 1 (0 is
+* "never set"), else that many choices over the travel. */
+typedef struct {
+    uint8_t type;  /* category << 3 | sub-model, FX_MODEL_TWIN_ECHO */
+    uint8_t idx;
+    uint8_t range;
+} tt_extra_t;
+
+TT_RO static const tt_extra_t TT_EXTRA[] = {
+    {  10u, 0u, 0u }, /* gate.expander: Max Reduction */
+    {  59u, 0u, 1u }, /* mod2.opto_trem: Shape */
+    {  60u, 0u, 1u }, /* mod2.harmonic_trem: Shape */
+    {  62u, 0u, 1u }, /* mod2.slicer: Attack / Duty */
+    {  72u, 5u, 0u }, /* delay.tape: Wet Low Cut */
+    {  72u, 6u, 0u }, /* delay.tape: Wet High Cut */
+    {  72u, 7u, 0u }, /* delay.tape: Ducking */
+    {  73u, 5u, 0u }, /* delay.pingpong: Wet Low Cut */
+    {  73u, 6u, 0u }, /* delay.pingpong: Wet High Cut */
+    {  73u, 7u, 0u }, /* delay.pingpong: Ducking */
+    {  74u, 5u, 0u }, /* delay.digital: Wet Low Cut */
+    {  74u, 6u, 0u }, /* delay.digital: Wet High Cut */
+    {  74u, 7u, 0u }, /* delay.digital: Ducking */
+    {  75u, 5u, 0u }, /* delay.bbd: Wet Low Cut */
+    {  75u, 6u, 0u }, /* delay.bbd: Wet High Cut */
+    {  75u, 7u, 0u }, /* delay.bbd: Ducking */
+    {  76u, 5u, 0u }, /* delay.mod: Wet Low Cut */
+    {  76u, 6u, 0u }, /* delay.mod: Wet High Cut */
+    {  76u, 7u, 0u }, /* delay.mod: Ducking */
+    {  77u, 5u, 0u }, /* delay.slapback: Wet Low Cut */
+    {  77u, 6u, 0u }, /* delay.slapback: Wet High Cut */
+    {  77u, 7u, 0u }, /* delay.slapback: Ducking */
+    {  78u, 5u, 0u }, /* delay.four_tap: Wet Low Cut */
+    {  78u, 6u, 0u }, /* delay.four_tap: Wet High Cut */
+    {  78u, 7u, 0u }, /* delay.four_tap: Ducking */
+    {  79u, 5u, 0u }, /* delay.reverse: Wet Low Cut */
+    {  79u, 6u, 0u }, /* delay.reverse: Wet High Cut */
+    {  79u, 7u, 0u }, /* delay.reverse: Ducking */
+    {  11u, 5u, 0u }, /* delay.twin: Wet Low Cut */
+    {  11u, 6u, 0u }, /* delay.twin: Wet High Cut */
+    {  11u, 7u, 0u }, /* delay.twin: Ducking */
+    {  11u, 1u, 1u }, /* delay.twin: Mod Rate */
+    {  11u, 2u, 1u }, /* delay.twin: Saturation */
+    {  11u, 3u, 4u }, /* delay.twin: Spacing */
+    {  80u, 5u, 0u }, /* reverb.hall: Wet Low Cut */
+    {  80u, 6u, 0u }, /* reverb.hall: Wet High Cut */
+    {  81u, 5u, 0u }, /* reverb.plate: Wet Low Cut */
+    {  81u, 6u, 0u }, /* reverb.plate: Wet High Cut */
+    {  82u, 0u, 1u }, /* reverb.spring: Modulation */
+    {  82u, 1u, 1u }, /* reverb.spring: Drip */
+    {  82u, 5u, 0u }, /* reverb.spring: Wet Low Cut */
+    {  82u, 6u, 0u }, /* reverb.spring: Wet High Cut */
+    {  83u, 5u, 0u }, /* reverb.room: Wet Low Cut */
+    {  83u, 6u, 0u }, /* reverb.room: Wet High Cut */
+    {  84u, 5u, 0u }, /* reverb.shimmer: Wet Low Cut */
+    {  84u, 6u, 0u }, /* reverb.shimmer: Wet High Cut */
+    {  85u, 0u, 1u }, /* reverb.studio_plate: Modulation */
+    {  85u, 5u, 0u }, /* reverb.studio_plate: Wet Low Cut */
+    {  85u, 6u, 0u }, /* reverb.studio_plate: Wet High Cut */
+    {  86u, 0u, 1u }, /* reverb.cloud: Modulation */
+    {  86u, 5u, 0u }, /* reverb.cloud: Wet Low Cut */
+    {  86u, 6u, 0u }, /* reverb.cloud: Wet High Cut */
+    {  87u, 0u, 1u }, /* reverb.shimmer_plate: Modulation */
+    {  87u, 5u, 0u }, /* reverb.shimmer_plate: Wet Low Cut */
+    {  87u, 6u, 0u }, /* reverb.shimmer_plate: Wet High Cut */
+    {  87u, 9u, 4u }, /* reverb.shimmer_plate: Interval */
+    {  88u, 0u, 1u }, /* acoustic.dreadnought: Body Chamber */
+    {  88u, 1u, 1u }, /* acoustic.dreadnought: Pick Attack */
+    {  89u, 0u, 1u }, /* acoustic.jumbo: Body Chamber */
+    {  89u, 1u, 1u }, /* acoustic.jumbo: Pick Attack */
+    {  90u, 0u, 1u }, /* acoustic.parlor: Body Chamber */
+    {  90u, 1u, 1u }, /* acoustic.parlor: Pick Attack */
+    {  91u, 0u, 1u }, /* acoustic.nylon: Body Chamber */
+    {  91u, 1u, 1u }, /* acoustic.nylon: Pick Attack */
+    {  92u, 0u, 1u }, /* acoustic.dread12: Body Chamber */
+    {  92u, 1u, 1u }, /* acoustic.dread12: Pick Attack */
+    {  93u, 0u, 1u }, /* acoustic.jumbo12: Body Chamber */
+    {  93u, 1u, 1u }, /* acoustic.jumbo12: Pick Attack */
+    {  96u, 8u, 1u }, /* freeze.latch: Motion */
+    {  97u, 8u, 1u }, /* freeze.momentary: Motion */
+    {  98u, 0u, 3u }, /* freeze.auto_swell: Curve */
+    {  99u, 0u, 3u }, /* freeze.micro_looper: Grab Mode */
+    { 107u, 0u, 0u }, /* drive2.bitcrusher: Clock Jitter */
+    { 108u, 0u, 0u }, /* drive2.tape_cassette: Hiss / Crackle */
+    { 108u, 1u, 3u }, /* drive2.tape_cassette: Tape Mode */
+    { 109u, 0u, 3u }, /* drive2.voltage_sag: Sag Mode */
+    { 109u, 1u, 1u }, /* drive2.voltage_sag: Volume Collapse */
+    { 109u, 2u, 1u }, /* drive2.voltage_sag: Erratic */
+    { 121u, 0u, 1u }, /* ext.aw_galactic: Bigness / Size */
+    { 122u, 0u, 2u }, /* ext.aw_cybercity: Voicing */
+    { 123u, 0u, 1u }, /* ext.lofi_delay: Pitch Interval */
+    { 123u, 1u, 0u }, /* ext.lofi_delay: Degradation */
+    { 124u, 0u, 0u }, /* ext.lofi_reverb: Pre-Delay */
+    { 125u, 0u, 6u }, /* ext.resonator: Chord Voicing */
+    { 126u, 0u, 3u }, /* ext.fb_looper: Polarity / Mode */
 };
 
 #endif

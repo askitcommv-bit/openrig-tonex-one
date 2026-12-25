@@ -51,7 +51,19 @@ enum {
     MM_ACT_SET_BLOCK_TYPE  = 25, /* arg0 = model, arg1 bits 3..6 = block: switches the block to that type, its on / off
                                   * stays (ptype.h, v1.3.55); the low arg1 bits are BY_VALUE / press as for every action */
     MM_ACT_TOGGLE_KNOB_LOCK = 26, /* the knob lock (Pedal Lock, PARAM_PEDAL_LOCK) on / off (v1.3.74) */
-    MM_ACT_BEAT_ONE         = 27  /* v1.4.7 (#141): reset exact beat clock to Beat One */
+    MM_ACT_BEAT_ONE         = 27, /* v1.4.7 (#141): reset exact beat clock to Beat One */
+    MM_ACT_SET_FX_EXTRA     = 28  /* arg0 = block, arg1 = a setting besides its type's four knobs (MM_EX_*;
+                                   * continuous CC!, v1.4.15, #158) */
+};
+/* MM_ACT_SET_FX_EXTRA's settings. type_table.h says which types have which, and what 0..127 makes of them. */
+enum {
+    /* 0..3: the type's own (fx_ext_p), such as the Tape's Hiss */
+    MM_EX_OUTPUT_LEVEL = 4, /* every block (fx_out_vol; a multi-band EQ: its own, eq_ext level_cc) */
+    MM_EX_LOW_CUT      = 5, /* Delay / Reverb wet cuts (fx_tone) */
+    MM_EX_HIGH_CUT     = 6,
+    MM_EX_DUCKING      = 7, /* Delay (fx_tone) */
+    MM_EX_MOTION       = 8, /* Audio Freeze (fx_tone) */
+    MM_EX_INTERVAL     = 9  /* Shimmer Plate (rev_ext) */
 };
 typedef struct {
     uint8_t msg_type; /* 1=Note, 2=CC, 3=PC, 4=MMC */
@@ -241,7 +253,7 @@ static inline int midi_map_apply_freeze_trigger(uint8_t msg_type, int pressed, v
 static inline int midi_map_is_continuous(uint8_t action) {
     switch (action) {
     case MM_ACT_SET_FX_PARAM: case MM_ACT_SET_KNOB_CC: case MM_ACT_SET_SPLIT_BLEND:
-    case MM_ACT_LOOPER_LEVEL: case MM_ACT_LOOPER_TONE:
+    case MM_ACT_LOOPER_LEVEL: case MM_ACT_LOOPER_TONE: case MM_ACT_SET_FX_EXTRA:
         return 1;
     default:
         return 0;
@@ -328,16 +340,24 @@ static inline void midi_map_tick(const midi_map_entry_t *map, uint8_t count, mid
     }
 }
 
-/* Puts entry `e` in the map (SysEx 0x36 sub 1): an entry for the same control, function and
- * argument is updated in place (its arg1 and LED feedback stay with it), anything else is added,
+/* 1 when `a` and `b` do the same thing. arg1 tells two mappings apart where it names what is set: a value's
+ * setting or band (v1.4.15; before, one pedal could move only one knob of a block) and a type button's block.
+ * Elsewhere it says how the button works. */
+static inline int midi_map_same_function(const midi_map_entry_t *a, const midi_map_entry_t *b) {
+    if (a->action != b->action || a->arg0 != b->arg0) return 0;
+    if (midi_map_is_continuous(a->action)) return a->arg1 == b->arg1;
+    return a->action != MM_ACT_SET_BLOCK_TYPE || MM_ARG1_BLOCK(a->arg1) == MM_ARG1_BLOCK(b->arg1);
+}
+
+/* Puts entry `e` in the map (SysEx 0x36 sub 1): an entry for the same control and function
+ * (midi_map_same_function) is updated in place (its arg1 and LED feedback stay with it), anything else is added,
  * so one control can hold several functions (v1.3.46; before, a second function on the same
  * control replaced the first). Returns its index, or -1 when the map is full. */
 static inline int midi_map_put(midi_map_entry_t *map, uint8_t *count, uint8_t max, const midi_map_entry_t *e) {
     for (uint8_t i = 0; i < *count; i++) {
         midi_map_entry_t *o = &map[i];
         if (o->msg_type == e->msg_type && o->channel == e->channel && o->number == e->number
-            && o->action == e->action && o->arg0 == e->arg0
-            && (e->action != MM_ACT_SET_BLOCK_TYPE || MM_ARG1_BLOCK(o->arg1) == MM_ARG1_BLOCK(e->arg1))) {
+            && midi_map_same_function(o, e)) {
             *o = *e;
             return (int)i;
         }

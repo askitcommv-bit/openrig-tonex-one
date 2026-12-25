@@ -222,6 +222,9 @@ typedef struct {
     uint8_t    stomp_hold_arg;  /* v1.6 Usability #2: arg for hold action (e.g. block 0..13 for action 5) */
     uint8_t    knob_pickup;     /* v1.4.6 (#202): 1 = opt-in Soft Parameter Takeover / Pickup mode */
     uint8_t    input_pad;       /* v1.4.6 (#209): 1 = opt-in Hardware Analog Input Pad ON */
+    uint8_t    fs_trigger_mode; /* 0 = Release (default), 1 = Press (keep chords), 2 = Press (instant) */
+    uint8_t    fs_active_action;/* TONEX Pedal active switch: 0 = Bypass, 1 = No Bypass, 2 = Reload */
+    uint8_t    ext_cycle_bank;  /* ToneX One Cycle scope: 0 = Custom List, 1 = Current Bank (all 15), 2..14 = First N in bank */
 } dsp_state_t;
 
 /* v1.6 Usability #1: sanitize footswitch mode mask (always >= 1 bit set in bits 0..4). */
@@ -269,6 +272,8 @@ void dsp_init(void);
 /* Refresh cached preset_store SDRAM pointers after preset_store_load_or_migrate(). */
 void dsp_sync_store_ptrs(void);
 void dsp_set_draft_bits(const uint32_t bits[DSP_SLOT_MASK_WORDS]);
+/* `slot` gets its first unsaved edit (its draft bit goes on). */
+COLD_TEXT void dsp_unsaved_edits_begin(int slot);
 void dsp_usb_out_events(uint32_t *dry, uint32_t *drop);
 void dsp_usb_out_events_clear(void);
 
@@ -468,6 +473,7 @@ COLD_TEXT void dsp_set_looper_pos(int slot_or_live, uint8_t pos);
 COLD_TEXT uint8_t dsp_get_looper_pos(int slot_or_live);
 COLD_TEXT void dsp_set_fs_mode_cfg(uint8_t mask, const uint8_t order[5]);
 COLD_TEXT void dsp_set_stomp_hold_cfg(uint8_t action, uint8_t arg);
+COLD_TEXT void dsp_set_fs_opts_cfg(uint8_t trigger_mode, uint8_t active_action, uint8_t ext_cycle_bank);
 
 /* Per-slot asset readback (v1.3.60, #45): kind 0=NAM1, 1=NAM2, 2=CAB1 IR, 3=CAB2 IR. */
 COLD_TEXT int dsp_get_slot_asset_info(int slot, uint8_t kind, uint8_t *flags_out,

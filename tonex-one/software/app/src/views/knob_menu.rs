@@ -99,6 +99,11 @@ pub fn setting_name(ctx: &egui::Context, block: usize, pidx: usize) -> Option<St
     ctx.data(|d| d.get_temp::<Arc<HashMap<(u8, u8), String>>>(names_id())).and_then(|m| m.get(&(block as u8, pidx as u8)).cloned())
 }
 
+/// The model byte `block` plays, `None` before the first frame.
+pub fn block_model(ctx: &egui::Context, block: usize) -> Option<u8> {
+    current(ctx)?.models.get(block).copied()
+}
+
 /// Remembers the label of a setting shown by a slider other than [`attach`]'s (e.g. the built-in
 /// Gain / Bass / Mid / Treble CC sliders).
 pub fn remember_setting_name(ctx: &egui::Context, block: usize, pidx: usize, label: &str) {
@@ -279,13 +284,14 @@ pub fn toolbar_button(ui: &mut egui::Ui, tonex: &mut TonexManager) {
 }
 
 /// Default parameter labels for a block when its card hasn't been visited yet in this session.
-fn default_param_labels_for(eff_blk: usize, sub: u8) -> [&'static str; 4] {
+pub(super) fn default_param_labels_for(eff_blk: usize, sub: u8) -> [&'static str; 4] {
     use pod_midi::tonex::{
-        FXDRV2_BITCRUSH, FXDRV2_SAG, FXDRV2_TAPE, FXEXT_AW_CYBERCITY, FXEXT_AW_GALACTIC,
+        DELAY_TWIN, FXDRV2_BITCRUSH, FXDRV2_SAG, FXDRV2_TAPE, FXEXT_AW_CYBERCITY, FXEXT_AW_GALACTIC,
         FXEXT_FB_LOOPER, FXEXT_LOFI_DELAY, FXEXT_LOFI_REVERB, FXEXT_RESONATOR, FXFRZ_AUTO_SWELL,
         FXFRZ_GRABBER, FXMOD2_SLICER,
     };
     match (eff_blk, sub) {
+        (FX_DELAY, 4 | 6 | DELAY_TWIN) => ["Time", "Feedback", "Mix", "Mod Depth"],
         (FX_MOD2, FXMOD2_SLICER) => ["Rate", "Depth", "Mix", "Pattern"],
         (FX_DRIVE2, FXDRV2_BITCRUSH) => ["Bit Depth", "Sample Rate", "Mix", "Filter"],
         (FX_DRIVE2, FXDRV2_TAPE) => ["Drive", "Wow & Flutter", "Head Tone", "Mix"],
@@ -311,7 +317,7 @@ fn default_param_labels(eff_blk: usize) -> [&'static str; 4] {
         FX_EQ => ["Bass", "Mid", "Treble", "Presence"],
         FX_MOD => ["Rate", "Depth", "Mix", "Feedback"],
         FX_MOD2 => ["Rate", "Depth", "Mix", "Resonance / Tone"],
-        FX_DELAY => ["Time", "Feedback", "Mix", "Tone / Mod"],
+        FX_DELAY => ["Time", "Feedback", "Mix", "Tone"],
         FX_REVERB => ["Decay", "Damping", "Mix", "Pre-Delay / Width"],
         FX_PITCH => ["Shift / Key", "Mix / Scale", "Tone / Interval", "Track / Mix"],
         FX_FILTER => ["Sensitivity / Freq", "Resonance", "Range / Mix", "Speed / Mode"],
@@ -358,7 +364,7 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
             out.push(Intent::Tonex(TonexIntent::SetKnobMode(mode)));
         }
     });
-    let pickup_supported = tonex.pedal_fw().knob_pickup();
+    let pickup_supported = tonex.has_knob_pickup();
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Knob takeover (global):").size(12.0).color(theme::MUTED));
         let mut pickup = tonex.knob_pickup;

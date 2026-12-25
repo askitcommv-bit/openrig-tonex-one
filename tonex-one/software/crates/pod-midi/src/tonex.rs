@@ -307,6 +307,10 @@ pub const FXEXT_LOFI_REVERB: u8 = 4;
 pub const FXEXT_RESONATOR: u8 = 5;
 pub const FXEXT_FB_LOOPER: u8 = 6;
 pub const FX_MODEL_DYNEQ: u8 = (FXCAT_EXT << 3) | FXEXT_DYNEQ;
+/// The Twin Echo's model byte, in every slot. A category has room for eight types and the Delay's
+/// eight are taken, so its ninth goes by a number no Gate uses (fw fx.h). Only [`fx_type_parts`]
+/// and [`fx_type_byte`] know: to everything else it's Delay sub-model [`DELAY_TWIN`].
+pub const FX_MODEL_TWIN_ECHO: u8 = (FXCAT_GATE << 3) | 3;
 /// UI-only category ids. Not chain slots. Firmware v1.3.19+/v1.3.26+/v1.3.61+ runs them in any assignable slot.
 pub const FX_ACOUSTIC: usize = 14;
 pub const FX_FREEZE: usize = 15;
@@ -414,6 +418,12 @@ const fn sdram_time_span(sub_model: u8) -> f32 {
 
 /// Delay sub-model 7: each chunk of Time played backwards (firmware v1.3.53+).
 pub const DELAY_REVERSE: u8 = 7;
+/// Delay sub-model 8: Twin Echo ([`TWIN_ECHO_FW`]). In a model byte it is [`FX_MODEL_TWIN_ECHO`].
+pub const DELAY_TWIN: u8 = 8;
+/// The Twin Echo's Mod Rate and Saturation when they were never set (fw `TWIN_RATE_DEFAULT`,
+/// `TWIN_SAT_DEFAULT`).
+pub const TWIN_RATE_DEFAULT: u8 = openrig_fx::dsp::twin::RATE_DEFAULT;
+pub const TWIN_SAT_DEFAULT: u8 = openrig_fx::dsp::twin::SAT_DEFAULT;
 
 /// SDRAM Long Delay Time curve (Firmware v1.3.28+: Slapback 35..150 ms; Reverse 20..1000 ms
 /// (v1.3.53+); others 20..2000 ms).
@@ -529,24 +539,48 @@ pub const fn fx_cat_to_block(cat: u8) -> Option<usize> {
     }
 }
 
+/// The model byte that names a type in any slot, its category spelled out (`FXCAT_*` and
+/// sub-model). [`fx_encode_model`] gives the byte a slot stores. A Gate sub-model without a type plays as the
+/// Classic Gate, so it is that (fw `fx_type_of`): only the Twin Echo itself has [`FX_MODEL_TWIN_ECHO`].
+#[inline]
+pub const fn fx_type_byte(category: u8, sub_model: u8) -> u8 {
+    if category == FXCAT_DELAY && sub_model == DELAY_TWIN {
+        FX_MODEL_TWIN_ECHO
+    } else if category == FXCAT_GATE && sub_model as usize >= crate::tonex_models::GATE_MODELS.len() {
+        FXCAT_GATE << 3
+    } else {
+        ((category & 0x0F) << 3) | (sub_model & 0x07)
+    }
+}
+
+/// The category (0 = the slot's own) and sub-model a model byte stands for.
+#[inline]
+pub const fn fx_type_parts(raw_model: u8) -> (u8, u8) {
+    if raw_model == FX_MODEL_TWIN_ECHO {
+        (FXCAT_DELAY, DELAY_TWIN)
+    } else {
+        ((raw_model >> 3) & 0x0F, raw_model & 0x07)
+    }
+}
+
 /// Returns the effective canonical block category currently running in slot `blk`.
 #[inline]
 pub const fn fx_effective_block(blk: usize, raw_model: u8) -> usize {
     if !fx_is_assignable(blk) {
         return blk;
     }
-    let ov = (raw_model >> 3) & 0x0F;
-    match fx_cat_to_block(ov) {
+    match fx_cat_to_block(fx_type_parts(raw_model).0) {
         Some(c) => c,
         None => blk,
     }
 }
 
-/// Returns the sub-model index (`0..7` for assignable FX slots; `0..16` for NAM/CAB).
+/// Returns the sub-model index (`0..7` for assignable FX slots, [`DELAY_TWIN`] for the Delay's ninth;
+/// `0..16` for NAM/CAB).
 #[inline]
 pub const fn fx_sub_model(blk: usize, raw_model: u8) -> u8 {
     if fx_is_assignable(blk) {
-        raw_model & 0x07
+        fx_type_parts(raw_model).1
     } else {
         raw_model & 0x7F
     }
@@ -558,14 +592,10 @@ pub const fn fx_encode_model(blk: usize, eff_blk: usize, sub_model: u8) -> u8 {
     if !fx_is_assignable(blk) {
         return sub_model & 0x7F;
     }
-    let sub = sub_model & 0x07;
-    if eff_blk == blk {
-        sub
-    } else {
-        match fx_block_to_cat(eff_blk) {
-            Some(cat) => ((cat & 0x0F) << 3) | sub,
-            None => sub,
-        }
+    match fx_block_to_cat(eff_blk) {
+        // the slot's own category stays 0, but the Twin Echo has one number everywhere
+        Some(cat) if eff_blk != blk || (cat == FXCAT_DELAY && sub_model == DELAY_TWIN) => fx_type_byte(cat, sub_model),
+        _ => sub_model & 0x07,
     }
 }
 
@@ -764,6 +794,9 @@ pub const SYSEX_PARAMS_FW: (u8, u8, u8) = (1, 3, 46);
 /// First firmware whose MIDI map runs MMC transport commands (`Control::Mmc`) from a controller
 /// plugged into the pedal or from the computer. Older firmware never matches them: app only there.
 pub const MMC_MAP_FW: (u8, u8, u8) = (1, 3, 47);
+/// First firmware whose MIDI map moves a block's settings besides its four knobs
+/// ([`PEDAL_ACT_SET_FX_EXTRA`]). Older firmware stores such a mapping and does nothing: app only there.
+pub const FX_EXTRA_MAP_FW: (u8, u8, u8) = (1, 4, 15);
 /// First firmware that empties a preset slot on request (SysEx 0x4D CLEAR_SLOT, GitHub #26). Older
 /// firmware ignores the command: the slot stays filled on the pedal until it is overwritten.
 pub const CLEAR_SLOT_FW: (u8, u8, u8) = (1, 3, 49);
@@ -798,7 +831,7 @@ pub const TYPE_MEM_PART_MAX: usize = 288;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeMemRecord {
     pub block: u8,
-    /// The type in the memory: `category << 3 | sub-model` in an effect slot, the model for amps
+    /// The type in the memory: [`fx_type_byte`] in an effect slot, the model for amps
     /// and cabs.
     pub key: u8,
     pub payload: Vec<u8>,
@@ -1034,6 +1067,11 @@ impl PedalFw {
     /// itself ([`KNOB_LOCK_FW`]).
     pub fn knob_lock(self) -> bool {
         self.0.is_none_or(|v| v >= KNOB_LOCK_FW)
+    }
+
+    /// Runs a mapping to a block's setting besides its four knobs itself ([`FX_EXTRA_MAP_FW`]).
+    pub fn fx_extra_map(self) -> bool {
+        self.0.is_none_or(|v| v >= FX_EXTRA_MAP_FW)
     }
 
     pub fn at_least(self, major: u8, minor: u8, patch: u8) -> bool {
@@ -1474,6 +1512,10 @@ impl TonexFxToneCfg {
     pub fn set_frz_motion_pct(&mut self, pct: u8) {
         let pct = u32::from(pct.min(100));
         self.frz_motion_cc = (1 + (pct * 126 + 50) / 100) as u8;
+    }
+    /// Whether both sound the same: Audio Freeze Motion counts by its percentage, where 0 is the default.
+    pub fn same_sound(&self, other: &Self) -> bool {
+        self.frz_motion_pct() == other.frz_motion_pct() && Self { frz_motion_cc: 0, ..*self } == Self { frz_motion_cc: 0, ..*other }
     }
     /// The Shimmer Plate's interval (0 +1 octave, 1 +5th, 2 +1 octave & +5th, 3 -1 octave).
     pub fn shimmer_interval(&self) -> u8 {
@@ -2447,6 +2489,9 @@ pub const KNOB_LOCK_FW: (u8, u8, u8) = (1, 3, 74);
 /// Older firmware plays type 7 as Hall.
 pub const SHIMMER_PLATE_FW: (u8, u8, u8) = (1, 3, 71);
 
+/// Delay type Twin Echo ([`FX_MODEL_TWIN_ECHO`]). Older firmware plays that number as a Gate.
+pub const TWIN_ECHO_FW: (u8, u8, u8) = (1, 4, 16);
+
 /// Is the pedal's knob lock ([`CC_PEDAL_LOCK`]) on?
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PedalLock {
@@ -2690,6 +2735,20 @@ pub const V16_SUB_FS_MODE_CFG: u8 = 0x05;
 pub const V16_SUB_FS_HOLD_CFG: u8 = 0x06;
 pub const V16_SUB_BULK_EXTRAS: u8 = 0x07;
 pub const V16_SUB_ENV_TRIG: u8 = 0x08;
+pub const V16_SUB_FS_OPTS: u8 = 0x09;
+
+pub const FS_TRIG_RELEASE: u8 = 0;
+pub const FS_TRIG_PRESS_CHORD: u8 = 1;
+pub const FS_TRIG_PRESS_INSTANT: u8 = 2;
+
+pub const FS_ACTIVE_BYPASS: u8 = 0;
+pub const FS_ACTIVE_NO_BYPASS: u8 = 1;
+pub const FS_ACTIVE_RELOAD: u8 = 2;
+
+pub const FS_CYCLE_CUSTOM: u8 = 0;
+pub const FS_CYCLE_CURRENT_BANK: u8 = 1;
+pub const FS_CYCLE_BANK_MIN: u8 = 2;
+pub const FS_CYCLE_BANK_MAX: u8 = 15;
 
 /// Per-preset Envelope / Level Trigger wire constants (`fw/env_trig.h`, FW v1.4.4+).
 pub const ENV_TRIG_WIRE_LEN: usize = 11;
@@ -2954,6 +3013,37 @@ pub struct TonexFsHoldCfg {
     pub arg0: u8,
 }
 
+/// Global footswitch ergonomics options (`0x6B 0x09` / `0x53 0x09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TonexFsOptsCfg {
+    pub trigger_mode: u8,
+    pub active_action: u8,
+    pub ext_cycle_bank: u8,
+}
+
+impl TonexFsOptsCfg {
+    pub fn sanitized(self) -> Self {
+        Self {
+            trigger_mode: if self.trigger_mode <= FS_TRIG_PRESS_INSTANT { self.trigger_mode } else { FS_TRIG_RELEASE },
+            active_action: if self.active_action <= FS_ACTIVE_RELOAD { self.active_action } else { FS_ACTIVE_BYPASS },
+            ext_cycle_bank: match self.ext_cycle_bank {
+                FS_CYCLE_CURRENT_BANK | FS_CYCLE_BANK_MAX => FS_CYCLE_CURRENT_BANK,
+                FS_CYCLE_BANK_MIN..=14 => self.ext_cycle_bank,
+                _ => FS_CYCLE_CUSTOM,
+            },
+        }
+    }
+
+    /// Slot limit inside the active 15-slot bank (`None` = Custom List, `Some(2..=15)` = First N / All 15).
+    pub fn bank_cycle_limit(self) -> Option<usize> {
+        match self.sanitized().ext_cycle_bank {
+            FS_CYCLE_CUSTOM => None,
+            FS_CYCLE_CURRENT_BANK => Some(FS_CYCLE_BANK_MAX as usize),
+            n => Some(n as usize),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TonexEvent {
     Telemetry(TonexTelemetry),
@@ -3067,6 +3157,8 @@ pub enum TonexEvent {
     V16BulkExtras { target: Option<u8>, extras: TonexV16PresetExtras },
     /// Firmware v1.4.4+ (`0x53 0x08`): per-preset Envelope / Level Trigger config.
     V16EnvTrig { target: Option<u8>, cfg: TonexEnvTrigCfg },
+    /// Global footswitch ergonomics options (`0x53 0x09`).
+    V16FsOptsCfg(TonexFsOptsCfg),
     /// One live spectrum frame of `block`'s input and output ([`SPECTRUM_FW`]), about 25 a second
     /// while [`TonexMidi::request_spectrum`] keeps it going. Bytes: [`spectrum_byte_to_db`].
     Spectrum { block: u8, input: [u8; SPECTRUM_BANDS], output: [u8; SPECTRUM_BANDS] },
@@ -4185,6 +4277,19 @@ impl TonexMidi {
             0xF7,
         ]
     }
+    pub fn v16_get_fs_opts_cfg_msg() -> Vec<u8> {
+        vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 0, 0xF7]
+    }
+    pub fn v16_set_fs_opts_cfg_msg(cfg: &TonexFsOptsCfg) -> Vec<u8> {
+        let clean = cfg.sanitized();
+        vec![
+            0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 1,
+            clean.trigger_mode,
+            clean.active_action,
+            clean.ext_cycle_bank,
+            0xF7,
+        ]
+    }
     pub fn v16_get_bulk_extras_msg(slot: Option<u8>) -> Vec<u8> {
         Self::v16_slot_msg(slot, V16_SUB_BULK_EXTRAS, None, &[])
     }
@@ -4230,6 +4335,12 @@ impl TonexMidi {
     }
     pub fn set_v16_fs_hold_cfg(&mut self, cfg: &TonexFsHoldCfg) -> Result<()> {
         self.output.send(&Self::v16_set_fs_hold_cfg_msg(cfg)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn get_v16_fs_opts_cfg(&mut self) -> Result<()> {
+        self.output.send(&Self::v16_get_fs_opts_cfg_msg()).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn set_v16_fs_opts_cfg(&mut self, cfg: &TonexFsOptsCfg) -> Result<()> {
+        self.output.send(&Self::v16_set_fs_opts_cfg_msg(cfg)).map_err(|e| anyhow!("{e}"))
     }
     pub fn get_v16_bulk_extras(&mut self, slot: Option<u8>) -> Result<()> {
         self.output.send(&Self::v16_get_bulk_extras_msg(slot)).map_err(|e| anyhow!("{e}"))
@@ -6305,6 +6416,16 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                             arg0: p[2] & 0x7F,
                         }));
                     }
+                    V16_SUB_FS_OPTS if p.len() >= 4 => {
+                        return Some(TonexEvent::V16FsOptsCfg(
+                            TonexFsOptsCfg {
+                                trigger_mode: p[1] & 0x7F,
+                                active_action: p[2] & 0x7F,
+                                ext_cycle_bank: p[3] & 0x7F,
+                            }
+                            .sanitized(),
+                        ));
+                    }
                     V16_SUB_BULK_EXTRAS if p.len() >= 5 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 4 => {
                         let ext_len = 5 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 4;
                         let (env_trig, slot_hi_idx) = if p.len() >= ext_len + ENV_TRIG_WIRE_LEN {
@@ -6611,6 +6732,9 @@ pub const PEDAL_MAP_PRESS_MASK: u8 = 0x06;
 pub const PEDAL_ACT_SET_BLOCK_TYPE: u8 = 25;
 /// The pedal's table action that flips the knob lock (Firmware v1.3.74, `MM_ACT_TOGGLE_KNOB_LOCK`).
 pub const PEDAL_ACT_KNOB_LOCK: u8 = 26;
+/// Follow a value on a setting besides the four knobs (fw `MM_ACT_SET_FX_EXTRA`, [`FX_EXTRA_MAP_FW`]):
+/// `arg0` the block, `arg1` the setting ([`crate::tonex_extras`]).
+pub const PEDAL_ACT_SET_FX_EXTRA: u8 = 28;
 pub const PEDAL_MAP_BLOCK_SHIFT: u8 = 3;
 
 /// The arg1 the pedal stores for `m`: its entry's own arg1 plus "by value" and tap / hold.
@@ -6645,6 +6769,7 @@ pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
         Target::TonexTrails => Some((4, 0, 0)),
         Target::TonexToggleBlock { block } => Some((5, (*block as u8) & 0x0F, 0)),
         Target::TonexFxParam { block, pidx } => Some((6, (*block as u8) & 0x0F, (*pidx as u8) & 3)),
+        Target::TonexFxExtra { block, idx } => Some((PEDAL_ACT_SET_FX_EXTRA, (*block as u8) & 0x0F, idx & 0x7F)),
         Target::TonexParam { cc } => Some((7, cc & 0x7F, 0)),
         Target::TonexStompMode { mode } => Some((8, (*mode).min(4), 0)),
         Target::TonexSave => Some((11, 0, 0)),
@@ -6704,6 +6829,7 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         4 => Target::TonexTrails,
         5 => Target::TonexToggleBlock { block: (e.arg0 & 0x0F) as usize },
         6 => Target::TonexFxParam { block: (e.arg0 & 0x0F) as usize, pidx: (e.arg1 & 3) as usize },
+        PEDAL_ACT_SET_FX_EXTRA if (e.arg0 as usize) < FX_NUM_BLOCKS => Target::TonexFxExtra { block: e.arg0 as usize, idx: e.arg1 },
         7 => Target::TonexParam { cc: e.arg0 & 0x7F },
         8 => Target::TonexStompMode { mode: e.arg0.min(4) },
         11 => Target::TonexSave,
@@ -6772,11 +6898,11 @@ pub fn type_key(block: usize, model: u8) -> u8 {
     }
     let eff = fx_effective_block(block, model);
     let cat = fx_block_to_cat(eff).unwrap_or(0);
-    let mut sub = model & 0x07;
+    let mut sub = fx_sub_model(block, model);
     if cat == FXCAT_FEEDBACK {
         sub &= 3;
     }
-    (cat << 3) | sub
+    fx_type_byte(cat, sub)
 }
 
 /// Is the function of `target` on? `None` when it has no on/off state (continuous values,
@@ -6840,13 +6966,15 @@ pub fn pedal_reserved(control: crate::map::Control, fw: PedalFw) -> bool {
 /// Can the pedal run `m` by itself (memory aside)? See [`pedal_reserved`]. A tap or hold mapping
 /// needs firmware v1.3.46 (older firmware would run it on every press), the same firmware that
 /// dropped `legacy_cc`; an MMC command needs [`MMC_MAP_FW`]; Tap Tempo needs
-/// [`crate::tonex_tempo::TEMPO_FW`] (older firmware stores it and does nothing).
+/// [`crate::tonex_tempo::TEMPO_FW`] and a block's Output Level or other extra setting
+/// [`FX_EXTRA_MAP_FW`] (older firmware stores them and does nothing).
 pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
     pedal_map_entry(&m.target).is_some()
         && (fw.tempo() || m.target != crate::map::Target::TonexTapTempo)
         && (fw.beat_clock() || m.target != crate::map::Target::TonexBeatOne)
         && (fw.type_switch() || !matches!(m.target, crate::map::Target::TonexSetBlockType { .. }))
         && (fw.knob_lock() || m.target != crate::map::Target::TonexKnobLock)
+        && (fw.fx_extra_map() || !matches!(m.target, crate::map::Target::TonexFxExtra { .. }))
         && !pedal_reserved(m.control, fw)
         && !(fw.legacy_cc() && !m.press.is_any())
         && (fw.runs_mmc() || !matches!(m.control, crate::map::Control::Mmc { .. }))
@@ -8494,6 +8622,9 @@ mod tests {
             Target::TonexLoopClear { index: ALL_LOOPS },
             Target::TonexLoopTone { index: 1, band: 2 },
             Target::TonexLoopTone { index: ALL_LOOPS, band: 0 },
+            Target::TonexFxExtra { block: FX_REVERB, idx: crate::tonex_extras::EXTRA_OUTPUT_LEVEL },
+            Target::TonexFxExtra { block: 0, idx: 0 },
+            Target::TonexFxExtra { block: FX_NUM_BLOCKS - 1, idx: crate::tonex_extras::EXTRA_INTERVAL },
         ];
         for (i, t) in targets.iter().enumerate() {
             let (action, arg0, arg1) = pedal_map_entry(t).expect("the pedal can store it");
@@ -8548,6 +8679,22 @@ mod tests {
         let lock = crate::map::Mapping::new(crate::map::Control::Cc { channel: 0, cc: 80 }, crate::map::Target::TonexKnobLock);
         assert!(pedal_can_store(&lock, PedalFw(Some(KNOB_LOCK_FW))));
         assert!(!pedal_can_store(&lock, PedalFw(Some((1, 3, 73)))));
+        // A block's extra settings (28) are new in v1.4.15; arg1 is the setting, never a press or by-value flag.
+        let mut level = crate::map::Mapping::new(
+            crate::map::Control::Cc { channel: 0, cc: 11 },
+            Target::TonexFxExtra { block: FX_REVERB, idx: crate::tonex_extras::EXTRA_HIGH_CUT },
+        );
+        assert!(pedal_can_store(&level, PedalFw(Some(FX_EXTRA_MAP_FW))));
+        assert!(!pedal_can_store(&level, PedalFw(Some((1, 4, 14)))));
+        level.press = crate::map::Press::Hold;
+        assert_eq!(pedal_map_arg1(&level, crate::tonex_extras::EXTRA_HIGH_CUT), crate::tonex_extras::EXTRA_HIGH_CUT);
+        for idx in 0..=crate::tonex_extras::EXTRA_INTERVAL {
+            let e = PedalMapEntry { msg_type: 2, channel: 0, number: 11, action: PEDAL_ACT_SET_FX_EXTRA, arg0: 8, arg1: idx, flags: 0, on: 0, off: 0 };
+            let m = pedal_entry_mapping(&e).unwrap();
+            assert_eq!((m.target, m.press, m.by_value), (Target::TonexFxExtra { block: 8, idx }, crate::map::Press::Any, false));
+        }
+        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 11, action: PEDAL_ACT_SET_FX_EXTRA, arg0: 99, arg1: 4, flags: 0, on: 0, off: 0 };
+        assert_eq!(pedal_entry_mapping(&e), None, "no such block");
         // "On/Off by value" travels in arg1 for on/off targets only.
         let (action, arg0, arg1) = pedal_map_entry(&Target::TonexToggleBlock { block: FX_DELAY }).unwrap();
         let e = PedalMapEntry { msg_type: 2, channel: 0, number: 80, action, arg0, arg1: arg1 | PEDAL_MAP_BY_VALUE, flags: 0, on: 0, off: 0 };
@@ -10158,6 +10305,47 @@ mod master_volume_tests {
         assert_eq!(hold_tx, vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_HOLD_CFG, 1, FS_HOLD_TOGGLE_BLOCK, FX_DELAY as u8, 0xF7]);
         let hold_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_HOLD_CFG, FS_HOLD_TOGGLE_BLOCK, FX_DELAY as u8, 0xF7];
         assert_eq!(parse_incoming(&hold_rx), Some(TonexEvent::V16FsHoldCfg(hold_cfg)));
+
+        // FS opts cfg (0x09)
+        assert_eq!(
+            TonexMidi::v16_get_fs_opts_cfg_msg(),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 0, 0xF7]
+        );
+        let opts_cfg = TonexFsOptsCfg {
+            trigger_mode: FS_TRIG_PRESS_CHORD,
+            active_action: FS_ACTIVE_RELOAD,
+            ext_cycle_bank: FS_CYCLE_CURRENT_BANK,
+        };
+        assert_eq!(
+            TonexMidi::v16_set_fs_opts_cfg_msg(&opts_cfg),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 1, 1, 2, 1, 0xF7]
+        );
+        let opts_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 1, 2, 1, 0xF7];
+        assert_eq!(parse_incoming(&opts_rx), Some(TonexEvent::V16FsOptsCfg(opts_cfg)));
+        assert_eq!(opts_cfg.bank_cycle_limit(), Some(15));
+        let opts_range = TonexFsOptsCfg {
+            trigger_mode: FS_TRIG_PRESS_INSTANT,
+            active_action: FS_ACTIVE_BYPASS,
+            ext_cycle_bank: 4,
+        };
+        assert_eq!(
+            TonexMidi::v16_set_fs_opts_cfg_msg(&opts_range),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 1, 2, 0, 4, 0xF7]
+        );
+        let opts_range_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 2, 0, 4, 0xF7];
+        assert_eq!(parse_incoming(&opts_range_rx), Some(TonexEvent::V16FsOptsCfg(opts_range)));
+        assert_eq!(opts_range.bank_cycle_limit(), Some(4));
+        let opts_15_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 0, 0, 15, 0xF7];
+        assert_eq!(
+            parse_incoming(&opts_15_rx),
+            Some(TonexEvent::V16FsOptsCfg(TonexFsOptsCfg {
+                ext_cycle_bank: FS_CYCLE_CURRENT_BANK,
+                ..TonexFsOptsCfg::default()
+            }))
+        );
+        let opts_bad = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 9, 9, 99, 0xF7];
+        assert_eq!(parse_incoming(&opts_bad), Some(TonexEvent::V16FsOptsCfg(TonexFsOptsCfg::default())));
+        assert_eq!(TonexFsOptsCfg::default().bank_cycle_limit(), None);
 
         // Bulk extras (0x07) for stored slot 149
         let mut bulk_rx = vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_BULK_EXTRAS, 21, 0x03, 0x00, 1];

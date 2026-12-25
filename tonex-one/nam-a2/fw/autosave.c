@@ -114,6 +114,16 @@ void autosave_before_switch(uint8_t from_slot) {
     g_live_dirty = 0u;
 }
 
+void autosave_discard_live(uint8_t slot) {
+    if (g_live_dirty && g_live_slot == slot) {
+        g_live_dirty = 0u;
+        if (!as_any(g_ram_bits) && g_state == ST_FADING) {
+            dsp_set_output_hold(0);
+            g_state = ST_IDLE;
+        }
+    }
+}
+
 void autosave_note_saved_on_pedal(uint8_t slot) {
     if (slot >= (uint8_t)DSP_NUM_SLOTS) return;
     if (g_live_dirty && g_live_slot == slot) g_live_dirty = 0u;

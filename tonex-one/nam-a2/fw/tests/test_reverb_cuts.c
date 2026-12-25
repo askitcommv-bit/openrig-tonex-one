@@ -14,6 +14,8 @@
 #include "../fx.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
 
 int g_ext_itcm = 1;
 int sdram_ok(void) { return 0; }
@@ -94,6 +96,10 @@ static void test_predelay_and_transparency(void) {
         /* 1. Impulse pre-delay check */
         setup_rev();
         fx_block_t b = { 1u, M[m].model, { 64u, 40u, 64u, 96u } };
+        for (int blk = 0; blk < 10; blk++) { /* past the input ramp of switching on (5 ms) */
+            float z[48] = { 0 }, y[48] = { 0 };
+            fx_process_reverb_trails(0, z, y, still(&b), 1);
+        }
         float early_pk = 0.0f, late_pk = 0.0f;
         for (int blk = 0; blk < 200; blk++) {
             float l[48], r[48], d[48];
@@ -101,7 +107,7 @@ static void test_predelay_and_transparency(void) {
                 float x = (blk == 0 && i < 8) ? 0.5f : 0.0f;
                 l[i] = r[i] = d[i] = x;
             }
-            fx_process_reverb_trails(0, l, r, &b, 1);
+            fx_process_reverb_trails(0, l, r, still(&b), 1);
             for (int i = 0; i < 48; i++) {
                 float w = fabsf(l[i] - d[i]);
                 if (blk < M[m].min_pre_ms) { if (w > early_pk) early_pk = w; }
@@ -124,7 +130,7 @@ static void test_predelay_and_transparency(void) {
                     float x = 0.25f * ((float)(rand() % 2001) / 1000.0f - 1.0f);
                     l[i] = r[i] = d[i] = x;
                 }
-                fx_process_reverb_trails(0, l, r, &bm, 1);
+                fx_process_reverb_trails(0, l, r, still(&bm), 1);
                 if (blk >= 600) {
                     for (int i = 0; i < 48; i++) {
                         float wl = l[i] - d[i];
@@ -190,7 +196,7 @@ static void test_butterworth_wet_cuts(void) {
                 float x = 0.25f * ((float)(rand() % 2001) / 1000.0f - 1.0f);
                 l[i] = r[i] = d[i] = x;
             }
-            fx_process_reverb_trails(0, l, r, &b, 1);
+            fx_process_reverb_trails(0, l, r, still(&b), 1);
             if (blk >= 400) for (int i = 0; i < 48; i++) { float w = l[i] - d[i]; e += w * w; }
         }
         if (pass == 0) wet_open = sqrt(e); else wet_cut = sqrt(e);
@@ -213,7 +219,7 @@ static void test_butterworth_wet_cuts(void) {
                 float x = 0.25f * ((float)(rand() % 2001) / 1000.0f - 1.0f);
                 l[i] = r[i] = d[i] = x;
             }
-            fx_process_delay_trails(0, l, r, &b, 1);
+            fx_process_delay_trails(0, l, r, still(&b), 1);
             if (blk >= 150) for (int i = 0; i < 48; i++) { float w = l[i] - d[i]; e += w * w; }
         }
         if (pass == 0) dly_open = sqrt(e); else dly_cut = sqrt(e);

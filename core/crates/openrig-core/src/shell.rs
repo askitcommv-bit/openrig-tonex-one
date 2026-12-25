@@ -795,6 +795,9 @@ impl<R: RigModule> eframe::App for OpenRigHost<R> {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         #[cfg(target_os = "android")]
         crate::android::insets::apply(ctx, raw_input);
+        if let Some(shot) = &self.shot {
+            shot.raw_input(raw_input);
+        }
         self.menu_guard.filter(ctx, raw_input);
     }
 

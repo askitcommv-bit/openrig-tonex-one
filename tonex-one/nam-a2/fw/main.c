@@ -11,6 +11,7 @@
 #include "usb_role.h"
 #include "usb_uac2.h"
 #include "ext_cfg.h"
+#include "fs_opts.h"
 #include "midi_map.h"
 #include "param_sysex.h"
 #include "controller_proto.h"
@@ -1329,6 +1330,7 @@ typedef struct {
  * so v1 openrig_persist_hdr_t stays 100% binary-compatible. */
 #define PERSIST_V16_MAGIC  0x31363156u /* "V161" */
 #define PERSIST_V16B_MAGIC 0x32363156u /* "V162" */
+#define PERSIST_V16C_MAGIC 0x33363156u /* "V163" */
 typedef struct {
     uint32_t magic;
     uint8_t  active_slot;
@@ -1350,6 +1352,16 @@ typedef struct {
     uint32_t crc32;
 } openrig_persist_v16b_t;
 
+/* Footswitch ergonomics options (appended after V162 so existing V162 CRC stays intact). */
+typedef struct {
+    uint32_t magic;
+    uint8_t  fs_trigger_mode;
+    uint8_t  fs_active_action;
+    uint8_t  ext_cycle_bank;
+    uint8_t  reserved;
+    uint32_t crc32;
+} openrig_persist_v16c_t;
+
 typedef struct {
     openrig_persist_hdr_t  hdr;
     openrig_persist_ext_t  ext;
@@ -1359,7 +1371,31 @@ typedef struct {
     openrig_persist_led_t  led;
     openrig_persist_v16_t  v16;
     openrig_persist_v16b_t v16b;
+    openrig_persist_v16c_t v16c;
 } openrig_persist_sector_t;
+
+_Static_assert(sizeof(openrig_persist_sector_t) <= 4096u, "openrig_persist_sector_t exceeds 4 KB flash sector");
+
+COLD_TEXT static void persist_v16c_fill(openrig_persist_v16c_t *v) {
+    const dsp_state_t *st = dsp_state();
+    memset(v, 0, sizeof(*v));
+    v->magic            = PERSIST_V16C_MAGIC;
+    v->fs_trigger_mode  = fs_trigger_mode_sanitize(st->fs_trigger_mode);
+    v->fs_active_action = fs_active_action_sanitize(st->fs_active_action);
+    v->ext_cycle_bank   = fs_cycle_bank_sanitize(st->ext_cycle_bank);
+    v->crc32            = qspi_crc32((const uint8_t *)v, (uint32_t)offsetof(openrig_persist_v16c_t, crc32));
+}
+
+COLD_TEXT static int persist_v16c_valid(const openrig_persist_v16c_t *v) {
+    return v->magic == PERSIST_V16C_MAGIC &&
+           v->crc32 == qspi_crc32((const uint8_t *)v, (uint32_t)offsetof(openrig_persist_v16c_t, crc32));
+}
+
+COLD_TEXT static int persist_v16c_same(const openrig_persist_v16c_t *v) {
+    openrig_persist_v16c_t now;
+    persist_v16c_fill(&now);
+    return persist_v16c_valid(v) && memcmp(v, &now, sizeof(now)) == 0;
+}
 
 COLD_TEXT static void persist_v16b_fill(openrig_persist_v16b_t *v) {
     const dsp_state_t *st = dsp_state();
@@ -1613,6 +1649,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
             memcpy(ledm, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, led)), sizeof(*ledm));
             memcpy(v16m, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, v16)), sizeof(*v16m));
             memcpy(&g_persist_sec.v16b, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, v16b)), sizeof(g_persist_sec.v16b));
+            memcpy(&g_persist_sec.v16c, (const void *)(0x60000000u + PRESET_V2_SETTINGS_OFF + offsetof(openrig_persist_sector_t, v16c)), sizeof(g_persist_sec.v16c));
         }
 
         /* 2. Always check legacy 0x00100000/0x00110000 pool CRC for one-time migration even if v2
@@ -1636,6 +1673,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
                     memcpy(ledm, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, led)), sizeof(*ledm));
                     memcpy(v16m, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, v16)), sizeof(*v16m));
                     memcpy(&g_persist_sec.v16b, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, v16b)), sizeof(g_persist_sec.v16b));
+                    memcpy(&g_persist_sec.v16c, (const void *)(0x60000000u + QSPI_PERSIST_HDR_OFF + offsetof(openrig_persist_sector_t, v16c)), sizeof(g_persist_sec.v16c));
                 }
             }
         }
@@ -1664,6 +1702,8 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
                                (uint8_t *)v16m, (uint32_t)sizeof(*v16m));
             (void)qspi_ro_read(PRESET_V2_SETTINGS_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16b),
                                (uint8_t *)&g_persist_sec.v16b, (uint32_t)sizeof(g_persist_sec.v16b));
+            (void)qspi_ro_read(PRESET_V2_SETTINGS_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16c),
+                               (uint8_t *)&g_persist_sec.v16c, (uint32_t)sizeof(g_persist_sec.v16c));
         }
         {
             openrig_persist_hdr_t leg_hdr;
@@ -1703,6 +1743,8 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
                                        (uint8_t *)v16m, (uint32_t)sizeof(*v16m));
                     (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16b),
                                        (uint8_t *)&g_persist_sec.v16b, (uint32_t)sizeof(g_persist_sec.v16b));
+                    (void)qspi_ro_read(QSPI_PERSIST_HDR_OFF + (uint32_t)offsetof(openrig_persist_sector_t, v16c),
+                                       (uint8_t *)&g_persist_sec.v16c, (uint32_t)sizeof(g_persist_sec.v16c));
                 }
             }
         }
@@ -1781,6 +1823,11 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
         dsp_set_fs_mode_cfg(g_persist_sec.v16b.fs_mode_mask, g_persist_sec.v16b.fs_mode_order);
         dsp_set_stomp_hold_cfg(g_persist_sec.v16b.stomp_hold_action, g_persist_sec.v16b.stomp_hold_arg);
     }
+    if (persist_v16c_valid(&g_persist_sec.v16c)) {
+        dsp_set_fs_opts_cfg(g_persist_sec.v16c.fs_trigger_mode,
+                            g_persist_sec.v16c.fs_active_action,
+                            g_persist_sec.v16c.ext_cycle_bank);
+    }
 
     pt_load_flash(from_flash); /* per-type memory (v1.3.55), before a slot goes live */
     if (!dsp_select_slot((int)target)) {
@@ -1806,8 +1853,24 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
 static uint32_t g_draft_bits[DSP_SLOT_MASK_WORDS];
 
 static inline int  draft_get(int slot) { return ps_bit_get(g_draft_bits, slot); }
-static inline void draft_set(int slot) { ps_bit_set(g_draft_bits, slot); }
+static inline void draft_set(int slot) {
+    if (!draft_get(slot)) dsp_unsaved_edits_begin(slot);
+    ps_bit_set(g_draft_bits, slot);
+}
 static inline void draft_clr(int slot) { ps_bit_clr(g_draft_bits, slot); }
+
+/* The active preset's switch on "Reload saved": its saved sound back, unsaved edits gone. The panel
+ * only runs with the cold code there. */
+COLD_TEXT static void reload_slot_and_notify(int slot) {
+    autosave_discard_live((uint8_t)slot);
+    draft_clr(slot);
+    if (dsp_select_slot(slot)) {
+        dsp_state_t *st = dsp_state();
+        if (st->bypass) st->bypass = 0u;
+        preset_changed_reports(slot);
+        pedal_ui_flash_all(15u);
+    }
+}
 
 /* Was a CRC-valid v2 OPS2 store or legacy v1 pool saved to flash before? */
 COLD_TEXT static int persist_flash_pool_valid(void) {
@@ -1963,6 +2026,7 @@ COLD_TEXT static int persist_save_to_flash_locked(void) {
             persist_led_fill(&sec->led);
             persist_v16_fill(&sec->v16);
             persist_v16b_fill(&sec->v16b);
+            persist_v16c_fill(&sec->v16c);
             if (qspi_write_sector_verified(PRESET_V2_SETTINGS_OFF, (const uint8_t *)sec,
                                            (uint32_t)sizeof(*sec)) == 0) {
                 ok = 0;
@@ -2015,7 +2079,7 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             sec->ext.reserved[2] == (uint8_t)((dsp_state()->stomp_lock_mask >> 8) & 0xFFu) &&
             memcmp(sec->ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0 && persist_out_same(&sec->out) &&
             persist_tmp_same(&sec->tmp) && persist_lim_same(&sec->lim) && persist_led_same(&sec->led) &&
-            persist_v16_same(&sec->v16) && persist_v16b_same(&sec->v16b)) {
+            persist_v16_same(&sec->v16) && persist_v16b_same(&sec->v16b) && persist_v16c_same(&sec->v16c)) {
             res = 1u;
         } else {
             int was_held = flash_audio_hold_enter();
@@ -2032,6 +2096,7 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
             persist_led_fill(&sec->led);
             persist_v16_fill(&sec->v16);
             persist_v16b_fill(&sec->v16b);
+            persist_v16c_fill(&sec->v16c);
             res = qspi_write_sector_verified(PRESET_V2_SETTINGS_OFF, (const uint8_t *)sec, (uint32_t)sizeof(*sec)) ? 0u : 3u;
             codec_pins_restore(pins);
             flash_audio_hold_leave(was_held);
@@ -2326,6 +2391,13 @@ COLD_TEXT static void send_v16_fx_ext_p_live(uint8_t blk, const uint8_t ep[4]) {
         ep[0] & 0x7Fu, ep[1] & 0x7Fu, ep[2] & 0x7Fu, ep[3] & 0x7Fu, 0xF7u
     };
     usb_midi_send_sysex(full, 13u);
+}
+
+COLD_TEXT static void send_v16_fx_out_vol_live(void) {
+    uint8_t full[8 + FX_NUM_BLOCKS] = { 0xF0u, 0x7Du, 0x4Eu, 0x32u, SYSEX_V16_REP, 0x02u, 0x7Fu };
+    dsp_get_fx_out_vol(-1, &full[7]);
+    full[7 + FX_NUM_BLOCKS] = 0xF7u;
+    usb_midi_send_sysex(full, sizeof(full));
 }
 
 COLD_TEXT static void set_kill_dry_global(dsp_state_t *st, int on) {
@@ -2806,6 +2878,21 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
         return;
     }
 
+    if (sub == 0x09u) {
+        /* Global footswitch ergonomics options: trigger_mode, active_action, ext_cycle_bank */
+        if (op == 1u) {
+            if (plen < 5) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+            dsp_set_fs_opts_cfg(p[2] & 0x7Fu, p[3] & 0x7Fu, p[4] & 0x7Fu);
+            if (g_booted_from_flash) persist_ext_flags_request_save();
+        }
+        r[n++] = fs_trigger_mode_sanitize(st->fs_trigger_mode);
+        r[n++] = fs_active_action_sanitize(st->fs_active_action);
+        r[n++] = fs_cycle_bank_sanitize(st->ext_cycle_bank);
+        r[n++] = 0xF7u;
+        usb_midi_send_sysex(r, n);
+        return;
+    }
+
     if (plen < 3) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
     int raw_slot = (int)(p[2] & 0x7Fu);
     int slot_arg = (g_ext_slot_override >= 0) ? g_ext_slot_override
@@ -3005,6 +3092,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
     } else if (cmd == 0x14u && plen >= 1) { /* CLEAR_NAM2: <slot> */
         int slot_i = resolve_slot_arg(p[0], 0, 0);
         if (slot_i < 0 || slot_i >= DSP_NUM_SLOTS) return;
+        mark_live_load_draft((uint8_t)slot_i, 0);
         dsp_clear_nam2(slot_i);
         uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x54, (uint8_t)(slot_i & 0x7Fu), 0x00 };
         int an = 7;
@@ -3330,7 +3418,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         /* MIDI_MAP_SET: onboard 64-entry standalone MIDI mapping table!
          *   subcmd 0: clear all
          *   subcmd 1: add <type 1..3> <ch 0..15|127> <num> <action> <arg0> <arg1> (midi_map_put: several
- *             functions per control since v1.3.46; the same control + function + arg0 updates it)
+ *             functions per control since v1.3.46; the same control and function again updates it)
          *   subcmd 2: query count
          *   subcmd 3: save the table to flash (v1.2.15) -> ack carries a 4th byte, see persist_save_midi_map
          *   subcmd 4: LED feedback (v1.3.0) <type> <ch> <num> <flags> <on> <off> for that mapping
@@ -4640,6 +4728,58 @@ static int mm_by_value(const midi_map_entry_t *e) {
     }
 }
 
+/* The byte of setting `idx` (MM_EX_*) that all Delays, all Reverbs or all Freezes of a preset share, or 0. */
+COLD_TEXT static uint8_t *extra_tone_byte(fx_tone_cfg_t *t, uint8_t cat, uint8_t idx) {
+    switch (idx) {
+    case MM_EX_LOW_CUT:  return (cat == FXCAT_REVERB) ? &t->rev_lo_cc : &t->dly_lo_cc;
+    case MM_EX_HIGH_CUT: return (cat == FXCAT_REVERB) ? &t->rev_hi_cc : &t->dly_hi_cc;
+    case MM_EX_DUCKING:  return &t->dly_duck_cc;
+    case MM_EX_MOTION:   return &t->frz_motion_cc;
+    default:             return 0;
+    }
+}
+
+/* Moves a block's setting besides its four knobs to a controller's `cc` (v1.4.15, #158) */
+COLD_TEXT static void set_fx_extra(uint8_t blk, uint8_t idx, uint8_t cc) {
+    if (blk >= FX_NUM_BLOCKS) return;
+    const dsp_state_t *st = dsp_state();
+    const uint8_t model = st->fx[blk].model;
+    const int v = pt_extra_value(blk, model, idx, cc);
+    if (v < 0) return; /* the type it plays now has no such setting */
+    if (idx == MM_EX_OUTPUT_LEVEL && dsp_block_is_multiband_eq(st, blk)) { /* its card's is part of its curve */
+        eq_ext_cfg_t eq;
+        dsp_get_eq_ext(-1, blk, &eq);
+        if (eq.level_cc == (uint8_t)v) return;
+        eq.level_cc = (uint8_t)v;
+        dsp_set_eq_ext_block(-1, blk, &eq);
+        send_fx_state_reply();
+    } else if (idx == MM_EX_OUTPUT_LEVEL) {
+        if (st->fx_out_vol[blk] == (uint8_t)v) return;
+        dsp_set_fx_out_vol(-1, blk, (uint8_t)v);
+        send_v16_fx_out_vol_live();
+    } else if (idx == MM_EX_INTERVAL) {
+        const uint8_t bits = (uint8_t)((st->rev_ext & (uint8_t)~REV_EXT_SHIM_MASK) | (uint8_t)v);
+        if (st->rev_ext == bits) return;
+        dsp_set_rev_ext(-1, bits);
+        send_fx_state_reply();
+    } else if (idx < 4u) {
+        uint8_t ep[4];
+        dsp_get_fx_ext_p(-1, blk, ep);
+        if (ep[idx] == (uint8_t)v) return;
+        ep[idx] = (uint8_t)v;
+        dsp_set_fx_ext_p(-1, blk, ep);
+        send_v16_fx_ext_p_live(blk, ep);
+    } else {
+        fx_tone_cfg_t t = st->fx_tone;
+        uint8_t *b = extra_tone_byte(&t, fx_effective_cat(blk, model), idx);
+        if (!b || *b == (uint8_t)v) return;
+        *b = (uint8_t)v;
+        dsp_set_fx_tone(-1, &t);
+        send_fx_state_reply();
+    }
+    controller_edit();
+}
+
 /* Only on incoming MIDI: SDRAM code (v1.3.46, room for the Feedbacker in OCRAM) */
 COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, int pressed) {
     dsp_state_t *st = dsp_state();
@@ -4647,6 +4787,9 @@ COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, i
     case MM_ACT_SET_FX_PARAM:
         dsp_set_fx_param(e->arg0, e->arg1, val);
         controller_edit();
+        return;
+    case MM_ACT_SET_FX_EXTRA:
+        set_fx_extra(e->arg0, e->arg1, val);
         return;
     case MM_ACT_SET_KNOB_CC:
         apply_param(e->arg0, val);
@@ -5195,6 +5338,7 @@ void fw_main(void) {
         .autosave_chase_draw          = autosave_chase_draw,
         .send_looper_state            = looper_report_editor,
         .tap_tempo                    = tempo_tap_now,
+        .reload_slot_and_notify       = reload_slot_and_notify,
     };
 #ifdef TONEX_PEDAL_IK129
     (void)init_ctrl;
@@ -5205,6 +5349,7 @@ void fw_main(void) {
 
     uint32_t last_tick_cyc = board_cycles();
     uint32_t tick_count = 0;
+    uint8_t  tick_due = 0u; /* a control tick waits for the knobs */
 
     for (;;) {
         /* Audio-first scheduling: pump any ready audio block before and between non-audio work */
@@ -5255,12 +5400,16 @@ void fw_main(void) {
 
         /* 100 Hz (every 10 ms = 6,000,000 cycles @ 600 MHz) control & LED update */
         uint32_t now = board_cycles();
-        if ((uint32_t)(now - last_tick_cyc) >= 6000000u) {
+        if (!tick_due && (uint32_t)(now - last_tick_cyc) >= 6000000u) {
             last_tick_cyc = now;
+            tick_due = 1u;
+            board_controls_begin();
+        }
+        if (tick_due && board_controls_ready(&cur_ctrl)) {
+            tick_due = 0u;
             tick_count++;
             g_ui_tick = tick_count;
 
-            board_read_controls(&cur_ctrl);
             midi_press_tick(tick_count);
             controller_feedback_tick();
             if (cold_code_ready()) {

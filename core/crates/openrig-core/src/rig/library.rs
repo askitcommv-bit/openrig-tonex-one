@@ -1,10 +1,14 @@
 //! The setlist sidebar's preset rows, the same in every OpenRig app: a colour dot, the number, the
 //! name (scrolling on hover when it is long), key / MIDI badges, and, while the preset has unsaved
-//! edits, a red second line with Save and Reset. Double-click renames in place.
+//! edits, a red second line with Save and Reset. Double-click renames in place. On touch the rows
+//! are finger-sized and end in ⋯ (the row's right-click menu) and ⠿ (drags the row, so a swipe on
+//! the rest of it scrolls the list).
 //!
 //! The app owns the list (scrolling, drag and drop, context menus) and the rename draft; a row only
 //! draws itself and says what was clicked.
 
+use crate::adaptive;
+use crate::icons::{self, Icon};
 use crate::theme;
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
 
@@ -34,12 +38,40 @@ pub struct PresetRow<'a> {
     pub reset_hover: &'a str,
 }
 
+/// What a device can store of a name. Fields hold to it while the player types, so nothing is cut
+/// off later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameLimit {
+    pub chars: usize,
+    /// Only plain letters, digits and signs: no accents, no emoji.
+    pub ascii: bool,
+}
+
+impl Default for NameLimit {
+    fn default() -> Self {
+        Self { chars: 64, ascii: false }
+    }
+}
+
+impl NameLimit {
+    /// Takes out of `text` what the device can't store.
+    pub fn apply(self, text: &mut String) {
+        if self.ascii {
+            text.retain(|c| c == ' ' || c.is_ascii_graphic());
+        }
+        if let Some((end, _)) = text.char_indices().nth(self.chars) {
+            text.truncate(end);
+        }
+    }
+}
+
 /// An in-place rename, kept by the app between frames.
 #[derive(Debug, Clone, Default)]
 pub struct RenameDraft {
     pub text: String,
     /// Set when the rename starts: the field takes focus on the first frame.
     pub just_opened: bool,
+    limit: NameLimit,
 }
 
 impl RenameDraft {
@@ -47,7 +79,12 @@ impl RenameDraft {
         Self {
             text: text.into(),
             just_opened: true,
+            limit: NameLimit::default(),
         }
+    }
+
+    pub fn within(self, limit: NameLimit) -> Self {
+        Self { limit, ..self }
     }
 }
 
@@ -63,13 +100,54 @@ pub struct PresetRowResponse {
     /// The row itself (click, double-click, drag, context menu). Ignore its click when
     /// `save` / `reset` is set.
     pub row: egui::Response,
+    /// Touch: the ⠿ handle, which takes the drag in the row's place.
+    grip: Option<egui::Response>,
     pub save: bool,
     pub reset: bool,
     pub rename: Option<RenameOutcome>,
 }
 
-const H: f32 = 28.0;
-const H_DIRTY: f32 = 56.0;
+impl PresetRowResponse {
+    /// What starts a drag of this row: the row itself, or its handle on touch.
+    pub fn drag_source(&self) -> &egui::Response {
+        self.grip.as_ref().unwrap_or(&self.row)
+    }
+}
+
+/// The row's sizes for mouse and for finger.
+struct Sizes {
+    h: f32,
+    h_dirty: f32,
+    /// From the top edge to the middle of the name.
+    name_y: f32,
+    /// From the bottom edge to the middle of the Save / Reset line.
+    save_y: f32,
+    /// What ⋯ and ⠿ take at the right.
+    name_right: f32,
+    button_h: f32,
+    save_w: f32,
+    reset_w: f32,
+    button_text: f32,
+}
+
+const MOUSE: Sizes =
+    Sizes { h: 28.0, h_dirty: 56.0, name_y: 14.0, save_y: 15.0, name_right: 8.0, button_h: 20.0, save_w: 50.0, reset_w: 54.0, button_text: 11.0 };
+const TOUCH: Sizes =
+    Sizes { h: 48.0, h_dirty: 92.0, name_y: 24.0, save_y: 24.0, name_right: 78.0, button_h: 36.0, save_w: 76.0, reset_w: 80.0, button_text: 14.0 };
+
+/// The field over a preset list that filters it, with a button to empty it.
+pub fn preset_filter(ui: &mut egui::Ui, filter: &mut String, hint: &str, width: f32) {
+    ui.horizontal(|ui| {
+        crate::text_field::TextField::singleline(filter)
+            .title("Filter presets")
+            .hint(hint)
+            .with(|te| te.desired_width((width - 28.0).max(80.0)))
+            .show(ui);
+        if !filter.is_empty() && ui.small_button("×").on_hover_text("Show every preset").clicked() {
+            filter.clear();
+        }
+    });
+}
 
 /// Draws one row `width` wide. `rename` = the draft while this row is being renamed.
 pub fn preset_row(
@@ -79,7 +157,22 @@ pub fn preset_row(
     row: &PresetRow<'_>,
     rename: Option<&mut RenameDraft>,
 ) -> PresetRowResponse {
+    preset_row_with_notes(ui, id_salt, width, row, "", rename)
+}
+
+/// [`preset_row`] for a preset the player wrote `notes` for: a ✎ says so, and the hover shows them.
+pub fn preset_row_with_notes(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    row: &PresetRow<'_>,
+    notes: &str,
+    rename: Option<&mut RenameDraft>,
+) -> PresetRowResponse {
+    let notes = notes.trim();
     let renaming = rename.is_some();
+    let touch = crate::layout::get(ui.ctx()).touch;
+    let size = if touch { TOUCH } else { MOUSE };
     let title = if row.name.is_empty() {
         row.placeholder.to_string()
     } else {
@@ -94,7 +187,10 @@ pub fn preset_row(
     } else {
         Color32::TRANSPARENT
     };
-    let stroke = if row.dirty {
+    // The preset that plays keeps its green outline while it has unsaved edits.
+    let stroke = if row.dirty && row.active {
+        Stroke::new(2.0_f32, theme::OK)
+    } else if row.dirty {
         Stroke::new(1.3_f32, theme::ERR)
     } else if row.active {
         Stroke::new(1.2_f32, theme::OK)
@@ -115,7 +211,7 @@ pub fn preset_row(
     } else {
         title
     };
-    let h = if row.dirty { H_DIRTY } else { H };
+    let h = if row.dirty { size.h_dirty } else { size.h };
 
     // The row's own sense sits under the Save / Reset buttons and the rename field, so they get the
     // pointer first.
@@ -123,14 +219,21 @@ pub fn preset_row(
     let id = ui.make_persistent_id(("openrig_preset_row", id_salt));
     let sense = if renaming {
         Sense::hover()
+    } else if touch {
+        Sense::click()
     } else {
         Sense::click_and_drag()
     };
     let resp = ui.interact(rect, id, sense);
-    let resp = if renaming || row.hover.is_empty() {
+    let hover = match (notes, row.hover) {
+        ("", tip) => tip.to_string(),
+        (notes, "") => notes.to_string(),
+        (notes, tip) => format!("{notes}\n\n{tip}"),
+    };
+    let resp = if renaming || hover.is_empty() {
         resp
     } else {
-        resp.on_hover_text(row.hover)
+        resp.on_hover_text(hover)
     };
 
     let bg = if fill == Color32::TRANSPARENT && resp.hovered() {
@@ -151,7 +254,19 @@ pub fn preset_row(
         );
     }
 
-    let top_cy = rect.top() + 14.0;
+    let top_cy = rect.top() + size.name_y;
+    let grip = (touch && !renaming).then(|| {
+        let more = egui::Rect::from_center_size(pos2(rect.right() - 54.0, top_cy), vec2(40.0, 44.0));
+        let more = adaptive::more_button_over(ui, more, id.with("more"));
+        if more.clicked() {
+            adaptive::open_context_menu(&resp, more.rect.left_bottom());
+        }
+        let grip = egui::Rect::from_center_size(pos2(rect.right() - 17.0, top_cy), vec2(34.0, 44.0));
+        let grip = ui.interact(grip, id.with("grip"), Sense::drag());
+        let color = if grip.dragged() { theme::TEXT } else { theme::MUTED };
+        icons::paint_sized(&painter, grip.rect, Icon::Grip, color, 16.0);
+        grip
+    });
     painter.circle_filled(
         pos2(rect.left() + 13.0, top_cy),
         4.5,
@@ -172,27 +287,29 @@ pub fn preset_row(
 
     let mut out = PresetRowResponse {
         row: resp,
+        grip,
         save: false,
         reset: false,
         rename: None,
     };
     if let Some(draft) = rename {
         let edit_rect = egui::Rect::from_min_max(
-            pos2(title_left - 2.0, rect.top() + 3.0),
+            pos2(title_left - 2.0, top_cy - 11.0),
             pos2(
                 (rect.right() - 6.0).max(title_left + 20.0),
-                rect.top() + 25.0,
+                top_cy + 11.0,
             ),
         );
         let field = crate::text_field::TextField::singleline(&mut draft.text)
             .title("Preset name")
             .hint("Preset name")
-            .char_limit(64)
+            .char_limit(draft.limit.chars)
             .with(|te| {
                 te.font(egui::FontId::proportional(12.5))
                     .desired_width((edit_rect.width() - 8.0).max(20.0))
             })
             .show_at(ui, edit_rect);
+        draft.limit.apply(&mut draft.text);
         let r = &field.response;
         let (enter, esc) = ui.input(|i| {
             (
@@ -211,7 +328,7 @@ pub fn preset_row(
             out.rename = Some(RenameOutcome::Commit(draft.text.trim().to_string()));
         }
     } else {
-        let mut title_right = rect.right() - 8.0;
+        let mut title_right = rect.right() - size.name_right;
         let used = crate::widgets::paint_mapping_badges(
             &painter,
             pos2(title_right, top_cy),
@@ -222,9 +339,19 @@ pub fn preset_row(
         if used > 0.0 {
             title_right = (title_right - used - 3.0).max(title_left);
         }
+        if !notes.is_empty() {
+            painter.text(
+                pos2(title_right, top_cy),
+                egui::Align2::RIGHT_CENTER,
+                "✎",
+                egui::FontId::proportional(12.0),
+                theme::MUTED,
+            );
+            title_right = (title_right - 15.0).max(title_left);
+        }
         let title_rect = egui::Rect::from_min_max(
-            pos2(title_left, rect.top() + 3.0),
-            pos2(title_right, rect.top() + 25.0),
+            pos2(title_left, top_cy - 11.0),
+            pos2(title_right, top_cy + 11.0),
         );
         crate::widgets::paint_scrolling_text(
             ui,
@@ -236,7 +363,7 @@ pub fn preset_row(
     }
 
     if row.dirty {
-        let bot_cy = rect.bottom() - 15.0;
+        let bot_cy = rect.bottom() - size.save_y;
         painter.text(
             pos2(rect.left() + 10.0, bot_cy),
             egui::Align2::LEFT_CENTER,
@@ -244,7 +371,7 @@ pub fn preset_row(
             egui::FontId::proportional(10.5),
             theme::ERR,
         );
-        let (btn_h, reset_w, save_w) = (20.0, 54.0, 50.0);
+        let (btn_h, reset_w, save_w) = (size.button_h, size.reset_w, size.save_w);
         let reset_rect = egui::Rect::from_min_size(
             pos2(rect.right() - 8.0 - reset_w, bot_cy - btn_h * 0.5),
             vec2(reset_w, btn_h),
@@ -255,7 +382,7 @@ pub fn preset_row(
         );
         let save = ui.put(
             save_rect,
-            egui::Button::new(RichText::new("Save").size(11.0).strong().color(theme::OK))
+            egui::Button::new(RichText::new("Save").size(size.button_text).strong().color(theme::OK))
                 .wrap_mode(egui::TextWrapMode::Extend)
                 .small(),
         );
@@ -267,7 +394,7 @@ pub fn preset_row(
         out.save = save.clicked();
         let reset = ui.put(
             reset_rect,
-            egui::Button::new(RichText::new("Reset").size(11.0).color(theme::WARN))
+            egui::Button::new(RichText::new("Reset").size(size.button_text).color(theme::WARN))
                 .wrap_mode(egui::TextWrapMode::Extend)
                 .small(),
         );
@@ -344,5 +471,79 @@ mod tests {
                 assert!(c.rename.is_none() && !d.just_opened);
             });
         });
+    }
+
+    /// One frame with a clean and a dirty row on it, in a window `w` wide with `events`.
+    fn frame(ctx: &egui::Context, w: f32, events: Vec<egui::Event>) -> [PresetRowResponse; 2] {
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w, 800.0)));
+        let mut rows = None;
+        let _ = ctx.run(egui::RawInput { screen_rect, events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let row = PresetRow {
+                    number: 1,
+                    name: "Clean",
+                    placeholder: "",
+                    dot: theme::OK,
+                    active: true,
+                    selected: false,
+                    dirty: false,
+                    empty: false,
+                    key: None,
+                    midi: None,
+                    hover: "",
+                    save_hover: "",
+                    reset_hover: "",
+                };
+                let clean = preset_row(ui, 1, w - 40.0, &row, None);
+                clean.row.context_menu(|ui| _ = ui.button("Rename"));
+                rows = Some([clean, preset_row(ui, 2, w - 40.0, &PresetRow { dirty: true, ..row }, None)]);
+            });
+        });
+        rows.unwrap()
+    }
+
+    fn click(ctx: &egui::Context, w: f32, pos: egui::Pos2) -> [PresetRowResponse; 2] {
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(ctx, w, vec![egui::Event::PointerMoved(pos)]);
+        frame(ctx, w, vec![button(true)]);
+        frame(ctx, w, vec![button(false)])
+    }
+
+    #[test]
+    fn a_name_keeps_only_what_the_device_can_store() {
+        let limit = NameLimit { chars: 6, ascii: true };
+        for (typed, stored) in [("Clean", "Clean"), ("Crème brûlée", "Crme b"), ("Lead\t🎸 2", "Lead 2"), ("", "")] {
+            let mut text = typed.to_string();
+            limit.apply(&mut text);
+            assert_eq!(text, stored, "{typed}");
+        }
+        let mut text = "é".repeat(80);
+        NameLimit::default().apply(&mut text);
+        assert_eq!(text.chars().count(), 64);
+    }
+
+    #[test]
+    fn a_row_is_finger_sized_on_touch_and_its_dots_open_the_menu() {
+        let ctx = egui::Context::default();
+        let [clean, dirty] = frame(&ctx, 400.0, vec![]);
+        assert_eq!((clean.row.rect.height(), dirty.row.rect.height()), (28.0, 56.0));
+        assert_eq!(clean.drag_source().id, clean.row.id, "a mouse drags the row itself");
+
+        let phone = crate::layout::Layout::classify(vec2(400.0, 800.0), true);
+        crate::layout::set(&ctx, phone);
+        let [clean, dirty] = frame(&ctx, 400.0, vec![]);
+        assert_eq!((clean.row.rect.height(), dirty.row.rect.height()), (48.0, 92.0));
+        assert_ne!(clean.drag_source().id, clean.row.id, "a finger drags the handle");
+        assert!(!clean.row.context_menu_opened());
+        let dots = clean.row.rect.right_center() - vec2(54.0, 0.0);
+        let [clean, _] = click(&ctx, 400.0, dots);
+        assert!(!clean.row.clicked(), "the dots are not the row");
+        assert!(frame(&ctx, 400.0, vec![])[0].row.context_menu_opened());
+
+        let r = dirty.row.rect;
+        let ctx = egui::Context::default();
+        crate::layout::set(&ctx, phone);
+        assert!(click(&ctx, 400.0, pos2(r.right() - 130.0, r.bottom() - 24.0))[1].save);
+        assert!(click(&ctx, 400.0, pos2(r.right() - 40.0, r.bottom() - 24.0))[1].reset);
     }
 }

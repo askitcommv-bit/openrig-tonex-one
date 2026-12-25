@@ -52,7 +52,7 @@ pub mod theme;
 pub mod ui_prefs;
 pub mod updater;
 pub mod views;
-mod wake;
+pub mod wake;
 pub mod widgets;
 pub mod window_state;
 

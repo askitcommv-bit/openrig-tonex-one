@@ -211,9 +211,13 @@ void amp_sim_reset_all(void) {
     memset(g_amp, 0, sizeof(g_amp));
 }
 
+void amp_sim_reset(int unit) {
+    memset(&g_amp[unit], 0, sizeof(g_amp[unit]));
+}
+
 /* Hot 2x-oversampled (96 kHz internal!) 48-sample Tube Amp Processor in ITCM (~5% CPU!) */
 __attribute__((section(".itcm")))
-void amp_sim_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+void amp_sim_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (unit < 0 || unit >= AMP_NUM_UNITS) return;
     if (b->model < 1u || b->model >= AMP_NUM_MODELS) return;
 
@@ -230,9 +234,9 @@ void amp_sim_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE],
         st->cached_voice = b->p[2];
     }
 
-    const float p_gain   = (float)b->p[0] * (1.0f / 127.0f);
-    const float p_master = (float)b->p[1] * (1.0f / 127.0f);
-    const float p_lvl    = (float)b->p[3] * (1.0f / 127.0f);
+    const float p_gain   = b->k[0] * (1.0f / 127.0f);
+    const float p_master = b->k[1] * (1.0f / 127.0f);
+    const float p_lvl    = b->k[3] * (1.0f / 127.0f);
 
     const float pre_g    = v->gain_min + (v->gain_max - v->gain_min) * (p_gain * p_gain * 0.72f + p_gain * 0.28f);
     const float pwr_g    = 0.65f + p_master * v->pwr_drive;

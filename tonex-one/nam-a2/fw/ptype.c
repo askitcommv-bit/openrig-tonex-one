@@ -10,6 +10,7 @@
 #include "eq_store.h"
 #include "freeze.h"
 #include "fx.h"
+#include "midi_map.h"
 #include "qspi_ro.h"
 #include "sdram.h"
 #include "tempo.h"
@@ -48,25 +49,40 @@ static int pt_assignable(uint8_t block) { return fx_slot_index(block) >= 0; }
 static int pt_is_amp(uint8_t block) { return block == FX_NAM1 || block == FX_NAM2; }
 static int pt_is_cab(uint8_t block) { return block == FX_CAB1 || block == FX_CAB2; }
 
-/* What a type is called in the memory: its effective category and sub-model for the effect slots
- * (a category-0 byte and its explicit spelling are the same type; the Feedbacker's Hold is a mode,
- * not a type), the model number for amps and cabs. */
+/* What a type is called in the memory: its number with the category spelled out for the effect slots
+ * (fx_type_of; the Feedbacker's Hold is a mode, not a type), the model number for amps and cabs. */
 COLD_TEXT static uint8_t pt_key(uint8_t block, uint8_t model) {
     if (pt_assignable(block)) {
-        uint8_t cat = fx_effective_cat(block, model);
-        uint8_t sub = fx_sub_model(model);
-        if (cat == FXCAT_FEEDBACK) sub &= 3u;
-        return (uint8_t)((cat << 3) | sub);
+        uint8_t type = fx_type_of(block, model);
+        return ((type >> 3) == FXCAT_FEEDBACK) ? (uint8_t)(type & ~4u) : type;
     }
     return model & 0x7Fu;
 }
 
 COLD_TEXT static const tt_info_t *pt_info(uint8_t block, uint8_t model) {
-    if (pt_assignable(block)) return &TT_FX[fx_effective_cat(block, model)][fx_sub_model(model)];
+    if (pt_assignable(block)) {
+        const uint8_t type = fx_type_of(block, model);
+        return &TT_FX[type >> 3][type & 7u];
+    }
     if (model >= 17u) return 0;
     if (pt_is_amp(block)) return &TT_AMP[model];
     if (pt_is_cab(block)) return &TT_CAB[model];
     return 0;
+}
+
+COLD_TEXT int pt_extra_value(uint8_t block, uint8_t model, uint8_t idx, uint8_t cc) {
+    if (block >= FX_NUM_BLOCKS) return -1;
+    cc &= 0x7Fu;
+    if (idx == MM_EX_OUTPUT_LEVEL) return cc ? cc : 1; /* 0 = never set, 0 dB */
+    if (!pt_assignable(block)) return -1;
+    const uint8_t type = fx_type_of(block, model);
+    for (uint32_t i = 0u; i < sizeof(TT_EXTRA) / sizeof(TT_EXTRA[0]); i++) {
+        const tt_extra_t *x = &TT_EXTRA[i];
+        if (x->type != type || x->idx != idx) continue;
+        if (x->range >= 2u) return (int)(((uint32_t)cc * x->range) / 128u);
+        return (cc < x->range) ? x->range : cc;
+    }
+    return -1;
 }
 
 /* Sections a type owns. */
@@ -507,7 +523,7 @@ COLD_TEXT int pt_switch_type(uint8_t block, uint8_t model, uint8_t flags, uint8_
         /* An effect type for the slot: the type of it this block played last, if any. */
         uint8_t cat = fx_effective_cat(block, model);
         for (uint32_t off = 0u; off < g_pt_used; off += pt_rec_len(off)) {
-            if (g_pt[off] == PT_SLOT_LIVE && g_pt[off + 1u] == block && (g_pt[off + 2u] >> 3) == cat) {
+            if (g_pt[off] == PT_SLOT_LIVE && g_pt[off + 1u] == block && fx_effective_cat(block, g_pt[off + 2u]) == cat) {
                 model = g_pt[off + 2u];
             }
         }
@@ -520,9 +536,9 @@ COLD_TEXT int pt_switch_type(uint8_t block, uint8_t model, uint8_t flags, uint8_
         return PT_SAME;
     }
     if (assign) {
-        uint8_t cat = (uint8_t)(key_new >> 3);
+        const uint8_t cat = fx_effective_cat(block, key_new), was = fx_effective_cat(block, key_old);
         int limited = cat == FXCAT_DELAY || cat == FXCAT_REVERB || cat == FXCAT_PITCH || cat == FXCAT_MOD;
-        if (limited && (key_old >> 3) != cat && pt_count_cat(st, block, cat, 0) >= PT_CAT_LIMIT) return PT_LIMIT;
+        if (limited && was != cat && pt_count_cat(st, block, cat, 0) >= PT_CAT_LIMIT) return PT_LIMIT;
         if (cat == FXCAT_MOD2 && (key_new & 7u) == PT_ROTARY_SUB && pt_count_cat(st, block, FXCAT_MOD2, 1) >= PT_ROTARY_LIMIT) {
             return PT_ROTARY;
         }

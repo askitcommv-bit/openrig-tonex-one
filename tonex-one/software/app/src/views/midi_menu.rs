@@ -75,6 +75,7 @@ pub fn role_of(target: &Target) -> MidiRole {
         target,
         Target::TonexParam { .. }
             | Target::TonexFxParam { .. }
+            | Target::TonexFxExtra { .. }
             | Target::TonexSplitBlend
             | Target::TonexLoopLevel { .. }
             | Target::TonexLoopTone { .. }
@@ -472,6 +473,16 @@ pub fn panel(
                         format!("{prefix} · {sname}")
                     } else {
                         m.target.label()
+                    }
+                }
+                Target::TonexFxExtra { block, idx } => {
+                    // the type's own settings are named by the type the block plays now
+                    let own = super::knob_menu::block_model(ctx, *block)
+                        .and_then(|model| pod_midi::tonex_extras::of_block(*block, model, *idx));
+                    let base = m.target.label();
+                    match own {
+                        Some(e) => format!("{} · {}", base.split(" · ").next().unwrap_or(&base), e.name),
+                        None => base,
                     }
                 }
                 _ => m.target.label(),

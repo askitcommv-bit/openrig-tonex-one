@@ -11,6 +11,9 @@
 #include "../fx.c"
 #include "../fx_plate.c"
 #include "../fx_spring.c"
+#include "../fx_twin.c"
+#include "still.h"
+int cold_code_ready(void) { return 0; } /* no cold image on the PC: fx.c leaves fx_v16 alone */
 
 int g_ext_itcm = 1;
 int sdram_ok(void) { return 0; }
@@ -36,7 +39,7 @@ static void run_sine(fx_block_t *b, float f_in, int blocks, float *out) {
             float s = 0.4f * sinf(6.2831853f * f_in * (float)(g_t + i) / 48000.0f);
             l[i] = r[i] = s;
         }
-        fx_process_pitch(7, INST, l, r, b);
+        fx_process_pitch(7, INST, l, r, still(b));
         if (out) memcpy(out + k * 48, l, sizeof(l));
         g_t += 48;
     }

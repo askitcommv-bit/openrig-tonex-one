@@ -3,20 +3,20 @@
 /* Which NAM engine serves which NAM block after a preset switch, and when each one warms up
  * (dsp.c). Apart and free of state so the host tests can walk every case (fw/tests/test_nam_plan.c).
  *
- * Two engines serve the two NAM blocks (unit 0 = NAM 1, unit 1 = NAM 2). An engine must be warm,
- * NAM_A2LITE_PREWARM_SAMPLES of silence after a load or after sitting unused, before it is heard:
+ * Two engines serve the two NAM blocks (unit 0 = NAM 1, unit 1 = NAM 2). An engine must be warm, brought
+ * to where silence leaves it (nam_rest.h) after a load or after sitting unused, before it is heard:
  * a cold engine rings through the cab for ~100 ms. Up to v1.3.49 a preset with captures in both
  * NAM blocks reloaded both engines cold at 0.0 and held the output for only 8 ms, even when one of
  * the blocks was off: a muffled thump on every switch into it (GitHub #25, -24 dBFS measured on
  * the pedal with the guitar silent; gone with the engine warmed first).
  *
  * The plan:
- * - NAM_PLAN_FADE: the NAM the new preset plays is already playing on an engine (same capture),
+ * - NAM_PLAN_FADE: the NAMs the new preset plays are already playing on an engine (same capture),
  *   or the new preset plays no NAM. Fade out, put the preset in place, fade in.
- * - NAM_PLAN_PREWARM: the NAM the new preset plays warms in an engine the old preset isn't
- *   playing, while the old preset plays on, then the fade. Gapless.
- * - NAM_PLAN_RELOAD: two NAMs playing in the new preset, both engines busy in the old one, or a
- *   switch while the last one is being put in place: the engines reload at 0.0 (as before).
+ * - NAM_PLAN_PREWARM: the one NAM the new preset plays that isn't playing yet warms in an engine the
+ *   old preset isn't playing, while the old preset plays on, then the fade. Gapless.
+ * - NAM_PLAN_RELOAD: two new NAMs, no engine free for the one, or a switch while the last one is being
+ *   put in place: the engines reload at 0.0 (as before).
  * A NAM the new preset holds but has off ("late") warms after the fade-in, where nobody hears it. */
 
 #include <stdint.h>
@@ -52,7 +52,28 @@ static inline nam_plan_t nam_plan(const nam_plan_in_t *in) {
     p.late[0] = p.late[1] = 0u;
     p.late_load[0] = p.late_load[1] = 0u;
 
-    if (in->committing || (in->audible[0] && in->audible[1])) {
+    if (in->committing) {
+        p.path = NAM_PLAN_RELOAD;
+        return p;
+    }
+    if (in->audible[0] && in->audible[1]) {
+        /* At least one has to play on, the other as well or on the free engine */
+        for (int e = 0; e < 2; e++) {
+            const int o = e ^ 1;
+            for (int k = 0; k < 2; k++) {
+                const int u = k ^ (in->cur_eng_of[1] == e), v = u ^ 1; /* the unit it serves now first */
+                const int plays = in->heard[o] && in->holds[o][v];
+                if (!in->heard[e] || !in->holds[e][u] || (in->heard[o] && !plays)) continue;
+                p.eng_of[u] = (uint8_t)e;
+                p.eng_of[v] = (uint8_t)o;
+                if (!plays) {
+                    p.path = NAM_PLAN_PREWARM;
+                    p.warm_eng = (uint8_t)o;
+                    p.warm_load = (uint8_t)!in->holds[o][v];
+                }
+                return p;
+            }
+        }
         p.path = NAM_PLAN_RELOAD;
         return p;
     }

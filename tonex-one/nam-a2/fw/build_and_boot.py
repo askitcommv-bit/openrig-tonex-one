@@ -98,6 +98,7 @@ SOURCES = [
     ("fx_plate.c", os.path.join(SCRIPT_DIR, "fx_plate.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # Studio Plate / Cloud tank (ITCM via the cold blob)
     ("fx_spring.c", os.path.join(SCRIPT_DIR, "fx_spring.c"), ["-Os", "-ffast-math"]),  # Clean-room MIT Spring Reverb tank (ITCM via the cold blob)
     ("fx_ringmod.c", os.path.join(SCRIPT_DIR, "fx_ringmod.c"), ["-O2", "-ffast-math"]),  # ring modulator (SDRAM .coldtext)
+    ("fx_twin.c", os.path.join(SCRIPT_DIR, "fx_twin.c"), ["-Os", "-ffast-math", "-mfp16-format=ieee"]),  # Twin Echo (ITCM via the cold blob)
     ("comp.c",    os.path.join(SCRIPT_DIR, "comp.c"),    ["-O2", "-ffast-math"]),  # -O3 unrolls it to 4.5 KB for no gain
     ("amp_sim.c", os.path.join(SCRIPT_DIR, "amp_sim.c"), ["-O3", "-ffast-math"]),
     ("acoustic.c", os.path.join(SCRIPT_DIR, "acoustic.c"), ["-O2", "-ffast-math"]),
@@ -496,7 +497,9 @@ def boot(bin_path: str):
     from fast_sdp import FastSDP
     code = open(bin_path, "rb").read()
     cold_path = bin_path.replace(".bin", ".cold.bin")
-    cold = open(cold_path, "rb").read() if os.path.exists(cold_path) else b""
+    if not os.path.exists(cold_path):  # without it the firmware halts, and only a replug brings the pedal back
+        raise SystemExit(f"refusing RAM boot: {cold_path} is missing")
+    cold = open(cold_path, "rb").read()
     namb = open(NAMB_PATH, "rb").read()
     img  = build_ivt(code)
     print(f"Image size: {len(img)} bytes, cold: {len(cold)} bytes, a2lite.namb: {len(namb)} bytes")
@@ -539,26 +542,23 @@ def boot(bin_path: str):
 
 
 if __name__ == "__main__":
-    board = "tonex-one"
-    if "--board" in sys.argv:
-        idx = sys.argv.index("--board")
-        if idx + 1 >= len(sys.argv):
-            raise SystemExit("ERROR: --board requires an argument (tonex-one | ik129)")
-        board = sys.argv[idx + 1]
-    if board == "ik129":
+    import argparse
+    args = argparse.ArgumentParser(description="Builds the firmware, then starts it on the pedal from RAM (nothing is written to flash).")
+    args.add_argument("--build-only", action="store_true", help="build, leave the pedal alone")
+    args.add_argument("--board", choices=("tonex-one", "ik129"), default="tonex-one", help="ik129 = the full-size TONEX Pedal")
+    args = args.parse_args()
+    if args.board == "ik129":
         bin_path = build(sources=ik129_sources(), name="ik129")
-        if "--build-only" not in sys.argv:
+        if not args.build_only:
             from pathlib import Path
             import ik129_boot
             namb = Path(SCRIPT_DIR).parents[1] / "software" / "assets" / "firmware" / "a2lite.namb"
             if not namb.exists():
                 namb = Path(NAMB_PATH)
             ik129_boot.boot_ik129(Path(bin_path), namb)
-    elif board == "tonex-one":
+    else:
         t1_defs = _tonex_one_defs()
         t1_sources = [(n, p, list(t1_defs) + list(f)) for n, p, f in SOURCES]
         bin_path = build(sources=t1_sources, name="tonex_nam_a2")
-        if "--build-only" not in sys.argv:
+        if not args.build_only:
             sys.exit(boot(bin_path))
-    else:
-        raise SystemExit(f"ERROR: unknown --board {board!r} (expected tonex-one or ik129)")

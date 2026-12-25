@@ -24,6 +24,8 @@ pub enum TonexAction {
     TogglePanel(String),
     SetCc { cc: u8, value: u8 },
     SetFxParam { block: usize, pidx: usize, value: u8 },
+    /// A controller's `value` for a setting besides the four knobs ([`crate::tonex_extras`]).
+    SetFxExtra { block: usize, idx: u8, value: u8 },
     /// Looper loop 0..2: select it and tap the stomp on it.
     LooperTap(u8),
     LooperStop(u8),
@@ -136,6 +138,9 @@ fn action_for(mapping: &Mapping, msg: Message) -> Option<TonexAction> {
         (Target::TonexParam { cc }, Message::Cc { value, .. }) => Some(TonexAction::SetCc { cc: *cc, value }),
         (Target::TonexFxParam { block, pidx }, Message::Cc { value, .. }) => {
             Some(TonexAction::SetFxParam { block: *block, pidx: *pidx, value })
+        }
+        (Target::TonexFxExtra { block, idx }, Message::Cc { value, .. }) => {
+            Some(TonexAction::SetFxExtra { block: *block, idx: *idx, value })
         }
         (Target::TonexSplitBlend, Message::Cc { value, .. }) => Some(TonexAction::SetSplitBlend(value)),
         (Target::TonexLoopLevel { index }, Message::Cc { value, .. }) => {
