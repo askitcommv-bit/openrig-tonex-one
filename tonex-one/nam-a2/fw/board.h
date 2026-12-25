@@ -24,7 +24,7 @@ typedef struct {
  * the boot tools and the OS never mistake one pedal for the other. */
 #define BOARD_ID_TONEX_ONE       1u
 #define BOARD_ID_TONEX_PEDAL     2u  /* full-size TONEX Pedal (ik129), RAM-only */
-#define BOARD_ID_TONEX_ONE_PLUS  3u  /* reserved: ToneX One+ (#36), not built yet */
+#define BOARD_ID_TONEX_ONE_PLUS  3u  /* ToneX One+ (PCB IK222-204-1-02) + onboard CYBT BLE */
 
 typedef struct {
     uint8_t     id;           /* BOARD_ID_* */

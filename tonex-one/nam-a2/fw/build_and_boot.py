@@ -153,6 +153,18 @@ def _tonex_one_defs():
     return defs
 
 
+def tonex_one_plus_sources():
+    defs = _tonex_one_defs() + ["-DTONEX_ONE_PLUS"]
+    out = []
+    for n, p, f in SOURCES:
+        extra = list(defs) + list(f)
+        if n == "usb_dev.c":
+            extra.append("-mlong-calls")
+        out.append((n, p, extra))
+    out.append(("bt_cybt.c", os.path.join(SCRIPT_DIR, "bt_cybt.c"), list(defs) + ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"]))
+    return out
+
+
 def ik129_sources():
     blk = os.environ.get("DSP_BLOCK_SIZE") or "12"
     osr = os.environ.get("CODEC_OSR") or "4"
@@ -310,6 +322,7 @@ PURE_COLD_OBJS = (
     "ptype.o",
     "preset_store.o",
     "fx_v16.o",
+    "bt_cybt.o",
 )
 BASELINE_LEAK_OBJS = ("main.o",)
 
@@ -434,7 +447,7 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
     run([SIZE, "-A", elf])
     cold_len = os.path.getsize(cold_path)
     staging_max = cold_staging_max(COLD_STAGING_ADDR)
-    if name in ("tonex_nam_a2", "ik129"):
+    if name in ("tonex_nam_a2", "ik129", "tonex_one_plus"):
         verify_build_layout(elf, bin_path, cold_path, map_path, name, objs)
     else:
         print(f"OCRAM bin {os.path.getsize(bin_path)} bytes, cold {cold_len} bytes "
@@ -540,11 +553,102 @@ def boot(bin_path: str):
     return 0
 
 
+def boot_tonex_one_plus(bin_path: str) -> int:
+    """Strictly RAM-only SDP boot for TONEX ONE+ (zero flash writes; never touches other pedals)."""
+    from pathlib import Path
+    import ik129_boot
+    bp = Path(bin_path)
+    namb = Path(SCRIPT_DIR).parents[1] / "software" / "assets" / "firmware" / "a2lite.namb"
+    if not namb.exists():
+        namb = Path(NAMB_PATH)
+    code = bp.read_bytes()
+    cold_path = bp.with_suffix(".cold.bin")
+    if not cold_path.exists():
+        raise SystemExit(f"refusing RAM boot: {cold_path} is missing")
+    cold = cold_path.read_bytes()
+    namb_bytes = namb.read_bytes()
+    img = ik129_boot.build_ivt(code)
+    print(f"tonex-one-plus image: {len(img)} B, cold: {len(cold)} B, a2lite.namb: {len(namb_bytes)} B")
+    if len(img) > OCRAM_IMAGE_MAX:
+        raise SystemExit(f"REFUSED: image {len(img)} > OCRAM_IMAGE_MAX {OCRAM_IMAGE_MAX}")
+    if len(cold) > COLD_STAGING_MAX:
+        raise SystemExit(f"REFUSED: cold {len(cold)} > COLD_STAGING_MAX {COLD_STAGING_MAX}")
+    if cold and cold in code:
+        raise SystemExit("refusing RAM boot: cold bytes are still inside the OCRAM image")
+    if not ik129_boot.sdp_present():
+        try:
+            import ctypes
+            if SCRIPT_DIR not in sys.path:
+                sys.path.insert(0, SCRIPT_DIR)
+            import test_usb_audio_midi as t
+            mo = mi = None
+            for i in range(t.winmm.midiOutGetNumDevs()):
+                c = t.MIDIOUTCAPSW(); t.winmm.midiOutGetDevCapsW(i, ctypes.byref(c), ctypes.sizeof(c))
+                if "ToneX One+" in c.szPname: mo = i
+            for i in range(t.winmm.midiInGetNumDevs()):
+                c = t.MIDIINCAPSW(); t.winmm.midiInGetDevCapsW(i, ctypes.byref(c), ctypes.sizeof(c))
+                if "ToneX One+" in c.szPname: mi = i
+            if mo is not None and mi is not None:
+                m = t.MidiSession(mo, mi)
+                time.sleep(0.15)
+                pong = None
+                for _ in range(3):
+                    m.send_sysex(b"\xF0\x7D\x4E\x32\x01\xF7")
+                    pong = m.wait_sysex(0x41, 0.8)
+                    if pong is not None:
+                        break
+                bid = pong[23] if pong is not None and len(pong) >= 26 and pong[23] != 0xF7 else None
+                if bid == 3:
+                    print("OpenRig running on TONEX ONE+ -> sending REBOOT_TO_SDP...")
+                    m.send_sysex(b"\xF0\x7D\x4E\x32\x7F\x53\x44\x50\xF7")
+                    time.sleep(0.1)
+                m.close()
+                if bid == 3:
+                    deadline = time.monotonic() + 6.0
+                    while time.monotonic() < deadline and not ik129_boot.sdp_present():
+                        time.sleep(0.2)
+        except Exception as exc:
+            print(f"WARN: auto-reboot from ToneX One+ MIDI failed: {exc}")
+    if not ik129_boot.sdp_present():
+        try:
+            import serial, serial.tools.list_ports
+            com = next((p.device for p in serial.tools.list_ports.comports() if p.vid == 0x1963 and p.pid == 0x00EB), None)
+            if com:
+                print(f"Switching stock TONEX ONE+ on {com} into NXP ROM SDP...")
+                with serial.Serial(com, 115200, timeout=1) as s:
+                    s.dtr = True
+                    s.rts = True
+                    s.reset_input_buffer()
+                    s.write(ik129_boot.ENTER_SDP_IK129)
+                    time.sleep(0.3)
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and not ik129_boot.sdp_present():
+                    time.sleep(0.2)
+        except Exception as exc:
+            print(f"WARN: auto-reboot from stock TONEX ONE+ COM failed: {exc}")
+    if not ik129_boot.sdp_present():
+        print("ERROR: TONEX ONE+ not in SDP mode (1FC9:0135).")
+        return 1
+    with ik129_boot.Ik129Sdp() as sdp:
+        hab, err = sdp.error_status()
+        print(f"Connected to NXP SDP: HAB=0x{hab:08x} ERR=0x{err:08x}")
+        if cold:
+            sdp.write_file_ocram(COLD_STAGING_ADDR, cold)
+        sdp.write_file_ocram(NAMB_ADDR, namb_bytes)
+        sdp.write_file_ocram(BASE_ADDR, img)
+        if cold:
+            sdp.write_file_ocram(COLD_PRELOAD_FLAG_ADDR, struct.pack("<I", COLD_MAGIC))
+        sdp.jump_ocram(BASE_ADDR)
+    print("Booted OpenRig on TONEX ONE+ (RAM-only)! Waiting 2.5 s for USB + BLE bring-up...")
+    time.sleep(2.5)
+    return 0
+
+
 if __name__ == "__main__":
     import argparse
     args = argparse.ArgumentParser(description="Builds the firmware, then starts it on the pedal from RAM (nothing is written to flash).")
     args.add_argument("--build-only", action="store_true", help="build, leave the pedal alone")
-    args.add_argument("--board", choices=("tonex-one", "ik129"), default="tonex-one", help="ik129 = the full-size TONEX Pedal")
+    args.add_argument("--board", choices=("tonex-one", "ik129", "tonex-one-plus"), default="tonex-one", help="ik129 = the full-size TONEX Pedal; tonex-one-plus = TONEX ONE+")
     args = args.parse_args()
     if args.board == "ik129":
         bin_path = build(sources=ik129_sources(), name="ik129")
@@ -555,6 +659,10 @@ if __name__ == "__main__":
             if not namb.exists():
                 namb = Path(NAMB_PATH)
             ik129_boot.boot_ik129(Path(bin_path), namb)
+    elif args.board == "tonex-one-plus":
+        bin_path = build(sources=tonex_one_plus_sources(), name="tonex_one_plus")
+        if not args.build_only:
+            sys.exit(boot_tonex_one_plus(bin_path))
     else:
         t1_defs = _tonex_one_defs()
         t1_sources = [(n, p, list(t1_defs) + list(f)) for n, p, f in SOURCES]

@@ -75,10 +75,10 @@ impl Platform for Unsupported {
 
 /// This OS's platform.
 #[allow(unreachable_code)]
-pub(crate) fn make(tx: PlatformTx) -> Box<dyn Platform> {
-    let _ = &tx;
+pub(crate) fn make(tx: PlatformTx, raw_profiles: Vec<super::RawGattProfile>) -> Box<dyn Platform> {
+    let _ = (&tx, &raw_profiles);
     #[cfg(all(feature = "bluetooth", windows))]
-    return Box::new(super::windows::WinRt::new(tx));
+    return Box::new(super::windows::WinRt::new(tx, raw_profiles));
     #[cfg(all(feature = "bluetooth", target_os = "android"))]
     return Box::new(super::android_platform::AndroidBt::new(tx));
     Box::new(Unsupported)

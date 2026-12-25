@@ -3,13 +3,14 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "cold.h"
 
 /* ToneX One external SDRAM on SEMC CS0. Verified 2026-12-05: 16 MB fitted at
  * 0x80000000 (stock DCD maps a 32 MB window that mirrors). See docs/looper-design.md. */
 
 #define SDRAM_BASE      0x80000000u
-#ifdef TONEX_PEDAL_IK129
-#define SDRAM_SIZE      0x02000000u /* 32 MB on full-size TONEX Pedal (ik129) */
+#if defined(TONEX_PEDAL_IK129) || defined(TONEX_ONE_PLUS)
+#define SDRAM_SIZE      0x02000000u /* 32 MB on TONEX Pedal (ik129) and TONEX ONE+ (W9825G6KH-5) */
 #else
 #define SDRAM_SIZE      0x01000000u /* 16 MB */
 #endif
@@ -26,6 +27,10 @@ void sdram_dcache_disable(void);
 /* 1 after a successful sdram_init(), else 0. */
 int sdram_ok(void);
 
+/* 1 if physical external SDRAM passed the 32 MB non-aliasing check (0x100000 vs 0x1100000),
+ * 0 on 16 MB hardware or failed SDRAM init. Distinguishes 32 MB TONEX ONE+ from 16 MB ToneX One. */
+int sdram_is_32mb(void);
+
 /* Bump allocator over the SDRAM pool. Aligns to 32 bytes. Returns NULL if the
  * pool is down or the request does not fit. Not thread-safe; call from boot /
  * non-ISR setup only for now. */
@@ -39,6 +44,6 @@ size_t sdram_bytes_free(void);
  * march. Returns the number of word mismatches (0 = pass). Returns UINT32_MAX
  * if SDRAM is down or the range is out of bounds. Does not touch the bump
  * pointer. */
-uint32_t sdram_march(uint32_t offset, uint32_t nbytes);
+COLD_CALL uint32_t sdram_march(uint32_t offset, uint32_t nbytes);
 
 #endif /* TONEX_SDRAM_H */

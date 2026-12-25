@@ -19,9 +19,9 @@
 //!
 //! Set `OPENRIG_BT_DEBUG=1` to print each connect step's timing and the connection interval.
 
-use super::bridge::{self, GattWriter};
+use super::bridge::{self, GattWriter, WireMode};
 use super::platform::{Platform, PlatformEvent, PlatformTx};
-use super::{Adapter, Route};
+use super::{Adapter, RawGattProfile, Route};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,11 +39,19 @@ use windows::Devices::Bluetooth::{
 };
 use windows::Devices::Enumeration::{DeviceInformationCustomPairing, DevicePairingKinds, DevicePairingRequestedEventArgs, DevicePairingResultStatus};
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioState};
-use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+use windows::Foundation::{AsyncOperationCompletedHandler, EventRegistrationToken, TypedEventHandler};
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 
 const MIDI_SERVICE: GUID = GUID::from_u128(0x03B80E5A_EDE8_4B33_A751_6CE34EC4C700);
 const MIDI_IO: GUID = GUID::from_u128(0x7772E5DB_3868_4112_A1A9_F2669D106BF3);
+const GAP_SERVICE: GUID = GUID::from_u128(0x00001800_0000_1000_8000_00805F9B34FB);
+const GAP_DEVICE_NAME: GUID = GUID::from_u128(0x00002A00_0000_1000_8000_00805F9B34FB);
+
+fn matching_raw_profile<'a>(profiles: &'a [RawGattProfile], name: &str) -> Option<&'a RawGattProfile> {
+    profiles
+        .iter()
+        .find(|p| !p.adv_name_contains.is_empty() && name.contains(p.adv_name_contains.as_str()))
+}
 
 fn debug() -> bool {
     static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -77,6 +85,7 @@ fn bytes_of(buf: &IBuffer) -> windows::core::Result<Vec<u8>> {
 struct Heard {
     name: String,
     midi: bool,
+    raw_profile: Option<RawGattProfile>,
     random: Option<bool>,
 }
 
@@ -95,11 +104,13 @@ struct Conn {
     status_token: EventRegistrationToken,
     pdu_token: Option<EventRegistrationToken>,
     params: Option<BluetoothLEPreferredConnectionParametersRequest>,
+    alive: Arc<AtomicBool>,
 }
 
 impl Conn {
     /// Releases everything (may stall on a dying link: call on a close thread).
     fn close(self) {
+        self.alive.store(false, Ordering::SeqCst);
         let _ = self.ch.RemoveValueChanged(self.value_token);
         let _ = self.device.RemoveConnectionStatusChanged(self.status_token);
         if let (Some(s), Some(t)) = (&self.session, self.pdu_token) {
@@ -135,11 +146,37 @@ impl GattWriter for Writer {
             let w = DataWriter::new()?;
             w.WriteBytes(packet)?;
             let buf = w.DetachBuffer()?;
-            // Queued in order by the GATT stack; never waited on.
+            // Queued in order by the GATT stack; never waited on for single controller packets.
             let _op = self.ch.WriteValueWithOptionAsync(&buf, GattWriteOption::WriteWithoutResponse)?;
             Ok(())
         })();
         r.is_ok()
+    }
+
+    fn write_paced(&self, packet: &[u8]) -> bool {
+        if !self.alive.load(Ordering::SeqCst) {
+            return false;
+        }
+        let r = (|| -> windows::core::Result<GattCommunicationStatus> {
+            let w = DataWriter::new()?;
+            w.WriteBytes(packet)?;
+            let buf = w.DetachBuffer()?;
+            let op = self.ch.WriteValueWithOptionAsync(&buf, GattWriteOption::WriteWithoutResponse)?;
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            op.SetCompleted(&AsyncOperationCompletedHandler::new(move |info, _| {
+                let res = info.as_ref().ok_or_else(windows::core::Error::empty).and_then(|o| o.GetResults());
+                let _ = tx.try_send(res);
+                Ok(())
+            }))?;
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(res) => res,
+                Err(_) => {
+                    let _ = op.Cancel();
+                    Ok(GattCommunicationStatus::Unreachable)
+                }
+            }
+        })();
+        matches!(r, Ok(GattCommunicationStatus::Success))
     }
 
     fn max_payload(&self) -> usize {
@@ -149,6 +186,7 @@ impl GattWriter for Writer {
 
 pub(crate) struct WinRt {
     tx: PlatformTx,
+    raw_profiles: Arc<[RawGattProfile]>,
     adapter: Option<BluetoothAdapter>,
     radio: Option<Radio>,
     next_adapter_lookup: Instant,
@@ -159,9 +197,10 @@ pub(crate) struct WinRt {
 }
 
 impl WinRt {
-    pub fn new(tx: PlatformTx) -> Self {
+    pub fn new(tx: PlatformTx, raw_profiles: Vec<RawGattProfile>) -> Self {
         WinRt {
             tx,
+            raw_profiles: raw_profiles.into(),
             adapter: None,
             radio: None,
             next_adapter_lookup: Instant::now(),
@@ -191,6 +230,7 @@ impl WinRt {
             slot.cancelled.store(true, Ordering::SeqCst);
             let conn = slot.conn.lock().ok().and_then(|mut c| c.take());
             if let Some(conn) = conn {
+                conn.alive.store(false, Ordering::SeqCst);
                 bridge::unregister(id);
                 close_detached(conn);
             }
@@ -234,6 +274,7 @@ impl Platform for WinRt {
         w.SetScanningMode(BluetoothLEScanningMode::Active).map_err(err)?;
         let heard = self.heard.clone();
         let tx = self.tx.clone();
+        let profiles = self.raw_profiles.clone();
         w.Received(&TypedEventHandler::new(move |_, args: &Option<BluetoothLEAdvertisementReceivedEventArgs>| {
             let Some(args) = args.as_ref() else { return Ok(()) };
             let addr = args.BluetoothAddress()?;
@@ -245,14 +286,16 @@ impl Platform for WinRt {
             let report = {
                 let Ok(mut h) = heard.lock() else { return Ok(()) };
                 let e = h.entry(addr).or_default();
-                if !name.is_empty() {
+                let has_name = !name.is_empty();
+                if has_name {
                     e.name = name;
+                    e.raw_profile = matching_raw_profile(&profiles, &e.name).cloned();
                 }
                 e.midi |= midi;
                 if random.is_some() {
                     e.random = random;
                 }
-                e.midi.then(|| e.name.clone())
+                (e.midi || (e.raw_profile.is_some() && has_name)).then(|| e.name.clone())
             };
             if let Some(name) = report {
                 tx(PlatformEvent::Seen { id: fmt_addr(addr), name, rssi });
@@ -295,16 +338,26 @@ impl Platform for WinRt {
             (self.tx)(PlatformEvent::Failed { id: id.into(), error: "not a Bluetooth address".into() });
             return;
         };
-        let random = self.heard.lock().ok().and_then(|h| h.get(&addr).and_then(|e| e.random));
+        let (random, heard_raw) = self
+            .heard
+            .lock()
+            .ok()
+            .and_then(|h| h.get(&addr).map(|e| (e.random, e.raw_profile.clone())))
+            .unwrap_or((None, None));
+        let raw_profile = heard_raw.or_else(|| matching_raw_profile(&self.raw_profiles, name).cloned());
         let slot = Arc::new(Slot { cancelled: AtomicBool::new(false), conn: Mutex::new(None) });
         self.slots.insert(id.to_string(), slot.clone());
-        let (id_t, name, tx) = (id.to_string(), name.to_string(), self.tx.clone());
+        let (id_t, name, tx, heard) = (id.to_string(), name.to_string(), self.tx.clone(), self.heard.clone());
         let spawned = std::thread::Builder::new().name("openrig-bluetooth-connect".into()).spawn(move || {
             let id = id_t;
             let t0 = Instant::now();
-            match open(&id, addr, random, low_latency, &slot, &tx) {
-                Ok((conn, writer, dev_name)) => {
-                    let name = if dev_name.is_empty() { name } else { dev_name };
+            match open(&id, addr, random, raw_profile.as_ref(), low_latency, &slot, &tx, &heard) {
+                Ok((conn, writer, wire_mode, dev_name)) => {
+                    let name = if dev_name.is_empty() || (dev_name.starts_with("Bluetooth ") && !name.is_empty()) {
+                        name
+                    } else {
+                        dev_name
+                    };
                     let mut guard = slot.conn.lock().unwrap_or_else(|e| e.into_inner());
                     if slot.cancelled.load(Ordering::SeqCst) {
                         drop(guard);
@@ -313,8 +366,8 @@ impl Platform for WinRt {
                     }
                     *guard = Some(conn);
                     drop(guard);
-                    bridge::register(&id, &name, Arc::new(writer));
-                    dbg_bt!("{id}: connected as \"{name}\" in {} ms", t0.elapsed().as_millis());
+                    bridge::register_with_mode(&id, &name, Arc::new(writer), wire_mode);
+                    dbg_bt!("{id}: connected ({wire_mode:?}) as \"{name}\" in {} ms", t0.elapsed().as_millis());
                     tx(PlatformEvent::Connected { id: id.clone(), name, route: Route::Bridge, ports: vec![bridge::key(&id)] });
                 }
                 Err(error) => {
@@ -332,6 +385,11 @@ impl Platform for WinRt {
 
     fn disconnect(&mut self, id: &str) {
         self.cancel(id);
+        if let Some(addr) = parse_addr(id) {
+            if let Ok(mut h) = self.heard.lock() {
+                h.remove(&addr);
+            }
+        }
     }
 
     fn shutdown(&mut self) {
@@ -377,8 +435,105 @@ fn pair(device: &BluetoothLEDevice) -> Result<(), String> {
     }
 }
 
+fn find_gatt_chars(
+    device: &BluetoothLEDevice,
+    raw_profile: Option<&RawGattProfile>,
+    mode: BluetoothCacheMode,
+) -> Result<Option<(GattCharacteristic, GattCharacteristic, WireMode)>, (String, bool)> {
+    let e = |e: windows::core::Error| (e.message().to_string(), false);
+    // Strict protocol match: never fall back to a raw GATT profile unless the device matched it.
+    let svc_uuid = match raw_profile {
+        Some(p) => GUID::from_u128(p.service_uuid),
+        None => MIDI_SERVICE,
+    };
+    let r = device.GetGattServicesForUuidWithCacheModeAsync(svc_uuid, mode).and_then(|op| op.get()).map_err(e)?;
+    let status = r.Status().map_err(e)?;
+    if status != GattCommunicationStatus::Success {
+        let unreachable = status == GattCommunicationStatus::Unreachable;
+        return Err((status_err("services", status), unreachable));
+    }
+    let Some(service) = r.Services().ok().and_then(|s| s.into_iter().next()) else {
+        let msg = if raw_profile.is_some() { "it has no matching raw BLE service" } else { "it has no MIDI service" };
+        return Err((msg.into(), false));
+    };
+    let Some(profile) = raw_profile else {
+        let c = service.GetCharacteristicsForUuidWithCacheModeAsync(MIDI_IO, mode).and_then(|op| op.get()).map_err(e)?;
+        match c.Status().map_err(e)? {
+            GattCommunicationStatus::Success => {}
+            s => return Err((status_err("characteristics", s), s == GattCommunicationStatus::Unreachable)),
+        }
+        if let Some(ch) = c.Characteristics().ok().and_then(|v| v.into_iter().next()) {
+            return Ok(Some((ch.clone(), ch, WireMode::BleMidi)));
+        }
+        return Err(("it has no MIDI I/O characteristic".into(), false));
+    };
+    let cw = service
+        .GetCharacteristicsForUuidWithCacheModeAsync(GUID::from_u128(profile.write_uuid), mode)
+        .and_then(|op| op.get())
+        .map_err(e)?;
+    match cw.Status().map_err(e)? {
+        GattCommunicationStatus::Success => {}
+        s => return Err((status_err("write characteristic", s), s == GattCommunicationStatus::Unreachable)),
+    }
+    let cn = service
+        .GetCharacteristicsForUuidWithCacheModeAsync(GUID::from_u128(profile.notify_uuid), mode)
+        .and_then(|op| op.get())
+        .map_err(e)?;
+    match cn.Status().map_err(e)? {
+        GattCommunicationStatus::Success => {}
+        s => return Err((status_err("notify characteristic", s), s == GattCommunicationStatus::Unreachable)),
+    }
+    if let (Some(w), Some(n)) = (
+        cw.Characteristics().ok().and_then(|v| v.into_iter().next()),
+        cn.Characteristics().ok().and_then(|v| v.into_iter().next()),
+    ) {
+        return Ok(Some((w, n, WireMode::RawMidi)));
+    }
+    Err(("it has no raw BLE write/notify characteristics".into(), false))
+}
+
+/// Reads the live GAP Device Name (`0x1800` / `0x2A00`) bypassing Windows' BLE name cache.
+fn read_gap_device_name(device: &BluetoothLEDevice) -> Option<String> {
+    let svcs = device
+        .GetGattServicesForUuidWithCacheModeAsync(GAP_SERVICE, BluetoothCacheMode::Uncached)
+        .and_then(|op| op.get())
+        .ok()?;
+    if svcs.Status().ok()? != GattCommunicationStatus::Success {
+        return None;
+    }
+    let svc = svcs.Services().ok()?.into_iter().next()?;
+    let chars = svc
+        .GetCharacteristicsForUuidWithCacheModeAsync(GAP_DEVICE_NAME, BluetoothCacheMode::Uncached)
+        .and_then(|op| op.get())
+        .ok()?;
+    if chars.Status().ok()? != GattCommunicationStatus::Success {
+        return None;
+    }
+    let ch = chars.Characteristics().ok()?.into_iter().next()?;
+    let res = ch
+        .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
+        .and_then(|op| op.get())
+        .ok()?;
+    if res.Status().ok()? != GattCommunicationStatus::Success {
+        return None;
+    }
+    let bytes = bytes_of(&res.Value().ok()?).ok()?;
+    let name = String::from_utf8_lossy(&bytes).trim_end_matches('\0').trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
 /// Connects and subscribes. Blocks (its own thread).
-fn open(id: &str, addr: u64, random: Option<bool>, low_latency: bool, slot: &Arc<Slot>, tx: &PlatformTx) -> Result<(Conn, Writer, String), String> {
+#[allow(clippy::too_many_arguments)]
+fn open(
+    id: &str,
+    addr: u64,
+    random: Option<bool>,
+    raw_profile: Option<&RawGattProfile>,
+    low_latency: bool,
+    slot: &Arc<Slot>,
+    tx: &PlatformTx,
+    heard: &Arc<Mutex<HashMap<u64, Heard>>>,
+) -> Result<(Conn, Writer, WireMode, String), String> {
     let e = |e: windows::core::Error| e.message().to_string();
     let t0 = Instant::now();
     let device = match random {
@@ -401,50 +556,65 @@ fn open(id: &str, addr: u64, random: Option<bool>, low_latency: bool, slot: &Arc
     };
 
     let mut paired = false;
-    let ch = loop {
+    let (write_ch, notify_ch, wire_mode, verified_gap_name) = loop {
         let mut last = String::new();
         let mut found = None;
         for mode in [BluetoothCacheMode::Cached, BluetoothCacheMode::Uncached] {
             if slot.cancelled.load(Ordering::SeqCst) {
                 return Err("cancelled".into());
             }
-            let r = device.GetGattServicesForUuidWithCacheModeAsync(MIDI_SERVICE, mode).and_then(|op| op.get()).map_err(e)?;
-            let status = r.Status().map_err(e)?;
-            if status != GattCommunicationStatus::Success {
-                last = status_err("services", status);
-                if status == GattCommunicationStatus::Unreachable {
-                    break; // uncached would only wait again
+            match find_gatt_chars(&device, raw_profile, mode) {
+                Ok(Some(triple)) => {
+                    dbg_bt!("{id}: {:?} GATT ready ({mode:?}) {} ms", triple.2, t0.elapsed().as_millis());
+                    found = Some(triple);
+                    break;
                 }
-                continue;
-            }
-            let Some(service) = r.Services().ok().and_then(|s| s.into_iter().next()) else {
-                last = "it has no MIDI service".into();
-                continue;
-            };
-            let c = service.GetCharacteristicsForUuidWithCacheModeAsync(MIDI_IO, mode).and_then(|op| op.get()).map_err(e)?;
-            match c.Status().map_err(e)? {
-                GattCommunicationStatus::Success => {}
-                s => {
-                    last = status_err("characteristics", s);
-                    continue;
+                Ok(None) => {
+                    last = "no supported MIDI or raw BLE GATT service".into();
+                }
+                Err((msg, unreachable)) => {
+                    last = msg;
+                    if unreachable {
+                        break; // uncached would only wait again
+                    }
                 }
             }
-            if let Some(ch) = c.Characteristics().ok().and_then(|v| v.into_iter().next()) {
-                dbg_bt!("{id}: MIDI characteristic ({mode:?}) {} ms", t0.elapsed().as_millis());
-                found = Some(ch);
-                break;
-            }
-            last = "it has no MIDI I/O characteristic".into();
         }
-        let Some(ch) = found else { return Err(last) };
+        let Some((write_ch, notify_ch, wire_mode)) = found else { return Err(last) };
+
+        let verified_gap_name = if let Some(profile) = raw_profile.filter(|_| wire_mode == WireMode::RawMidi) {
+            let gap_name = read_gap_device_name(&device);
+            dbg_bt!("{id}: RawMidi uncached GAP 0x2A00 name={gap_name:?}");
+            match gap_name {
+                Some(name) if name.contains(profile.gap_name_contains.as_str()) => Some(name),
+                other => {
+                    if let Some(p) = &params {
+                        let _ = p.Close();
+                    }
+                    if let Some(s) = &session {
+                        let _ = s.SetMaintainConnection(false);
+                        let _ = s.Close();
+                    }
+                    let _ = device.Close();
+                    let msg = if other.is_some() {
+                        profile.incompatible_fw_error.clone()
+                    } else {
+                        "could not verify Bluetooth device name (try again)".into()
+                    };
+                    return Err(msg);
+                }
+            }
+        } else {
+            None
+        };
 
         // Notifications on (pair once if the device wants an encrypted link).
-        let status = ch
+        let status = notify_ch
             .WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue::Notify)
             .and_then(|op| op.get())
             .map_err(e)?;
         match status {
-            GattCommunicationStatus::Success => break ch,
+            GattCommunicationStatus::Success => break (write_ch, notify_ch, wire_mode, verified_gap_name),
             GattCommunicationStatus::ProtocolError | GattCommunicationStatus::AccessDenied if !paired => {
                 dbg_bt!("{id}: needs pairing");
                 pair(&device)?;
@@ -456,7 +626,7 @@ fn open(id: &str, addr: u64, random: Option<bool>, low_latency: bool, slot: &Arc
     dbg_bt!("{id}: notifications on {} ms", t0.elapsed().as_millis());
 
     let id_owned = id.to_string();
-    let value_token = ch
+    let value_token = notify_ch
         .ValueChanged(&TypedEventHandler::new(move |_, args: &Option<GattValueChangedEventArgs>| {
             if let Some(a) = args.as_ref() {
                 if let Ok(bytes) = a.CharacteristicValue().and_then(|b| bytes_of(&b)) {
@@ -480,11 +650,14 @@ fn open(id: &str, addr: u64, random: Option<bool>, low_latency: bool, slot: &Arc
     });
 
     let alive = Arc::new(AtomicBool::new(true));
-    let (id_s, tx_s, slot_w, alive_s) = (id.to_string(), tx.clone(), Arc::downgrade(slot), alive.clone());
+    let (id_s, tx_s, slot_w, alive_s, heard_s) = (id.to_string(), tx.clone(), Arc::downgrade(slot), alive.clone(), heard.clone());
     let status_token = device
         .ConnectionStatusChanged(&TypedEventHandler::new(move |d: &Option<BluetoothLEDevice>, _| {
             let down = d.as_ref().and_then(|d| d.ConnectionStatus().ok()) == Some(BluetoothConnectionStatus::Disconnected);
             if down && alive_s.swap(false, Ordering::SeqCst) {
+                if let Ok(mut h) = heard_s.lock() {
+                    h.remove(&addr);
+                }
                 bridge::unregister(&id_s);
                 if let Some(conn) = slot_w.upgrade().and_then(|s| s.conn.lock().ok().and_then(|mut c| c.take())) {
                     close_detached(conn);
@@ -507,7 +680,30 @@ fn open(id: &str, addr: u64, random: Option<bool>, low_latency: bool, slot: &Arc
             );
         }
     }
-    let name = device.Name().map(|n: HSTRING| n.to_string()).unwrap_or_default();
-    let writer = Writer { ch: ch.clone(), payload, alive };
-    Ok((Conn { device, session, ch, value_token, status_token, pdu_token, params }, writer, name))
+    let name = verified_gap_name
+        .unwrap_or_else(|| device.Name().map(|n: HSTRING| n.to_string()).unwrap_or_default());
+    let writer = Writer { ch: write_ch, payload, alive: alive.clone() };
+    Ok((Conn { device, session, ch: notify_ch, value_token, status_token, pdu_token, params, alive }, writer, wire_mode, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{matching_raw_profile, RawGattProfile};
+
+    #[test]
+    fn raw_profile_matches_case_sensitive_adv_name_only() {
+        let profiles = [RawGattProfile {
+            service_uuid: 1,
+            write_uuid: 2,
+            notify_uuid: 3,
+            adv_name_contains: "OpenRig Bridge".into(),
+            gap_name_contains: "OpenRig Bridge".into(),
+            incompatible_fw_error: "stock firmware detected".into(),
+        }];
+        assert!(matching_raw_profile(&profiles, "OpenRig Bridge 0624 (Data)").is_some());
+        assert!(matching_raw_profile(&profiles, "OpenRig Bridge").is_some());
+        assert!(matching_raw_profile(&profiles, "OPENRIG BRIDGE 0624 (Data)").is_none());
+        assert!(matching_raw_profile(&profiles, "M-VAVE Chocolate").is_none());
+        assert!(matching_raw_profile(&profiles, "").is_none());
+    }
 }

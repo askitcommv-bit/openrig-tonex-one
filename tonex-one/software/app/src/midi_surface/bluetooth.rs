@@ -65,7 +65,11 @@ impl BluetoothControllers {
     /// Starts Bluetooth (returns at once; does nothing if it runs).
     pub fn start(&mut self) {
         if self.bt.is_none() {
-            let config = BluetoothConfig { store: Some(self.store.clone()), ..Default::default() };
+            let config = BluetoothConfig {
+                store: Some(self.store.clone()),
+                raw_gatt_profiles: vec![pod_midi::tonex::tonex_one_plus_raw_gatt_profile()],
+                ..Default::default()
+            };
             self.bt = Some(Bluetooth::start(config, self.waker.clone()));
         }
     }
@@ -90,6 +94,22 @@ impl BluetoothControllers {
             .and_then(|l| l.ports.first().cloned())
     }
 
+    /// Returns an already-connected native BLE pedal `(link_id, name)` not in `suppressed`
+    /// (for fallback after USB unplug when the BLE link was already connected).
+    pub fn connected_ble_pedal(&self, suppressed: &HashSet<String>) -> Option<(String, String)> {
+        self.bt
+            .as_ref()?
+            .state()
+            .links
+            .iter()
+            .find(|l| {
+                l.state == openrig_midi::bluetooth::LinkState::Connected
+                    && !suppressed.contains(&l.id)
+                    && pod_midi::tonex::pedal_of_port(&l.name) == Some(pod_midi::tonex::Board::ToneXOnePlus)
+            })
+            .map(|l| (l.id.clone(), l.name.clone()))
+    }
+
     /// Whether this MIDI port (key, name) is a Bluetooth controller's: one of a link's ports, a
     /// port of the bridge OpenRig runs itself on a computer (keyed `ble:`), or named as a
     /// remembered controller (the OS's own port can be listed a moment before its link says it
@@ -100,17 +120,24 @@ impl BluetoothControllers {
             || self.bt.as_ref().is_some_and(|bt| bt.state().links.iter().any(|l| !l.name.is_empty() && l.name == name))
     }
 
-    /// Drains the events: what to tell the user, and whether the state changed (`generation`).
-    pub fn poll(&mut self) -> (Vec<String>, bool) {
-        let Some(bt) = self.bt.as_mut() else { return (Vec::new(), false) };
+    /// Drains the events: what to tell the user, whether the state changed (`generation`), and any
+    /// newly connected native BLE pedal (e.g. ToneX One+) so the app can switch to it in one click.
+    pub fn poll(&mut self) -> (Vec<String>, bool, Option<(String, String)>) {
+        let Some(bt) = self.bt.as_mut() else { return (Vec::new(), false, None) };
         let before = bt.state().generation;
         let mut notes = Vec::new();
+        let mut connected_pedal = None;
         while let Some(ev) = bt.poll() {
+            if let BluetoothEvent::Connected { id, name } = &ev {
+                if pod_midi::tonex::pedal_of_port(name) == Some(pod_midi::tonex::Board::ToneXOnePlus) {
+                    connected_pedal = Some((id.clone(), name.clone()));
+                }
+            }
             if let Some(n) = notice(&ev, &mut self.failed) {
                 notes.push(n);
             }
         }
-        (notes, bt.state().generation != before)
+        (notes, bt.state().generation != before, connected_pedal)
     }
 }
 

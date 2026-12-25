@@ -17,15 +17,16 @@ use pod_midi::tonex::Board;
 use tonex_sdp::stock::{StockPedal, STOCK_PEDALS};
 pub use tonex_sdp::{
     boot_ram_firmware_with_timeout, is_sdp_present, FirmwareImage, BUNDLED_BOOT_STUB, BUNDLED_FW_VER,
-    BUNDLED_FW_VERSION, TONEX_ONE_FW, TONEX_PEDAL_FW,
+    BUNDLED_FW_VERSION, TONEX_ONE_FW, TONEX_ONE_PLUS_FW, TONEX_PEDAL_FW,
 };
 
-/// The firmware this app carries for `board`; `None` for a board it has none for (ToneX One+).
+/// The firmware this app carries for `board`; `None` for an unknown board.
 pub fn bundled_image(board: Board) -> Option<&'static FirmwareImage> {
     match board {
         Board::ToneXOne => Some(&TONEX_ONE_FW),
         Board::ToneXPedal => Some(&TONEX_PEDAL_FW),
-        Board::ToneXOnePlus | Board::Other(_) => None,
+        Board::ToneXOnePlus => Some(&TONEX_ONE_PLUS_FW),
+        Board::Other(_) => None,
     }
 }
 
@@ -146,7 +147,7 @@ pub fn resolve_auto_push_setlist(
 }
 
 /// The pedal a loader-mode boot is for, else the last pedal OpenRig saw.
-pub const LOADER_BOARDS: [Board; 2] = [Board::ToneXOne, Board::ToneXPedal];
+pub const LOADER_BOARDS: [Board; 3] = [Board::ToneXOne, Board::ToneXPedal, Board::ToneXOnePlus];
 
 /// The file keeping the last pedal OpenRig saw (`ToneX One` / `ToneX Pedal`), for the loader picker.
 fn last_board_path() -> std::path::PathBuf {
@@ -217,8 +218,8 @@ pub struct FirmwareBootState {
     /// The newest verified stock backup of each pedal (its sidecar names it): Step 3 and 4 only
     /// ever use the connected pedal's own ([`Self::verified_backup`]).
     pub verified_backups: HashMap<Board, PathBuf>,
-    /// A backup newer than the verified one, waiting for the user's OK (weak flash bits, #31).
-    pub pending_backup_path: Option<std::path::PathBuf>,
+    /// A backup newer than each pedal's verified one, waiting for the user's OK (weak flash bits, #31).
+    pub pending_backups: HashMap<Board, PathBuf>,
     pub backup_notice: Option<String>,
     pub confirm_install: bool,
     pub confirm_restore: bool,
@@ -253,7 +254,7 @@ pub struct FirmwareBootState {
 /// background pass, so start-up never waits on the disk).
 struct BackupScan {
     verified: HashMap<Board, PathBuf>,
-    pending: Option<std::path::PathBuf>,
+    pending: HashMap<Board, PathBuf>,
     last_board: Option<Board>,
 }
 
@@ -273,7 +274,7 @@ impl FirmwareBootState {
             backup_bg_busy: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(BootProgress::default())),
             verified_backups: HashMap::new(),
-            pending_backup_path: None,
+            pending_backups: HashMap::new(),
             backup_notice: None,
             confirm_install: false,
             confirm_restore: false,
@@ -307,8 +308,15 @@ impl FirmwareBootState {
                 verified.insert(board, p);
             }
         }
-        let newest = verified.values().filter_map(modified).max();
-        let pending = pod_midi::tonex_flash::find_pending_backup(&dir).filter(|p| newest.is_none_or(|v| modified(p) > Some(v)));
+        let mut pending: HashMap<Board, PathBuf> = HashMap::new();
+        for b in LOADER_BOARDS {
+            let newest = verified.get(&b).and_then(modified);
+            if let Some(p) = pod_midi::tonex_flash::find_pending_backup_for(&dir, b)
+                .filter(|p| newest.is_none_or(|v| modified(p) > Some(v)))
+            {
+                pending.insert(b, p);
+            }
+        }
         BackupScan { verified, pending, last_board: read_last_board() }
     }
 
@@ -336,9 +344,14 @@ impl FirmwareBootState {
         self.verified_backups.get(&board)
     }
 
+    /// The newest pending (weak-bit) backup of `board`, if there is one.
+    pub fn pending_backup(&self, board: Board) -> Option<&PathBuf> {
+        self.pending_backups.get(&board)
+    }
+
     fn set_scan(&mut self, scan: BackupScan) {
         self.verified_backups = scan.verified;
-        self.pending_backup_path = scan.pending;
+        self.pending_backups = scan.pending;
         if let Some(b) = scan.last_board {
             self.loader_board = b;
             self.last_board_persisted = true;
@@ -639,7 +652,7 @@ mod tests {
             backup_bg_busy: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(BootProgress::default())),
             verified_backups: HashMap::new(),
-            pending_backup_path: None,
+            pending_backups: HashMap::new(),
             backup_notice: None,
             confirm_install: false,
             confirm_restore: false,
@@ -835,7 +848,7 @@ mod tests {
         assert!(!s.update_auto_boot_state(t0, false, false, true, Board::ToneXOne, true, 0, "Main"));
         s.prev_candidate_present = false;
         // Unsupported board -> blocked.
-        assert!(!s.update_auto_boot_state(t0, false, false, false, Board::ToneXOnePlus, true, 0, "Main"));
+        assert!(!s.update_auto_boot_state(t0, false, false, false, Board::Other(99), true, 0, "Main"));
         s.prev_candidate_present = false;
         // Non-primary window for anonymous SDP -> blocked.
         assert!(!s.update_auto_boot_state(t0, false, false, false, Board::ToneXOne, false, 0, "Main"));

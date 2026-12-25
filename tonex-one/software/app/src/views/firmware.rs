@@ -586,6 +586,7 @@ fn pedal_backup_step(
     ui: &mut egui::Ui,
     backup_st: &BackupStatus,
     fw: &mut FirmwareBootState,
+    board: pod_midi::tonex::Board,
     busy: bool,
     can_back_up: bool,
     is_ble: bool,
@@ -608,7 +609,7 @@ fn pedal_backup_step(
             )
             .wrap(),
         );
-        if backup_status_view(ui, backup_st, fw.pending_backup_path.as_deref(), busy, false, out) {
+        if backup_status_view(ui, backup_st, fw.pending_backup(board).map(|p| p.as_path()), busy, false, out) {
             ui.add_space(4.0);
         }
         let running = matches!(backup_st, BackupStatus::Running { .. });
@@ -671,13 +672,15 @@ pub fn show(
     // The pedal this window is about: the connected one says, in loader mode the user picks.
     let board = if connected { tonex.board.unwrap_or_default() } else { fw.loader_board };
     let image = crate::sdp::bundled_image(board);
+    let has_bundled = image.is_some();
     let fw_label: &str = image.map_or(BUNDLED_FW_VERSION, |i| i.version);
     // This app's build for the pedal can't install itself on it: RAM only, a read-only backup.
     let ram_only = !board.can_install(image.map_or(0, |i| i.board_build));
     let is_pedal = board == pod_midi::tonex::Board::ToneXPedal;
+    let is_one_plus = board == pod_midi::tonex::Board::ToneXOnePlus;
     let fw_ready_v24 = connected && tonex.is_fw_current();
     let fw_newer = connected && tonex.fw_newer_than_bundled();
-    let needs_v24_update = tonex.needs_other_firmware();
+    let needs_v24_update = has_bundled && tonex.needs_other_firmware();
     let unknown = tonex.firmware_unknown();
     let asking = tonex.firmware_asking();
     let prog = fw.snapshot();
@@ -795,6 +798,13 @@ pub fn show(
                     Some(format!(
                         "Newer than this app's {fw_label} — nothing to update."
                     )),
+                )
+            } else if connected && !has_bundled {
+                let ver = tonex.fw_version_label().unwrap_or_default();
+                (
+                    theme::OK,
+                    format!("OpenRig {ver} connected"),
+                    Some("Running from RAM (no bundled firmware image for this pedal yet).".into()),
                 )
             } else if needs_v24_update && tonex.fw_update_available() {
                 let ver = tonex
@@ -1025,21 +1035,31 @@ pub fn show(
                             out.push(Intent::Tonex(crate::tonex::TonexIntent::RunInstalledFirmware));
                         }
                     } else {
-                        let text = format!("To go back to {what}, unplug the pedal and plug it back in.");
+                        let text = if is_ble {
+                            format!("To go back to {what}, connect over USB-C or power-cycle the pedal.")
+                        } else {
+                            format!("To go back to {what}, unplug the pedal and plug it back in.")
+                        };
                         ui.add(egui::Label::new(RichText::new(text).size(11.5).color(theme::MUTED)).wrap());
                     }
                 }
             });
 
-            // A build that can't install on this pedal: a read-only backup, no install or restore.
+            // A build that can't install on this pedal: a read-only backup (when supported), no install or restore.
             if ram_only {
-                step_connector(ui, fw_ready_v24);
-                pedal_backup_step(ui, &backup_st, fw, busy, connected && tonex.supports_flash_backup(), is_ble, fw_label, out);
+                if !is_one_plus {
+                    step_connector(ui, fw_ready_v24);
+                    pedal_backup_step(ui, &backup_st, fw, board, busy, connected && tonex.supports_flash_backup(), is_ble, fw_label, out);
+                }
                 ui.add_space(6.0);
                 inline_callout(
                     ui,
                     theme::CYAN,
-                    if is_pedal {
+                    if is_one_plus {
+                        "ToneX One+ RAM-only build: presets and settings last until the pedal powers off. \
+                         OpenRig never reads or writes this pedal's flash, so IK's stock firmware and presets \
+                         stay completely untouched."
+                    } else if is_pedal {
                         "ToneX Pedal test build: presets and settings last until the pedal powers off. Nothing is \
                          ever written to this pedal: no install or restore yet, so its flash and IK's presets are \
                          never touched. Please report what works and what doesn't in GitHub issue #32."
@@ -1097,7 +1117,7 @@ pub fn show(
                     .wrap(),
                 );
 
-                if !backup_status_view(ui, &backup_st, fw.pending_backup_path.as_deref(), busy, true, out) {
+                if !backup_status_view(ui, &backup_st, fw.pending_backup(board).map(|p| p.as_path()), busy, true, out) {
                         if let Some(path) = fw.verified_backup(board) {
                             let fname = path
                                 .file_name()
@@ -1189,9 +1209,9 @@ pub fn show(
             step_connector(ui, install_unlocked && (fw_ready_v24 || fw_newer || upgrade));
 
             // ── STEP 3: Install OpenRig to Pedal (Reversible) ─────────────────
-            // Shift: install without a backup, a ToneX One rescue. Never on the TONEX Pedal: its
-            // first install always has its own verified backup to go back to.
-            let rescue = !install_unlocked && fw_ready_v24 && !is_pedal && !is_ble && ui.input(|i| i.modifiers.shift);
+            // Shift: install without a backup, a ToneX One rescue. Never on ToneX Pedal or ToneX One+:
+            // their first install always has their own verified backup to go back to.
+            let rescue = !install_unlocked && fw_ready_v24 && !is_pedal && !is_one_plus && !is_ble && ui.input(|i| i.modifiers.shift);
             let f_enabled =
                 (fw_ready_v24 || upgrade) && (install_unlocked || rescue) && !busy && !fw.pending_upgrade && !is_ble;
 
@@ -1330,6 +1350,20 @@ pub fn show(
                                  pedals. If it ever doesn't start, hold footswitch B while plugging in its power: \
                                  it always comes up in loader mode, and Step 1 then Restore Stock bring IK's \
                                  firmware back.",
+                            )
+                            .size(11.5)
+                            .color(theme::CYAN),
+                        )
+                        .wrap(),
+                    );
+                } else if is_one_plus {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "ToneX One+: install and restore are in beta (the onboard Bluetooth module stays \
+                                 on IK's stock firmware and is never flashed). If it ever doesn't start, hold the \
+                                 stomp switch while plugging in USB-C: it always comes up in loader mode, and \
+                                 Step 1 then Restore Stock bring IK's firmware back.",
                             )
                             .size(11.5)
                             .color(theme::CYAN),

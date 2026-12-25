@@ -20,7 +20,7 @@
 #include "board.h"
 #include "../deps/imxrt.h"
 
-#ifdef TONEX_PEDAL_IK129
+#if defined(TONEX_PEDAL_IK129) || defined(TONEX_ONE_PLUS)
 #define SDRAM_BR0_VAL    0x8000001Bu /* base | MS=13 (32 MB) | VLD */
 #else
 #define SDRAM_BR0_VAL    0x80000019u /* base | MS=12 (16 MB) | VLD */
@@ -35,6 +35,7 @@
 #define PFD2_FRAC_MASK   (0x3Fu << PFD2_FRAC_SHIFT)
 
 static int g_ok;
+static int g_is_32mb;
 static int g_cold;
 int g_ext_itcm;
 static uint8_t *g_bump;
@@ -45,7 +46,7 @@ static void sdram_pins(void) {
      * EMC_39 (DQS) keeps SION (mux 0x10) as in the DCD. */
     volatile uint32_t *mux = &IOMUXC_SW_MUX_CTL_PAD_GPIO_EMC_00;
     volatile uint32_t *pad = &IOMUXC_SW_PAD_CTL_PAD_GPIO_EMC_00;
-#ifdef TONEX_PEDAL_IK129
+#if defined(TONEX_PEDAL_IK129) || defined(TONEX_ONE_PLUS)
     const int n_pins = 41;
 #else
     const int n_pins = 40;
@@ -138,7 +139,7 @@ static int sdram_ip_init(void) {
  * Region 2: 0x20240000 32 KB with SRD=0x03 (disables 0x20240000..0x20241FFF) ->
  *           covers exact 24 KB USBDMA (0x20242000..0x20247FFF) as Normal non-cacheable.
  * Region 3: 0x60000000 16 MB FlexSPI QSPI flash AHB window — Normal non-cacheable. */
-#ifdef TONEX_PEDAL_IK129
+#if defined(TONEX_PEDAL_IK129) || defined(TONEX_ONE_PLUS)
 #define SDRAM_DATA_SIZE SCB_MPU_RASR_SIZE(24)
 #else
 #define SDRAM_DATA_SIZE SCB_MPU_RASR_SIZE(23)
@@ -250,12 +251,31 @@ static int take_preload_flag(void) {
     return 1;
 }
 
+/* Hardens FlexSPI1 AHB reads (matching qspi_ro_read_ahb) before cold-boot AHB copies so
+ * Winbond W25Q128JV-IM (EF7018) never hits ROM default AHB prefetch/cache glitches. */
+static void sdram_harden_flexspi_ahb(void) {
+    for (uint32_t t = 0; t < 100000u; t++) {
+        uint32_t s = FLEXSPI_STS0;
+        if ((s & FLEXSPI_STS0_ARBIDLE) && (s & FLEXSPI_STS0_SEQIDLE)) break;
+    }
+    FLEXSPI_MCR2 |= FLEXSPI_MCR2_CLRAHBBUFOPT;
+    FLEXSPI_AHBCR &= ~(FLEXSPI_AHBCR_PREFETCHEN | FLEXSPI_AHBCR_CACHABLEEN | FLEXSPI_AHBCR_BUFFERABLEEN);
+    FLEXSPI_AHBRXBUF0CR0 = (FLEXSPI_AHBRXBUF0CR0 & ~(FLEXSPI_AHBRXBUFCR0_PREFETCHEN | FLEXSPI_AHBRXBUFCR0_BUFSZ_MASK))
+                           | FLEXSPI_AHBRXBUFCR0_BUFSZ(0xFFu);
+    FLEXSPI_AHBRXBUF1CR0 &= ~FLEXSPI_AHBRXBUFCR0_PREFETCHEN;
+    FLEXSPI_AHBRXBUF2CR0 &= ~FLEXSPI_AHBRXBUFCR0_PREFETCHEN;
+    FLEXSPI_AHBRXBUF3CR0 &= ~FLEXSPI_AHBRXBUFCR0_PREFETCHEN;
+    __asm__ volatile("dsb\nisb" ::: "memory");
+}
+
 static int sdram_selftest(void) {
     volatile uint32_t *base = (volatile uint32_t *)SDRAM_BASE;
-    /* Stay above the cold window (SDRAM_COLD_RESERVE). The stub is copied in after this test. */
+    /* Stay above the cold window (SDRAM_COLD_RESERVE). The stub is copied in after this test.
+     * 32 MB builds include the explicit 16 MB alias pair (0x100000 vs 0x1100000) so a 32 MB build
+     * accidentally RAM-booted onto 16 MB hardware fails selftest deterministically. */
     static const uint32_t offs[] = {
-#ifdef TONEX_PEDAL_IK129
-        0x100000u, 0x200000u, 0x400000u, 0x800000u, 0x1000000u, 0x1FFFFFCu
+#if defined(TONEX_PEDAL_IK129) || defined(TONEX_ONE_PLUS)
+        0x100000u, 0x200000u, 0x400000u, 0x800000u, 0x1000000u, 0x1100000u, 0x1FFFFFCu
 #else
         0x100000u, 0x200000u, 0x400000u, 0x800000u, 0xFFFFFCu
 #endif
@@ -283,6 +303,7 @@ static int sdram_selftest(void) {
 
 int sdram_init(void) {
     g_ok = 0;
+    g_is_32mb = 0;
     g_cold = 0;
     g_ext_itcm = 0;
     g_bump = 0;
@@ -297,6 +318,33 @@ int sdram_init(void) {
     sdram_semc_program();
     if (!sdram_ip_init()) return 0;
     if (!sdram_selftest()) return 0;
+#if defined(TONEX_PEDAL_IK129) || defined(TONEX_ONE_PLUS)
+    g_is_32mb = 1;
+#else
+    {
+        /* Probe 16 MB vs 32 MB physical SDRAM non-aliasing before locking BR0 at 16 MB so a
+         * ToneX One image RAM-booted onto 32 MB TONEX ONE+ / TONEX Pedal refuses FlexSPI/writes. */
+        uint32_t saved_mux40 = IOMUXC_SW_MUX_CTL_PAD_GPIO_EMC_40;
+        uint32_t saved_pad40 = IOMUXC_SW_PAD_CTL_PAD_GPIO_EMC_40;
+        IOMUXC_SW_MUX_CTL_PAD_GPIO_EMC_40 = 0x0u;
+        IOMUXC_SW_PAD_CTL_PAD_GPIO_EMC_40 = 0x000110F9u;
+        SEMC_BR0 = 0x8000001Bu;
+        __asm__ volatile("dsb\nisb" ::: "memory");
+        volatile uint32_t *lo = (volatile uint32_t *)(SDRAM_BASE + 0x100000u);
+        volatile uint32_t *hi = (volatile uint32_t *)(SDRAM_BASE + 0x1100000u);
+        *lo = 0x13579BDFu;
+        __asm__ volatile("dsb" ::: "memory");
+        *hi = 0x2468ACE0u;
+        __asm__ volatile("dsb" ::: "memory");
+        g_is_32mb = (*lo == 0x13579BDFu && *hi == 0x2468ACE0u) ? 1 : 0;
+        SEMC_BR0 = SDRAM_BR0_VAL;
+        if (!g_is_32mb) {
+            IOMUXC_SW_MUX_CTL_PAD_GPIO_EMC_40 = saved_mux40;
+            IOMUXC_SW_PAD_CTL_PAD_GPIO_EMC_40 = saved_pad40;
+        }
+        __asm__ volatile("dsb\nisb" ::: "memory");
+    }
+#endif
 
     {
         const volatile uint32_t *src = 0;
@@ -308,7 +356,8 @@ int sdram_init(void) {
             if ((COLD_STAGING_MAX / 4u) < max_words) max_words = COLD_STAGING_MAX / 4u;
             src_words = COLD_STAGING_MAX / 4u;
         } else if (*(const volatile uint32_t *)COLD_FLASH_BOOT_FLAG == COLD_FLASH_BOOT_MAGIC) {
-            /* Cold QSPI boot (Step 3 installed): read .cold.bin directly via live FlexSPI AHB. */
+            /* Cold QSPI boot (Step 3 installed): harden FlexSPI1 AHB then read .cold.bin via AHB. */
+            sdram_harden_flexspi_ahb();
             const volatile uint32_t *ahb = (const volatile uint32_t *)COLD_FLASH_AHB_ADDR;
             if (ahb[0] == COLD_MAGIC) src = ahb;
         }
@@ -353,6 +402,10 @@ int sdram_ok(void) {
     return g_ok;
 }
 
+int sdram_is_32mb(void) {
+    return g_is_32mb;
+}
+
 int cold_code_ready(void) {
     return g_cold;
 }
@@ -372,7 +425,7 @@ size_t sdram_bytes_free(void) {
     return (size_t)(g_bump_end - (uint8_t *)p);
 }
 
-uint32_t sdram_march(uint32_t offset, uint32_t nbytes) {
+COLD_TEXT uint32_t sdram_march(uint32_t offset, uint32_t nbytes) {
     if (!g_ok) return 0xFFFFFFFFu;
     offset &= ~3u;
     nbytes &= ~3u;

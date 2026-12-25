@@ -77,7 +77,7 @@ pub(super) fn card(ui: &mut egui::Ui, tonex: &TonexManager, st: &mut HwCheckUi, 
         }
 
         let w = ui.available_width();
-        let has_leds = board == Board::ToneXOne;
+        let has_leds = matches!(board, Board::ToneXOne | Board::ToneXOnePlus);
         let half = if has_leds { (w - 8.0) / 2.0 } else { w };
         ui.horizontal(|ui| {
             if action_button(ui, half, "Hardware report", !busy && st.led.is_none(), BtnStyle::Secondary).clicked() {

@@ -6,6 +6,7 @@
  */
 
 #include "qspi_ro.h"
+#include "codec.h"
 #include "sdram.h"
 #include "../deps/imxrt.h"
 #include <stddef.h>
@@ -185,6 +186,16 @@ static void qspi_delay_cycles(uint32_t cycles) {
  * mode: keeps Winbond W25Q128JV-IM (EF7018) /WP & /HOLD|/RESET deasserted even when QE=0 and
  * leaves the shared AK4619VN I2C bus completely idle HIGH. */
 static void qspi_pin_wp_hold_high(void) {
+#ifdef TONEX_ONE_PLUS
+    const uint32_t PAD_HI = (1u << 16) | (3u << 14) | (1u << 13) | (1u << 12) | (4u << 3);
+    GPIO1_DR   |= (1u << 26) | (1u << 27);
+    GPIO1_GDIR |= (1u << 26) | (1u << 27);
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_10 = 0x15u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_10 = PAD_HI;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_11 = 0x15u;
+    IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_11 = PAD_HI;
+    qspi_delay_cycles(600000u);
+#else
     const uint32_t PAD_SDA_PU = (1u << 16) | (3u << 14) | (1u << 13) | (1u << 12) | (1u << 11) | (2u << 3);
     const uint32_t PAD_SCL_HI = (1u << 16) | (3u << 14) | (1u << 13) | (1u << 12) | (4u << 3);
     GPIO3_DR   |= (1u << 10) | (1u << 11);
@@ -195,9 +206,16 @@ static void qspi_pin_wp_hold_high(void) {
     IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 = 0x15u;
     IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 = PAD_SCL_HI;
     qspi_delay_cycles(600000u); /* 1 ms settle (> 30 us Winbond tRST if /RESET had pulsed) */
+#endif
 }
 
 int qspi_ro_init(qspi_ro_info_t *out_info) {
+    if (!codec_board_confirmed() || !sdram_ok()) return 0;
+#if defined(TONEX_ONE_PLUS) || defined(TONEX_PEDAL_IK129)
+    if (!sdram_is_32mb()) return 0;
+#else
+    if (sdram_is_32mb()) return 0;
+#endif
     const rom_bootloader_tree_t *tree = rom_tree();
     if (!tree || !tree->flexspiNorDriver) return 0;
     const rom_flexspi_nor_api_t *api = tree->flexspiNorDriver;
@@ -206,14 +224,21 @@ int qspi_ro_init(qspi_ro_info_t *out_info) {
     g_sr[0] = g_sr[1] = g_sr[2] = 0xFFu;
     uint32_t saved_pit_bits = CCM_CSCMR1 & 0x7Fu;
 
-    static const uint32_t OPTS[2] = {
-        0xC0000001u, /* Tag=0xC, Quad/SFDP, 30 MHz */
-        0xC0000000u, /* Tag=0xC, Default Serial NOR, 30 MHz */
+#ifdef TONEX_ONE_PLUS
+    static const rom_serial_nor_opt_t OPTS[2] = {
+        { 0xC1000001u, 0x00010000u }, /* Tag=0xC, option_size=1, 30 MHz, secondary pinmux (AD_B1_09..15) */
+        { 0xC1000000u, 0x00010000u }, /* Tag=0xC, option_size=1, Default Serial NOR, secondary pinmux */
     };
+#else
+    static const rom_serial_nor_opt_t OPTS[2] = {
+        { 0xC0000001u, 0u }, /* Tag=0xC, Quad/SFDP, 30 MHz */
+        { 0xC0000000u, 0u }, /* Tag=0xC, Default Serial NOR, 30 MHz */
+    };
+#endif
     int ok = 0;
     for (int i = 0; i < 2; i++) {
         memset(&g_nor_cfg, 0, sizeof(g_nor_cfg));
-        rom_serial_nor_opt_t opt = { OPTS[i], 0u };
+        rom_serial_nor_opt_t opt = OPTS[i];
         __asm__ volatile("cpsid i" ::: "memory");
         int32_t rc = api->get_config(0u, &g_nor_cfg, &opt);
         if (rc == 0) rc = api->init(0u, &g_nor_cfg);
@@ -263,7 +288,10 @@ int qspi_ro_init(qspi_ro_info_t *out_info) {
     const int w25q128jv = jedec[0] == 0xEFu && jedec[1] == 0x70u && jedec[2] == 0x18u;
     if (w25q128jv ||
         ((jedec[0] == 0xEFu || jedec[0] == 0xC8u) && g_sr[1] != 0xFFu && ((g_sr[1] & 0x02u) == 0u))) {
-        (void)qspi_ro_set_mode(QSPI_MODE_1BIT_FAST);
+        if (!qspi_ro_set_mode(QSPI_MODE_1BIT_FAST)) {
+            g_info.ready = 0u;
+            return 0;
+        }
     }
 
     g_info.openrig_installed = (uint8_t)qspi_is_openrig_installed();

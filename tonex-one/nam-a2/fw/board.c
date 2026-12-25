@@ -1,4 +1,5 @@
 #include "board.h"
+#include "bt_cybt.h"
 #include "cold.h"
 #include "codec.h"
 #include "qspi_ro.h"
@@ -8,7 +9,11 @@
 #include "../deps/imxrt.h"
 
 const board_info_t *board_info(void) {
+#ifdef TONEX_ONE_PLUS
+    static const board_info_t k_info = { BOARD_ID_TONEX_ONE_PLUS, 0u, "ToneX One+", "TONEX-01P" };
+#else
     static const board_info_t k_info = { BOARD_ID_TONEX_ONE, 0u, "ToneX One", "TONEX-0002" };
+#endif
     return &k_info;
 }
 
@@ -18,6 +23,24 @@ typedef struct {
 } led_pin_t;
 
 static const led_pin_t LED_PINS[12] = {
+#ifdef TONEX_ONE_PLUS
+    /* 0: BASS R,G,B */
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_00, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_00, &GPIO1_DR, &GPIO1_GDIR, (1u << 16) },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_02,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_02,    &GPIO2_DR, &GPIO2_GDIR, (1u << 2)  },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_03,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_03,    &GPIO2_DR, &GPIO2_GDIR, (1u << 3)  },
+    /* 1: MID R,G,B */
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_00,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_00,    &GPIO2_DR, &GPIO2_GDIR, (1u << 0)  },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_05,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_05,    &GPIO2_DR, &GPIO2_GDIR, (1u << 5)  },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_11,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_11,    &GPIO2_DR, &GPIO2_GDIR, (1u << 11) },
+    /* 2: TREBLE R,G,B */
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_09,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B1_09,    &GPIO2_DR, &GPIO2_GDIR, (1u << 25) },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_11,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B1_11,    &GPIO2_DR, &GPIO2_GDIR, (1u << 27) },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B0_04,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B0_04,    &GPIO2_DR, &GPIO2_GDIR, (1u << 4)  },
+    /* 3: ALT R,G,B */
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_01, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_01, &GPIO1_DR, &GPIO1_GDIR, (1u << 17) },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_02, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_02, &GPIO1_DR, &GPIO1_GDIR, (1u << 18) },
+    { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_03, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_03, &GPIO1_DR, &GPIO1_GDIR, (1u << 19) },
+#else
     /* 0: BASS R,G,B */
     { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_00, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_00, &GPIO1_DR, &GPIO1_GDIR, (1u << 16) },
     { &IOMUXC_SW_MUX_CTL_PAD_GPIO_B1_11,    &IOMUXC_SW_PAD_CTL_PAD_GPIO_B1_11,    &GPIO2_DR, &GPIO2_GDIR, (1u << 27) },
@@ -34,6 +57,7 @@ static const led_pin_t LED_PINS[12] = {
     { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_01, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_01, &GPIO1_DR, &GPIO1_GDIR, (1u << 17) },
     { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_02, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_02, &GPIO1_DR, &GPIO1_GDIR, (1u << 18) },
     { &IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_03, &IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_03, &GPIO1_DR, &GPIO1_GDIR, (1u << 19) },
+#endif
 };
 
 static void disable_watchdogs(void) {
@@ -376,6 +400,8 @@ void board_irq_attach(unsigned irq, void (*isr)(void), uint8_t prio) {
  * bits 23..20, serial interface in bits 19..16). In this file, not in the SDRAM cold image: a
  * failed cold start must still be able to hand the chip back to the ROM. */
 static void board_rom_boot(uint32_t arg) {
+    /* Power down CYBT Bluetooth module cleanly (no-op on ToneX One) before detaching USB. */
+    if (cold_code_ready()) bt_cybt_shutdown();
     /* Cleanly stop SAI1 IRQ and restore QSPI pins before detaching USB */
     codec_shutdown();
     /* Detach USB cleanly so Windows drops the audio/MIDI device before the ROM re-enumerates */

@@ -4,6 +4,7 @@
 #include "usb_uac2.h"
 #include "chip_uid.h"
 #include "board.h"
+#include "bt_cybt.h"
 #include "cold.h"
 #include "../deps/imxrt.h"
 #include <stddef.h>
@@ -655,11 +656,70 @@ int usb_midi_send(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
     return 1;
 }
 
+#ifdef TONEX_ONE_PLUS
+static uint8_t g_midi_tx_dst = USB_MIDI_DST_ALL;
+
+COLD_TEXT void usb_midi_set_tx_dst(uint8_t dst) {
+    g_midi_tx_dst = dst;
+}
+#endif
+
 int usb_midi_tx_idle(void) {
+#ifdef TONEX_ONE_PLUS
+    int u_idle = g_stats.configured && !g_mid_tx_busy && g_mid_tx_head == g_mid_tx_tail;
+    int b_idle = cold_code_ready() && bt_cybt_connected() && bt_cybt_tx_idle();
+    if (g_midi_tx_dst == USB_MIDI_DST_USB) return u_idle ? 1 : 0;
+    if (g_midi_tx_dst == USB_MIDI_DST_BLE) return b_idle ? 1 : 0;
+    return (u_idle || b_idle) ? 1 : 0;
+#else
     return (g_stats.configured && !g_mid_tx_busy && g_mid_tx_head == g_mid_tx_tail) ? 1 : 0;
+#endif
 }
 
+#ifdef TONEX_ONE_PLUS
+COLD_TEXT static void usb_midi_flush_tx_cold(uint32_t timeout_ms) {
+    int want_u = (g_midi_tx_dst != USB_MIDI_DST_BLE) && g_stats.configured;
+    int want_b = (g_midi_tx_dst != USB_MIDI_DST_USB) && bt_cybt_connected();
+    if (!want_u && !want_b) return;
+    uint32_t start = ARM_DWT_CYCCNT;
+    uint32_t limit = timeout_ms * 600000u; /* 600 MHz CPU cycles */
+    while ((want_u && (g_mid_tx_busy || g_mid_tx_head != g_mid_tx_tail)) ||
+           (want_b && bt_cybt_connected() && !bt_cybt_tx_idle())) {
+        if (want_u && (USB1_USBSTS & (USB_USBSTS_URI | USB_USBSTS_SLI))) {
+            want_u = 0;
+        }
+        usb_midi_tx_service();
+        board_led_pwm_tick();
+        if ((uint32_t)(ARM_DWT_CYCCNT - start) >= limit) break;
+    }
+}
+
+COLD_TEXT static int usb_midi_wait_room_cold(int len, uint32_t timeout_ms) {
+    int want_u = (g_midi_tx_dst != USB_MIDI_DST_BLE) && g_stats.configured;
+    int want_b = (g_midi_tx_dst != USB_MIDI_DST_USB) && bt_cybt_connected();
+    if (!want_u && !want_b) return 0;
+    uint32_t needed = (uint32_t)((len + 2) / 3);
+    uint32_t start = ARM_DWT_CYCCNT;
+    uint32_t limit = timeout_ms * 600000u; /* 600 MHz CPU cycles */
+    while ((want_u && (uint32_t)(g_mid_tx_head - g_mid_tx_tail) + needed > 504u) ||
+           (want_b && bt_cybt_connected() && !bt_cybt_tx_has_room(len))) {
+        if (want_u && (USB1_USBSTS & (USB_USBSTS_URI | USB_USBSTS_SLI))) {
+            want_u = 0;
+        }
+        usb_midi_tx_service();
+        board_led_pwm_tick();
+        if ((uint32_t)(ARM_DWT_CYCCNT - start) >= limit) return 0;
+    }
+    int u_ok = want_u && g_stats.configured && ((uint32_t)(g_mid_tx_head - g_mid_tx_tail) + needed <= 504u);
+    int b_ok = want_b && bt_cybt_connected() && bt_cybt_tx_has_room(len);
+    return (u_ok || b_ok) ? 1 : 0;
+}
+#endif
+
 void usb_midi_flush_tx(uint32_t timeout_ms) {
+#ifdef TONEX_ONE_PLUS
+    if (cold_code_ready()) usb_midi_flush_tx_cold(timeout_ms);
+#else
     if (!g_stats.configured) return;
     uint32_t start = ARM_DWT_CYCCNT;
     uint32_t limit = timeout_ms * 600000u; /* 600 MHz CPU cycles */
@@ -673,10 +733,24 @@ void usb_midi_flush_tx(uint32_t timeout_ms) {
         board_led_pwm_tick();
         if ((uint32_t)(ARM_DWT_CYCCNT - start) >= limit) break;
     }
+#endif
 }
 
 void usb_midi_send_sysex(const uint8_t *data, int len) {
-    if (!g_stats.configured || len <= 0) return;
+    if (len <= 0) return;
+#ifdef TONEX_ONE_PLUS
+    if (cold_code_ready()) {
+        if (g_midi_tx_dst == USB_MIDI_DST_BLE) {
+            if (bt_cybt_connected()) (void)bt_cybt_send_sysex(data, len);
+            return;
+        }
+        if (g_midi_tx_dst == USB_MIDI_DST_ALL && bt_cybt_connected() && bt_cybt_tx_has_room(len + 2048)) {
+            /* Reserve 2 KB of BLE TX ring for command replies so 25 Hz meters/spectrum never starve BLE. */
+            (void)bt_cybt_send_sysex(data, len);
+        }
+    }
+#endif
+    if (!g_stats.configured) return;
     uint32_t needed = (uint32_t)((len + 2) / 3);
     if ((uint32_t)(g_mid_tx_head - g_mid_tx_tail) + needed > 504u) return;
     int i = 0;
@@ -699,6 +773,9 @@ void usb_midi_send_sysex(const uint8_t *data, int len) {
 }
 
 void usb_midi_tx_service(void) {
+#ifdef TONEX_ONE_PLUS
+    if (cold_code_ready() && bt_cybt_connected()) bt_cybt_tx_pump();
+#endif
     if (!g_stats.configured) return;
     if (USB1_ENDPTCOMPLETE & (1u << 18)) {
         USB1_ENDPTCOMPLETE = (1u << 18);
@@ -709,7 +786,11 @@ void usb_midi_tx_service(void) {
 }
 
 int usb_midi_wait_room(int len, uint32_t timeout_ms) {
-    if (!g_stats.configured || len <= 0) return 0;
+    if (len <= 0) return 0;
+#ifdef TONEX_ONE_PLUS
+    return cold_code_ready() ? usb_midi_wait_room_cold(len, timeout_ms) : 0;
+#else
+    if (!g_stats.configured) return 0;
     uint32_t needed = (uint32_t)((len + 2) / 3);
     uint32_t start = ARM_DWT_CYCCNT;
     uint32_t limit = timeout_ms * 600000u; /* 600 MHz CPU cycles */
@@ -719,6 +800,7 @@ int usb_midi_wait_room(int len, uint32_t timeout_ms) {
         if ((uint32_t)(ARM_DWT_CYCCNT - start) >= limit) return 0;
     }
     return 1;
+#endif
 }
 
 const usb_stats_t *usb_dev_stats(void) {

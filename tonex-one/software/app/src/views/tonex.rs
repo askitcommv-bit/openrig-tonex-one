@@ -4939,9 +4939,10 @@ fn show_usb_audio_format(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, 
     let pedal = tonex.pedal_name();
     use pod_midi::tonex::{UsbAudioMode, UsbLink};
     let supported = tonex.pedal_fw().usb_audio_modes();
+    let is_ble = tonex.is_ble_transport();
     let report = tonex.usb_audio;
     let cur = report.map(|r| r.mode);
-    ui.add_enabled_ui(supported && report.is_some(), |ui| {
+    ui.add_enabled_ui(supported && !is_ble && report.is_some(), |ui| {
         openrig_core::widgets::form_row(ui, label_w, USB_AUDIO_LABEL, |ui| {
             let choices = [
                 (UsbAudioMode::Uac2, "24-bit · High-Speed",
@@ -4963,6 +4964,7 @@ fn show_usb_audio_format(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, 
     });
     let (text, color) = match report {
         _ if !supported => ("Needs pedal firmware v1.3.53: update the firmware for 24-bit USB audio.".to_string(), theme::WARN),
+        _ if is_ble => ("USB audio format can only be viewed or changed over USB-C.".to_string(), theme::MUTED),
         None if !tonex.is_connected() => (format!("Connect {pedal} to view or change its USB audio format."), theme::MUTED),
         None => ("Reading the pedal's USB audio setting…".to_string(), theme::MUTED),
         Some(r) => match (r.link, r.mode) {

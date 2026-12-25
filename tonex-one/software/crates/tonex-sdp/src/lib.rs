@@ -107,6 +107,19 @@ pub const TONEX_PEDAL_FW: FirmwareImage = FirmwareImage {
     cold_staging: 0x2024_8000,
 };
 
+/// The ToneX One+ firmware (`nam-a2/fw/build_tonex_one_plus/tonex_one_plus.bin`), running with
+/// IK's untouched stock CYBT-343026-01 Bluetooth module firmware (never written to CYBT SFLASH).
+pub const TONEX_ONE_PLUS_FW: FirmwareImage = FirmwareImage {
+    pedal: "ToneX One+",
+    ver: BUNDLED_FW_VER,
+    board_build: 0,
+    version: BUNDLED_FW_VERSION,
+    fw_bin: include_bytes!("../../../assets/firmware/tonex_one_plus.bin"),
+    cold_bin: include_bytes!("../../../assets/firmware/tonex_one_plus.cold.bin"),
+    namb_bin: BUNDLED_NAMB_BIN,
+    cold_staging: 0x2024_8000,
+};
+
 /// How long a RAM boot waits for the user to answer the OS's USB permission prompt (Android: the
 /// loader is a new USB device each time the pedal enters it). Desktop OSes never prompt.
 pub const PERMISSION_WAIT: Duration = Duration::from_secs(60);
@@ -278,7 +291,7 @@ mod bundled_version_tests {
     fn bundled_version_string_matches_tuple() {
         let (maj, min, pat) = BUNDLED_FW_VER;
         assert_eq!(BUNDLED_FW_VERSION, format!("v{maj}.{min}.{pat}"));
-        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW] {
+        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW, TONEX_ONE_PLUS_FW] {
             let (maj, min, pat) = fw.ver;
             let base = format!("v{maj}.{min}.{pat}");
             let want = if fw.board_build == 0 { base } else { format!("{base}-pedal.{}", fw.board_build) };
@@ -286,18 +299,19 @@ mod bundled_version_tests {
         }
     }
 
-    /// Both images fit the RAM boot's slots, neither carries its cold code inside the OCRAM image,
+    /// Every image fits the RAM boot's slots, neither carries its cold code inside the OCRAM image,
     /// and each enumerates under its own pedal's USB name.
     #[test]
     fn every_image_fits_the_ram_boot() {
         let has = |hay: &[u8], s: &str| hay.windows(s.len()).any(|w| w == s.as_bytes());
-        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW] {
+        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW, TONEX_ONE_PLUS_FW] {
             assert!(build_ivt(fw.fw_bin).len() <= OCRAM_IMAGE_MAX, "{}", fw.pedal);
             assert!(!fw.cold_bin.is_empty() && fw.cold_bin.len() <= fw.cold_staging_max(), "{} cold blob reaches the preload flag", fw.pedal);
             assert!(!fw.fw_bin.windows(fw.cold_bin.len()).any(|w| w == fw.cold_bin), "{}", fw.pedal);
             assert!(has(fw.fw_bin, fw.pedal), "{} image doesn't name its pedal", fw.pedal);
         }
         assert!(!has(TONEX_PEDAL_FW.fw_bin, "ToneX One") && !has(TONEX_ONE_FW.fw_bin, "ToneX Pedal"));
+        assert!(!has(TONEX_ONE_FW.fw_bin, "ToneX One+") && !has(TONEX_PEDAL_FW.fw_bin, "ToneX One+"));
     }
 }
 

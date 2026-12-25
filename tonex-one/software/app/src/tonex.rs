@@ -2548,6 +2548,9 @@ pub struct TonexManager {
     /// Non-blocking background USB-MIDI connect probe so WinMM `midiInOpen`/`midiOutOpen`
     /// can never freeze the UI thread if ToneX One's USB driver is wedged.
     connect_probe: Option<std::sync::mpsc::Receiver<Result<(TonexMidi, Vec<TonexEvent>), String>>>,
+    /// True once at least one USB-C probe finished (prevents background BLE auto-attach from beating
+    /// a plugged-in USB-C cable on launch).
+    usb_probe_completed: bool,
     /// The connect probe has hung long enough that Windows' MIDI layer is stuck: said once.
     probe_stuck_reported: bool,
     last_probe: Instant,
@@ -3049,6 +3052,7 @@ impl TonexManager {
             wake: openrig_core::wake::WakeGate::new(),
             device: None,
             connect_probe: None,
+            usb_probe_completed: false,
             probe_stuck_reported: false,
             last_probe: Instant::now() - Duration::from_secs(5),
             ble_pedal_port: None,
@@ -4905,6 +4909,16 @@ impl TonexManager {
         self.job_has_pedal() || self.fw_boot_active
     }
 
+    /// True while USB-C is still running (or has not yet finished) its initial or post-reconnect
+    /// probe, or waiting through a deliberate USB re-enumeration pause, so background BLE
+    /// auto-attach yields to a plugged-in USB-C cable.
+    pub fn usb_auto_connect_pending(&self) -> bool {
+        self.ble_pedal_port.is_none()
+            && (self.connect_probe.is_some()
+                || !self.usb_probe_completed
+                || self.probe_paused_until.is_some_and(|until| Instant::now() < until))
+    }
+
     /// A backup, install, pull or push that runs in the background has the pedal now.
     fn job_has_pedal(&self) -> bool {
         self.backup_running() || self.flash_op_running() || self.pedal_pull_job.is_some() || self.auto_push_job.is_some()
@@ -5029,6 +5043,7 @@ impl TonexManager {
             // Brief settle cushion after SDP jump before probing the fresh USB-MIDI device.
             self.probe_paused_until = Some(Instant::now() + Duration::from_millis(450));
             self.last_probe = Instant::now() - Duration::from_secs(5);
+            self.usb_probe_completed = false;
         }
         self.fw_boot_active = active;
     }
@@ -5177,6 +5192,7 @@ impl TonexManager {
         match rx.try_recv() {
             Ok(Ok((dev, events))) => {
                 self.connect_probe = None;
+                self.usb_probe_completed = true;
                 self.probe_stuck_reported = false;
                 self.finish_connect(dev);
                 // What the pedal said while the probe checked it was this window's (its PING).
@@ -5184,6 +5200,9 @@ impl TonexManager {
             }
             Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.connect_probe = None;
+                if self.ble_pedal_port.is_none() {
+                    self.usb_probe_completed = true;
+                }
                 self.last_probe = Instant::now();
                 self.hw_in_peak = 0.0;
                 self.hw_out_peak = 0.0;
@@ -5232,6 +5251,7 @@ impl TonexManager {
     /// on it without a replug (Firmware v1.3.41+).
     pub fn can_run_installed(&self) -> bool {
         (self.device.is_some() || self.demo_connected)
+            && !self.is_ble_transport()
             && self.fw_from_flash == Some(false)
             && self.fw_ver.is_some_and(|v| v >= (1, 3, 41))
     }
@@ -5332,6 +5352,8 @@ impl TonexManager {
     fn ram_persist_note(&self) -> &'static str {
         if self.ram_only_board() && self.board == Some(tonex::Board::ToneXPedal) {
             " (RAM only - the ToneX Pedal test build keeps it until power-off)"
+        } else if self.ram_only_board() && self.board == Some(tonex::Board::ToneXOnePlus) {
+            " (RAM only - the ToneX One+ build keeps it until power-off)"
         } else if self.ram_only_board() {
             " (RAM only - the hardware check build keeps it until power-off)"
         } else {
@@ -5770,7 +5792,9 @@ impl TonexManager {
             // The pedal leaves the bus 1.5 s after it answered and is back ~1.5 s later: close
             // now while it is there, and try again once it is back (then every 2 s as usual).
             self.handle_disconnect();
+            self.probe_paused_until = Some(Instant::now() + Duration::from_millis(3500));
             self.last_probe = Instant::now() + Duration::from_millis(1500);
+            self.usb_probe_completed = false;
             return;
         }
         if self.usb_switch.is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(3)) {
@@ -6248,7 +6272,7 @@ impl TonexManager {
                 self.fs_opts_probe_next = Some(Instant::now() + Duration::from_secs(1));
                 let _ = dev.get_v16_bulk_extras(None);
             }
-            if boot_changed && tonex::PedalFw(next_ver).usb_audio_modes() {
+            if boot_changed && !dev.is_ble_transport() && tonex::PedalFw(next_ver).usb_audio_modes() {
                 let _ = dev.request_usb_audio();
             }
             if boot_changed && next_ver >= Some(tonex::BOARD_CHECK_FW) {
@@ -10362,10 +10386,15 @@ impl TonexManager {
                 }
                 self.probe_paused_until = Some(Instant::now() + Duration::from_millis(2500));
                 self.last_probe = Instant::now();
+                self.usb_probe_completed = false;
                 self.clear_fw_status();
                 self.status = Some(format!("Rebooted {pedal} into SDP mode"));
             }
             TonexIntent::RunInstalledFirmware => {
+                if self.is_ble_transport() {
+                    self.status = Some("Restarting into installed firmware requires a direct USB-C connection.".to_string());
+                    return;
+                }
                 if !self.can_run_installed() {
                     return;
                 }
@@ -10375,6 +10404,7 @@ impl TonexManager {
                 }
                 self.probe_paused_until = Some(Instant::now() + Duration::from_millis(2500));
                 self.last_probe = Instant::now();
+                self.usb_probe_completed = false;
                 self.clear_fw_status();
                 self.status = Some(format!("Restarting {pedal} with {what}"));
             }
@@ -12161,7 +12191,7 @@ impl TonexManager {
     fn set_usb_audio_mode(&mut self, mode: tonex::UsbAudioMode) {
         let pedal = self.pedal_name();
         let same = self.usb_audio.is_some_and(|r| r.mode == mode);
-        if same || !self.pedal_fw().usb_audio_modes() {
+        if same || self.is_ble_transport() || !self.pedal_fw().usb_audio_modes() {
             return;
         }
         let Some(dev) = self.device.take() else { return };
@@ -12179,6 +12209,7 @@ impl TonexManager {
         self.handle_disconnect();
         self.probe_paused_until = Some(Instant::now() + Duration::from_millis(3500));
         self.last_probe = Instant::now();
+        self.usb_probe_completed = false;
     }
 
     /// An EQ panel showing `block` live is on screen: the pedal is asked for its spectrum while
@@ -15740,6 +15771,54 @@ mod undo_tests {
         m.removed_blocks[FX_EQ] = true;
         assert!(m.pedal_types());
         m
+    }
+
+    #[test]
+    fn run_installed_firmware_is_blocked_over_ble_but_allowed_over_usb() {
+        let mut usb_backend = FakePedal { answer_below: 0, unplug_after: None, sink: Default::default() };
+        let mut m = mgr();
+        m.device = Some(
+            TonexMidi::ports_via_key(&mut usb_backend, "in", "out", "ToneX One+".into(), std::sync::Arc::new(|| {}), "test", false)
+                .unwrap()
+                .open(),
+        );
+        m.fw_ver = Some((1, 4, 16));
+        m.fw_from_flash = Some(false);
+        assert!(m.can_run_installed(), "RAM boot over USB can return to installed firmware");
+
+        let mut ble_backend = FakePedal { answer_below: 0, unplug_after: None, sink: Default::default() };
+        m.device = Some(
+            TonexMidi::ports_via_key(&mut ble_backend, "in", "out", "ToneX One+ 0624 (Data)".into(), std::sync::Arc::new(|| {}), "test", true)
+                .unwrap()
+                .open(),
+        );
+        assert!(m.is_ble_transport());
+        assert!(!m.can_run_installed(), "RAM boot over BLE must not offer RunInstalledFirmware");
+        m.apply(TonexIntent::RunInstalledFirmware);
+        assert!(m.device.is_some(), "BLE connection must stay open when RunInstalledFirmware is refused");
+        assert!(m.status.as_deref().unwrap_or("").contains("USB-C"));
+    }
+
+    #[test]
+    fn deliberate_usb_reconnect_pauses_keep_ble_auto_attach_yielded() {
+        let mut usb_backend = FakePedal { answer_below: 0, unplug_after: None, sink: Default::default() };
+        let mut m = mgr();
+        m.usb_probe_completed = true;
+        m.device = Some(
+            TonexMidi::ports_via_key(&mut usb_backend, "in", "out", "ToneX One+".into(), std::sync::Arc::new(|| {}), "test", false)
+                .unwrap()
+                .open(),
+        );
+        m.fw_ver = Some((1, 4, 16));
+        assert!(!m.usb_auto_connect_pending());
+        m.apply(TonexIntent::SetUsbAudioMode(tonex::UsbAudioMode::Uac1));
+        assert!(m.usb_auto_connect_pending(), "UAC mode switch pause must keep BLE fallback yielded until USB re-probes");
+
+        let mut m2 = mgr();
+        m2.usb_probe_completed = true;
+        m2.set_fw_boot_active(true);
+        m2.set_fw_boot_active(false);
+        assert!(m2.usb_auto_connect_pending(), "post-SDP settle pause must keep BLE fallback yielded");
     }
 
     fn pedal_accepts_swap(m: &mut TonexManager, mut st: TonexFxState, status: tonex::TypeSwitchStatus) {

@@ -67,9 +67,9 @@ impl Board {
     pub const fn can_install(self, board_build: u8) -> bool {
         match self {
             // A ToneX One test build (the hardware check, pedal.8) is for RAM only.
-            Board::ToneXOne => board_build == 0,
+            Board::ToneXOne | Board::ToneXOnePlus => board_build == 0,
             Board::ToneXPedal => board_build == 0 || board_build >= 6,
-            Board::ToneXOnePlus | Board::Other(_) => false,
+            Board::Other(_) => false,
         }
     }
 
@@ -87,9 +87,9 @@ impl Board {
 
     pub const fn can_back_up(self, board_build: u8) -> bool {
         match self {
-            Board::ToneXOne => true,
+            Board::ToneXOne | Board::ToneXOnePlus => true,
             Board::ToneXPedal => board_build == 0 || board_build >= 2,
-            Board::ToneXOnePlus | Board::Other(_) => false,
+            Board::Other(_) => false,
         }
     }
 
@@ -101,6 +101,20 @@ impl Board {
             Board::ToneXOnePlus => "tonex_one_plus",
             Board::Other(_) => "tonex",
         }
+    }
+}
+
+/// Returns the raw byte-stream GATT profile for OpenRig firmware running on TONEX ONE+
+/// (`CYBT-343026-01`, stock IK BLE bridge). Case-sensitive `"ToneX One+"` matching ensures
+/// stock `"TONEX ONE+"` firmware is rejected cleanly.
+pub fn tonex_one_plus_raw_gatt_profile() -> openrig_midi::bluetooth::RawGattProfile {
+    openrig_midi::bluetooth::RawGattProfile {
+        service_uuid: 0x19438AC1_3F08_4E1A_86B8_8B4E9B6D0DB5,
+        write_uuid: 0x9A47E9D3_9059_4A42_8B00_CFBACB7DA421,
+        notify_uuid: 0x7C600189_2966_4519_AE4B_CEC7D308B5B3,
+        adv_name_contains: "ToneX One+".into(),
+        gap_name_contains: "ToneX One+".into(),
+        incompatible_fw_error: "not running OpenRig firmware (stock TONEX ONE+ detected)".into(),
     }
 }
 
@@ -3295,6 +3309,8 @@ struct TxMsg {
     pace_us: u32,
     /// A flow-control barrier: after sending, the TX thread waits for the pedal to echo this token.
     barrier: Option<u8>,
+    /// Included in `AsyncMidiOut::queued` (false for input-side `Redeclare` messages).
+    counted: bool,
 }
 
 /// What a message sets, when a later message setting the same thing makes it pointless: a CC
@@ -3403,7 +3419,7 @@ impl Redeclare {
         let Some(tx) = guard.as_ref() else { return false };
         self.last_ms.store(now, Ordering::Relaxed);
         for m in &self.opening {
-            let _ = tx.try_send(TxMsg { bytes: m.clone(), pace_us: 0, barrier: None });
+            let _ = tx.try_send(TxMsg { bytes: m.clone(), pace_us: 0, barrier: None, counted: false });
         }
         true
     }
@@ -3589,8 +3605,11 @@ impl AsyncMidiOut {
                     }
                     i += 1;
                 }
-                // The whole batch is out (coalesced ones included).
-                queued_bg.fetch_sub(pending.len(), Ordering::Relaxed);
+                // The whole batch is out (coalesced ones included); skip uncounted Redeclare frames.
+                let counted = pending.iter().filter(|m| m.counted).count();
+                if counted > 0 {
+                    queued_bg.fetch_sub(counted, Ordering::Relaxed);
+                }
             }
         });
 
@@ -3620,14 +3639,14 @@ impl AsyncMidiOut {
     /// Enqueues a MIDI/SysEx message with mandatory post-send pacing executed ON the TX worker
     /// thread so multi-chunk SysEx uploads (NAM, IR, QSPI flash sectors) never overrun USB-MIDI RX.
     fn send_paced(&mut self, bytes: &[u8], pace_us: u32) -> Result<()> {
-        self.enqueue(TxMsg { bytes: bytes.to_vec(), pace_us, barrier: None })
+        self.enqueue(TxMsg { bytes: bytes.to_vec(), pace_us, barrier: None, counted: true })
     }
 
     /// Holds everything queued after it until the pedal has handled everything queued before it,
     /// so a busy pedal (dual NAM, a capture commit) can never lose chunks of an upload.
     fn barrier(&mut self) -> Result<()> {
         let token = self.next_token;
-        self.enqueue(TxMsg { bytes: vec![0xF0, 0x7D, 0x4E, 0x32, 0x36, 5, token, 0xF7], pace_us: 0, barrier: Some(token) })?;
+        self.enqueue(TxMsg { bytes: vec![0xF0, 0x7D, 0x4E, 0x32, 0x36, 5, token, 0xF7], pace_us: 0, barrier: Some(token), counted: true })?;
         self.next_token = if token == 127 { BARRIER_TOKEN_FIRST } else { token + 1 };
         Ok(())
     }
@@ -9054,17 +9073,17 @@ mod tests {
 
         // Rapid unpaced Volume slider drags coalesce to the final value.
         let drags = vec![
-            TxMsg { bytes: vec![0xB0, CC_VOLUME, 10], pace_us: 0, barrier: None },
-            TxMsg { bytes: vec![0xB0, CC_VOLUME, 40], pace_us: 0, barrier: None },
-            TxMsg { bytes: vec![0xB0, CC_VOLUME, 95], pace_us: 0, barrier: None },
+            TxMsg { bytes: vec![0xB0, CC_VOLUME, 10], pace_us: 0, barrier: None, counted: true },
+            TxMsg { bytes: vec![0xB0, CC_VOLUME, 40], pace_us: 0, barrier: None, counted: true },
+            TxMsg { bytes: vec![0xB0, CC_VOLUME, 95], pace_us: 0, barrier: None, counted: true },
         ];
         assert_eq!(send_seq(&drags), vec![vec![0xB0, CC_VOLUME, 95]]);
 
         // Audio Freeze Latch pulse_cc(CC_FREEZE): 0 -> 127 -> 0 with pace_us = 2000 must NEVER coalesce.
         let freeze_pulse = vec![
-            TxMsg { bytes: vec![0xB0, CC_FREEZE, 0], pace_us: 2000, barrier: None },
-            TxMsg { bytes: vec![0xB0, CC_FREEZE, 127], pace_us: 2000, barrier: None },
-            TxMsg { bytes: vec![0xB0, CC_FREEZE, 0], pace_us: 2000, barrier: None },
+            TxMsg { bytes: vec![0xB0, CC_FREEZE, 0], pace_us: 2000, barrier: None, counted: true },
+            TxMsg { bytes: vec![0xB0, CC_FREEZE, 127], pace_us: 2000, barrier: None, counted: true },
+            TxMsg { bytes: vec![0xB0, CC_FREEZE, 0], pace_us: 2000, barrier: None, counted: true },
         ];
         assert_eq!(
             send_seq(&freeze_pulse),
@@ -9100,7 +9119,7 @@ mod tests {
 
     #[test]
     fn sysex_params_slider_drags_coalesce_per_parameter() {
-        let msg = |id: u8, v: u8, pace_us: u32| TxMsg { bytes: set_param_msg(false, id, v), pace_us, barrier: None };
+        let msg = |id: u8, v: u8, pace_us: u32| TxMsg { bytes: set_param_msg(false, id, v), pace_us, barrier: None, counted: true };
         let send_seq = |batch: &[TxMsg]| -> Vec<Vec<u8>> {
             let mut out = Vec::new();
             let mut i = 0;
@@ -9115,7 +9134,7 @@ mod tests {
         assert_eq!(send_seq(&drags), vec![set_param_msg(false, CC_VOLUME, 95), set_param_msg(false, CC_GAIN, 6)]);
         let pulse = [msg(CC_FREEZE, 0, 2000), msg(CC_FREEZE, 127, 2000), msg(CC_FREEZE, 0, 2000)];
         assert_eq!(send_seq(&pulse).len(), 3, "freeze latch edges never merge");
-        let other = [TxMsg { bytes: select_slot_msg(false, 1), pace_us: 0, barrier: None }, TxMsg { bytes: select_slot_msg(false, 2), pace_us: 0, barrier: None }];
+        let other = [TxMsg { bytes: select_slot_msg(false, 1), pace_us: 0, barrier: None, counted: true }, TxMsg { bytes: select_slot_msg(false, 2), pace_us: 0, barrier: None, counted: true }];
         assert_eq!(send_seq(&other).len(), 2, "preset selects are not slider drags");
     }
 
@@ -9240,6 +9259,24 @@ mod session_tests {
         std::thread::sleep(Duration::from_millis(REDECLARE_GAP_MS + 20));
         side.handle(&refused);
         assert_eq!(queue.1.try_iter().count(), 2, "again after the gap");
+    }
+
+    #[test]
+    fn redeclare_does_not_underflow_queued_counter() {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let queue = tx_channel();
+        let shared: SharedTx = Arc::new(Mutex::new(Some(queue.0.clone())));
+        let out = AsyncMidiOut::new(Box::new(Recorder(Arc::clone(&log))), Arc::new(BarrierSignal::new()), queue, None);
+        let r = Redeclare::new(shared, proto::editor_opening("OpenRig test"));
+        assert!(r.on_refused());
+        let sent = wait_for(&log, 2);
+        assert_eq!(sent.len(), 2);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while out.sending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(out.queued.load(Ordering::Relaxed), 0, "uncounted redeclare frames must not underflow queued");
+        assert!(!out.sending());
     }
 
     #[test]

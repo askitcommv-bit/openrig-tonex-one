@@ -13,6 +13,7 @@
 #include "codec_ring_guard.h"
 #include "cold.h"
 #include "board.h"
+#include "sdram.h"
 #include "../deps/imxrt.h"
 #include <stddef.h>
 
@@ -411,7 +412,10 @@ int codec_init(void) {
     IOMUXC_GPR_GPR1 |= IOMUXC_GPR_GPR1_SAI1_MCLK_DIR;
 #endif
 
-#if CODEC_OSR == 4u
+#ifdef TONEX_ONE_PLUS
+    /* R0/1, 50 MHz, slow slew: avoids 24.576 MHz harmonic desense of the CYBT-343026-01 BLE radio. */
+    const uint32_t PAD_IO = (1u << 3);
+#elif CODEC_OSR == 4u
     const uint32_t PAD_IO = (6u << 3) | (3u << 6) | 1u; /* R0/6, 200 MHz, fast slew */
 #else
     const uint32_t PAD_IO = (6u << 3) | (2u << 6);
@@ -590,7 +594,11 @@ int codec_init(void) {
     ok &= i2c_write_reg(0x10, 0x00, 0x37); /* Release RSTN=1 while SAI1 clocks run continuously */
     g_cstats.i2c_ok = (uint32_t)ok;
 
-    if (i2c_probe(0x10) && !i2c_probe(0x7F)) g_board_confirmed = 1u;
+#ifdef TONEX_ONE_PLUS
+    if (i2c_probe(0x10) && !i2c_probe(0x7F) && sdram_ok() && sdram_is_32mb()) g_board_confirmed = 1u;
+#else
+    if (i2c_probe(0x10) && !i2c_probe(0x7F) && sdram_ok() && !sdram_is_32mb()) g_board_confirmed = 1u;
+#endif
 
     g_ak_reg_cached = 0u;
     if (g_board_confirmed) {
@@ -978,8 +986,14 @@ void codec_shutdown(void) {
     GPIO2_DR &= ~(1u << 20);
     GPIO1_DR &= ~(1u << 0);
     scl_hi(); sda_hi();
+#ifdef TONEX_ONE_PLUS
+    GPIO1_GDIR &= ~((1u << 26) | (1u << 27));
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_11 = 0u;
+    IOMUXC_SW_MUX_CTL_PAD_GPIO_AD_B1_10 = 0u;
+#else
     IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 = 1u;
     IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 = 1u;
+#endif
 }
 
 void codec_restore_i2c_pins(void) {

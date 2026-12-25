@@ -84,7 +84,7 @@ impl HwCheck {
     /// Asks the connected pedal for its colour order once per connection (only the ToneX One has
     /// these LEDs), so a remembered order can be put back.
     pub fn on_connected(&mut self, dev: &mut TonexMidi, board: Board, supported: bool) {
-        if supported && board == Board::ToneXOne && !self.asked {
+        if supported && matches!(board, Board::ToneXOne | Board::ToneXOnePlus) && !self.asked {
             self.asked = true;
             let _ = dev.request_led_order();
         }
@@ -244,5 +244,46 @@ mod tests {
         assert!(t.contains("ALT colours at power-up: green and blue swapped (from the fingerprint)\n"));
         *d.last_mut().unwrap() = 0x7F;
         assert!(report_text(&d, "ToneX One", "v1.3.76", None, None).contains("unclear, left as wired"));
+    }
+
+    #[test]
+    fn led_order_probe_runs_on_tonex_one_and_tonex_one_plus() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        struct CaptureOut(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl openrig_midi::OutputPort for CaptureOut {
+            fn send(&mut self, b: &[u8]) -> bool {
+                self.0.lock().unwrap().push(b.to_vec());
+                true
+            }
+        }
+        struct CaptureBackend(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl openrig_midi::Backend for CaptureBackend {
+            fn inputs(&mut self) -> Vec<(String, String)> { vec![("in".into(), "ToneX One+".into())] }
+            fn outputs(&mut self) -> Vec<(String, String)> { vec![("out".into(), "ToneX One+".into())] }
+            fn open_input(&mut self, _: &str, _: openrig_midi::InputSink) -> Result<openrig_midi::InputConnection, String> {
+                Ok(Box::new(()))
+            }
+            fn open_output(&mut self, _: &str) -> Result<Box<dyn openrig_midi::OutputPort>, String> {
+                Ok(Box::new(CaptureOut(Arc::clone(&self.0))))
+            }
+        }
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = CaptureBackend(Arc::clone(&sent));
+        let mut dev = TonexMidi::ports_via_key(&mut backend, "in", "out", "ToneX One+".into(), Arc::new(|| {}), "test", false)
+            .unwrap()
+            .open();
+        let mut hw = HwCheck::default();
+        hw.on_connected(&mut dev, Board::ToneXOnePlus, true);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut saw_led_req = false;
+        while Instant::now() < deadline {
+            if sent.lock().unwrap().iter().any(|m| m.len() >= 6 && m[4] == 0x0E) {
+                saw_led_req = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_led_req, "HwCheck::on_connected must query LED order on ToneX One+");
     }
 }
