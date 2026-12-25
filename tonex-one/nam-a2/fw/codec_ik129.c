@@ -47,7 +47,9 @@ extern void *memset(void *dst, int c, size_t n);
 #endif
 #define HW_RING_MASK         (HW_RING_FRAMES - 1u)
 #ifndef HW_TX_TARGET_FRAMES
-#if DSP_BLOCK_SIZE <= 24
+#if DSP_BLOCK_SIZE <= 12
+#define HW_TX_TARGET_FRAMES  48u
+#elif DSP_BLOCK_SIZE <= 24
 #define HW_TX_TARGET_FRAMES  ((uint32_t)(DSP_BLOCK_SIZE * 3u))
 #else
 #define HW_TX_TARGET_FRAMES  88u
@@ -756,6 +758,12 @@ void codec_read_48(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
     float xr1 = g_dc_xr1, yr1 = g_dc_yr1;
     int32_t pk_l = g_cstats.last_adc_l_pk;
     int32_t pk_r = g_cstats.last_adc_r_pk;
+#if CODEC_OSR >= 2u
+    hiir_s1_t s1 = g_rx_s1;
+#if CODEC_OSR == 4u
+    hiir_s2_t s2 = g_rx_s2;
+#endif
+#endif
 #if CODEC_USE_EDMA && (CODEC_OSR == 4u)
     if ((uint32_t)(wr - rd) >= (uint32_t)DSP_BLOCK_SIZE * 4u) {
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -779,9 +787,9 @@ void codec_read_48(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
             float x1 = rx_step_sample(s1l, s1r, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
             float x2 = rx_step_sample(s2l, s2r, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
             float x3 = rx_step_sample(s3l, s3r, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
-            float m0 = hiir_s2_dec(&g_rx_s2, x0, x1);
-            float m1 = hiir_s2_dec(&g_rx_s2, x2, x3);
-            out_l[i] = out_r[i] = hiir_s1_dec(&g_rx_s1, m0, m1);
+            float m0 = hiir_s2_dec(&s2, x0, x1);
+            float m1 = hiir_s2_dec(&s2, x2, x3);
+            out_l[i] = out_r[i] = hiir_s1_dec(&s1, m0, m1);
         }
     } else
 #endif
@@ -792,18 +800,24 @@ void codec_read_48(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
             float x1 = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
             float x2 = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
             float x3 = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
-            float m0 = hiir_s2_dec(&g_rx_s2, x0, x1);
-            float m1 = hiir_s2_dec(&g_rx_s2, x2, x3);
-            out_l[i] = out_r[i] = hiir_s1_dec(&g_rx_s1, m0, m1);
+            float m0 = hiir_s2_dec(&s2, x0, x1);
+            float m1 = hiir_s2_dec(&s2, x2, x3);
+            out_l[i] = out_r[i] = hiir_s1_dec(&s1, m0, m1);
 #elif CODEC_OSR == 2u
             float x0 = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
             float x1 = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
-            out_l[i] = out_r[i] = hiir_s1_dec(&g_rx_s1, x0, x1);
+            out_l[i] = out_r[i] = hiir_s1_dec(&s1, x0, x1);
 #else
             out_l[i] = out_r[i] = rx_pop_merged(&rd, wr, &pk_l, &pk_r, &xl1, &yl1, &xr1, &yr1);
 #endif
         }
     }
+#if CODEC_OSR >= 2u
+    g_rx_s1 = s1;
+#if CODEC_OSR == 4u
+    g_rx_s2 = s2;
+#endif
+#endif
     __asm__ volatile("dmb" ::: "memory");
     g_hw_rx_rd = rd;
     g_cstats.last_adc_l_pk = pk_l;
@@ -834,6 +848,43 @@ __attribute__((section(".itcm")))
 void codec_write_48(const float in_l[DSP_BLOCK_SIZE], const float in_r[DSP_BLOCK_SIZE]) {
 #if CODEC_USE_EDMA
     if (g_edma_paused) return;
+#endif
+    const uint8_t tt = g_test_tone_mode;
+    const float boost = g_ik129_boost_gain;
+#if CODEC_OSR == 4u
+    /* Convert L and R in separate register-resident passes BEFORE touching the DMA ring so
+     * DMA sync + ring push execute atomically in < 1 us with zero mid-conversion race. */
+    int32_t tl[DSP_BLOCK_SIZE * 4], tr[DSP_BLOCK_SIZE * 4];
+    hiir_s1_t tx_s1_l, tx_s1_r;
+    hiir_s2_t tx_s2_l, tx_s2_r;
+    if (!(tt >= 1u && tt <= 8u)) {
+        tx_s1_l = g_tx_s1_l;
+        tx_s2_l = g_tx_s2_l;
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            float m0, m1, y0, y1;
+            hiir_s1_int(&tx_s1_l, in_l[i] * boost, &m0, &m1);
+            hiir_s2_int(&tx_s2_l, m0, &y0, &y1);
+            tl[i * 4 + 0] = float_to_i32_dac(y0);
+            tl[i * 4 + 1] = float_to_i32_dac(y1);
+            hiir_s2_int(&tx_s2_l, m1, &y0, &y1);
+            tl[i * 4 + 2] = float_to_i32_dac(y0);
+            tl[i * 4 + 3] = float_to_i32_dac(y1);
+        }
+        tx_s1_r = g_tx_s1_r;
+        tx_s2_r = g_tx_s2_r;
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            float m0, m1, y0, y1;
+            hiir_s1_int(&tx_s1_r, in_r[i] * boost, &m0, &m1);
+            hiir_s2_int(&tx_s2_r, m0, &y0, &y1);
+            tr[i * 4 + 0] = float_to_i32_dac(y0);
+            tr[i * 4 + 1] = float_to_i32_dac(y1);
+            hiir_s2_int(&tx_s2_r, m1, &y0, &y1);
+            tr[i * 4 + 2] = float_to_i32_dac(y0);
+            tr[i * 4 + 3] = float_to_i32_dac(y1);
+        }
+    }
+#endif
+#if CODEC_USE_EDMA
     codec_sync_dma();
 #endif
     uint32_t rd = g_hw_tx_rd;
@@ -873,7 +924,6 @@ void codec_write_48(const float in_l[DSP_BLOCK_SIZE], const float in_r[DSP_BLOCK
 
     if ((wr - rd) + (uint32_t)DSP_BLOCK_SIZE * (uint32_t)CODEC_OSR >= HW_RING_FRAMES) return;
 
-    const uint8_t tt = g_test_tone_mode;
     if (tt >= 1u && tt <= 8u) {
         const uint32_t inc = 39370534u / (uint32_t)CODEC_OSR;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -888,58 +938,55 @@ void codec_write_48(const float in_l[DSP_BLOCK_SIZE], const float in_r[DSP_BLOCK
             }
         }
     } else {
-        const float boost = g_ik129_boost_gain;
-        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-            float fl = in_l[i] * boost;
-            float fr = in_r[i] * boost;
 #if CODEC_OSR == 4u
-            float ml0, ml1, mr0, mr1;
-            hiir_s1_int(&g_tx_s1_l, fl, &ml0, &ml1);
-            hiir_s1_int(&g_tx_s1_r, fr, &mr0, &mr1);
-            float l0, l1, r0, r1;
+        g_tx_s1_l = tx_s1_l;
+        g_tx_s2_l = tx_s2_l;
+        g_tx_s1_r = tx_s1_r;
+        g_tx_s2_r = tx_s2_r;
+        __asm__ volatile("cpsid i" ::: "memory");
 #if CODEC_USE_EDMA
-            uint32_t idx = wr & HW_RING_MASK;
-            if (idx <= HW_RING_FRAMES - 4u) {
-                int32_t *q = &g_dma_tx[idx * 2u];
-                hiir_s2_int(&g_tx_s2_l, ml0, &l0, &l1);
-                hiir_s2_int(&g_tx_s2_r, mr0, &r0, &r1);
-                q[0] = float_to_i32_dac(l0); q[1] = float_to_i32_dac(r0);
-                q[2] = float_to_i32_dac(l1); q[3] = float_to_i32_dac(r1);
-                hiir_s2_int(&g_tx_s2_l, ml1, &l0, &l1);
-                hiir_s2_int(&g_tx_s2_r, mr1, &r0, &r1);
-                q[4] = float_to_i32_dac(l0); q[5] = float_to_i32_dac(r0);
-                q[6] = float_to_i32_dac(l1); q[7] = float_to_i32_dac(r1);
-                wr += 4u;
-            } else {
-                hiir_s2_int(&g_tx_s2_l, ml0, &l0, &l1);
-                hiir_s2_int(&g_tx_s2_r, mr0, &r0, &r1);
-                tx_push_hw(&wr, float_to_i32_dac(l0), float_to_i32_dac(r0));
-                tx_push_hw(&wr, float_to_i32_dac(l1), float_to_i32_dac(r1));
-                hiir_s2_int(&g_tx_s2_l, ml1, &l0, &l1);
-                hiir_s2_int(&g_tx_s2_r, mr1, &r0, &r1);
-                tx_push_hw(&wr, float_to_i32_dac(l0), float_to_i32_dac(r0));
-                tx_push_hw(&wr, float_to_i32_dac(l1), float_to_i32_dac(r1));
-            }
-#else
-            hiir_s2_int(&g_tx_s2_l, ml0, &l0, &l1);
-            hiir_s2_int(&g_tx_s2_r, mr0, &r0, &r1);
-            tx_push_hw(&wr, float_to_i32_dac(l0), float_to_i32_dac(r0));
-            tx_push_hw(&wr, float_to_i32_dac(l1), float_to_i32_dac(r1));
-            hiir_s2_int(&g_tx_s2_l, ml1, &l0, &l1);
-            hiir_s2_int(&g_tx_s2_r, mr1, &r0, &r1);
-            tx_push_hw(&wr, float_to_i32_dac(l0), float_to_i32_dac(r0));
-            tx_push_hw(&wr, float_to_i32_dac(l1), float_to_i32_dac(r1));
-#endif
-#elif CODEC_OSR == 2u
-            float l0, l1, r0, r1;
-            hiir_s1_int(&g_tx_s1_l, fl, &l0, &l1);
-            hiir_s1_int(&g_tx_s1_r, fr, &r0, &r1);
-            tx_push_hw(&wr, float_to_i32_dac(l0), float_to_i32_dac(r0));
-            tx_push_hw(&wr, float_to_i32_dac(l1), float_to_i32_dac(r1));
-#else
-            tx_push_hw(&wr, float_to_i32_dac(fl), float_to_i32_dac(fr));
-#endif
+        codec_sync_dma();
+        int32_t tx_d0 = (int32_t)(wr - g_hw_tx_rd);
+        if (tx_d0 < 0) {
+            g_cstats.tx_underruns += (uint32_t)(-tx_d0);
+            wr = g_hw_tx_rd;
+        } else if ((uint32_t)tx_d0 + (uint32_t)DSP_BLOCK_SIZE * 4u >= HW_RING_FRAMES) {
+            wr = g_hw_tx_rd;
         }
+#endif
+        for (int k = 0; k < DSP_BLOCK_SIZE * 4; k++) {
+            tx_push_hw(&wr, tl[k], tr[k]);
+        }
+        __asm__ volatile("dsb" ::: "memory");
+        g_hw_tx_wr = wr;
+        uint32_t rx_a = g_hw_rx_wr - g_hw_rx_rd;
+        int32_t  tx_d = (int32_t)(g_hw_tx_wr - g_hw_tx_rd);
+        uint32_t tx_u = (tx_d > 0) ? (uint32_t)tx_d : 0u;
+        if (rx_a + tx_u > HW_TX_TARGET_HW + ((uint32_t)CODEC_OSR - 1u)) {
+            uint32_t excess_hw = (rx_a + tx_u) - HW_TX_TARGET_HW;
+            uint32_t drop = excess_hw & ~((uint32_t)CODEC_OSR - 1u);
+            if (drop > rx_a) drop = rx_a & ~((uint32_t)CODEC_OSR - 1u);
+            g_hw_rx_rd += drop;
+        }
+        __asm__ volatile("cpsie i" ::: "memory");
+        return;
+#elif CODEC_OSR == 2u
+        hiir_s1_t s1l = g_tx_s1_l;
+        hiir_s1_t s1r = g_tx_s1_r;
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            float l0, l1, r0, r1;
+            hiir_s1_int(&s1l, in_l[i] * boost, &l0, &l1);
+            hiir_s1_int(&s1r, in_r[i] * boost, &r0, &r1);
+            tx_push_hw(&wr, float_to_i32_dac(l0), float_to_i32_dac(r0));
+            tx_push_hw(&wr, float_to_i32_dac(l1), float_to_i32_dac(r1));
+        }
+        g_tx_s1_l = s1l;
+        g_tx_s1_r = s1r;
+#else
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            tx_push_hw(&wr, float_to_i32_dac(in_l[i] * boost), float_to_i32_dac(in_r[i] * boost));
+        }
+#endif
     }
     /* Publish TX and clamp RX+TX atomically so an underrun during sample conversion cannot leave drift. */
     __asm__ volatile("dsb" ::: "memory");

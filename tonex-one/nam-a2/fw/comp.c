@@ -307,11 +307,68 @@ static inline float colour(const colour_t *c, float w, float *z1, float *z2) {
     return ceiling(w);
 }
 
+static __attribute__((noinline, optimize("Os"))) void comp_update_cache(comp_state_t *st, uint8_t model, const float k[4]) {
+    voicing_t v;
+    voice(model, k, &v);
+    st->cache_model   = model;
+    st->cache_k[0]    = k[0];
+    st->cache_k[1]    = k[1];
+    st->cache_k[2]    = k[2];
+    st->cache_k[3]    = k[3];
+    st->v_fb          = v.fb;
+    st->v_rms         = v.rms;
+    st->v_drive_db    = v.drive_db;
+    st->v_out_db      = v.out_db;
+    st->v_thr1        = v.thr1;
+    st->v_slope1      = v.slope1;
+    st->v_knee1       = v.knee1;
+    st->v_ik1         = v.ik1;
+    st->v_thr2        = v.thr2;
+    st->v_slope2      = v.slope2;
+    st->v_knee2       = v.knee2;
+    st->v_ik2         = v.ik2;
+    st->v_det_gain_db = v.det_gain_db;
+    st->v_det_c       = v.det_c;
+    st->v_atk         = v.atk;
+    st->v_rel         = v.rel;
+    st->v_slow_frac   = v.slow_frac;
+    st->v_s_chg       = v.s_chg;
+    st->v_s_rel       = v.s_rel;
+    st->v_s           = v.s;
+    st->v_fb_atk      = v.fb_atk;
+    st->v_fb_rel      = v.fb_rel;
+    st->v_ota_k       = v.ota_k;
+    st->v_dry         = v.dry;
+    st->v_sat         = v.sat;
+    st->v_sat_gr      = v.sat_gr;
+    st->v_even        = v.even;
+    st->v_boost       = v.drive_db + v.out_db;
+    st->v_wet_g       = 1.0f - v.dry;
+    st->v_pre         = db_to_lin_approx(v.drive_db);
+    st->v_ota_ik      = (v.ota_k > 0.0f) ? (1.0f / v.ota_k) : 0.0f;
+    st->v_log2_ivt    = (v.vt > 0.0f) ? -fast_log2(v.vt) : 0.0f;
+    st->v_hp_a        = (v.hp_hz > 0.0f) ? onepole_a(v.hp_hz) : 0.0f;
+    st->v_lp_a        = (v.lp_hz > 0.0f) ? onepole_a(v.lp_hz) : 0.0f;
+    if (v.tilt_db > 0.05f || v.tilt_db < -0.05f) {
+        st->v_tilt_lo = db_to_lin_approx(-0.5f * v.tilt_db);
+        st->v_tilt_hi = db_to_lin_approx(0.5f * v.tilt_db);
+        st->v_tilt_a  = onepole_a(v.tilt_hz);
+    } else {
+        st->v_tilt_lo = 0.0f;
+        st->v_tilt_hi = 0.0f;
+        st->v_tilt_a  = 0.0f;
+    }
+    st->cache_valid = 1u;
+}
+
 __attribute__((section(".itcm")))
 void comp_process(comp_state_t *st, uint8_t model, const float k[4], uint8_t hiss_guard,
                   float l[COMP_BLOCK], float r[COMP_BLOCK]) {
-    voicing_t v;
-    voice(model, k, &v);
+    if (!st->cache_valid || st->cache_model != model ||
+        st->cache_k[0] != k[0] || st->cache_k[1] != k[1] ||
+        st->cache_k[2] != k[2] || st->cache_k[3] != k[3]) {
+        comp_update_cache(st, model, k);
+    }
 
     int mono = 1;
     float m_pk = 0.0f, m_e = 0.0f;
@@ -327,25 +384,29 @@ void comp_process(comp_state_t *st, uint8_t model, const float k[4], uint8_t his
     float env = st->env, fb_env = st->fb_env, gf = st->gf, gs = st->gs, gx = hiss_guard ? st->gx : 0.0f, g_prev = st->g;
     float z1l = st->z1_l, z1r = st->z1_r, z2l = st->z2_l, z2r = st->z2_r;
     float gr_max = 0.0f;
-    const float boost = v.drive_db + v.out_db;            /* gain added in silence */
-    const float wet_g = 1.0f - v.dry;
+    const float boost = st->v_boost;
+    const float wet_g = st->v_wet_g;
+    const float dry_g = st->v_dry;
     const float x_chg = coef_ctrl(80.0f), x_open = coef_ctrl(2.0f);
     const float in_rel = 1.0f - coef_ms(20.0f);
-    const float pre = db_to_lin_approx(v.drive_db);        /* OTA models: drive after the OTA */
-    const float ota_ik = (v.ota_k > 0.0f) ? 1.0f / v.ota_k : 0.0f;
-    const float log2_ivt = (v.vt > 0.0f) ? -fast_log2(v.vt) : 0.0f;
+    const float pre = st->v_pre;
+    const float ota_k = st->v_ota_k;
+    const float ota_ik = st->v_ota_ik;
+    const float log2_ivt = st->v_log2_ivt;
 
-    colour_t c = { 0 };
-    c.even = v.even;
-    if (v.hp_hz > 0.0f) c.hp_a = onepole_a(v.hp_hz);
-    if (v.lp_hz > 0.0f) c.lp_a = onepole_a(v.lp_hz);
-    if (v.tilt_db > 0.05f || v.tilt_db < -0.05f) {
-        c.tilt_lo = db_to_lin_approx(-0.5f * v.tilt_db);
-        c.tilt_hi = db_to_lin_approx(0.5f * v.tilt_db);
-        c.tilt_a = onepole_a(v.tilt_hz);
-    }
-    c.k = v.sat + v.sat_gr * st->gr_max;
-    c.ik = (c.k > 0.0f) ? 1.0f / c.k : 0.0f;
+    colour_t c;
+    c.even    = st->v_even;
+    c.hp_a    = st->v_hp_a;
+    c.lp_a    = st->v_lp_a;
+    c.tilt_a  = st->v_tilt_a;
+    c.tilt_lo = st->v_tilt_lo;
+    c.tilt_hi = st->v_tilt_hi;
+    c.k       = st->v_sat + st->v_sat_gr * st->gr_max;
+    c.ik      = (c.k > 0.0f) ? 1.0f / c.k : 0.0f;
+
+    const uint8_t is_fb  = st->v_fb;
+    const uint8_t is_rms = st->v_rms;
+    const float   det_c  = st->v_det_c;
 
     for (unsigned i0 = 0; i0 < COMP_BLOCK; i0 += CTRL) {
         /* input detector, every sample */
@@ -355,11 +416,11 @@ void comp_process(comp_state_t *st, uint8_t model, const float k[4], uint8_t his
                 float ar = f_abs(r[i]);
                 if (ar > pk) pk = ar;
             }
-            if (v.rms) env += v.det_c * (pk * pk - env);
-            else if (v.fb) env = (pk > env) ? pk : env * in_rel;
-            else       env = (pk > env) ? pk : env * v.det_c;
+            if (is_rms) env += det_c * (pk * pk - env);
+            else if (is_fb) env = (pk > env) ? pk : env * in_rel;
+            else            env = (pk > env) ? pk : env * det_c;
         }
-        float in_db = v.rms ? 3.0103f * fast_log2(env + 1e-12f) : lin_to_db_approx(env + 1e-9f);
+        float in_db = is_rms ? 3.0103f * fast_log2(env + 1e-12f) : lin_to_db_approx(env + 1e-9f);
 
         /* hiss guard (both engines) */
         if (hiss_guard) {
@@ -373,37 +434,39 @@ void comp_process(comp_state_t *st, uint8_t model, const float k[4], uint8_t his
             gx = 0.0f;
         }
 
-        if (v.fb) {
+        if (is_fb) {
             /* gain cell from the loop's envelope, then run the loop sample by sample */
             float e = fb_env;
-            float pw = (e > 1e-6f) ? fast_exp2(v.s * (fast_log2(e) + log2_ivt)) : 0.0f;
+            float pw = (e > 1e-6f) ? fast_exp2(st->v_s * (fast_log2(e) + log2_ivt)) : 0.0f;
             if (pw > 1e6f) pw = 1e6f;
             float gcell = 1.0f / (1.0f + pw);
             float gr = -lin_to_db_approx(gcell);
             if (gr > gr_max) gr_max = gr;
             float dg = (gcell - g_prev) * (1.0f / (float)CTRL);
             float gc = g_prev;
-            float og = db_to_lin_approx(v.out_db - gx);
+            float og = db_to_lin_approx(st->v_out_db - gx);
+            const float fb_atk = st->v_fb_atk;
+            const float fb_rel = st->v_fb_rel;
             for (unsigned i = i0; i < i0 + CTRL; i++) {
                 gc += dg;
                 float xl = l[i];
-                float yl = ota(xl, v.ota_k, ota_ik) * pre * gc;
+                float yl = ota(xl, ota_k, ota_ik) * pre * gc;
                 float ay = f_abs(yl);
                 float yr = 0.0f;
                 if (!mono) {
-                    yr = ota(r[i], v.ota_k, ota_ik) * pre * gc;
+                    yr = ota(r[i], ota_k, ota_ik) * pre * gc;
                     float ar = f_abs(yr);
                     if (ar > ay) ay = ar;
                 }
-                fb_env = (ay > fb_env) ? fb_env + v.fb_atk * (ay - fb_env) : fb_env * v.fb_rel;
+                fb_env = (ay > fb_env) ? fb_env + fb_atk * (ay - fb_env) : fb_env * fb_rel;
                 float wl = colour(&c, yl * og, &z1l, &z2l);
-                l[i] = wl * wet_g + xl * v.dry;
+                l[i] = wl * wet_g + xl * dry_g;
                 if (mono) {
                     r[i] = l[i];
                 } else {
                     float xr = r[i];
                     float wr = colour(&c, yr * og, &z1r, &z2r);
-                    r[i] = wr * wet_g + xr * v.dry;
+                    r[i] = wr * wet_g + xr * dry_g;
                 }
             }
             g_prev = gcell;
@@ -411,30 +474,32 @@ void comp_process(comp_state_t *st, uint8_t model, const float k[4], uint8_t his
         }
 
         /* feed-forward gain computer */
-        float target = curve_gr(&v, in_db + v.drive_db + v.det_gain_db);
-        gf += ((target > gf) ? v.atk : v.rel) * (target - gf);
+        float lvl_db = in_db + st->v_drive_db + st->v_det_gain_db;
+        float target = knee_gr(lvl_db - st->v_thr1, st->v_slope1, st->v_knee1, st->v_ik1)
+                     + knee_gr(lvl_db - st->v_thr2, st->v_slope2, st->v_knee2, st->v_ik2);
+        gf += ((target > gf) ? st->v_atk : st->v_rel) * (target - gf);
         float gr = gf;
-        if (v.slow_frac > 0.0f) {
-            float ts = v.slow_frac * gf;
-            gs += ((ts > gs) ? v.s_chg : v.s_rel) * (ts - gs);
+        if (st->v_slow_frac > 0.0f) {
+            float ts = st->v_slow_frac * gf;
+            gs += ((ts > gs) ? st->v_s_chg : st->v_s_rel) * (ts - gs);
             if (gs > gr) gr = gs;
         }
         if (gr > gr_max) gr_max = gr;
 
-        float g_new = db_to_lin_approx(v.drive_db + v.out_db - gr - gx);
+        float g_new = db_to_lin_approx(boost - gr - gx);
         float dg = (g_new - g_prev) * (1.0f / (float)CTRL);
         float g = g_prev;
         for (unsigned i = i0; i < i0 + CTRL; i++) {
             g += dg;
             float xl = l[i];
             float wl = colour(&c, xl * g, &z1l, &z2l);
-            l[i] = wl * wet_g + xl * v.dry;
+            l[i] = wl * wet_g + xl * dry_g;
             if (mono) {
                 r[i] = l[i];
             } else {
                 float xr = r[i];
                 float wr = colour(&c, xr * g, &z1r, &z2r);
-                r[i] = wr * wet_g + xr * v.dry;
+                r[i] = wr * wet_g + xr * dry_g;
             }
         }
         g_prev = g_new;
