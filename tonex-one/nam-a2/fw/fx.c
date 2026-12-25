@@ -6,6 +6,7 @@
 #include "acoustic.h"
 #include "feedback.h"
 #include "dyneq.h"
+#include "fx_ringmod.h"
 #include "cold.h"
 #include "comp.h"
 #include "dsp_math.h"
@@ -486,7 +487,10 @@ void fx_reset_slot_state(int slot_idx) {
     feedback_reset_slot(slot_idx);
     dyneq_reset_slot(slot_idx);
 #if defined(__arm__)
-    if (cold_code_ready()) fx_v16_reset_slot(slot_idx);
+    if (cold_code_ready()) {
+        fx_v16_reset_slot(slot_idx);
+        ringmod_reset_slot(slot_idx);
+    }
 #endif
 }
 

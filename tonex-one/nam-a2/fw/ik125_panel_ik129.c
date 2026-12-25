@@ -386,6 +386,7 @@ COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk
         case FXEXT_LOFI_REVERB:  return "LFRV";
         case FXEXT_RESONATOR:    return "RESO";
         case FXEXT_FB_LOOPER:    return "FBLP";
+        case FXEXT_RINGMOD:      return "RING";
         default:                 return "EXT ";
         }
     default:             return "FX  ";
@@ -460,6 +461,7 @@ COLD_TEXT static void ik125_block_param_prefix3(const dsp_state_t *st, uint8_t b
             case FXEXT_LOFI_REVERB:  p = "LFR"; break;
             case FXEXT_RESONATOR:    p = "RES"; break;
             case FXEXT_FB_LOOPER:    p = "FBL"; break;
+            case FXEXT_RINGMOD:      p = "RNG"; break;
             default:                 p = "EXT"; break;
             }
             break;

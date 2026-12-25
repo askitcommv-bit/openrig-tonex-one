@@ -69,7 +69,8 @@ enum {
     FXEXT_LOFI_DELAY   = 3, /* Lo-Fi / Glitch / Pitch Delay */
     FXEXT_LOFI_REVERB  = 4, /* Lo-Fi Reverb */
     FXEXT_RESONATOR    = 5, /* Sympathetic String Resonator */
-    FXEXT_FB_LOOPER    = 6  /* Internal FX Feedback Looper */
+    FXEXT_FB_LOOPER    = 6, /* Internal FX Feedback Looper */
+    FXEXT_RINGMOD      = 7  /* Ring modulator (fx_ringmod.h) */
 };
 #define FX_MODEL_DYNEQ ((uint8_t)((FXCAT_EXT << 3) | FXEXT_DYNEQ))
 
