@@ -628,6 +628,9 @@ impl TonexSession {
             let cid = pod_midi::tonex_models::catalog_id(cat, sub);
             let spec = cid.and_then(openrig_fx::catalog::model);
             for pidx in 0..4usize {
+                if spec.and_then(|m| m.params.get(pidx)).is_some_and(|p| p.hidden) {
+                    continue;
+                }
                 let lbl = spec
                     .and_then(|m| m.params.get(pidx))
                     .map(|p| p.label.to_string())
@@ -757,25 +760,24 @@ impl TonexSession {
         }
     }
 
-    fn check_fx_category_limit(&self, changing_blk: usize, new_eff: usize) -> Option<String> {
-        let max_allowed = match new_eff {
-            FX_DELAY => Some((2usize, "delays")),
-            FX_REVERB => Some((2, "reverbs")),
-            FX_PITCH => Some((2, "pitch blocks")),
-            FX_MOD => Some((2, "Mod 1 blocks")),
-            _ => None,
-        }?;
+    fn check_fx_category_limit(&self, changing_blk: usize, new_eff: usize, new_sub: u8) -> Option<String> {
+        let (max_allowed, label, mod1_pool_only) = match new_eff {
+            FX_DELAY => (2usize, "delays", false),
+            FX_REVERB => (2, "reverbs", false),
+            FX_PITCH => (2, "pitch blocks", false),
+            FX_MOD if pod_midi::tonex::mod1_uses_pool(new_sub) => (pod_midi::tonex::MOD1_POOL_LIMIT, "Mod 1 chorus/flanger/vibrato blocks", true),
+            _ => return None,
+        };
         let cur_count = (0..FX_NUM_BLOCKS)
             .filter(|&b| {
                 b != changing_blk
-                    && pod_midi::tonex::fx_effective_block(b, self.live_fx.blocks[b].model)
-                        == new_eff
+                    && pod_midi::tonex::fx_effective_block(b, self.live_fx.blocks[b].model) == new_eff
+                    && (!mod1_pool_only || pod_midi::tonex::mod1_uses_pool(pod_midi::tonex::fx_sub_model(b, self.live_fx.blocks[b].model)))
             })
             .count();
-        if cur_count >= max_allowed.0 {
+        if cur_count >= max_allowed {
             Some(format!(
-                "This preset already has {} {}. ToneX One supports at most {} simultaneously.",
-                max_allowed.0, max_allowed.1, max_allowed.0
+                "This preset already has {max_allowed} {label}. ToneX One supports at most {max_allowed} simultaneously.",
             ))
         } else {
             None
@@ -2883,9 +2885,19 @@ impl Session for TonexSession {
                     let prev_model = self.live_fx.blocks[blk].model;
                     if prev_model != new_model {
                         let new_eff = pod_midi::tonex::fx_effective_block(blk, new_model);
+                        let new_sub = pod_midi::tonex::fx_sub_model(blk, new_model);
+                        let needs_stereo_fw = (new_eff == FX_MOD
+                            && new_sub >= pod_midi::tonex::FXMOD_MODERN_STEREO)
+                            || (new_eff == pod_midi::tonex::FX_DYNEQ
+                                && new_sub == pod_midi::tonex::FXEXT_DOUBLER);
+                        if needs_stereo_fw
+                            && self.fw.is_some_and(|v| v < pod_midi::tonex::STEREO_EXPANDERS_FW)
+                        {
+                            bail!("Model {model:?} requires pedal firmware v1.4.18 or newer");
+                        }
                         let old_eff = pod_midi::tonex::fx_effective_block(blk, prev_model);
-                        if new_eff != old_eff {
-                            if let Some(reason) = self.check_fx_category_limit(blk, new_eff) {
+                        if new_eff != old_eff || new_eff == FX_MOD {
+                            if let Some(reason) = self.check_fx_category_limit(blk, new_eff, new_sub) {
                                 self.active_prompt = Some((
                                     DevicePrompt {
                                         id: "fx_limit".into(),
@@ -2994,7 +3006,23 @@ impl Session for TonexSession {
                 let blk = block as usize;
                 if blk < FX_NUM_BLOCKS {
                     let cb: openrig_fx::chain::ChainBlock = serde_json::from_value(fx_block)?;
-                    let model_changed = encode_catalog_id_for_slot(blk, &cb.model)
+                    let encoded_model = encode_catalog_id_for_slot(blk, &cb.model);
+                    if let Some(new_model) = encoded_model {
+                        let new_eff = pod_midi::tonex::fx_effective_block(blk, new_model);
+                        let new_sub = pod_midi::tonex::fx_sub_model(blk, new_model);
+                        let unsupported_stereo = ((new_eff == FX_MOD
+                            && new_sub >= pod_midi::tonex::FXMOD_MODERN_STEREO)
+                            || (new_eff == pod_midi::tonex::FX_DYNEQ
+                                && new_sub == pod_midi::tonex::FXEXT_DOUBLER))
+                            && self.fw.is_some_and(|v| v < pod_midi::tonex::STEREO_EXPANDERS_FW);
+                        if unsupported_stereo {
+                            bail!(
+                                "Model {:?} requires pedal firmware v1.4.18 or newer",
+                                cb.model
+                            );
+                        }
+                    }
+                    let model_changed = encoded_model
                         .is_some_and(|m| self.live_fx.blocks[blk].model != m);
                     let enable_changed = self.live_fx.blocks[blk].enabled != cb.enabled;
                     if model_changed || enable_changed {
@@ -3012,7 +3040,7 @@ impl Session for TonexSession {
                     }
 
                     // 2. Model / effect family switch
-                    if let Some(new_model) = encode_catalog_id_for_slot(blk, &cb.model) {
+                    if let Some(new_model) = encoded_model {
                         if self.live_fx.blocks[blk].model != new_model {
                             let prev_model = self.live_fx.blocks[blk].model;
                             if self.caps.chain.per_type_settings {

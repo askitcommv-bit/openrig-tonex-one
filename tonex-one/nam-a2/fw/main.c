@@ -755,9 +755,11 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
 /* Mix-type settings: a knob on one of these also switches its block on (above ~2%) and off (at 0),
  * the way the built-in ALT Delay / Reverb mix knobs always have. */
 static int fx_param_is_mix(uint8_t blk, uint8_t pidx) {
-    uint8_t cat = fx_effective_cat(blk, dsp_state()->fx[blk].model);
+    uint8_t model = dsp_state()->fx[blk].model;
+    uint8_t cat = fx_effective_cat(blk, model);
     switch (cat) {
-    case FXCAT_MOD: case FXCAT_MOD2: case FXCAT_DELAY: case FXCAT_REVERB: return pidx == 2u;
+    case FXCAT_MOD: return fx_sub_model(model) < FXMOD_MODERN_STEREO && pidx == 2u;
+    case FXCAT_MOD2: case FXCAT_DELAY: case FXCAT_REVERB: return pidx == 2u;
     case FXCAT_ACOUSTIC: return pidx == 0u;
     case FXCAT_FILTER: return pidx == 3u;
     default: return 0;

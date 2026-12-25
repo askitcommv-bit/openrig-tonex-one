@@ -2,8 +2,8 @@
 //! User favorites persist in `pod_store::data_dir()/tonex_fx_favorites.json`.
 
 use pod_midi::tonex::{
-    DELAY_TWIN,     FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_EQ, FX_FILTER, FX_DRIVE2, FX_FEEDBACK, FX_FREEZE, FX_GATE, FX_MOD,
-    FX_MOD2, FX_NAM1, FX_NAM2, FX_PITCH, FX_REVERB,
+    DELAY_TWIN, FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY, FX_DRIVE, FX_DRIVE2, FX_EQ, FX_FEEDBACK, FX_FILTER, FX_FREEZE,
+    FX_GATE, FX_MOD, FX_MOD2, FX_NAM1, FX_NAM2, FX_PITCH, FX_REVERB,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

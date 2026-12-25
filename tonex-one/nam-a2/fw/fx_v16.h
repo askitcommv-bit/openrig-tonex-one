@@ -21,6 +21,8 @@ COLD_TEXT void   fx_v16_begin_block(void);
 COLD_TEXT void   fx_v16_reset_all(void);
 COLD_TEXT int    fx_v16_clear_dirty_step(uint32_t *region, uint32_t *off, uint32_t max_bytes);
 COLD_TEXT void   fx_v16_reset_slot(int sidx);
+COLD_TEXT void   fx_v16_reset_stereo_slot(int sidx, uint8_t sub);
+COLD_TEXT void   fx_v16_reset_doubler_slot(int sidx);
 COLD_TEXT void   fx_v16_set_ext_p(int sidx, const uint8_t p[4]);
 COLD_TEXT void   fx_v16_set_preset_flags(uint16_t flags);
 
@@ -30,6 +32,10 @@ COLD_TEXT void fx_v16_process_bitcrusher(int sidx, float l[DSP_BLOCK_SIZE], floa
 COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
 COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
 COLD_TEXT void fx_v16_process_auto_swell(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_modern_stereo(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_classic_stereo(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_stereo_expander(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_doubler(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const float *sc, const fx_run_t *b);
 
 /* Buffer-backed FX (up to FX_V16_INSTANCES = 2 concurrent stereo instances each) */
 COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int trig_held);

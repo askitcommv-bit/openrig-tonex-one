@@ -20,7 +20,7 @@ const fn ext_m(sub: u8, id: &'static str, name: &'static str, short: &'static st
     ModelSpec::new(Family::Ext, sub, id, name, short, blurb, params)
 }
 
-const MODELS: [ModelSpec; 7] = [
+const MODELS: [ModelSpec; 8] = [
     ext_m(
         0,
         "ext.dyneq",
@@ -117,6 +117,22 @@ const MODELS: [ModelSpec; 7] = [
     )
     .circuit(6)
     .defaults([76, 48, 64, 52]),
+    ext_m(
+        7,
+        "ext.doubler",
+        "Attack Doubler",
+        "Doubler",
+        "Transient-retargeted stereo doubler: dry Left untouched, onset-driven delayed Right with crossfaded splices.",
+        [
+            p("Spread", "Spread", num(lin(3.0, 17.0), Unit::Ms)),
+            p("Doubled Lvl", "Dbl Lvl", num(lin(-12.0, 18.0), Unit::SignedDb)),
+            p("Detector", "Det", steps(&["Clean In", "Block In"])),
+            unused(),
+        ],
+    )
+    .circuit(7)
+    .defaults([22, 94, 0, 0])
+    .presets(&[preset("Tight Studio Double", [22, 94, 0, 0])]),
 ];
 
 pub(super) const FAMILY: FamilySpec =

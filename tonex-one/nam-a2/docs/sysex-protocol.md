@@ -325,7 +325,7 @@ parameter names of every model are in `sysex-catalog.json`, next to this documen
 | 3 | Drive | 0 TS808 Overdrive, 1 Klon Centaur, 2 ProCo RAT, 3 Big Muff Fuzz, 4 Bluesbreaker, 5 Treble Booster, 6 Boss SD-1 |
 | 4 | EQ | 0 3-Band Amp Stack, 1 Modern Mid-Scoop, 2 Warm British, 3 Studio Tilt, 4 3-Band Parametric, 5 10-Band Graphic, 6 5 / 10-Band Parametric, 7 5-Band Mesa Mark GEQ |
 | 5 | Filter | 0 Auto-Wah (Env Up), 1 Funk Wah (Env Down), 2 CryBaby Manual Wah, 3 Q-Tron Bandpass, 4 LFO Filter |
-| 6 | Mod 1 | 0 Stereo Chorus, 1 Tri-Chorus, 2 Classic Flanger, 3 Jet Thru-Zero Flanger, 4 Pitch Vibrato |
+| 6 | Mod 1 | 0 Stereo Chorus, 1 Tri-Chorus, 2 Classic Flanger, 3 Jet Thru-Zero Flanger, 4 Pitch Vibrato, 5 Modern Stereo Widener, 6 Classic Haas Widener, 7 Stereo Expander |
 | 7 | Mod 2 | 0 4-Stage Phaser, 1 8-Stage Phaser, 2 Uni-Vibe, 3 Optical Tremolo, 4 Harmonic Tremolo, 5 Rotary Speaker |
 | 8 | Pitch | 0 Octave Down (-1), 1 Octave Up, 2 Organ (-1 & +1), 3 Detune Doubler, 4 Whammy Pitch, 5 Drop Tune, 6 Harmonizer |
 | 9 | Delay | 0 Tape Stereo, 1 Ping-Pong, 2 Crisp Digital, 3 Analog BBD, 4 Modulated Delay, 5 Slapback, 6 4-Tap, 7 Reverse, 8 Twin Echo |
@@ -334,6 +334,7 @@ parameter names of every model are in `sysex-catalog.json`, next to this documen
 | 12 | Audio Freeze | 0 Latch (Tap to Hold), 1 Momentary (Hold to Sustain) |
 | 13 | Boost / Fuzz | 0 RC Booster, 1 Fuzz Face (Germanium), 2 Fuzz Face (Silicon) |
 | 14 | Feedbacker | bits 0–1 harmonic (fundamental, octave, octave + fifth, two octaves), bit 2 Hold |
+| 15 | Extended FX | 0 Dynamic EQ, 1 Airwindows Galactic, 2 Airwindows kCyberCity, 3 Lo-Fi / Glitch Delay, 4 Lo-Fi Reverb, 5 String Resonator, 6 FX Feedback Looper, 7 Attack Doubler |
 | 32 | Amp | 0 NAM capture, 1–16 built-in amps |
 | 33 | Cab | 0 custom IR, 1–16 built-in cabs |
 

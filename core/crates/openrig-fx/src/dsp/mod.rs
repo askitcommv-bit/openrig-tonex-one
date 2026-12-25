@@ -10,6 +10,7 @@ pub mod drive;
 pub mod drive2;
 pub mod feedback;
 pub mod eq;
+pub mod ext;
 pub mod filter;
 pub mod modulation;
 pub mod mod2;

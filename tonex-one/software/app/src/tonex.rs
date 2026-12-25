@@ -4468,6 +4468,11 @@ impl TonexManager {
         self.fw_ver.is_none() || self.fs_opts_supported
     }
 
+    /// True offline or when connected to OpenRig firmware with Stereo Expanders & Attack Doubler.
+    pub fn supports_stereo_expanders(&self) -> bool {
+        self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::STEREO_EXPANDERS_FW)
+    }
+
     /// Effective Delay Kill Dry state for block `blk` (per-block override on FW v1.4.8+, else global).
     pub fn delay_kill_dry_for(&self, blk: usize) -> bool {
         if !self.supports_v148() {
@@ -8439,7 +8444,7 @@ impl TonexManager {
                 && !matches!(*target_cat_block, FX_NAM1 | FX_NAM2 | FX_CAB1 | FX_CAB2)
                 && fx_slot_can_run(*target_cat_block)
                 && self.flow_fx_slot(*block, *target_cat_block).is_some_and(|slot| {
-                    let sub = default_fx_params_for_category(*target_cat_block).0;
+                    let (sub, _) = self.default_sub_and_params_for_category(slot, *target_cat_block);
                     fx_effective_block(slot, self.fx[slot].model) != *target_cat_block
                         && self.fx_limit_reason(slot, *target_cat_block, sub).is_none()
                 }) =>
@@ -10090,9 +10095,28 @@ impl TonexManager {
                     // Another circuit of the same type (Boost / Fuzz: RC Booster vs Fuzz Face; Pitch: Pitch
                     // Glide vs the rest): its knobs mean other things, so its defaults come in.
                     let eff = fx_effective_block(block, m);
-                    let switch_defaults = (fx_is_assignable(block) && fx_effective_block(block, prev_m) == eff)
-                        .then(|| pod_midi::tonex::circuit_switch_defaults(eff, fx_sub_model(block, prev_m), fx_sub_model(block, m)))
-                        .flatten();
+                    let prev_eff = fx_effective_block(block, prev_m);
+                    if self.tempo.get(block) != TempoSubdiv::Free
+                        && pod_midi::tonex_tempo::tempo_kind(block, m).is_none()
+                    {
+                        self.tempo.set(block, TempoSubdiv::Free);
+                    }
+                    let switch_defaults = if fx_is_assignable(block) {
+                        if prev_eff == eff {
+                            pod_midi::tonex::circuit_switch_defaults(
+                                eff,
+                                fx_sub_model(block, prev_m),
+                                fx_sub_model(block, m),
+                            )
+                        } else {
+                            pod_midi::tonex::fx_block_to_cat(eff).and_then(|cat| {
+                                let key = pod_midi::tonex::fx_type_byte(cat, fx_sub_model(block, m));
+                                pod_midi::tonex_models::type_default_params(block, key)
+                            })
+                        }
+                    } else {
+                        None
+                    };
                     if let Some(d) = switch_defaults {
                         self.fx[block].p = d;
                         if let Some(dev) = self.device.as_mut() {
@@ -10206,12 +10230,29 @@ impl TonexManager {
             TonexIntent::ApplyFxPreset { block, model, p, extras } => {
                 if block < FX_NUM_BLOCKS {
                     let eff_blk = fx_effective_block(block, self.fx[block].model);
+                    let needs_stereo_fw = (eff_blk == FX_MOD && model >= pod_midi::tonex::FXMOD_MODERN_STEREO)
+                        || (eff_blk == FX_DYNEQ && model == pod_midi::tonex::FXEXT_DOUBLER);
+                    if needs_stereo_fw && !self.supports_stereo_expanders() {
+                        self.status = Some("Needs pedal firmware v1.4.18 or newer (Firmware window).".into());
+                        return;
+                    }
+                    if fx_is_assignable(block) {
+                        if let Some(why) = self.fx_limit_reason(block, eff_blk, model) {
+                            self.limit_prompt = Some(why);
+                            return;
+                        }
+                    }
                     let encoded = fx_encode_model(block, eff_blk, model);
                     self.fx[block].enabled = true;
                     self.empty_blocks[block] = false;
                     let prev_m = self.fx[block].model;
                     self.fx[block].model = encoded;
                     self.clear_ext_p_on_category_change(block, prev_m, encoded);
+                    if self.tempo.get(block) != TempoSubdiv::Free
+                        && pod_midi::tonex_tempo::tempo_kind(block, encoded).is_none()
+                    {
+                        self.tempo.set(block, TempoSubdiv::Free);
+                    }
                     self.fx[block].p = p;
                     if block == FX_NAM1 { self.gain = p[0]; }
                     if block == FX_EQ && eff_blk == FX_EQ {
@@ -11261,7 +11302,7 @@ impl TonexManager {
         };
 
         if !is_fixed && fx_effective_block(slot, self.fx[slot].model) != target_cat_block {
-            let (def_sub, _) = default_fx_params_for_category(target_cat_block);
+            let (def_sub, _) = self.default_sub_and_params_for_category(slot, target_cat_block);
             if let Some(why) = self.fx_limit_reason(slot, target_cat_block, def_sub) {
                 self.limit_prompt = Some(why);
                 return;
@@ -11383,7 +11424,7 @@ impl TonexManager {
             return;
         };
         if fx_effective_block(slot, self.fx[slot].model) != target_cat_block {
-            let (def_sub, _) = default_fx_params_for_category(target_cat_block);
+            let (def_sub, _) = self.default_sub_and_params_for_category(slot, target_cat_block);
             if let Some(why) = self.fx_limit_reason(slot, target_cat_block, def_sub) {
                 self.limit_prompt = Some(why);
                 return;
@@ -11422,6 +11463,17 @@ impl TonexManager {
         self.scroll_to_node = true;
     }
 
+    fn default_sub_and_params_for_category(&self, slot: usize, target_cat_block: usize) -> (u8, [u8; 4]) {
+        let (def_sub, def_p) = default_fx_params_for_category(target_cat_block);
+        if target_cat_block == FX_MOD
+            && self.supports_stereo_expanders()
+            && self.fx_limit_reason(slot, FX_MOD, def_sub).is_some()
+        {
+            return (pod_midi::tonex::FXMOD_MODERN_STEREO, [127, 64, 64, 64]);
+        }
+        (def_sub, def_p)
+    }
+
     /// Turns `block` into `target_cat_block` with its default settings. A slot that becomes the
     /// second delay starts within the delay memory the other one leaves; if even its shortest Time
     /// doesn't fit, asks first (unless `confirmed`).
@@ -11433,7 +11485,7 @@ impl TonexManager {
         if cur_eff == target_cat_block {
             return;
         }
-        let (def_sub, mut def_p) = default_fx_params_for_category(target_cat_block);
+        let (def_sub, mut def_p) = self.default_sub_and_params_for_category(block, target_cat_block);
         if self.pedal_types() {
             // The pedal brings back the type of this category the slot played last in this preset,
             // with its settings, or starts this one from its defaults.
@@ -11541,6 +11593,25 @@ impl TonexManager {
                         "The pedal has memory for {limit} {name} per preset, and this one already uses both.{extra}\n\n\
                          To add another here, first change one of the others to a different effect."
                     ),
+                ));
+            }
+        }
+        if cat_block == FX_MOD && pod_midi::tonex::mod1_uses_pool(sub_model) {
+            let here_pooled = cur_eff == FX_MOD && pod_midi::tonex::mod1_uses_pool(fx_sub_model(block, self.fx[block].model));
+            let pooled_count = (0..FX_NUM_BLOCKS)
+                .filter(|&b| {
+                    b != block
+                        && fx_is_assignable(b)
+                        && fx_effective_block(b, self.fx[b].model) == FX_MOD
+                        && pod_midi::tonex::mod1_uses_pool(fx_sub_model(b, self.fx[b].model))
+                })
+                .count();
+            if !here_pooled && pooled_count >= pod_midi::tonex::MOD1_POOL_LIMIT {
+                return Some((
+                    "This preset already has 2 Mod 1 effects (chorus, flanger, vibrato)".into(),
+                    "The pedal has memory for 2 Chorus / Flanger / Vibrato blocks per preset (Modern Stereo Widener, Classic Haas Widener, and Stereo Expander have no limit).\n\n\
+                     To add another here, first change one of the others to a different effect."
+                        .into(),
                 ));
             }
         }
@@ -17380,5 +17451,47 @@ mod undo_tests {
         let mut cur_dly_global = base_dly.clone();
         cur_dly_global.fx_tone.set_dly_kill_dry(true);
         assert!(TonexManager::block_settings_changed(&base_dly, &cur_dly_global, &changes, FX_DELAY, false));
+    }
+
+    #[test]
+    fn stereo_expanders_and_doubler_ui_edge_cases() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        // 1. Firmware gate rejects shipped v1.4.12..v1.4.17 and accepts STEREO_EXPANDERS_FW+ / offline.
+        assert!(mgr.supports_stereo_expanders());
+        for v in [(1, 4, 12), (1, 4, 13), (1, 4, 14), (1, 4, 15), (1, 4, 16), (1, 4, 17)] {
+            mgr.fw_ver = Some(v);
+            assert!(!mgr.supports_stereo_expanders(), "v{v:?} must not offer stereo expanders");
+        }
+        mgr.fw_ver = Some(pod_midi::tonex::STEREO_EXPANDERS_FW);
+        assert!(mgr.supports_stereo_expanders());
+        mgr.fw_ver = None;
+
+        // 2. Offline cross-category SetFxModel (Attack Doubler -> Classic Haas Widener) loads defaults.
+        mgr.fx[FX_MOD].model = fx_encode_model(FX_MOD, FX_DYNEQ, pod_midi::tonex::FXEXT_DOUBLER);
+        mgr.fx[FX_MOD].p = [22, 94, 0, 0];
+        mgr.apply(TonexIntent::SetFxModel {
+            block: FX_MOD,
+            model: fx_encode_model(FX_MOD, FX_MOD, pod_midi::tonex::FXMOD_CLASSIC_STEREO),
+        });
+        assert_eq!(mgr.fx[FX_MOD].p, [64, 42, 64, 64], "Classic Haas Widener must not inherit Doubler 0% levels");
+
+        // 3. Switching/adding Modulation 1 when 2 Choruses exist lands on Modern Stereo Widener.
+        mgr.fx[FX_MOD].model = fx_encode_model(FX_MOD, FX_MOD, 0);
+        mgr.fx[FX_MOD2].model = fx_encode_model(FX_MOD2, FX_MOD, 1);
+        mgr.limit_prompt = None;
+        mgr.apply(TonexIntent::SetBlockCategory { block: FX_FILTER, target_cat_block: FX_MOD });
+        assert!(mgr.limit_prompt.is_none());
+        assert_eq!(fx_effective_block(FX_FILTER, mgr.fx[FX_FILTER].model), FX_MOD);
+        assert_eq!(fx_sub_model(FX_FILTER, mgr.fx[FX_FILTER].model), pod_midi::tonex::FXMOD_MODERN_STEREO);
+
+        // 4. ApplyFxPreset respects MOD1_POOL_LIMIT (cannot turn Modern Stereo Widener into a 3rd Chorus).
+        mgr.apply(TonexIntent::ApplyFxPreset {
+            block: FX_FILTER,
+            model: 0,
+            p: [26, 48, 46, 18],
+            extras: None,
+        });
+        assert!(mgr.limit_prompt.is_some());
+        assert_eq!(fx_sub_model(FX_FILTER, mgr.fx[FX_FILTER].model), pod_midi::tonex::FXMOD_MODERN_STEREO);
     }
 }

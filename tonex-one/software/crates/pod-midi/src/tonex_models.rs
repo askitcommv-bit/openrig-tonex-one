@@ -25,7 +25,37 @@ pub const DRIVE_MODELS: [&str; 7] =
     ["Green 808 Overdrive", "Mythic Centaur OD", "Rodent Distortion", "Big Pi Fuzz", "Brit Blues OD", "Treble Booster", "Yellow Super OD"];
 pub const FILTER_MODELS: [&str; 5] =
     ["Auto-Wah (Env Up)", "Funk Wah (Env Down)", "Classic Manual Wah", "Envelope Bandpass", "LFO Auto-Filter"];
-pub const MOD_MODELS: [&str; 5] = ["Stereo Chorus", "Tri-Chorus", "Classic Flanger", "Jet Thru-Zero Flanger", "Pitch Vibrato"];
+pub const MOD_MODELS: [&str; 8] = [
+    "Stereo Chorus",
+    "Tri-Chorus",
+    "Classic Flanger",
+    "Jet Thru-Zero Flanger",
+    "Pitch Vibrato",
+    "Modern Stereo Widener",
+    "Classic Haas Widener",
+    "Stereo Expander",
+];
+/// Mod 1 models grouped for the inspector picker: (heading, [(model byte, name)]).
+pub const MOD_GROUPS: [(&str, &[(u8, &str)]); 2] = [
+    (
+        "Modulation",
+        &[
+            (0, "Stereo Chorus"),
+            (1, "Tri-Chorus"),
+            (2, "Classic Flanger"),
+            (3, "Jet Thru-Zero Flanger"),
+            (4, "Pitch Vibrato"),
+        ],
+    ),
+    (
+        "Stereo",
+        &[
+            (5, "Modern Stereo Widener"),
+            (6, "Classic Haas Widener"),
+            (7, "Stereo Expander"),
+        ],
+    ),
+];
 pub const MOD2_MODELS: [&str; 7] =
     ["4-Stage Phaser", "8-Stage Phaser", "Optical Vibe", "Optical Tremolo", "Harmonic Tremolo", "Rotary Speaker", "Pattern Slicer"];
 pub const PITCH_MODELS: [&str; 8] = [
@@ -53,7 +83,7 @@ pub const DELAY_MODELS: [&str; 9] = [
 pub const REVERB_MODELS: [&str; 8] =
     ["Hall", "Plate", "Spring", "Studio Room", "Ambient Shimmer (+1 Oct)", "Studio Plate", "Cloud", "Shimmer Plate"];
 pub const ACOUSTIC_MODELS: [&str; 6] = ["Dreadnought", "Jumbo", "Parlor", "Nylon", "12-String Dread", "12-String Jumbo"];
-pub const EXT_MODELS: [&str; 7] = [
+pub const EXT_MODELS: [&str; 8] = [
     "Dynamic EQ",
     "Airwindows Galactic",
     "Airwindows kCyberCity",
@@ -61,6 +91,7 @@ pub const EXT_MODELS: [&str; 7] = [
     "Lo-Fi Reverb",
     "String Resonator",
     "FX Feedback Looper",
+    "Attack Doubler",
 ];
 pub const FREEZE_MODELS: [&str; 4] = ["Latch (Tap to Hold)", "Momentary (Hold to Sustain)", "Auto Swell", "Sample Grabber"];
 pub const DRIVE2_MODELS: [&str; 6] = [
@@ -245,6 +276,9 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_MOD, 2, "mod.flanger"),
     (FXCAT_MOD, 3, "mod.jet_flanger"),
     (FXCAT_MOD, 4, "mod.vibrato"),
+    (FXCAT_MOD, 5, "mod.modern_stereo"),
+    (FXCAT_MOD, 6, "mod.classic_stereo"),
+    (FXCAT_MOD, 7, "mod.stereo_expander"),
     (FXCAT_MOD2, 0, "mod2.phaser4"),
     (FXCAT_MOD2, 1, "mod2.phaser8"),
     (FXCAT_MOD2, 2, "mod2.univibe"),
@@ -308,6 +342,7 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_EXT, 4, "ext.lofi_reverb"),
     (FXCAT_EXT, 5, "ext.resonator"),
     (FXCAT_EXT, 6, "ext.fb_looper"),
+    (FXCAT_EXT, 7, "ext.doubler"),
     (CAT_AMP, 0, "nam.capture"),
     (CAT_AMP, 1, "amp.twin"),
     (CAT_AMP, 2, "amp.bassman"),

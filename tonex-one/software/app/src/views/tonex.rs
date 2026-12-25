@@ -201,17 +201,88 @@ fn model_chips<'a>(
 
 const TYPE_UNSAVED_HOVER: &str = "Unsaved changes in this type";
 
-/// Category accent color, mapping extended reverb models under `FX_DYNEQ` to the Reverb color.
+/// Category accent color, mapping extended reverb/doubler models under `FX_DYNEQ` to their family colors.
 fn block_accent_color(eff_blk: usize, sub_m: u8) -> Color32 {
-    if eff_blk == FX_DYNEQ
-        && matches!(
+    if eff_blk == FX_DYNEQ {
+        if matches!(
             sub_m,
             pod_midi::tonex::FXEXT_AW_GALACTIC | pod_midi::tonex::FXEXT_LOFI_REVERB
-        )
-    {
-        return block_meta(FX_REVERB).2;
+        ) {
+            return block_meta(FX_REVERB).2;
+        }
+        if sub_m == pod_midi::tonex::FXEXT_DOUBLER {
+            return block_meta(FX_MOD).2;
+        }
     }
     block_meta(eff_blk).2
+}
+
+/// Unified 2-group Mod 1 / Stereo picker spanning `FX_MOD` (`0..=7`) and Attack Doubler (`FX_DYNEQ`, sub 7).
+fn unified_mod_picker(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    blk: usize,
+    eff_blk: usize,
+    sub_m: u8,
+    out: &mut Vec<Intent>,
+) {
+    let draw_group = |ui: &mut egui::Ui,
+                      group_lbl: &str,
+                      items: &[(usize, u8, &str)],
+                      out: &mut Vec<Intent>| {
+        ui.horizontal_wrapped(|ui| {
+            inline_label(ui, RichText::new(group_lbl).size(11.5).color(theme::MUTED));
+            for &(target_eff, sub, nm) in items {
+                let model = fx_encode_model(blk, target_eff, sub);
+                let selected = eff_blk == target_eff && sub == sub_m;
+                let is_dirty = unsaved::type_unsaved(ui.ctx(), blk, model);
+                let label: egui::WidgetText = if is_dirty && !selected {
+                    RichText::new(nm).color(rig::unsaved::UNSAVED).into()
+                } else {
+                    nm.into()
+                };
+                let mut picked = if selected { sub } else { u8::MAX };
+                let resp = chip_value(ui, &mut picked, sub, label, theme::CYAN);
+                if is_dirty {
+                    let dot_col = if selected {
+                        Color32::from_rgb(255, 160, 160)
+                    } else {
+                        rig::unsaved::UNSAVED
+                    };
+                    ui.painter().circle_filled(
+                        egui::pos2(resp.rect.right() - 6.0, resp.rect.top() + 6.0),
+                        2.5,
+                        dot_col,
+                    );
+                }
+                let resp = if is_dirty {
+                    resp.on_hover_text(TYPE_UNSAVED_HOVER)
+                } else {
+                    resp
+                };
+                type_mapping_menu(ui, &resp, blk, model, out);
+                if picked == sub && !selected {
+                    out.push(Intent::Tonex(TonexIntent::SetFxModel { block: blk, model }));
+                }
+            }
+        });
+    };
+
+    let modulation: Vec<(usize, u8, &str)> = tm::MOD_GROUPS[0]
+        .1
+        .iter()
+        .map(|&(sub, nm)| (FX_MOD, sub, nm))
+        .collect();
+    draw_group(ui, "Modulation:", &modulation, out);
+    if tonex.supports_stereo_expanders() {
+        let mut stereo: Vec<(usize, u8, &str)> = tm::MOD_GROUPS[1]
+            .1
+            .iter()
+            .map(|&(sub, nm)| (FX_MOD, sub, nm))
+            .collect();
+        stereo.push((FX_DYNEQ, pod_midi::tonex::FXEXT_DOUBLER, "Attack Doubler"));
+        draw_group(ui, "Stereo:", &stereo, out);
+    }
 }
 
 /// Unified 2-group Reverb picker spanning classic `FX_REVERB` models and v1.6 extended reverbs.
@@ -2552,6 +2623,7 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
                     pod_midi::tonex::FXEXT_LOFI_REVERB => "LOFI REV",
                     pod_midi::tonex::FXEXT_RESONATOR => "RESONATOR",
                     pod_midi::tonex::FXEXT_FB_LOOPER => "FB LOOP",
+                    pod_midi::tonex::FXEXT_DOUBLER => "DOUBLER",
                     _ => base_cat,
                 }
             } else {
@@ -5057,6 +5129,7 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             pod_midi::tonex::FXEXT_LOFI_REVERB => "Lo-Fi Reverb".into(),
             pod_midi::tonex::FXEXT_RESONATOR => "String Resonator".into(),
             pod_midi::tonex::FXEXT_FB_LOOPER => "FX Feedback Looper".into(),
+            pod_midi::tonex::FXEXT_DOUBLER => "Attack Doubler".into(),
             _ => "Dynamic EQ".into(),
         },
         FX_NAM1 => {
@@ -5116,6 +5189,9 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             2 => "Classic Flanger".into(),
             3 => "Jet Flanger".into(),
             4 => "Pitch Vibrato".into(),
+            pod_midi::tonex::FXMOD_MODERN_STEREO => "Modern Widener".into(),
+            pod_midi::tonex::FXMOD_CLASSIC_STEREO => "Haas Widener".into(),
+            pod_midi::tonex::FXMOD_STEREO_EXPANDER => "Stereo Expander".into(),
             _ => "Stereo Chorus".into(),
         },
         FX_MOD2 => match sub_m {
@@ -6034,18 +6110,61 @@ fn block_inspector_card(
                 }
                 FX_DYNEQ => {
                     let v16 = tonex.supports_v16();
-                    let ext_models = if v16 { &tm::EXT_MODELS[..] } else { &tm::EXT_MODELS[..1] };
-                    let shown_sub = if v16 { sub_m.min(6) } else { 0 };
+                    let stereo_ok = tonex.supports_stereo_expanders();
+                    let ext_models = if stereo_ok {
+                        &tm::EXT_MODELS[..]
+                    } else if v16 {
+                        &tm::EXT_MODELS[..7]
+                    } else {
+                        &tm::EXT_MODELS[..1]
+                    };
+                    let shown_sub = if stereo_ok || sub_m == pod_midi::tonex::FXEXT_DOUBLER {
+                        sub_m.min(7)
+                    } else if v16 {
+                        sub_m.min(6)
+                    } else {
+                        0
+                    };
+                    if sub_m == pod_midi::tonex::FXEXT_DOUBLER && !stereo_ok {
+                        rig::note(ui, "The pedal's firmware bypasses this block: update it to v1.4.18 or newer for Attack Doubler.");
+                    }
                     if matches!(
-                        sub_m,
+                        shown_sub,
                         pod_midi::tonex::FXEXT_AW_GALACTIC | pod_midi::tonex::FXEXT_LOFI_REVERB
                     ) {
-                        unified_reverb_picker(ui, tonex, blk, eff_blk, sub_m, out);
+                        unified_reverb_picker(ui, tonex, blk, eff_blk, shown_sub, out);
                         if v16 {
-                            const OTHER_EXT: [u8; 5] = [
+                            const OTHER_EXT: [u8; 6] = [
                                 pod_midi::tonex::FXEXT_DYNEQ,
                                 pod_midi::tonex::FXEXT_AW_CYBERCITY,
                                 pod_midi::tonex::FXEXT_LOFI_DELAY,
+                                pod_midi::tonex::FXEXT_RESONATOR,
+                                pod_midi::tonex::FXEXT_FB_LOOPER,
+                                pod_midi::tonex::FXEXT_DOUBLER,
+                            ];
+                            ui.horizontal_wrapped(|ui| {
+                                inline_label(ui, RichText::new("Extended FX:").size(11.5).color(theme::MUTED));
+                                model_chips(
+                                    ui,
+                                    blk,
+                                    eff_blk,
+                                    shown_sub,
+                                    OTHER_EXT
+                                        .iter()
+                                        .filter_map(|&s| ext_models.get(s as usize).map(|&nm| (s, nm))),
+                                    out,
+                                );
+                            });
+                        }
+                    } else if shown_sub == pod_midi::tonex::FXEXT_DOUBLER {
+                        unified_mod_picker(ui, tonex, blk, eff_blk, shown_sub, out);
+                        if v16 {
+                            const OTHER_EXT: [u8; 7] = [
+                                pod_midi::tonex::FXEXT_DYNEQ,
+                                pod_midi::tonex::FXEXT_AW_GALACTIC,
+                                pod_midi::tonex::FXEXT_AW_CYBERCITY,
+                                pod_midi::tonex::FXEXT_LOFI_DELAY,
+                                pod_midi::tonex::FXEXT_LOFI_REVERB,
                                 pod_midi::tonex::FXEXT_RESONATOR,
                                 pod_midi::tonex::FXEXT_FB_LOOPER,
                             ];
@@ -6055,7 +6174,7 @@ fn block_inspector_card(
                                     ui,
                                     blk,
                                     eff_blk,
-                                    sub_m,
+                                    shown_sub,
                                     OTHER_EXT
                                         .iter()
                                         .filter_map(|&s| ext_models.get(s as usize).map(|&nm| (s, nm))),
@@ -6066,7 +6185,7 @@ fn block_inspector_card(
                     } else {
                         model_picker(ui, blk, eff_blk, "Effect:", shown_sub, ext_models, out);
                     }
-                    match sub_m {
+                    match shown_sub {
                         pod_midi::tonex::FXEXT_AW_GALACTIC => {
                             fx_slider(ui, blk, 0, "Replace / Decay", fb.p[0], pct_fmt, out);
                             fx_slider(ui, blk, 1, "Brightness", fb.p[1], pct_fmt, out);
@@ -6190,6 +6309,18 @@ fn block_inspector_card(
                                 &[(0, "Warm Tape FB"), (1, "Inverted Hollow"), (2, "Resonant Chaos")],
                                 out,
                             );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        pod_midi::tonex::FXEXT_DOUBLER => {
+                            fx_slider(ui, blk, 0, "Spread", fb.p[0], |v| {
+                                format!("{:.2} ms", pod_midi::tonex::doubler_spread_ms(v))
+                            }, out);
+                            fx_slider(ui, blk, 1, "Doubled Lvl", fb.p[1], |v| {
+                                format!("{:+.1} dB", pod_midi::tonex::doubler_level_db(v))
+                            }, out);
+                            fx_slider(ui, blk, 2, "Detector", fb.p[2], |v| {
+                                if v < 64 { "Clean In".into() } else { "Block In".into() }
+                            }, out);
                             v16_out_vol_row(ui, tonex, blk, out);
                         }
                         _ => {
@@ -6742,20 +6873,47 @@ fn block_inspector_card(
                     }
                 }
                 FX_MOD => {
-                    model_picker(
-                        ui,
-                        blk,
-                        eff_blk,
-                        "Type:",
-                        sub_m,
-                        &tm::MOD_MODELS,
-                        out,
-                    );
-                    tempo_sync_row(ui, blk, sync, bpm, None, on_pedal, sixteenth, out);
-                    fx_slider(ui, blk, 0, "Rate",     fb.p[0], move |v| format!("{:.2} Hz", tempo::mod_rate_hz(sub_m, v)), out);
-                    fx_slider(ui, blk, 1, "Depth",    fb.p[1], pct_fmt, out);
-                    fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
-                    fx_slider(ui, blk, 3, "Feedback", fb.p[3], pct_fmt, out);
+                    let stereo_ok = tonex.supports_stereo_expanders();
+                    let shown_sub = sub_m.min(7);
+                    unified_mod_picker(ui, tonex, blk, eff_blk, shown_sub, out);
+                    if shown_sub >= pod_midi::tonex::FXMOD_MODERN_STEREO && !stereo_ok {
+                        rig::note(ui, "The pedal's firmware plays this as Stereo Chorus: update it to v1.4.18 or newer for Stereo Wideners.");
+                    }
+                    match shown_sub {
+                        pod_midi::tonex::FXMOD_MODERN_STEREO => {
+                            fx_slider(ui, blk, 0, "Width", fb.p[0], |v| {
+                                let ms = pod_midi::tonex::stereo_delay_ms(true, v);
+                                if ms < 10.0 { format!("{ms:.2} ms") } else { format!("{ms:.1} ms") }
+                            }, out);
+                            fx_slider(ui, blk, 1, "Depth", fb.p[1], |v| format!("{:.0}%", pod_midi::tonex::stereo_unit_cc(v) * 100.0), out);
+                            fx_slider(ui, blk, 2, "Low Cut", fb.p[2], |v| format!("{:.0} Hz", 20.0 + 380.0 * pod_midi::tonex::stereo_unit_cc(v)), out);
+                            fx_slider(ui, blk, 3, "High Cut", fb.p[3], |v| {
+                                let hz = pod_midi::tonex::stereo_hicut_hz(v);
+                                if hz >= 10_000.0 { format!("{:.1} kHz", hz / 1000.0) } else { format!("{:.2} kHz", hz / 1000.0) }
+                            }, out);
+                        }
+                        pod_midi::tonex::FXMOD_CLASSIC_STEREO => {
+                            fx_slider(ui, blk, 0, "Width", fb.p[0], |v| {
+                                let ms = pod_midi::tonex::stereo_delay_ms(false, v);
+                                if ms < 10.0 { format!("{ms:.2} ms") } else { format!("{ms:.1} ms") }
+                            }, out);
+                            fx_slider(ui, blk, 1, "Phase Rev", fb.p[1], |v| {
+                                ["None (+/+)", "Left (-/+)", "Right (+/-)", "Both (-/-)"][((v as usize * 3 + 63) / 127).min(3)].into()
+                            }, out);
+                            fx_slider(ui, blk, 2, "Delayed Lvl", fb.p[2], |v| format!("{:.0}%", pod_midi::tonex::stereo_unit_cc(v) * 100.0), out);
+                            fx_slider(ui, blk, 3, "Direct Lvl", fb.p[3], |v| format!("{:.0}%", pod_midi::tonex::stereo_unit_cc(v) * 100.0), out);
+                        }
+                        pod_midi::tonex::FXMOD_STEREO_EXPANDER => {
+                            fx_slider(ui, blk, 0, "Width", fb.p[0], |v| format!("{:.0}%", pod_midi::tonex::stereo_expander_width_pct(v)), out);
+                        }
+                        _ => {
+                            tempo_sync_row(ui, blk, sync, bpm, None, on_pedal, sixteenth, out);
+                            fx_slider(ui, blk, 0, "Rate",     fb.p[0], move |v| format!("{:.2} Hz", tempo::mod_rate_hz(shown_sub, v)), out);
+                            fx_slider(ui, blk, 1, "Depth",    fb.p[1], pct_fmt, out);
+                            fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Feedback", fb.p[3], pct_fmt, out);
+                        }
+                    }
                     v16_out_vol_row(ui, tonex, blk, out);
                 }
                 FX_MOD2 => {
@@ -7758,6 +7916,32 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
             3 => if v == 0 { "0.0 ms".into() } else { format!("{:.2} ms", v as f32 * (5.0 / 127.0)) },
             _ => pct_fmt(v),
         },
+        FX_MOD if sub_m == pod_midi::tonex::FXMOD_MODERN_STEREO => match pidx {
+            0 => {
+                let ms = pod_midi::tonex::stereo_delay_ms(true, v);
+                if ms < 10.0 { format!("{ms:.2} ms") } else { format!("{ms:.1} ms") }
+            }
+            1 => format!("{:.0}%", pod_midi::tonex::stereo_unit_cc(v) * 100.0),
+            2 => format!("{:.0} Hz", 20.0 + 380.0 * pod_midi::tonex::stereo_unit_cc(v)),
+            3 => {
+                let hz = pod_midi::tonex::stereo_hicut_hz(v);
+                if hz >= 10_000.0 { format!("{:.1} kHz", hz / 1000.0) } else { format!("{:.2} kHz", hz / 1000.0) }
+            }
+            _ => pct_fmt(v),
+        },
+        FX_MOD if sub_m == pod_midi::tonex::FXMOD_CLASSIC_STEREO => match pidx {
+            0 => {
+                let ms = pod_midi::tonex::stereo_delay_ms(false, v);
+                if ms < 10.0 { format!("{ms:.2} ms") } else { format!("{ms:.1} ms") }
+            }
+            1 => ["None", "Left", "Right", "Both"][((v as usize * 3 + 63) / 127).min(3)].into(),
+            2 | 3 => format!("{:.0}%", pod_midi::tonex::stereo_unit_cc(v) * 100.0),
+            _ => pct_fmt(v),
+        },
+        FX_MOD if sub_m == pod_midi::tonex::FXMOD_STEREO_EXPANDER => match pidx {
+            0 => format!("{:.0}%", pod_midi::tonex::stereo_expander_width_pct(v)),
+            _ => pct_fmt(v),
+        },
         FX_MOD if pidx == 0 => format!("{:.2} Hz", tempo::mod_rate_hz(sub_m, v)),
         FX_MOD2 if sub_m == pod_midi::tonex::FXMOD2_SLICER => match pidx {
             0 => format!("{:.2} Hz", tempo::mod2_rate_hz(sub_m, v)),
@@ -7873,6 +8057,9 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
                 NOTES[((v as usize * 23 + 63) / 127).min(23)].into()
             }
             (pod_midi::tonex::FXEXT_FB_LOOPER, 1) => format!("{:.0} ms", 2.0 * 2.0_f32.powf(v as f32 * (7.965784 / 127.0))),
+            (pod_midi::tonex::FXEXT_DOUBLER, 0) => format!("{:.2} ms", pod_midi::tonex::doubler_spread_ms(v)),
+            (pod_midi::tonex::FXEXT_DOUBLER, 1) => format!("{:+.1} dB", pod_midi::tonex::doubler_level_db(v)),
+            (pod_midi::tonex::FXEXT_DOUBLER, 2) => if v < 64 { "Clean In".into() } else { "Block In".into() },
             _ => pct_fmt(v),
         },
         _ => pct_fmt(v),
@@ -9094,6 +9281,10 @@ mod tests {
             ("EQ 10-Param", FX_EQ, FX_EQ, 6),
             ("EQ 5-Mark", FX_EQ, FX_EQ, 7),
             ("Mod1 Chorus", FX_MOD, FX_MOD, 0),
+            ("Mod1 Modern Stereo", FX_MOD, FX_MOD, 5),
+            ("Mod1 Classic Stereo", FX_MOD, FX_MOD, 6),
+            ("Mod1 Stereo Expander", FX_MOD, FX_MOD, 7),
+            ("Ext Attack Doubler", FX_MOD, FX_DYNEQ, 7),
             ("Mod2 Phaser", FX_MOD2, FX_MOD2, 0),
             ("Mod2 Slicer", FX_MOD2, FX_MOD2, 6),
             ("Delay Digital", FX_DELAY, FX_DELAY, 0),
@@ -9165,7 +9356,7 @@ mod tests {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("openrig_layout"), lay));
             let mut tonex = crate::tonex::TonexManager::new(ctx.clone());
             // The feature gates of the newest type here, so every card renders in full.
-            tonex.fw_ver = Some(pod_midi::tonex::TWIN_ECHO_FW);
+            tonex.fw_ver = Some(pod_midi::tonex::STEREO_EXPANDERS_FW);
             tonex.fx[blk].enabled = true;
             if blk == FX_NAM1 || blk == FX_NAM2 || blk == FX_CAB1 || blk == FX_CAB2 {
                 tonex.fx[blk].model = sub;

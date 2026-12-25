@@ -275,6 +275,10 @@ pub const FXCAT_DRIVE: u8 = 3;
 pub const FXCAT_EQ: u8 = 4;
 pub const FXCAT_FILTER: u8 = 5;
 pub const FXCAT_MOD: u8 = 6;
+/// Mod 1 sub-models 5..7: stereo expanding blocks (per-slot SDRAM in fx_v16).
+pub const FXMOD_MODERN_STEREO: u8 = 5;
+pub const FXMOD_CLASSIC_STEREO: u8 = 6;
+pub const FXMOD_STEREO_EXPANDER: u8 = 7;
 pub const FXCAT_MOD2: u8 = 7;
 /// Mod 2 sub-model 6: Pattern Slicer (FW v1.4.0 / app v1.6.0).
 pub const FXMOD2_SLICER: u8 = 6;
@@ -306,6 +310,7 @@ pub const FXEXT_LOFI_DELAY: u8 = 3;
 pub const FXEXT_LOFI_REVERB: u8 = 4;
 pub const FXEXT_RESONATOR: u8 = 5;
 pub const FXEXT_FB_LOOPER: u8 = 6;
+pub const FXEXT_DOUBLER: u8 = 7;
 pub const FX_MODEL_DYNEQ: u8 = (FXCAT_EXT << 3) | FXEXT_DYNEQ;
 /// The Twin Echo's model byte, in every slot. A category has room for eight types and the Delay's
 /// eight are taken, so its ninth goes by a number no Gate uses (fw fx.h). Only [`fx_type_parts`]
@@ -381,14 +386,68 @@ pub const fn fx_slot_index(blk: usize) -> Option<usize> {
     }
 }
 
-/// How many copies of an effect type one preset can hold, when limited: Delay, Reverb, Pitch and
-/// Mod 1 keep their own memory on the pedal, two of each (Firmware v1.3.3; before it, one Delay,
-/// Reverb and Pitch). The others any number.
+/// How many copies of an effect type one preset can hold, when limited: Delay, Reverb and Pitch
+/// keep their own memory on the pedal, two of each (Firmware v1.3.3; before it, one Delay, Reverb
+/// and Pitch). Mod 1 Chorus/Flanger/Vibrato (subs 0..4) also share a 2-ring pool
+/// ([`mod1_uses_pool`] / [`MOD1_POOL_LIMIT`]), while subs 5..7 use per-slot SDRAM with no limit.
 pub const fn fx_category_limit(cat_block: usize) -> Option<usize> {
     match cat_block {
-        FX_DELAY | FX_REVERB | FX_PITCH | FX_MOD => Some(2),
+        FX_DELAY | FX_REVERB | FX_PITCH => Some(2),
         _ => None,
     }
+}
+
+/// Mod 1 sub-models 0..4 (Chorus, Tri-Chorus, Flanger, Jet, Vibrato) share a 2-ring pool;
+/// sub-models 5..7 (Modern Stereo Widener, Classic Haas Widener, Stereo Expander) use per-slot SDRAM.
+pub const MOD1_POOL_LIMIT: usize = 2;
+
+#[inline]
+pub const fn mod1_uses_pool(sub: u8) -> bool {
+    (sub & 7) < FXMOD_MODERN_STEREO
+}
+
+/// Exact-midpoint 0..1 curve (`64 -> 0.5`) shared by Modern/Classic Stereo Widener knobs.
+pub fn stereo_unit_cc(cc: u8) -> f32 {
+    let v = cc & 0x7F;
+    if v <= 64 {
+        v as f32 * (0.5 / 64.0)
+    } else {
+        0.5 + (v - 64) as f32 * (0.5 / 63.0)
+    }
+}
+
+/// Stereo widener delay in ms (`modern`: 2.00..20.00 ms, `classic`: 0.00..20.00 ms).
+pub fn stereo_delay_ms(modern: bool, cc: u8) -> f32 {
+    let u = stereo_unit_cc(cc);
+    if modern { 2.0 + 18.0 * u } else { 20.0 * u }
+}
+
+/// Modern Stereo Widener High Cut frequency in Hz (`20.0 kHz -> 2.00 kHz`).
+pub fn stereo_hicut_hz(cc: u8) -> f32 {
+    let hi = stereo_unit_cc(cc).clamp(0.0, 1.0).sqrt();
+    2000.0 + 18_000.0 * (1.0 - hi)
+}
+
+/// Stereo Expander Width (`0..300%`, anchored at 0/21/42/85/127 -> 0/50/100/200/300%).
+pub fn stereo_expander_width_pct(cc: u8) -> f32 {
+    let v = cc & 0x7F;
+    if v <= 42 {
+        v as f32 * (100.0 / 42.0)
+    } else if v <= 85 {
+        100.0 + (v - 42) as f32 * (100.0 / 43.0)
+    } else {
+        200.0 + (v - 85) as f32 * (100.0 / 42.0)
+    }
+}
+
+/// Attack Doubler Spread (`3.00..20.00 ms`).
+pub fn doubler_spread_ms(cc: u8) -> f32 {
+    3.0 + (cc & 0x7F) as f32 * (17.0 / 127.0)
+}
+
+/// Attack Doubler Doubled Level (`-12.0..+6.0 dB`).
+pub fn doubler_level_db(cc: u8) -> f32 {
+    -12.0 + (cc & 0x7F) as f32 * (18.0 / 127.0)
 }
 
 /// Rotary Speaker (Mod 2 model 5) needs one of two buffers: at most two per preset.
@@ -651,6 +710,7 @@ pub const fn ext_circuit_defaults(sub: u8) -> [u8; 4] {
         FXEXT_LOFI_REVERB => [72, 52, 48, 56],
         FXEXT_RESONATOR => [80, 48, 64, 56],
         FXEXT_FB_LOOPER => [76, 48, 64, 52],
+        FXEXT_DOUBLER => [22, 94, 0, 0],
         _ => [64, 64, 64, 64],
     }
 }
@@ -661,6 +721,26 @@ pub const PITCH_GLIDE: u8 = 7;
 /// Pitch Glide's knobs: +12 st, 150 ms rise, 300 ms fall, 100 % glide (no dry).
 pub const PITCH_GLIDE_DEFAULTS: [u8; 4] = [95, 34, 49, 127];
 
+/// Mod 1 circuit groups: Chorus/Flanger/Vibrato (0..4), Modern Stereo Widener (5),
+/// Classic Haas Widener (6), Stereo Expander (7).
+const fn mod1_circuit(sub: u8) -> u8 {
+    match sub {
+        FXMOD_MODERN_STEREO => 1,
+        FXMOD_CLASSIC_STEREO => 2,
+        FXMOD_STEREO_EXPANDER => 3,
+        _ => 0,
+    }
+}
+
+pub const fn mod1_circuit_defaults(sub: u8) -> [u8; 4] {
+    match sub {
+        FXMOD_MODERN_STEREO => [127, 64, 64, 64],
+        FXMOD_CLASSIC_STEREO => [64, 42, 64, 64],
+        FXMOD_STEREO_EXPANDER => [85, 0, 0, 0],
+        _ => default_fx_params_for_category(FX_MOD).1,
+    }
+}
+
 /// Mod 2 Pattern Slicer defaults: Rate, Depth, Mix, Pattern.
 pub const MOD2_SLICER_DEFAULTS: [u8; 4] = [44, 100, 127, 0];
 
@@ -670,6 +750,7 @@ pub const fn circuit_switch_defaults(eff_blk: usize, prev_sub: u8, sub: u8) -> O
     match eff_blk {
         FX_DRIVE2 if drive2_circuit(prev_sub) != drive2_circuit(sub) => Some(drive2_circuit_defaults(sub)),
         FX_FREEZE if freeze_circuit(prev_sub) != freeze_circuit(sub) => Some(freeze_circuit_defaults(sub)),
+        FX_MOD if mod1_circuit(prev_sub) != mod1_circuit(sub) => Some(mod1_circuit_defaults(sub)),
         FX_MOD2 if (prev_sub == FXMOD2_SLICER) != (sub == FXMOD2_SLICER) => {
             Some(if sub == FXMOD2_SLICER { MOD2_SLICER_DEFAULTS } else { default_fx_params_for_category(FX_MOD2).1 })
         }
@@ -2478,6 +2559,8 @@ pub const DLY_KILL_DRY_OFF: u8 = 1;
 pub const DLY_KILL_DRY_ON: u8 = 2;
 /// First firmware with per-block Delay Kill Dry (#90) and Spring Reverb Drip (#76).
 pub const V148_FW: (u8, u8, u8) = (1, 4, 8);
+/// First firmware with Stereo Expanders (Mod 1 subs 5..7) and Attack Doubler (Extended FX sub 7).
+pub const STEREO_EXPANDERS_FW: (u8, u8, u8) = (1, 4, 18);
 /// First firmware with [`CC_PEDAL_LOCK`].
 pub const PEDAL_LOCK_FW: (u8, u8, u8) = (1, 3, 70);
 /// First firmware whose codec diagnostic ends with its board check ([`TonexEvent::BoardCheck`]).
