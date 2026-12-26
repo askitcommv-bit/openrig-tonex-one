@@ -7173,6 +7173,31 @@ fn block_inspector_card(
                 }
                 _ => {}
             }
+            if !is_empty
+                && tonex.supports_v16()
+                && tonex.pending_type_switch_block() != Some(blk)
+                && !block_shows_out_vol_row(eff_blk, sub_m, tonex.supports_v16(), tonex.supports_stereo_expanders())
+            {
+                let raw_vol = tonex.v16_extras.fx_out_vol[blk];
+                if crate::tonex::norm_fx_out_vol(raw_vol) != 64 {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let db = pod_midi::tonex::fx_out_vol_to_db(raw_vol);
+                        ui.label(
+                            RichText::new(format!("Output trim ({db:+.1} dB) active on this slot"))
+                                .size(11.5)
+                                .color(theme::WARN),
+                        )
+                        .on_hover_text(
+                            "A hidden per-block Output Level trim is active on this block (for example from a previous effect type or MIDI mapping) and changes volume whenever the block is enabled.",
+                        );
+                        if ui.small_button("Reset to 0.0 dB").clicked() {
+                            let vol = if tonex.baseline_v16_out_vol_is_zero(blk) { 0 } else { 64 };
+                            out.push(Intent::Tonex(TonexIntent::SetV16FxOutVol { block: blk, vol }));
+                        }
+                    });
+                }
+            }
         })
         .response;
 
@@ -9880,6 +9905,152 @@ mod tests {
         let (col19_r4, info19_r4) = super::slot_pedal_led_color(&tonex, 19);
         assert_eq!(info19_r4, None);
         assert_eq!(col19_r4, super::slot_preset_color(&tonex, 19));
+    }
+
+    #[test]
+    fn block_shows_out_vol_row_matches_inspector_cards() {
+        assert!(!super::block_shows_out_vol_row(FX_COMP, 0, true, true));
+        assert!(!super::block_shows_out_vol_row(FX_DRIVE, 0, true, true));
+        assert!(!super::block_shows_out_vol_row(FX_GATE, 0, true, true));
+        assert!(!super::block_shows_out_vol_row(FX_EQ, 5, true, true));
+        assert!(!super::block_shows_out_vol_row(FX_FREEZE, 0, true, true));
+        assert!(!super::block_shows_out_vol_row(FX_DRIVE2, 0, true, true));
+        assert!(!super::block_shows_out_vol_row(FX_DYNEQ, 0, true, true));
+        assert!(!super::block_shows_out_vol_row(FX_DYNEQ, pod_midi::tonex::FXEXT_LOFI_DELAY, false, false));
+
+        assert!(super::block_shows_out_vol_row(FX_DELAY, 0, true, true));
+        assert!(super::block_shows_out_vol_row(FX_REVERB, 0, true, true));
+        assert!(super::block_shows_out_vol_row(FX_MOD, 0, true, true));
+        assert!(super::block_shows_out_vol_row(FX_MOD2, 0, true, true));
+        assert!(super::block_shows_out_vol_row(FX_PITCH, 0, true, true));
+        assert!(super::block_shows_out_vol_row(FX_FILTER, 0, true, true));
+        assert!(super::block_shows_out_vol_row(FX_EQ, 0, true, true));
+        assert!(super::block_shows_out_vol_row(FX_FREEZE, pod_midi::tonex::FXFRZ_AUTO_SWELL, true, true));
+        assert!(super::block_shows_out_vol_row(FX_DRIVE2, pod_midi::tonex::FXDRV2_TAPE, true, true));
+        assert!(super::block_shows_out_vol_row(FX_DYNEQ, pod_midi::tonex::FXEXT_DOUBLER, false, false));
+    }
+
+    #[test]
+    fn hidden_out_vol_trim_row_shows_and_resets_on_comp_card() {
+        let render = |baseline_vol: u8, live_vol: u8, click_reset: bool| -> (bool, Vec<Intent>) {
+            let ctx = egui::Context::default();
+            let mut tonex = TonexManager::new(ctx.clone());
+            tonex.fw_ver = Some((1, 4, 19));
+            tonex.presets_mut()[0].v16_extras.fx_out_vol[FX_COMP] = baseline_vol;
+            tonex.capture_test_baseline(0);
+            tonex.v16_extras.fx_out_vol[FX_COMP] = live_vol;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 500.0));
+            let midi = None;
+            let mut out = Vec::new();
+            let mut draw = |events: Vec<egui::Event>| -> (bool, Option<egui::Pos2>) {
+                let mut saw_label = false;
+                let mut btn_pos = None;
+                let full = ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        super::block_inspector_card(ui, &mut tonex, FX_COMP, 1, midi, &mut out);
+                    });
+                });
+                for clipped in full.shapes {
+                    if let egui::Shape::Text(t) = clipped.shape {
+                        let s = t.galley.job.text.as_str();
+                        if s.contains("Output trim (") {
+                            saw_label = true;
+                        }
+                        if s == "Reset to 0.0 dB" {
+                            btn_pos = Some(t.pos + t.galley.rect.center().to_vec2());
+                        }
+                    }
+                }
+                (saw_label, btn_pos)
+            };
+            let (saw_label, btn_pos) = draw(Vec::new());
+            if click_reset {
+                let pos = btn_pos.expect("expected Reset to 0.0 dB button");
+                let _ = draw(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                let _ = draw(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            (saw_label, out)
+        };
+
+        assert!(!render(0, 0, false).0, "unity raw 0 must hide warning row");
+        assert!(!render(0, 64, false).0, "unity 64 must hide warning row");
+
+        let (shown_zero, intents_zero) = render(0, 90, true);
+        assert!(shown_zero, "non-unity trim must show warning row");
+        assert!(
+            intents_zero.iter().any(|i| matches!(i, Intent::Tonex(TonexIntent::SetV16FxOutVol { block: FX_COMP, vol: 0 }))),
+            "reset with baseline 0 must emit vol=0 (count={})",
+            intents_zero.len()
+        );
+
+        let (shown_nz, intents_nz) = render(90, 90, true);
+        assert!(shown_nz, "non-unity baseline trim must show warning row");
+        assert!(
+            intents_nz.iter().any(|i| matches!(i, Intent::Tonex(TonexIntent::SetV16FxOutVol { block: FX_COMP, vol: 64 }))),
+            "reset with baseline 90 must emit vol=64 (count={})",
+            intents_nz.len()
+        );
+
+        // Suppressed while a type switch on this block is still awaiting the pedal's 0x1C reply.
+        let ctx = egui::Context::default();
+        let mut pending = TonexManager::new(ctx.clone());
+        pending.fw_ver = Some((1, 4, 19));
+        pending.v16_extras.fx_out_vol[FX_COMP] = 90;
+        pending.set_test_pending_type_switch(FX_COMP, pod_midi::tonex::fx_encode_model(FX_COMP, FX_COMP, 0));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 500.0));
+        let mut out = Vec::new();
+        let full = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::block_inspector_card(ui, &mut pending, FX_COMP, 1, None, &mut out);
+            });
+        });
+        let saw_pending_banner = full.shapes.iter().any(|c| {
+            matches!(&c.shape, egui::Shape::Text(t) if t.galley.job.text.contains("Output trim ("))
+        });
+        assert!(!saw_pending_banner, "warning row must not flash while 0x1C type switch is pending");
+    }
+}
+
+/// True when `block_inspector_card` renders the full `v16_out_vol_row` slider for `(eff_blk, sub_m)`.
+pub(super) fn block_shows_out_vol_row(eff_blk: usize, sub_m: u8, v16: bool, stereo_ok: bool) -> bool {
+    match eff_blk {
+        FX_PITCH | FX_FILTER | FX_MOD | FX_MOD2 | FX_DELAY | FX_REVERB => true,
+        FX_EQ => sub_m < 4,
+        FX_FREEZE => matches!(
+            sub_m,
+            pod_midi::tonex::FXFRZ_AUTO_SWELL | pod_midi::tonex::FXFRZ_GRABBER
+        ),
+        FX_DRIVE2 => matches!(
+            sub_m,
+            pod_midi::tonex::FXDRV2_BITCRUSH | pod_midi::tonex::FXDRV2_TAPE | pod_midi::tonex::FXDRV2_SAG
+        ),
+        FX_DYNEQ => {
+            let shown_sub = if stereo_ok || sub_m == pod_midi::tonex::FXEXT_DOUBLER {
+                sub_m.min(7)
+            } else if v16 {
+                sub_m.min(6)
+            } else {
+                0
+            };
+            shown_sub != pod_midi::tonex::FXEXT_DYNEQ
+        }
+        _ => false,
     }
 }
 

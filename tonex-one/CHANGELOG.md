@@ -2,6 +2,14 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.4] - 2026-12-26
+
+Test build with firmware **v1.4.19**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Compressor 100% Clean Blend level difference (#171):** Reusing a slot whose previous effect had a non-unity per-block Output Level (`fx_out_vol`) silently carried that trim onto Compressor (and other blocks without a full Output Level slider), causing a volume jump between OFF and ON even at 100% Clean Blend. Switching a block's category now clears `fx_out_vol` in both firmware (`dsp_set_fx_model`) and the app (`clear_v16_extras_on_category_change`, `apply_fx_state`, `on_type_switched`, and legacy block pastes without `fx_out_vol`). Presets that already have a hidden non-unity `fx_out_vol` on Comp or other cards without `v16_out_vol_row` now show a warning line with a one-click `Reset to 0.0 dB` button.
+- **Bit-exact dry pass-through in Compressor DSP:** `comp_process` (`fw/comp.c`) and `comp_process_ex` (`openrig-fx`) now guard output buffer writes with `wet_g > 0` while keeping detector, envelope, and colour filter states warm so `Clean Blend = 127` leaves samples untouched bit-for-bit and sweeping down stays click-free.
+
 ## [v1.6.3-rc.3] - 2026-12-26
 
 Test build with firmware **v1.4.18**, for the ToneX One, TONEX Pedal, and TONEX ONE+.

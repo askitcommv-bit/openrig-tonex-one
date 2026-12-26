@@ -387,6 +387,7 @@ impl TonexManager {
                 if status == TypeSwitchStatus::Switched {
                     if fx_effective_block(block, prev_model) != fx_effective_block(block, model & 0x7F) {
                         self.v16_extras.fx_ext_p[block] = [0; 4];
+                        self.reset_fx_out_vol_on_category_change(block);
                     }
                     self.after_type_switched(block, model);
                 }
@@ -542,6 +543,16 @@ impl TonexManager {
     /// While a switch waits: the pedal's state report for it is taken even during a readback hold.
     pub(super) fn type_switch_waiting(&self) -> bool {
         self.types.pending.is_some()
+    }
+
+    /// Block currently awaiting the pedal's `0x1C` type-switch reply, if any.
+    pub(crate) fn pending_type_switch_block(&self) -> Option<usize> {
+        self.types.pending.as_ref().filter(|p| p.status.is_none()).map(|p| p.block)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_pending_type_switch(&mut self, block: usize, model: u8) {
+        self.switch_type_on_pedal(block, model, false, "Test".into());
     }
 
     /// The preset's state came in (0x73): a switch to the same type is complete with it.

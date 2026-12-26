@@ -26,7 +26,13 @@ static int g_installed = 1;
 int qspi_is_openrig_installed(void) { return g_installed; }
 
 dsp_state_t *dsp_state(void) { return &g_st; }
-void dsp_set_fx_model(uint8_t block, uint8_t model) { g_st.fx[block].model = model & 0x7Fu; }
+void dsp_set_fx_model(uint8_t block, uint8_t model) {
+    uint8_t m = model & 0x7Fu;
+    uint8_t prev_cat = fx_effective_cat(block, g_st.fx[block].model);
+    uint8_t next_cat = fx_effective_cat(block, m);
+    g_st.fx[block].model = m;
+    if (prev_cat != next_cat) g_st.fx_out_vol[block] = 0u;
+}
 void dsp_set_fx_param(uint8_t block, uint8_t pidx, uint8_t val) {
     g_st.fx[block].p[pidx] = val & 0x7Fu;
     if (pidx == 0u) g_st.tempo.div[block] = TEMPO_FREE;
@@ -461,6 +467,16 @@ static void a_controller_sets_what_the_type_has(void) {
     CHECK(pt_extra_value(FX_NAM1, 3u, 0u, 64u) == -1 && pt_extra_value(FX_REVERB, 0u, 99u, 64u) == -1, "nothing there");
 }
 
+static void category_switch_resets_fx_out_vol_while_submodel_switch_keeps_it(void) {
+    fresh();
+    g_st.fx_out_vol[FX_DELAY] = 90u;
+    uint8_t now = 0u;
+    CHECK(pt_switch_type(FX_DELAY, 2u, 0u, &now) == PT_OK, "Delay sub-model switch ok");
+    CHECK(g_st.fx_out_vol[FX_DELAY] == 90u, "sub-model switch in same category keeps fx_out_vol");
+    CHECK(pt_switch_type(FX_DELAY, model_of(FXCAT_COMP, 0u), 0u, &now) == PT_OK, "Delay -> Comp switch ok");
+    CHECK(g_st.fx_out_vol[FX_DELAY] == 0u, "category switch clears fx_out_vol to unity (0)");
+}
+
 int main(void) {
     a_new_type_starts_from_its_own_defaults_and_the_old_one_is_remembered();
     the_same_type_is_no_switch_and_feedbacker_hold_is_a_mode();
@@ -476,6 +492,7 @@ int main(void) {
     empty_valid_v2_does_not_resurrect_legacy_v1();
     boot_auth_independent_of_preset_load();
     a_controller_sets_what_the_type_has();
+    category_switch_resets_fx_out_vol_while_submodel_switch_keeps_it();
     if (!g_fail) printf("test_ptype: all passed\n");
     return g_fail;
 }

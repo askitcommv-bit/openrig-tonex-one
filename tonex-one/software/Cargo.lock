@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "pod-device"
-version = "1.6.3-rc.3"
+version = "1.6.3-rc.4"
 dependencies = [
  "anyhow",
  "serde",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "pod-midi"
-version = "1.6.3-rc.3"
+version = "1.6.3-rc.4"
 dependencies = [
  "anyhow",
  "midir",
@@ -2483,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "pod-store"
-version = "1.6.3-rc.3"
+version = "1.6.3-rc.4"
 
 [[package]]
 name = "pod-tone3000"
@@ -3230,7 +3230,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonex-one-software"
-version = "1.6.3-rc.3"
+version = "1.6.3-rc.4"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3251,7 +3251,7 @@ dependencies = [
 
 [[package]]
 name = "tonex-sdp"
-version = "1.6.3-rc.3"
+version = "1.6.3-rc.4"
 dependencies = [
  "anyhow",
  "libc",

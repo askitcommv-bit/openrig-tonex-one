@@ -460,13 +460,15 @@ void comp_process(comp_state_t *st, uint8_t model, const float k[4], uint8_t his
                 }
                 fb_env = (ay > fb_env) ? fb_env + fb_atk * (ay - fb_env) : fb_env * fb_rel;
                 float wl = colour(&c, yl * og, &z1l, &z2l);
-                l[i] = wl * wet_g + xl * dry_g;
                 if (mono) {
-                    r[i] = l[i];
+                    if (wet_g > 0.0f) l[i] = r[i] = wl * wet_g + xl * dry_g;
                 } else {
                     float xr = r[i];
                     float wr = colour(&c, yr * og, &z1r, &z2r);
-                    r[i] = wr * wet_g + xr * dry_g;
+                    if (wet_g > 0.0f) {
+                        l[i] = wl * wet_g + xl * dry_g;
+                        r[i] = wr * wet_g + xr * dry_g;
+                    }
                 }
             }
             g_prev = gcell;
@@ -493,13 +495,15 @@ void comp_process(comp_state_t *st, uint8_t model, const float k[4], uint8_t his
             g += dg;
             float xl = l[i];
             float wl = colour(&c, xl * g, &z1l, &z2l);
-            l[i] = wl * wet_g + xl * dry_g;
             if (mono) {
-                r[i] = l[i];
+                if (wet_g > 0.0f) l[i] = r[i] = wl * wet_g + xl * dry_g;
             } else {
                 float xr = r[i];
                 float wr = colour(&c, xr * g, &z1r, &z2r);
-                r[i] = wr * wet_g + xr * dry_g;
+                if (wet_g > 0.0f) {
+                    l[i] = wl * wet_g + xl * dry_g;
+                    r[i] = wr * wet_g + xr * dry_g;
+                }
             }
         }
         g_prev = g_new;

@@ -617,13 +617,19 @@ pub fn comp_process_ex(st: &mut CompState, model: u8, p: &[u8; 4], hiss_guard: b
                 }
                 fb_env = if ay > fb_env { fb_env + v.fb_atk * (ay - fb_env) } else { fb_env * v.fb_rel };
                 let wl = colour(&c, yl * og, &mut z1l, &mut z2l);
-                l[i] = wl * wet_g + xl * v.dry;
                 if mono {
-                    r[i] = l[i];
+                    if wet_g > 0.0 {
+                        let y = wl * wet_g + xl * v.dry;
+                        l[i] = y;
+                        r[i] = y;
+                    }
                 } else {
                     let xr = r[i];
                     let wr = colour(&c, yr * og, &mut z1r, &mut z2r);
-                    r[i] = wr * wet_g + xr * v.dry;
+                    if wet_g > 0.0 {
+                        l[i] = wl * wet_g + xl * v.dry;
+                        r[i] = wr * wet_g + xr * v.dry;
+                    }
                 }
             }
             g_prev = gcell;
@@ -652,13 +658,19 @@ pub fn comp_process_ex(st: &mut CompState, model: u8, p: &[u8; 4], hiss_guard: b
             g += dg;
             let xl = l[i];
             let wl = colour(&c, xl * g, &mut z1l, &mut z2l);
-            l[i] = wl * wet_g + xl * v.dry;
             if mono {
-                r[i] = l[i];
+                if wet_g > 0.0 {
+                    let y = wl * wet_g + xl * v.dry;
+                    l[i] = y;
+                    r[i] = y;
+                }
             } else {
                 let xr = r[i];
                 let wr = colour(&c, xr * g, &mut z1r, &mut z2r);
-                r[i] = wr * wet_g + xr * v.dry;
+                if wet_g > 0.0 {
+                    l[i] = wl * wet_g + xl * v.dry;
+                    r[i] = wr * wet_g + xr * v.dry;
+                }
             }
         }
         g_prev = g_new;
@@ -773,5 +785,49 @@ mod tests {
             pk_off = l2.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
         }
         assert!(pk_off > pk_on * 4.0, "hiss guard off keeps full boost ({pk_off} vs {pk_on})");
+    }
+
+    #[test]
+    fn clean_blend_100pct_is_bit_exact_unity_mono_and_stereo() {
+        crate::math::enable_ftz();
+        let cases = [(0u8, "Opto"), (COMP_BLEND, "Blend"), (COMP_SQUEEZER, "Squeezer")];
+        for (model, name) in cases {
+            for hiss_guard in [false, true] {
+                for stereo in [false, true] {
+                    let mut st = CompState::default();
+                    let p = [127u8, 127, 127, 127];
+                    let mut sample_t = 0usize;
+                    for _blk in 0..200 {
+                        let mut l = [0.0f32; BLOCK];
+                        let mut r = [0.0f32; BLOCK];
+                        for i in 0..BLOCK {
+                            let xl = 0.25 * (2.0 * core::f32::consts::PI * 220.0 * (sample_t + i) as f32 / 48_000.0).sin();
+                            l[i] = xl;
+                            r[i] = if stereo {
+                                0.18 * (2.0 * core::f32::consts::PI * 330.0 * (sample_t + i) as f32 / 48_000.0).cos()
+                            } else {
+                                xl
+                            };
+                        }
+                        let dry_l = l;
+                        let dry_r = r;
+                        comp_process_ex(&mut st, model, &p, hiss_guard, &mut l, &mut r);
+                        for i in 0..BLOCK {
+                            assert_eq!(
+                                l[i].to_bits(),
+                                dry_l[i].to_bits(),
+                                "{name} hg={hiss_guard} stereo={stereo} L sample {i} mismatch"
+                            );
+                            assert_eq!(
+                                r[i].to_bits(),
+                                dry_r[i].to_bits(),
+                                "{name} hg={hiss_guard} stereo={stereo} R sample {i} mismatch"
+                            );
+                        }
+                        sample_t += BLOCK;
+                    }
+                }
+            }
+        }
     }
 }

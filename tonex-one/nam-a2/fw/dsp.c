@@ -3768,6 +3768,7 @@ COLD_TEXT void dsp_set_fx_model(uint8_t block, uint8_t model) {
         if (sidx >= 0) fx_reset_slot_state(sidx);
         memset(g_dsp.fx_ext_p[block], 0, sizeof(g_dsp.fx_ext_p[block]));
         if (sidx >= 0) fx_set_ext_p(sidx, g_dsp.fx_ext_p[block]);
+        g_dsp.fx_out_vol[block] = 0u;
     }
     if (next_cat == FXCAT_REVERB && prev_cat == FXCAT_REVERB && prev_m != m) {
         uint8_t inst = g_time_inst[block];

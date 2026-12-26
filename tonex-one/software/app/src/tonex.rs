@@ -7260,6 +7260,7 @@ impl TonexManager {
             for i in 0..FX_NUM_BLOCKS {
                 if fx_effective_block(i, self.fx[i].model) != fx_effective_block(i, st.blocks[i].model) {
                     self.v16_extras.fx_ext_p[i] = [0; 4];
+                    self.reset_fx_out_vol_on_category_change(i);
                 }
             }
         }
@@ -10211,7 +10212,7 @@ impl TonexManager {
                     let was_holds = self.freeze_trigger_holds();
                     let prev_m = self.fx[block].model;
                     self.fx[block].model = m;
-                    self.clear_ext_p_on_category_change(block, prev_m, m);
+                    self.clear_v16_extras_on_category_change(block, prev_m, m);
                     self.empty_blocks[block] = false;
                     // Switching an Audio Freeze block to Momentary (sub-model 1) releases any latched drone,
                     // and switching away from Momentary/Feedbacker Hold sends CC 33 = 0 cleanly.
@@ -10372,7 +10373,7 @@ impl TonexManager {
                     self.empty_blocks[block] = false;
                     let prev_m = self.fx[block].model;
                     self.fx[block].model = encoded;
-                    self.clear_ext_p_on_category_change(block, prev_m, encoded);
+                    self.clear_v16_extras_on_category_change(block, prev_m, encoded);
                     if self.tempo.get(block) != TempoSubdiv::Free
                         && pod_midi::tonex_tempo::tempo_kind(block, encoded).is_none()
                     {
@@ -11904,7 +11905,23 @@ impl TonexManager {
     /// Never changes another slot: when the preset already holds as many of that effect as the
     /// pedal has memory for ([`pod_midi::tonex::fx_category_limit`], rotary speakers), nothing
     /// changes and the (title, explanation) for the "can't add" modal comes back.
-    fn clear_ext_p_on_category_change(&mut self, block: usize, prev_model: u8, next_model: u8) {
+    /// Clears `fx_out_vol[block]` locally on a category change, and sends `0` to connected pedals
+    /// running firmware older than v1.4.19 (or unknown yet) whose `dsp_set_fx_model` left it intact.
+    fn reset_fx_out_vol_on_category_change(&mut self, block: usize) {
+        let vol_was_non_unity = norm_fx_out_vol(self.v16_extras.fx_out_vol[block]) != 64;
+        self.v16_extras.fx_out_vol[block] = 0;
+        if vol_was_non_unity
+            && self.hw_supports_v16()
+            && self.fw_ver.is_none_or(|v| v < (1, 4, 19))
+        {
+            if let Some(dev) = self.live_device() {
+                let _ = dev.set_v16_fx_out_vol(None, block as u8, 0);
+            }
+        }
+    }
+
+    /// Clears per-block v1.6 extended params and output trim when a slot switches effect category.
+    fn clear_v16_extras_on_category_change(&mut self, block: usize, prev_model: u8, next_model: u8) {
         if block < FX_NUM_BLOCKS
             && fx_effective_block(block, prev_model) != fx_effective_block(block, next_model)
         {
@@ -11914,6 +11931,7 @@ impl TonexManager {
                     let _ = dev.set_v16_fx_ext_p(None, block as u8, [0; 4]);
                 }
             }
+            self.reset_fx_out_vol_on_category_change(block);
         }
     }
 
@@ -11933,7 +11951,7 @@ impl TonexManager {
         let encoded = fx_encode_model(block, target_cat_block, sub_model);
         self.fx[block].enabled = enabled;
         self.fx[block].model = encoded;
-        self.clear_ext_p_on_category_change(block, prev_model, encoded);
+        self.clear_v16_extras_on_category_change(block, prev_model, encoded);
         self.fx[block].p = params;
         if block == FX_EQ && target_cat_block == FX_EQ {
             self.bass = params[0];
@@ -18123,5 +18141,100 @@ mod undo_tests {
             f.len() >= 7 && f[..5] == [0xF0, 0x7D, 0x4E, 0x32, 0x17] && f[5] == 1 && f[6] == 1
         });
         assert!(!cleared_cab2, "must not clear Cab 2 IR unit while Cab 1 holds a long IR");
+    }
+
+    #[test]
+    fn fx_out_vol_clears_on_category_switch_and_persists_within_category() {
+        // 1. Offline SetFxModel: Delay (+trim) -> Comp clears fx_out_vol to 0.
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.fw_ver = None;
+        mgr.v16_extras.fx_out_vol[FX_DELAY] = 90;
+        mgr.apply(TonexIntent::SetFxModel {
+            block: FX_DELAY,
+            model: fx_encode_model(FX_DELAY, FX_COMP, 0),
+        });
+        assert_eq!(mgr.v16_extras.fx_out_vol[FX_DELAY], 0);
+
+        // 2. Sub-model switch within Comp keeps fx_out_vol.
+        mgr.v16_extras.fx_out_vol[FX_DELAY] = 90;
+        mgr.apply(TonexIntent::SetFxModel {
+            block: FX_DELAY,
+            model: fx_encode_model(FX_DELAY, FX_COMP, 4),
+        });
+        assert_eq!(mgr.v16_extras.fx_out_vol[FX_DELAY], 90);
+
+        // 3. Offline SetBlockCategory: Comp (+trim) -> Delay clears fx_out_vol to 0.
+        mgr.apply(TonexIntent::SetBlockCategory { block: FX_DELAY, target_cat_block: FX_DELAY });
+        assert_eq!(mgr.v16_extras.fx_out_vol[FX_DELAY], 0);
+
+        // 4. Connected 0x1C on_type_switched: Delay (+trim) -> Comp clears local state AND sends vol=0.
+        let (dev, sent) = recording_pedal::connect();
+        let mut conn = TonexManager::new(egui::Context::default());
+        conn.fw_ver = Some((1, 4, 18));
+        conn.device = Some(dev);
+        conn.fx[FX_DELAY].model = fx_encode_model(FX_DELAY, FX_DELAY, 0);
+        conn.v16_extras.fx_out_vol[FX_DELAY] = 90;
+        let comp_m = fx_encode_model(FX_DELAY, FX_COMP, 0);
+        conn.on_type_switched(FX_DELAY as u8, comp_m, pod_midi::tonex::TypeSwitchStatus::Switched);
+        assert_eq!(conn.v16_extras.fx_out_vol[FX_DELAY], 0);
+        let reset_msg = pod_midi::tonex::TonexMidi::v16_set_fx_out_vol_msg(None, FX_DELAY as u8, 0);
+        crate::eventually("on_type_switched sends fx_out_vol=0 on category change", || {
+            sent.lock().unwrap().contains(&reset_msg)
+        });
+
+        // 5. apply_fx_state_fields (!entering_slot) on FW < 1.4.19 clears locally AND sends vol=0.
+        let (dev_old, sent_old) = recording_pedal::connect();
+        let mut conn_old = TonexManager::new(egui::Context::default());
+        conn_old.fw_ver = Some((1, 4, 18));
+        conn_old.device = Some(dev_old);
+        conn_old.fx[FX_DELAY].model = fx_encode_model(FX_DELAY, FX_DELAY, 0);
+        conn_old.v16_extras.fx_out_vol[FX_DELAY] = 90;
+        let mut st = TonexFxState {
+            slot: conn_old.active_slot,
+            nam1_ready: false,
+            nam2_ready: false,
+            cab1_ir_ready: false,
+            cab2_ir_ready: false,
+            order: conn_old.chain_order,
+            lanes: conn_old.block_lane,
+            split: conn_old.split,
+            cab_mics: conn_old.cab_mics,
+            eq_ext: None,
+            eq_ext_blocks: [None; FX_NUM_BLOCKS],
+            knobs: None,
+            eq_cuts: None,
+            fx_tone: Some(conn_old.fx_tone),
+            mtap: Some(conn_old.mtap),
+            tempo: None,
+            dyneq: Some(conn_old.dyneq),
+            nam_cal: Some(conn_old.nam_cal),
+            eq_cut_ext: Some(conn_old.eq_cut_ext.clone()),
+            blocks: conn_old.fx,
+        };
+        st.blocks[FX_DELAY].model = comp_m;
+        conn_old.apply_fx_state_fields(conn_old.active_slot, &st, false);
+        assert_eq!(conn_old.v16_extras.fx_out_vol[FX_DELAY], 0);
+        crate::eventually("apply_fx_state_fields sends fx_out_vol=0 on FW < 1.4.19", || {
+            sent_old.lock().unwrap().contains(&reset_msg)
+        });
+
+        // 6. Connected 0x1C on_type_switched on FW >= 1.4.19 clears locally WITHOUT redundant vol=0 send.
+        let (dev19, sent19) = recording_pedal::connect();
+        let mut conn19 = TonexManager::new(egui::Context::default());
+        conn19.fw_ver = Some((1, 4, 19));
+        conn19.device = Some(dev19);
+        conn19.fx[FX_DELAY].model = fx_encode_model(FX_DELAY, FX_DELAY, 0);
+        conn19.v16_extras.fx_out_vol[FX_DELAY] = 90;
+        conn19.on_type_switched(FX_DELAY as u8, comp_m, pod_midi::tonex::TypeSwitchStatus::Switched);
+        assert_eq!(conn19.v16_extras.fx_out_vol[FX_DELAY], 0);
+        let sentinel = pod_midi::tonex::TonexMidi::v16_set_fx_out_vol_msg(None, FX_REVERB as u8, 77);
+        let _ = conn19.device.as_mut().unwrap().set_v16_fx_out_vol(None, FX_REVERB as u8, 77);
+        crate::eventually("drain async MIDI queue via sentinel", || {
+            sent19.lock().unwrap().contains(&sentinel)
+        });
+        assert!(
+            !sent19.lock().unwrap().contains(&reset_msg),
+            "FW >= 1.4.19 already clears fx_out_vol in dsp_set_fx_model"
+        );
     }
 }
