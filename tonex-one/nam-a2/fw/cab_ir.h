@@ -119,6 +119,7 @@ void cab_ir_load_builtin(int unit, uint8_t model);
 COLD_TEXT void cab_ir_switch_begin(int unit, const cab_mic_cfg_t *cfg, uint8_t fx_model);
 /* One slice of the queued builds (~0.25 ms at most); returns 1 when nothing is left. */
 int  cab_ir_switch_step(void);
+int  cab_ir_switch_busy(void);
 
 /* Process 48-sample stereo block through Cab unit (0=CAB1, 1=CAB2):
  *   b->model: 0=Custom .wav IR, 1..16=Built-in Cab + Dual-Mic Studio Positioning
@@ -126,6 +127,7 @@ int  cab_ir_switch_step(void);
  *   b->p[1]:  High Cut LPF (2.0..18.0 kHz)
  *   b->p[2]:  Level (-12..+12 dB, 64=0 dB)
  *   b->p[3]:  Align Delay (0.0..5.0 ms for dual-cab phase alignment / stereo width) */
-void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
+void cab_ir_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void cab_ir_on_audio_mode_change(void);
 
 #endif /* TONEX_CAB_IR_H */

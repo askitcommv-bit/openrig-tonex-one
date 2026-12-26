@@ -38,6 +38,6 @@ void amp_sim_reset(int unit);
  *   b->p[1]:  Master / Power-Amp Sag (0..127, auto-level compensated!)
  *   b->p[2]:  Tone / Presence Voice (0=Warm Dark, 64=Stock, 127=Bright Cut)
  *   b->p[3]:  Block Level (-12..+12 dB, 64=0 dB; note: NAM uses p[1]=Level, p[2]=Mix) */
-void amp_sim_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
+void amp_sim_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
 
 #endif /* TONEX_AMP_SIM_H */

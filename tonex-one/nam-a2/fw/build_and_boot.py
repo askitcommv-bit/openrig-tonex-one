@@ -72,7 +72,7 @@ COMMON_FLAGS = _toolchain_flags() + [
     "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard",
     "-ffreestanding", "-fno-builtin", "-fno-tree-loop-distribute-patterns",
     "-DNAM_A2LITE_MAX_BUFFER_SIZE=48",
-    "-Wall", "-Wextra",
+    "-Wall", "-Wextra", "-Wvla",
     "-ffunction-sections",  # one section per function, so the linker drops unused ones (not -fdata-sections: it changes codegen)
 ]
 
@@ -109,7 +109,7 @@ SOURCES = [
     ("cab_ir.c",  os.path.join(SCRIPT_DIR, "cab_ir.c"),  ["-O3", "-ffast-math"]),
     ("tuner.c",   os.path.join(SCRIPT_DIR, "tuner.c"),   ["-O3", "-ffast-math"]),
     ("spectrum.c", os.path.join(SCRIPT_DIR, "spectrum.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # EQ graph spectrum (ITCM via the cold blob)
-    ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-O3", "-ffast-math"]),
+    ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-Os", "-ffast-math"]),
     ("ptype.c",   os.path.join(SCRIPT_DIR, "ptype.c"),   ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"]),  # per-type settings (v1.3.55), all SDRAM
     ("preset_store.c", os.path.join(SCRIPT_DIR, "preset_store.c"), ["-Os", "-mlong-calls"]),  # 150-slot v2 SDRAM/QSPI store (v1.4.0), all SDRAM
     ("dyneq_store.c", os.path.join(SCRIPT_DIR, "dyneq_store.c"), ["-Os", "-mlong-calls"]),  # Dynamic EQ setting per block (v1.3.73), all SDRAM
@@ -133,16 +133,26 @@ IK129_SKIP_SOURCES = {"usb_host.c"}
 
 
 def _tonex_one_defs():
-    blk = os.environ.get("DSP_BLOCK_SIZE") or "12"
-    osr = os.environ.get("CODEC_OSR") or "4"
+    env_blk = os.environ.get("DSP_BLOCK_SIZE", "").strip()
+    env_osr = os.environ.get("CODEC_OSR", "").strip()
     hiir = os.environ.get("CODEC_HIIR_ORDER") or "6"
-    defs = [
-        f"-DDSP_BLOCK_SIZE={blk}",
-        "-UNAM_A2LITE_MAX_BUFFER_SIZE",
-        f"-DNAM_A2LITE_MAX_BUFFER_SIZE={blk}",
-        f"-DCODEC_OSR={osr}u",
-        f"-DCODEC_HIIR_ORDER={hiir}u",
-    ]
+    if env_blk:
+        osr = env_osr or ("1" if int(env_blk) >= 48 else ("2" if int(env_blk) >= 24 else "4"))
+        defs = [
+            f"-DDSP_BLOCK_SIZE={env_blk}",
+            "-UNAM_A2LITE_MAX_BUFFER_SIZE",
+            f"-DNAM_A2LITE_MAX_BUFFER_SIZE={env_blk}",
+            f"-DCODEC_OSR={osr}u",
+            f"-DCODEC_HIIR_ORDER={hiir}u",
+        ]
+    else:
+        defs = [
+            "-DDSP_RUNTIME_AUDIO_MODE=1",
+            "-UNAM_A2LITE_MAX_BUFFER_SIZE",
+            "-DNAM_A2LITE_MAX_BUFFER_SIZE=48",
+            "-DCODEC_OSR=4u",
+            f"-DCODEC_HIIR_ORDER={hiir}u",
+        ]
     for env_k, def_k in (
         ("CODEC_USE_EDMA", "CODEC_USE_EDMA"),
         ("HW_TX_TARGET_FRAMES", "HW_TX_TARGET_FRAMES"),
@@ -166,17 +176,28 @@ def tonex_one_plus_sources():
 
 
 def ik129_sources():
-    blk = os.environ.get("DSP_BLOCK_SIZE") or "12"
-    osr = os.environ.get("CODEC_OSR") or "4"
+    env_blk = os.environ.get("DSP_BLOCK_SIZE", "").strip()
+    env_osr = os.environ.get("CODEC_OSR", "").strip()
     hiir = os.environ.get("CODEC_HIIR_ORDER") or "6"
-    ik_defs = [
-        "-DTONEX_PEDAL_IK129",
-        f"-DDSP_BLOCK_SIZE={blk}",
-        "-UNAM_A2LITE_MAX_BUFFER_SIZE",
-        f"-DNAM_A2LITE_MAX_BUFFER_SIZE={blk}",
-        f"-DCODEC_OSR={osr}u",
-        f"-DCODEC_HIIR_ORDER={hiir}u",
-    ]
+    if env_blk:
+        osr = env_osr or ("1" if int(env_blk) >= 48 else ("2" if int(env_blk) >= 24 else "4"))
+        ik_defs = [
+            "-DTONEX_PEDAL_IK129",
+            f"-DDSP_BLOCK_SIZE={env_blk}",
+            "-UNAM_A2LITE_MAX_BUFFER_SIZE",
+            f"-DNAM_A2LITE_MAX_BUFFER_SIZE={env_blk}",
+            f"-DCODEC_OSR={osr}u",
+            f"-DCODEC_HIIR_ORDER={hiir}u",
+        ]
+    else:
+        ik_defs = [
+            "-DTONEX_PEDAL_IK129",
+            "-DDSP_RUNTIME_AUDIO_MODE=1",
+            "-UNAM_A2LITE_MAX_BUFFER_SIZE",
+            "-DNAM_A2LITE_MAX_BUFFER_SIZE=48",
+            "-DCODEC_OSR=4u",
+            f"-DCODEC_HIIR_ORDER={hiir}u",
+        ]
     for env_k, def_k in (
         ("HW_TX_TARGET_FRAMES", "HW_TX_TARGET_FRAMES"),
         ("HW_RX_WM", "HW_RX_WM"),
@@ -262,19 +283,22 @@ def gen_nam_loader_table(out_dir):
 
 
 def check_dtcm_stack_headroom(elf_path: str, min_bytes: int = 12288) -> None:
-    """Fail the build if DTCM .bss leaves less than `min_bytes` below SP (0x2005FF00)."""
+    """Fail the build if DTCM static data (.bss + .data) leaves less than `min_bytes` below SP (0x2005FF00)."""
     out = subprocess.check_output([NM, elf_path], text=True)
     bss_end = None
+    data_end = None
     for line in out.splitlines():
         parts = line.split()
         if len(parts) >= 3 and parts[2] == "__bss_end":
             bss_end = int(parts[0], 16)
-            break
+        elif len(parts) >= 3 and parts[2] == "__data_end":
+            data_end = int(parts[0], 16)
     if bss_end is None:
         raise SystemExit(f"ERROR: __bss_end not found in {elf_path}")
+    dtcm_end = max(bss_end, data_end or 0)
     sp_top = 0x2005FF00
-    headroom = sp_top - bss_end
-    print(f"DTCM stack headroom: {headroom} bytes (__bss_end=0x{bss_end:08X}, SP=0x{sp_top:08X}, min={min_bytes})")
+    headroom = sp_top - dtcm_end
+    print(f"DTCM stack headroom: {headroom} bytes (dtcm_end=0x{dtcm_end:08X}, SP=0x{sp_top:08X}, min={min_bytes})")
     if headroom < min_bytes:
         raise SystemExit(
             f"ERROR: DTCM stack headroom {headroom} B < {min_bytes} B! "

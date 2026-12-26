@@ -153,18 +153,34 @@ static uint8_t g_looper_run_pos = 0u;
 
 /* TWO hot zero-wait DTCM NAM A2-Lite engines (e.g. NAM 2 = Pedal Capture -> NAM 1 = Amp Capture,
  * or in single-NAM rigs the spare engine runs zero-gap background prewarm for instant switching!) */
+#ifdef DSP_RUNTIME_AUDIO_MODE
+uint8_t  g_dsp_audio_mode   = AUDIO_MODE_LOW_LATENCY;
+uint32_t g_dsp_block_size   = 12u;
+uint32_t g_dsp_blk_per_ms   = 4u;
+float    g_dsp_blk_ms_scale = 0.25f;
+float    g_dsp_blk_inv      = (1.0f / 12.0f);
+
+void dsp_audio_mode_set_vars(uint8_t mode) {
+    uint8_t m = (mode == AUDIO_MODE_HIGH_HEADROOM) ? AUDIO_MODE_HIGH_HEADROOM : AUDIO_MODE_LOW_LATENCY;
+    g_dsp_audio_mode   = m;
+    g_dsp_block_size   = (m == AUDIO_MODE_LOW_LATENCY) ? 12u : 48u;
+    g_dsp_blk_per_ms   = (m == AUDIO_MODE_LOW_LATENCY) ? 4u : 1u;
+    g_dsp_blk_ms_scale = (m == AUDIO_MODE_LOW_LATENCY) ? 0.25f : 1.0f;
+    g_dsp_blk_inv      = (m == AUDIO_MODE_LOW_LATENCY) ? (1.0f / 12.0f) : (1.0f / 48.0f);
+}
+#endif
 static nam_a2lite_weights_t g_w[2]     __attribute__((section(".dtcm")));
 static nam_a2lite_state_t   g_st[2]    __attribute__((section(".dtcm")));
 static nam_a2lite_t         g_inst[2]  __attribute__((section(".dtcm")));
-static float g_nam_in[DSP_BLOCK_SIZE]  __attribute__((section(".dtcm")));
-static float g_nam_out[DSP_BLOCK_SIZE] __attribute__((section(".dtcm")));
-static float g_buf_l[DSP_BLOCK_SIZE]   __attribute__((section(".dtcm")));
-static float g_buf_r[DSP_BLOCK_SIZE]   __attribute__((section(".dtcm")));
-static float g_pathb_l[DSP_BLOCK_SIZE] __attribute__((section(".dtcm")));
+static float g_nam_in[DSP_MAX_BLOCK_SIZE]  __attribute__((section(".dtcm")));
+static float g_nam_out[DSP_MAX_BLOCK_SIZE] __attribute__((section(".dtcm")));
+static float g_buf_l[DSP_MAX_BLOCK_SIZE]   __attribute__((section(".dtcm")));
+static float g_buf_r[DSP_MAX_BLOCK_SIZE]   __attribute__((section(".dtcm")));
+static float g_pathb_l[DSP_MAX_BLOCK_SIZE] __attribute__((section(".dtcm")));
 static env_trig_out_t g_et_out         __attribute__((section(".dtcm")));
-static float g_et_dry_l[DSP_BLOCK_SIZE] __attribute__((section(".dtcm")));
-static float g_et_dry_r[DSP_BLOCK_SIZE] __attribute__((section(".dtcm")));
-static float g_pathb_r[DSP_BLOCK_SIZE] __attribute__((section(".dtcm")));
+static float g_et_dry_l[DSP_MAX_BLOCK_SIZE] __attribute__((section(".dtcm")));
+static float g_et_dry_r[DSP_MAX_BLOCK_SIZE] __attribute__((section(".dtcm")));
+static float g_pathb_r[DSP_MAX_BLOCK_SIZE] __attribute__((section(".dtcm")));
 
 /* Crossover 2nd-order Linkwitz-Riley LPF filter state for Crossover Split mode */
 static float g_xo_lp1_l, g_xo_lp2_l, g_xo_lp1_r, g_xo_lp2_r;
@@ -189,7 +205,10 @@ enum {
 /* One background slice: work starts only while the slice is under this many cycles (0.15 ms);
  * no commit step takes more than ~0.3 ms, so a slice stays under ~0.45 ms. With the heaviest
  * block (~0.55 ms) and a program change in the USB poll (~0.35 ms) a main-loop pass stays < 1 ms. */
-#if DSP_BLOCK_SIZE <= 12
+#ifdef DSP_RUNTIME_AUDIO_MODE
+#define SW_SLICE_CYC          (DSP_IS_LOW_LATENCY ? 14000u : 90000u)
+#define SW_COMMIT_CLEAR_BYTES (DSP_IS_LOW_LATENCY ? 2048u : 12288u)
+#elif DSP_BLOCK_SIZE <= 12
 #define SW_SLICE_CYC 14000u
 #define SW_COMMIT_CLEAR_BYTES 2048u
 #elif DSP_BLOCK_SIZE == 24
@@ -400,7 +419,7 @@ static inline void run_looper_with_crossfade(uint8_t run_pos) {
     if (mix >= 0.999f && tgt == 1.0f) {
         looper_process_block(g_buf_l, g_buf_r, DSP_BLOCK_SIZE);
     } else {
-        float lp_l[DSP_BLOCK_SIZE], lp_r[DSP_BLOCK_SIZE];
+        float lp_l[DSP_MAX_BLOCK_SIZE], lp_r[DSP_MAX_BLOCK_SIZE];
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) { lp_l[i] = g_buf_l[i]; lp_r[i] = g_buf_r[i]; }
         looper_process_block(lp_l, lp_r, DSP_BLOCK_SIZE);
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -420,7 +439,9 @@ static inline void run_looper_with_crossfade(uint8_t run_pos) {
 static spill_t     g_tails                       __attribute__((section(".dtcm")));
 #define TAIL_LOAD_BLOCKS 4u  /* a cab spreads its work over 4 blocks */
 #define TAIL_FITS        (BLK_CYC_BUDGET - BLK_CYC_BUDGET / 10u) /* the converters and USB take ~7 % next to it */
-#if DSP_BLOCK_SIZE <= 12
+#ifdef DSP_RUNTIME_AUDIO_MODE
+#define TAIL_ON_TIME     (DSP_IS_LOW_LATENCY ? (3u * (uint32_t)DSP_BLOCK_SIZE) : (2u * (uint32_t)DSP_BLOCK_SIZE))
+#elif DSP_BLOCK_SIZE <= 12
 #define TAIL_ON_TIME     (3u * DSP_BLOCK_SIZE) /* frames the DAC holds when a block starts on time (codec.c: 48 - 12) */
 #else
 #define TAIL_ON_TIME     (2u * DSP_BLOCK_SIZE) /* frames the DAC holds when a block starts on time (codec.c) */
@@ -726,7 +747,7 @@ COLD_TEXT static void ks_advance_step(void) {
     }
 }
 
-COLD_TEXT static void ks_generate_48(float out[DSP_BLOCK_SIZE]) {
+COLD_TEXT static void ks_generate_48(float out[DSP_MAX_BLOCK_SIZE]) {
     if (!g_ks) {
         memset(out, 0, sizeof(float) * (size_t)DSP_BLOCK_SIZE);
         return;
@@ -4163,8 +4184,8 @@ static inline nam_gain_t nam_gain_of(int nam_idx, const fx_block_t *b) {
     return g;
 }
 
-__attribute__((section(".itcm")))
-static void run_nam_block(int unit, const nam_gain_t *to, float dly_k, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE]) {
+__attribute__((section(".itcm"), optimize("O2", "fast-math")))
+static void run_nam_block(int unit, const nam_gain_t *to, float dly_k, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE]) {
     const float per_smp = 1.0f / (float)DSP_BLOCK_SIZE;
     nam_gain_t *G = &g_nam_gain[unit & 1];
     if (G->in < 0.0f) *G = *to;
@@ -4329,16 +4350,16 @@ static int bypass_before_time_fx(const fx_block_t *fx, const uint8_t *ord, const
  * the switch) takes in a step, to play it one delay time later. */
 static const float *g_sw_in_env __attribute__((section(".dtcm")));
 
-static inline void apply_env(float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE], const float env[DSP_BLOCK_SIZE]) {
+static inline void apply_env(float bl[DSP_MAX_BLOCK_SIZE], float br[DSP_MAX_BLOCK_SIZE], const float env[DSP_MAX_BLOCK_SIZE]) {
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         bl[i] *= env[i];
         br[i] *= env[i];
     }
 }
 
-__attribute__((section(".itcm"), noinline))
-static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_BLOCK_SIZE],
-                           float br[DSP_BLOCK_SIZE], const fx_run_t *fb, uint8_t nam1_ok, uint8_t nam2_ok);
+__attribute__((section(".itcm"), noinline, optimize("O2", "fast-math")))
+static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_MAX_BLOCK_SIZE],
+                           float br[DSP_MAX_BLOCK_SIZE], const fx_run_t *fb, uint8_t nam1_ok, uint8_t nam2_ok);
 
 /* A block's extended settings in the chain that plays */
 static inline const uint8_t *blk_ext_p(uint8_t blk) { return sw_old_plays() ? g_aud_ext_p[blk] : g_dsp.fx_ext_p[blk]; }
@@ -4357,7 +4378,7 @@ static inline float blk_vol_step(float v, float tgt) {
 
 /* Applies a settled block's output volume. The blocks that fade on their own (blk_change_step) take it
  * up and let it go here, over the same 5 ms and curve as a crossfade: g_blk_on moves with it. */
-static void blk_vol_apply(uint8_t blk, float on, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE]) {
+static void blk_vol_apply(uint8_t blk, float on, float bl[DSP_MAX_BLOCK_SIZE], float br[DSP_MAX_BLOCK_SIZE]) {
     const float tgt = blk_out_vol(blk);
     float v = g_blk_vol_slew[blk], t = g_blk_on[blk];
     if ((t == 0.0f && on == 0.0f) || (v == 1.0f && tgt == 1.0f)) {
@@ -4379,11 +4400,12 @@ static void blk_vol_apply(uint8_t blk, float on, float bl[DSP_BLOCK_SIZE], float
 /* A block on its way on or off: runs it as if on and mixes dry -> wet, g_blk_on moving towards tgt
  * through the S-curve of sw_fade.h (a straight ramp's corners are still heard). Its output volume comes
  * and goes with the wet side. in_t: where the input ramp of an unheard run is, 1 = past it. */
-static __attribute__((noinline)) void run_block_xfade(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+static __attribute__((noinline)) void run_block_xfade(uint8_t blk, float bl[DSP_MAX_BLOCK_SIZE], float br[DSP_MAX_BLOCK_SIZE],
                                                       uint8_t nam1_ok, uint8_t nam2_ok, float tgt, float in_t) {
-    float dl[DSP_BLOCK_SIZE], dr[DSP_BLOCK_SIZE];
+    float dl[DSP_MAX_BLOCK_SIZE], dr[DSP_MAX_BLOCK_SIZE];
     memcpy(dl, bl, sizeof(dl));
     memcpy(dr, br, sizeof(dr));
+    if (in_t < 0.0f) in_t = 0.0f;
     for (int i = 0; i < DSP_BLOCK_SIZE && in_t < 1.0f; i++) {
         in_t = fx_onoff_step(in_t, 1.0f);
         bl[i] *= sw_fade_shape(in_t);
@@ -4417,9 +4439,9 @@ static inline void blk_follow(uint8_t blk, const fx_block_t *fb) {
 /* Runs the block through its crossfade when it is turning on or off or changing type. Returns 0 when it
  * is settled: the caller then runs it (or skips it) as usual. */
 #ifdef __arm__
-static __attribute__((noinline, optimize("Os"))) int blk_change_step(uint8_t blk, uint8_t cat, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+static __attribute__((noinline, optimize("Os"))) int blk_change_step(uint8_t blk, uint8_t cat, float bl[DSP_MAX_BLOCK_SIZE], float br[DSP_MAX_BLOCK_SIZE],
 #else
-static __attribute__((noinline)) int blk_change_step(uint8_t blk, uint8_t cat, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+static __attribute__((noinline)) int blk_change_step(uint8_t blk, uint8_t cat, float bl[DSP_MAX_BLOCK_SIZE], float br[DSP_MAX_BLOCK_SIZE],
 #endif
                            const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok) {
     /* These fade on their own: Delay / Reverb with Trails on (input ramp and wet mix), the Feedbacker
@@ -4457,7 +4479,9 @@ static __attribute__((noinline)) int blk_change_step(uint8_t blk, uint8_t cat, f
     }
     float in_t = 1.0f;
     if (tgt > 0.0f && g_blk_prime[blk] > 0u) {
-        in_t = (float)(blk_prime_blocks(blk, cat, sub) - g_blk_prime[blk]) * (DSP_BLOCK_SIZE * FX_ONOFF_STEP);
+        const uint16_t want_p = blk_prime_blocks(blk, cat, sub);
+        if (g_blk_prime[blk] > want_p) g_blk_prime[blk] = want_p;
+        in_t = (float)(want_p - g_blk_prime[blk]) * (DSP_BLOCK_SIZE * FX_ONOFF_STEP);
         if (in_t == 0.0f) {
             if (cat == FXCAT_MOD) {
                 if (sub < FXMOD_MODERN_STEREO) {
@@ -4484,12 +4508,12 @@ static __attribute__((noinline)) int blk_change_step(uint8_t blk, uint8_t cat, f
     return 1;
 }
 
-EXT_ITCM static void run_time_fx_going(int t, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int on) {
+EXT_ITCM static void run_time_fx_going(int t, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int on) {
     spill_play(&g_tails, t, l, r, b, on, on && g_bypass_t < 1.0f);
 }
 
 /* A Delay / Reverb block: `t` is its tail (spillover.h), `b` the settings it plays with */
-static void run_time_fx(int t, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int on) {
+static void run_time_fx(int t, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int on) {
     if (g_dsp.trails_en && ext_itcm_ready() && !spill_settled(&g_tails, t, on)) {
         run_time_fx_going(t, l, r, b, on);
     } else if (on) {
@@ -4516,9 +4540,9 @@ static inline int block_rests(uint8_t blk, const fx_block_t *fb) {
 
 /* Returns 1 when the block's output volume is in already (a block turning on or off). */
 __attribute__((section(".itcm"), optimize("O2", "fast-math")))
-static int run_block_dsp(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+static int run_block_dsp(uint8_t blk, float bl[DSP_MAX_BLOCK_SIZE], float br[DSP_MAX_BLOCK_SIZE],
                           const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
-                          const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
+                          const float pre_env[DSP_MAX_BLOCK_SIZE], int *pre_applied) {
     uint8_t cat = fx_effective_cat(blk, fb->model);
 
     /* Pre-trails stage RIGHT BEFORE the first Delay / Reverb: the preset-switch fade (so no click
@@ -4557,11 +4581,11 @@ static int run_block_dsp(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLO
 }
 
 /* Both NAMs of a blend on the same input, each with its own block settings */
-EXT_ITCM static void run_nam_blend(uint8_t eng, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE]) {
+EXT_ITCM static void run_nam_blend(uint8_t eng, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE]) {
     const int u = g_blend.unit, pos = g_blend.pos;
     const fx_block_t *f = &g_dsp.fx[u ? FX_NAM2 : FX_NAM1];
     const nam_gain_t g = nam_gain_of(u, f);
-    float ol[DSP_BLOCK_SIZE], or[DSP_BLOCK_SIZE];
+    float ol[DSP_MAX_BLOCK_SIZE], or[DSP_MAX_BLOCK_SIZE];
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         const float a = nam_blend_ramp(pos + i);
         ol[i] = l[i];
@@ -4579,7 +4603,7 @@ EXT_ITCM static void run_nam_blend(uint8_t eng, float l[DSP_BLOCK_SIZE], float r
 }
 
 /* NAM block `u` on its engine */
-static __attribute__((noinline)) void run_nam(int u, const fx_run_t *fb, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE]) {
+static __attribute__((noinline)) void run_nam(int u, const fx_run_t *fb, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE]) {
     const uint8_t eng = u ? g_nam2_eng : g_nam1_eng;
     if (g_blend.on && g_blend.unit == u) {
         if (nam_blending()) run_nam_blend(eng, l, r);
@@ -4590,9 +4614,9 @@ static __attribute__((noinline)) void run_nam(int u, const fx_run_t *fb, float l
     run_nam_block(eng, &g, fb->k[3], l, r);
 }
 
-__attribute__((section(".itcm"), noinline))
-static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_BLOCK_SIZE],
-                                                     float br[DSP_BLOCK_SIZE], const fx_run_t *fb,
+__attribute__((section(".itcm"), noinline, optimize("O2", "fast-math")))
+static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_MAX_BLOCK_SIZE],
+                                                     float br[DSP_MAX_BLOCK_SIZE], const fx_run_t *fb,
                                                      uint8_t nam1_ok, uint8_t nam2_ok) {
 
     if (blk == FX_NAM1) {
@@ -4725,16 +4749,16 @@ COLD_TEXT static void tails_fit(uint32_t cyc, uint32_t buffered) {
     if (buffered + DSP_BLOCK_SIZE / 2 < TAIL_ON_TIME) busy += TAIL_FITS / 16u;
     const uint8_t out = spill_too_much(busy, TAIL_FITS, g_tails.cost);
     /* To spare is what the DAC holds beyond the block it plays while the next one is worked out */
-    const uint32_t spare = buffered > DSP_BLOCK_SIZE ? buffered - DSP_BLOCK_SIZE : 0u;
+    const uint32_t spare = buffered > (uint32_t)DSP_BLOCK_SIZE ? buffered - (uint32_t)DSP_BLOCK_SIZE : 0u;
     if (out) spill_send_out(&g_tails, out, spill_out_blocks(busy, TAIL_FITS, spare * CYC_PER_FRAME));
 }
 
 /* One block of the chain; the block OpenRig's EQ graph shows (spectrum.h) is captured around it,
  * and active blocks record their post-block output peak for live per-block chain meters (v1.3.59). */
-__attribute__((section(".itcm"), noinline))
-static void run_single_block(uint8_t blk, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+__attribute__((section(".itcm"), noinline, optimize("O2", "fast-math")))
+static void run_single_block(uint8_t blk, float bl[DSP_MAX_BLOCK_SIZE], float br[DSP_MAX_BLOCK_SIZE],
                              const fx_block_t *fb, uint8_t nam1_ok, uint8_t nam2_ok,
-                             const float pre_env[DSP_BLOCK_SIZE], int *pre_applied) {
+                             const float pre_env[DSP_MAX_BLOCK_SIZE], int *pre_applied) {
     fx_block_t fb_ov;
     const fx_block_t *fb_use = fb;
     int et_xfade = 0;
@@ -4857,7 +4881,7 @@ static void merge_paths(const split_cfg_t *sp) {
 }
 
 __attribute__((section(".itcm"), noinline, optimize("O2", "fast-math")))
-static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float dry_mono[DSP_BLOCK_SIZE],
+static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const float dry_mono[DSP_MAX_BLOCK_SIZE],
                               float *dac_l, float *dac_r, const float *hold_env) {
     uint32_t t0 = board_cycles();
     const uint32_t buffered = codec_tx_buffered();
@@ -4885,7 +4909,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     /* Switch fade (sw_fade.h): down on SW_FADEOUT, held at 0.0 while committing / holding, up
      * otherwise (SW_PREWARM included, so a fade-in cut short by the next switch still finishes, and
      * every state of a switch without the fade). */
-    float fade_env[DSP_BLOCK_SIZE];
+    float fade_env[DSP_MAX_BLOCK_SIZE];
     const float sw_t0 = g_sw_t;
     int do_pre_fade = 0;
     g_sw_in_env = NULL;
@@ -4910,7 +4934,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
 
     /* Bypass: byp_env is the dry guitar's share, 1 - byp_env the rig's. */
     const uint8_t bypassed = use_old ? g_aud_bypass : g_dsp.bypass;
-    float byp_env[DSP_BLOCK_SIZE];
+    float byp_env[DSP_MAX_BLOCK_SIZE];
     const int byp = bypassed || g_bypass_t > 0.0f;
     if (byp) (void)sw_fade_block(&g_bypass_t, bypassed ? SW_FADE_UP : SW_FADE_DOWN, byp_env, DSP_BLOCK_SIZE);
     const int byp_pre = byp && bypass_before_time_fx(fx_arr, ord_arr, lane_arr, sp);
@@ -4920,7 +4944,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
      *           clicks);
      *   pre[i]  part applied before Delay/Reverb (1.0 when the volume stays at the output);
      *   pre_env = pre * switch fade, applied at the first Delay/Reverb (or at the end if none). */
-    float og_env[DSP_BLOCK_SIZE], pre_gain[DSP_BLOCK_SIZE], pre_env[DSP_BLOCK_SIZE];
+    float og_env[DSP_MAX_BLOCK_SIZE], pre_gain[DSP_MAX_BLOCK_SIZE], pre_env[DSP_MAX_BLOCK_SIZE];
     int   vol_const = 0;
     float pre_c = 1.0f, post_c = 1.0f;
     {
@@ -5008,7 +5032,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
      * DSP_BLOCK_SIZE frames. On live toggle, fade active branch down to 0 first before
      * switching g_looper_run_pos and fading the new branch up to 1. */
     const uint8_t run_pos = g_looper_run_pos;
-    float pre_loop_sc[DSP_BLOCK_SIZE];
+    float pre_loop_sc[DSP_MAX_BLOCK_SIZE];
     if (run_pos) {
         run_looper_with_crossfade(run_pos);
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -5306,13 +5330,13 @@ COLD_TEXT void dsp_usb_out_events_clear(void) {
 }
 
 __attribute__((section(".itcm"), optimize("O2", "fast-math")))
-void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP_BLOCK_SIZE],
-                          float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]) {
+void dsp_process_hw_block(const float hw_l[DSP_MAX_BLOCK_SIZE], const float hw_r[DSP_MAX_BLOCK_SIZE],
+                          float out_l[DSP_MAX_BLOCK_SIZE], float out_r[DSP_MAX_BLOCK_SIZE]) {
     g_hw_clock_seen = 1;
-    float in_blk[DSP_BLOCK_SIZE];
-    float usb_l_blk[DSP_BLOCK_SIZE];
-    float usb_r_blk[DSP_BLOCK_SIZE];
-    float hold_env[DSP_BLOCK_SIZE];
+    float in_blk[DSP_MAX_BLOCK_SIZE];
+    float usb_l_blk[DSP_MAX_BLOCK_SIZE];
+    float usb_r_blk[DSP_MAX_BLOCK_SIZE];
+    float hold_env[DSP_MAX_BLOCK_SIZE];
     int hold_unity = out_hold_block(&g_out_hold_gain, g_out_hold_req, hold_env, DSP_BLOCK_SIZE);
 
     /* USB Audio OUT jitter buffer: UAC2 primes half a DSP block above its async feedback target;
@@ -5340,7 +5364,7 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
         usb_active = 0;
         usb_mono_pause(&g_usb_mono);
     } else {
-        if (g_usb_primed && avail < DSP_BLOCK_SIZE) g_usb_out_dry++;
+        if (g_usb_primed && avail < (uint32_t)DSP_BLOCK_SIZE) g_usb_out_dry++;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             if (avail > 0u) {
                 uint32_t idx = g_usb_rx_rd & RING_MASK;
@@ -5369,7 +5393,7 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
     } else if (g_dsp.usb_reamp && usb_active) {
         /* USB Re-Amp mode (CC 22 >= 64): sum HDR-stitched 1/4" guitar + USB Speakers DI into NAM */
         float trim = g_dsp.in_trim_lin;
-        float usb_mono[DSP_BLOCK_SIZE];
+        float usb_mono[DSP_MAX_BLOCK_SIZE];
         usb_mono_block(&g_usb_mono, usb_l_blk, usb_r_blk, usb_mono, DSP_BLOCK_SIZE);
 #ifdef TONEX_PEDAL_IK129
         (void)hw_r;
@@ -5455,8 +5479,8 @@ void dsp_on_usb_audio_rx(const int16_t *stereo_in, int num_frames) {
     }
     g_dsp.usb_rx_peak16 = pk;
     /* Fallback if hardware codec IRQ isn't running yet */
-    if (!g_hw_clock_seen && (uint32_t)(g_usb_rx_wr - g_usb_rx_rd) >= DSP_BLOCK_SIZE) {
-        float tmp[DSP_BLOCK_SIZE];
+    if (!g_hw_clock_seen && (uint32_t)(g_usb_rx_wr - g_usb_rx_rd) >= (uint32_t)DSP_BLOCK_SIZE) {
+        float tmp[DSP_MAX_BLOCK_SIZE];
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             uint32_t idx = g_usb_rx_rd & RING_MASK;
             tmp[i] = 0.5f * (g_usb_rx_l[idx] + g_usb_rx_r[idx]);
@@ -5475,7 +5499,7 @@ void dsp_on_usb_audio_tx(int16_t *stereo_out, int num_frames) {
         return;
     }
     if (!g_hw_clock_seen && g_dsp.test_riff && (uint32_t)(g_ring_wr - g_ring_rd) < (uint32_t)num_frames) {
-        float test_in[DSP_BLOCK_SIZE];
+        float test_in[DSP_MAX_BLOCK_SIZE];
         if (cold_code_ready()) ks_generate_48(test_in);
         else memset(test_in, 0, sizeof(test_in));
         process_48_frames(test_in, test_in, NULL, NULL, NULL);
@@ -5567,4 +5591,41 @@ static const usb_uac2_dsp_t g_usb2_hooks = {
 
 const usb_uac2_dsp_t *dsp_usb2_hooks(void) {
     return &g_usb2_hooks;
+}
+
+int dsp_is_switching(void) {
+    return g_sw_state != SW_IDLE || g_sw_warm.eng != NAM_PLAN_NO_ENG ||
+           g_late[0].eng != NAM_PLAN_NO_ENG || g_late[1].eng != NAM_PLAN_NO_ENG ||
+           nam_blending() || cab_ir_switch_busy() || g_cab_change.phase != CAB_AT_REST;
+}
+
+COLD_TEXT void dsp_on_audio_mode_change(void) {
+    memset(&g_tails, 0, sizeof(g_tails));
+    memset(&g_cab_change, 0, sizeof(g_cab_change));
+    memset(g_cyc_last, 0, sizeof(g_cyc_last));
+    g_cyc_at = 0u;
+    g_blk_cyc_peak = 0u;
+    g_nam_cyc = 0u;
+    g_dsp.last_block_cycles = 0u;
+    g_dsp.cpu_pct_x10 = 0u;
+    g_time_fx_sig_ok = 0u;
+    g_usb_primed = 0u;
+    fx_on_audio_mode_change();
+    (void)dsp_tempo_apply();
+    freeze_reset();
+    cab_ir_on_audio_mode_change();
+    uint16_t saved_carry = g_sw_carry;
+    uint8_t  saved_seamless = g_sw_seamless;
+    g_sw_carry = 0u;
+    g_sw_seamless = 0u;
+    blk_changes_snap(g_dsp.fx);
+    if (g_ps_slots && g_dsp.active_slot < (uint8_t)DSP_NUM_SLOTS) {
+        const preset_slot_t *s = &g_ps_slots[g_dsp.active_slot].base;
+        apply_slot_irs_to_engines(s->cab1_ir_idx, s->cab2_ir_idx, g_dsp.fx);
+    }
+    g_sw_carry = saved_carry;
+    g_sw_seamless = saved_seamless;
+    cab_ir_switch_begin(0, &g_dsp.cab_mic[0], g_dsp.fx[FX_CAB1].model);
+    cab_ir_switch_begin(1, &g_dsp.cab_mic[1], g_dsp.fx[FX_CAB2].model);
+    while (!cab_ir_switch_step()) {}
 }

@@ -363,7 +363,7 @@ static __attribute__((noinline, optimize("Os", "fast-math"))) void comp_update_c
 
 __attribute__((section(".itcm")))
 void comp_process(comp_state_t *st, uint8_t model, const float k[4], uint8_t hiss_guard,
-                  float l[COMP_BLOCK], float r[COMP_BLOCK]) {
+                  float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE]) {
     if (!st->cache_valid || st->cache_model != model ||
         st->cache_k[0] != k[0] || st->cache_k[1] != k[1] ||
         st->cache_k[2] != k[2] || st->cache_k[3] != k[3]) {

@@ -35,15 +35,17 @@ EXT_ITCM __attribute__((flatten)) static float twin_exp2(float x) { return fast_
 /* A block of what went into one side of the line `at` samples ago, plus a swing that goes from m0 to m1 over the
  * block; silence before it played. The line is in SDRAM, where every read is slow, so the stretch the block needs
  * is fetched once, two samples per read. */
-#define TWIN_WINDOW 40u /* a block, the fastest swing within it (17) and the interpolation */
-EXT_ITCM static void twin_head(const twin_line_t *ln, int side, float at, float m0, float m1, float out[DSP_BLOCK_SIZE]) {
+/* Sized for the largest block plus worst-case modulation/depth/spacing swing within one block. */
+#define TWIN_WINDOW (((uint32_t)DSP_MAX_BLOCK_SIZE * 3u) + 32u)
+EXT_ITCM static void twin_head(const twin_line_t *ln, int side, float at, float m0, float m1, float out[DSP_MAX_BLOCK_SIZE]) {
     const fxs_t *b = side ? ln->r : ln->l;
     const float dm = m1 - m0;
     uint32_t back = (uint32_t)(at + (m0 > m1 ? m0 : m1)) + 2u; /* how old the first sample fetched is */
     uint32_t p = (ln->wr >= back) ? ln->wr - back : ln->wr + ln->len - back;
     back += p & 1u; /* 32-bit reads start at an even place */
     p &= ~1u;
-    const uint32_t n = (uint32_t)TWIN_N + 5u + (uint32_t)f_abs(dm);
+    uint32_t n = (uint32_t)TWIN_N + 5u + (uint32_t)f_abs(dm);
+    if (n > TWIN_WINDOW - 2u) n = TWIN_WINDOW - 2u;
     float w[TWIN_WINDOW];
     for (uint32_t j = 0u; j < n; j += 2u) {
         union { uint32_t u; fxs_t h[2]; } v;
@@ -53,10 +55,14 @@ EXT_ITCM static void twin_head(const twin_line_t *ln, int side, float at, float 
         p += 2u;
         if (p >= ln->len) p = 0u;
     }
+    const uint32_t max_j = (n >= 2u) ? (n - 2u) : 0u;
     float x = ((float)back - at) - m0; /* where in w the head is */
     for (int i = 0; i < TWIN_N; i++) {
-        const uint32_t j = (uint32_t)x;
-        out[i] = w[j] + (x - (float)j) * (w[j + 1u] - w[j]);
+        float xc = (x < 0.0f) ? 0.0f : x;
+        uint32_t j = (uint32_t)xc;
+        float frac = xc - (float)j;
+        if (j > max_j) { j = max_j; frac = 1.0f; }
+        out[i] = w[j] + frac * (w[j + 1u] - w[j]);
         x += 1.0f - dm * (1.0f / (float)TWIN_N);
     }
 }
@@ -112,7 +118,7 @@ EXT_ITCM void twin_read(twin_t *T, twin_line_t *line1, const twin_line_t *line2,
         const uint32_t turn = (k == 0) ? 0x40000000u : (k == 3) ? (uint32_t)(T->part * 1073741824.0f) : 0u;
         const float m1 = 0.5f * (e ? TWIN_SWING2 : TWIN_SWING1) * T->depth * twin_sin(T->ph + turn);
         const float m0 = start ? m1 : T->swing[e][c];
-        float *x = wet[e][c], to[TWIN_N], lp = T->lp[e][c];
+        float *x = wet[e][c], to[DSP_MAX_BLOCK_SIZE], lp = T->lp[e][c];
         twin_head(ln, c, T->at[e], m0, m1, x);
         if (swap) twin_head(ln, c, T->to[e], m0, m1, to);
         for (int i = 0; i < TWIN_N; i++) {
@@ -136,8 +142,8 @@ EXT_ITCM void twin_read(twin_t *T, twin_line_t *line1, const twin_line_t *line2,
  * compression: a note played at 0.3 keeps its level. */
 #define TWIN_REF 0.3f
 
-EXT_ITCM void twin_write(twin_t *T, twin_line_t *line1, twin_line_t *line2, const float in_l[DSP_BLOCK_SIZE],
-                         const float in_r[DSP_BLOCK_SIZE], twin_wet_t wet, float fb0, float fb1, float lvl) {
+EXT_ITCM void twin_write(twin_t *T, twin_line_t *line1, twin_line_t *line2, const float in_l[DSP_MAX_BLOCK_SIZE],
+                         const float in_r[DSP_MAX_BLOCK_SIZE], twin_wet_t wet, float fb0, float fb1, float lvl) {
     const float inv = 1.0f / lvl, dfb = (fb1 - fb0) * (1.0f / (float)TWIN_N);
     const float hard = 0.25f * twin_exp2(T->sat * 4.585f);
     const float drive = hard * inv, back = TWIN_REF / fast_tanh(TWIN_REF * hard) * lvl;

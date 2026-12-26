@@ -33,8 +33,8 @@ typedef struct {
 } env_trig_cfg_t;
 
 typedef struct {
-    float   gate_env[DSP_BLOCK_SIZE]; /* smooth 0..1 per-sample crossfade for BLOCK_ENABLE */
-    float   mod_env[DSP_BLOCK_SIZE];  /* smooth 0..127 per-sample value for SPLIT_BLEND / BLOCK_PARAM */
+    float   gate_env[DSP_MAX_BLOCK_SIZE]; /* smooth 0..1 per-sample crossfade for BLOCK_ENABLE */
+    float   mod_env[DSP_MAX_BLOCK_SIZE];  /* smooth 0..127 per-sample value for SPLIT_BLEND / BLOCK_PARAM */
     float   mod_val_f;                /* final smooth 0..127 float for SPLIT_BLEND / BLOCK_PARAM */
     uint8_t mod_cc;                   /* clamped 0..127 */
     uint8_t active;                   /* 1 if BLOCK_ENABLE has any gate_env[i] > 0.001f */
@@ -43,7 +43,7 @@ typedef struct {
 
 COLD_TEXT void    env_trig_sanitize(env_trig_cfg_t *c);
 COLD_TEXT void    env_trig_reset(void);
-COLD_TEXT void    env_trig_process_block(const env_trig_cfg_t *cfg, const float key[DSP_BLOCK_SIZE], env_trig_out_t *out);
+COLD_TEXT void    env_trig_process_block(const env_trig_cfg_t *cfg, const float key[DSP_MAX_BLOCK_SIZE], env_trig_out_t *out);
 COLD_TEXT uint8_t env_trig_take_meter_cc(void);
 
 #endif /* TONEX_ENV_TRIG_H */

@@ -143,7 +143,7 @@ typedef struct {
     uint8_t  fading;                /* it fades, or is silent */
     uint8_t  ran;                   /* the ones the chain played in this block, as bits */
     uint8_t  going;                 /* l and r hold their share behind the chain */
-    float    l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+    float    l[DSP_MAX_BLOCK_SIZE], r[DSP_MAX_BLOCK_SIZE];
 } spill_t;
 
 /* t0, t1: a preset switch fades the whole chain, tails excepted, from t0 to t1; 1, 1 when it doesn't */
@@ -162,7 +162,7 @@ static inline float spill_along(const spill_t *s, float from) {
     return (s->t0 < 1.0f) ? from * (1.0f - s->t1) / (1.0f - s->t0) : 0.0f;
 }
 
-static inline void spill_run(int t, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int input_en) {
+static inline void spill_run(int t, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int input_en) {
     if (t < FX_TIME_INSTANCES) fx_process_delay_trails(t, l, r, b, input_en);
     else                       fx_process_reverb_trails(t - FX_TIME_INSTANCES, l, r, b, input_en);
 }
@@ -171,7 +171,7 @@ static inline void spill_run(int t, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_S
 static inline int spill_settled(const spill_t *s, int t, int on) { return on && s->at[t] == 0.0f && !s->fading; }
 
 /* A Delay / Reverb block that isn't, at its place in the chain. `b`: the settings it plays with. */
-static inline void spill_play(spill_t *s, int t, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE],
+static inline void spill_play(spill_t *s, int t, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE],
                               const fx_run_t *b, int on, int input_en) {
     const float step = (float)DSP_BLOCK_SIZE * FX_ONOFF_STEP;
     if (!spill_has_tail(t)) {
@@ -183,9 +183,9 @@ static inline void spill_play(spill_t *s, int t, float l[DSP_BLOCK_SIZE], float 
     if (on && s->fading) to = spill_along(s, from);
     to = (to < 0.0f) ? 0.0f : (to > 1.0f) ? 1.0f : to;
     if (!on && from >= 1.0f) return; /* spillover_finish_tails() plays it */
-    float dl[DSP_BLOCK_SIZE], dr[DSP_BLOCK_SIZE];
-    __builtin_memcpy(dl, l, sizeof(dl));
-    __builtin_memcpy(dr, r, sizeof(dr));
+    float dl[DSP_MAX_BLOCK_SIZE], dr[DSP_MAX_BLOCK_SIZE];
+    __builtin_memcpy(dl, l, (size_t)DSP_BLOCK_SIZE * sizeof(float));
+    __builtin_memcpy(dr, r, (size_t)DSP_BLOCK_SIZE * sizeof(float));
     spill_run(t, l, r, b, input_en);
     const float side = ((s->ends >> t) & 1u) ? 0.0f : 1.0f;
     if (!s->going) {
@@ -245,7 +245,7 @@ static inline void spill_make_room(spill_t *s, uint8_t mask, int blocks) {
 
 /* Behind the chain, into its output: the tails no block of it plays, and the ones that are going over.
  * clock: measures what each one takes. */
-static inline void spillover_finish_tails(spill_t *s, uint8_t trails_en, float bl[DSP_BLOCK_SIZE], float br[DSP_BLOCK_SIZE],
+static inline void spillover_finish_tails(spill_t *s, uint8_t trails_en, float bl[DSP_MAX_BLOCK_SIZE], float br[DSP_MAX_BLOCK_SIZE],
                                           const fx_run_t last_dly[FX_TIME_INSTANCES],
                                           const fx_run_t last_rev[FX_TIME_INSTANCES], uint32_t (*clock)(void)) {
     for (int t = 0; t < SPILL_TAILS; t++) {
@@ -261,11 +261,11 @@ static inline void spillover_finish_tails(spill_t *s, uint8_t trails_en, float b
         }
         const uint32_t c0 = clock();
         const int k = t % FX_TIME_INSTANCES;
-        float dl[DSP_BLOCK_SIZE], dr[DSP_BLOCK_SIZE];
+        float dl[DSP_MAX_BLOCK_SIZE], dr[DSP_MAX_BLOCK_SIZE];
         s->at[t] = 1.0f;
         if (s->left[t]) {
-            __builtin_memcpy(dl, bl, sizeof(dl));
-            __builtin_memcpy(dr, br, sizeof(dr));
+            __builtin_memcpy(dl, bl, (size_t)DSP_BLOCK_SIZE * sizeof(float));
+            __builtin_memcpy(dr, br, (size_t)DSP_BLOCK_SIZE * sizeof(float));
         }
         spill_run(t, bl, br, t < FX_TIME_INSTANCES ? &last_dly[k] : &last_rev[k], 0);
         if (s->left[t]) {
@@ -308,12 +308,13 @@ static inline uint8_t spill_too_much(uint32_t busy, uint32_t fits, const uint32_
 
 /* ... and how many blocks they may take over it: every block runs over by busy - fits cycles, and the DAC
  * has `reserve` cycles of sound to spare. A third of that stays untouched. */
-#define SPILL_OUT_MIN 3
-#define SPILL_OUT_MAX ((8 * 48) / DSP_BLOCK_SIZE) /* 8 ms */
+#define SPILL_OUT_MIN 3u
+#define SPILL_OUT_MAX ((8u * 48u) / (uint32_t)DSP_BLOCK_SIZE) /* 8 ms */
 static inline int spill_out_blocks(uint32_t busy, uint32_t fits, uint32_t reserve) {
     const uint32_t over = busy > fits ? busy - fits : 1u;
     const uint32_t n = (reserve - reserve / 3u) / over;
-    return n < SPILL_OUT_MIN ? SPILL_OUT_MIN : n > SPILL_OUT_MAX ? SPILL_OUT_MAX : (int)n;
+    const uint32_t mx = SPILL_OUT_MAX;
+    return (int)(n < SPILL_OUT_MIN ? SPILL_OUT_MIN : n > mx ? mx : n);
 }
 
 #endif /* TONEX_SPILLOVER_H */

@@ -68,7 +68,7 @@ COLD_TEXT void plate_setup(plate_t *P, int kind);
  * pitch-shifted) and interval (REV_SHIM_*) only count for the Shimmer Plate. mod_cc is 0 (factory
  * P->mod_exc) or 1..127 (0.0..16.0 smp excursion, strictly < 0.5 * MODX = 20.0). */
 void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
-                 const float in[DSP_BLOCK_SIZE], float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
+                 const float in[DSP_MAX_BLOCK_SIZE], float out_l[DSP_MAX_BLOCK_SIZE], float out_r[DSP_MAX_BLOCK_SIZE],
                  float decay, float damping, float shimmer, uint8_t interval, uint8_t mod_cc);
 
 #endif /* TONEX_FX_PLATE_H */

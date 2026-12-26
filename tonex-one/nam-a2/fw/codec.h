@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "dsp_block.h"
+#include "cold.h"
 
 typedef struct {
     uint32_t pll_locked;
@@ -35,11 +36,11 @@ void codec_unmute(void);
 /* Number of full stereo frames currently buffered from AK4619VN ADC */
 uint32_t codec_rx_available(void);
 
-/* Pop 48 stereo frames (normalized float -1.0 .. +1.0, DC-blocked) from AK4619VN ADC */
-void codec_read_48(float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]);
+/* Pop DSP_BLOCK_SIZE stereo frames (normalized float -1.0 .. +1.0, DC-blocked) from ADC */
+void codec_read_48(float out_l[DSP_MAX_BLOCK_SIZE], float out_r[DSP_MAX_BLOCK_SIZE]);
 
-/* Push 48 stereo frames (normalized float -1.0 .. +1.0) to AK4619VN DAC1 + DAC2 */
-void codec_write_48(const float in_l[DSP_BLOCK_SIZE], const float in_r[DSP_BLOCK_SIZE]);
+/* Push DSP_BLOCK_SIZE stereo frames (normalized float -1.0 .. +1.0) to DAC */
+void codec_write_48(const float in_l[DSP_MAX_BLOCK_SIZE], const float in_r[DSP_MAX_BLOCK_SIZE]);
 
 /* Cleanly stop SAI1 IRQ and restore SD_B1_10/11 to ALT1 before rebooting to SDP */
 void codec_shutdown(void);
@@ -64,5 +65,10 @@ int      codec_set_input_pad(uint8_t pad);        /* 0 = 0 dB default, 1 = pad O
 int      codec_i2c_write(uint8_t reg, uint8_t val);
 int      codec_i2c_read(uint8_t reg, uint8_t *val_out);
 void     codec_reset_adc_peaks(void);
+
+uint32_t codec_get_osr(void);
+uint32_t codec_get_tx_target_frames(void);
+int      codec_is_unmuted(void);
+COLD_TEXT int codec_set_audio_mode(uint8_t mode);
 
 #endif /* TONEX_CODEC_H */

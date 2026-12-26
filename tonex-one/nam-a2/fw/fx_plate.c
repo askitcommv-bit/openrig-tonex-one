@@ -260,7 +260,7 @@ COLD_TEXT void plate_setup(plate_t *P, int kind) {
 }
 
 EXT_ITCM void plate_block(plate_t *P, float *fast_mem, float *slow_mem,
-                          const float in[DSP_BLOCK_SIZE], float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
+                          const float in[DSP_MAX_BLOCK_SIZE], float out_l[DSP_MAX_BLOCK_SIZE], float out_r[DSP_MAX_BLOCK_SIZE],
                           float decay, float damping, float shimmer, uint8_t interval, uint8_t mod_cc) {
     const float dec   = P->dec_lo + decay * P->dec_span;
     const float damp  = P->damp_lo + damping * P->damp_span;

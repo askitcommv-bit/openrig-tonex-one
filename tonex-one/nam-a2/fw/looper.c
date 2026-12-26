@@ -529,6 +529,7 @@ LOOPER_COLD_OS static void start_rec(int i) {
     irq_restore(pm);
 }
 
+__attribute__((optimize("Os", "fast-math")))
 static void finish_rec(int i, uint32_t length) {
     loop_t *L = &g_loop[i];
     if (length < 48u) {

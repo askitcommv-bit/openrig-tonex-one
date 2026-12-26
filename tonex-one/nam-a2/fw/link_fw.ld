@@ -49,6 +49,17 @@ SECTIONS {
     . = ALIGN(4);
   } > ITCM
 
+  .bss (NOLOAD) : {
+    __bss_start = .;
+    *usb_host.o(.bss*)
+    *board.o(.dtcm*)
+    *(.dtcm*)
+    *(.bss*)
+    *(COMMON)
+    . = ALIGN(4);
+    __bss_end = .;
+  } > DTCM
+
   .data : {
     __data_start = .;
     *(.data*)
@@ -56,15 +67,6 @@ SECTIONS {
     __data_end = .;
   } > DTCM AT > OCRAM
   __data_lma = LOADADDR(.data);
-
-  .bss (NOLOAD) : {
-    __bss_start = .;
-    *(.dtcm*)
-    *(.bss*)
-    *(COMMON)
-    . = ALIGN(4);
-    __bss_end = .;
-  } > DTCM
 
   .usbdma (NOLOAD) : {
     __usbdma_start = .;

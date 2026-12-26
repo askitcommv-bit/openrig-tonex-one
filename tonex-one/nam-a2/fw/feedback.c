@@ -64,7 +64,7 @@ static inline int near_ratio(float a, float b, float tol) {
     return a > 0.0f && b > 0.0f && a < b * (1.0f + tol) && b < a * (1.0f + tol);
 }
 
-COLD_TEXT void feedback_process(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int on) {
+COLD_TEXT void feedback_process(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int on) {
     if (slot_idx < 0 || slot_idx >= FX_ASSIGNABLE_SLOTS) return;
     fb_state_t *st = &g_fb[slot_idx];
     const tuner_state_t *ts = tuner_state();
