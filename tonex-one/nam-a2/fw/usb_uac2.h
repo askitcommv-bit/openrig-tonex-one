@@ -15,7 +15,10 @@
 #include "cold.h"
 
 /* UAC2 ring targets in 48 kHz frames; DSP primes OUT half a block above target. */
-#if DSP_BLOCK_SIZE <= 12
+#ifdef DSP_RUNTIME_AUDIO_MODE
+#define USB_UAC2_IN_TARGET_FRAMES  (DSP_IS_LOW_LATENCY ? 36u : 72u)
+#define USB_UAC2_OUT_TARGET_FRAMES (DSP_IS_LOW_LATENCY ? 36u : 60u)
+#elif DSP_BLOCK_SIZE <= 12
 #define USB_UAC2_IN_TARGET_FRAMES  36u
 #define USB_UAC2_OUT_TARGET_FRAMES 36u
 #else
@@ -44,6 +47,7 @@ COLD_TEXT void usb_uac2_reset(void);
  * silence and OUT discards host audio while keeping feedback steady, freezing both clock servos
  * so macOS CoreAudio / Windows UAC2 never sees rate jumps or dropped microframes across Save. */
 COLD_TEXT void usb_uac2_set_hold(int hold);
+COLD_TEXT void usb_uac2_on_audio_mode_change(void);
 
 /* ---- Statistics (USB_AUDIO reply, bench tests) ---- */
 typedef struct {

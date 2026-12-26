@@ -31,23 +31,23 @@ COLD_TEXT void   fx_v16_set_ext_p(int sidx, const uint8_t p[4]);
 COLD_TEXT void   fx_v16_set_preset_flags(uint16_t flags);
 
 /* Lightweight per-slot FX (all 10 assignable slots supported) */
-COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_bitcrusher(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_auto_swell(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_modern_stereo(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_classic_stereo(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_stereo_expander(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_doubler(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const float *sc, const fx_run_t *b);
+COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_bitcrusher(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_auto_swell(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_modern_stereo(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_classic_stereo(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_stereo_expander(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_doubler(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const float *sc, const fx_run_t *b);
 
 /* Buffer-backed FX (up to FX_V16_INSTANCES = 2 concurrent stereo instances each) */
-COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int trig_held);
-COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
-COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int trig_held);
+COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
+COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b);
 
 #endif /* TONEX_FX_V16_H */

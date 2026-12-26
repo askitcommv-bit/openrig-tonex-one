@@ -65,7 +65,7 @@ typedef struct {
 } twin_line_t;
 
 /* What one block of the lines plays: [echo][left / right] */
-typedef float twin_wet_t[2][2][DSP_BLOCK_SIZE];
+typedef float twin_wet_t[2][2][DSP_MAX_BLOCK_SIZE];
 
 /* The block's worth of both echoes. time: echo 2's, in samples; depth: Mod Depth, 0..1.
  * line1 is the Twin Echo's own (its wr and heard are filled in here), line2 the Delay's. */
@@ -73,8 +73,8 @@ EXT_ITCM void twin_read(twin_t *T, twin_line_t *line1, const twin_line_t *line2,
 
 /* Puts the guitar and what came out of the echoes (after the wet cuts) back in. fb: feedback before and after
  * the block; lvl: the level the signal has here (fx_set_time_fx_level). Moves line1 and line2 on. */
-EXT_ITCM void twin_write(twin_t *T, twin_line_t *line1, twin_line_t *line2, const float in_l[DSP_BLOCK_SIZE],
-                         const float in_r[DSP_BLOCK_SIZE], twin_wet_t wet, float fb0, float fb1, float lvl);
+EXT_ITCM void twin_write(twin_t *T, twin_line_t *line1, twin_line_t *line2, const float in_l[DSP_MAX_BLOCK_SIZE],
+                         const float in_r[DSP_MAX_BLOCK_SIZE], twin_wet_t wet, float fb0, float fb1, float lvl);
 
 /* The longest it may be silent between two echoes, in samples */
 static inline DSP_ALWAYS_INLINE uint32_t twin_longest(const twin_t *T) {

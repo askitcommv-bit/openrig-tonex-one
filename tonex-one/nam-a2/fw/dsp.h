@@ -496,7 +496,10 @@ const usb_uac2_dsp_t *dsp_usb2_hooks(void);
  * is waiting. Returns 1 while more work is pending. */
 int dsp_background_step(void);
 
-void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP_BLOCK_SIZE],
-                          float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]);
+void dsp_process_hw_block(const float hw_l[DSP_MAX_BLOCK_SIZE], const float hw_r[DSP_MAX_BLOCK_SIZE],
+                          float out_l[DSP_MAX_BLOCK_SIZE], float out_r[DSP_MAX_BLOCK_SIZE]);
+
+COLD_TEXT void dsp_on_audio_mode_change(void);
+int  dsp_is_switching(void);
 
 #endif /* TONEX_DSP_H */

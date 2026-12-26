@@ -189,6 +189,19 @@ int main(void) {
     sim_process_block(&r, 18u);
     assert(sim_pipe_depth(&r) == 144u);
 
-    printf("test_codec_ring_guard: all 10 scenarios passed (bg_slices=%u).\n", bg_slices);
+    /* 11. Low-Latency runtime mode (blk=12, tx_target=48) at 83% CPU (10 fr DSP) + 69 ms stall recovery */
+    sim_init(&r, 48u);
+    for (int b = 0; b < 400; b++) {
+        while ((r.rx_wr - r.rx_rd) < 12u) sim_advance_sai(&r, 2u);
+        sim_process_block_n(&r, 12u, 10u);
+        assert(sim_pipe_depth(&r) == 48u);
+    }
+    assert(r.underruns == 0u);
+    assert(r.pad_events == 0u);
+    sim_advance_sai(&r, 3312u);
+    sim_process_block_n(&r, 12u, 4u);
+    assert(sim_pipe_depth(&r) == 48u);
+
+    printf("test_codec_ring_guard: all 11 scenarios passed (bg_slices=%u).\n", bg_slices);
     return 0;
 }

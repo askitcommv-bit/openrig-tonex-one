@@ -663,7 +663,7 @@ V16_LOCAL float v16_allpass_step(int16_t *buf, uint32_t len, uint32_t *pos, floa
 #define V16_OVER 480u /* 10 ms, a whole number of audio blocks */
 
 /* One audio block of `s` on its way to `want`. While it goes over (returns 1), w is the share of s->to. */
-V16_HELPER int v16_go_over(v16_over_t *s, uint8_t want, float w[DSP_BLOCK_SIZE]) {
+V16_HELPER int v16_go_over(v16_over_t *s, uint8_t want, float w[DSP_MAX_BLOCK_SIZE]) {
     if (!s->on) {
         s->on = 1u;
         s->to = want;
@@ -676,13 +676,18 @@ V16_HELPER int v16_go_over(v16_over_t *s, uint8_t want, float w[DSP_BLOCK_SIZE])
         s->left = V16_OVER;
     }
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        const float t = (float)(V16_OVER - s->left + (uint32_t)i + 1u) * (1.0f / (float)V16_OVER);
+        float t = (float)(V16_OVER - s->left + (uint32_t)i + 1u) * (1.0f / (float)V16_OVER);
+        if (t > 1.0f) t = 1.0f;
         w[i] = t * t * (3.0f - 2.0f * t);
     }
-    s->left = (uint16_t)(s->left - (uint16_t)DSP_BLOCK_SIZE);
+    s->left = (s->left > (uint16_t)DSP_BLOCK_SIZE) ? (uint16_t)(s->left - (uint16_t)DSP_BLOCK_SIZE) : 0u;
     return 1;
 }
+#ifdef DSP_RUNTIME_AUDIO_MODE
+_Static_assert((V16_OVER % 12u == 0u) && (V16_OVER % 48u == 0u), "v16_go_over ends with an audio block");
+#else
 _Static_assert(V16_OVER % DSP_BLOCK_SIZE == 0u, "v16_go_over ends with an audio block");
+#endif
 
 V16_INLINE float v16_between(float a, float b, float w) {
     return a + (b - a) * w;
@@ -1177,7 +1182,7 @@ COLD_TEXT void fx_v16_set_preset_flags(uint16_t flags) {
  *    p0=Rate (0.5..12.0 Hz quarter-note), p1=Depth, p2=Mix,
  *    p3=Pattern(0..15), ext[0]=Attack/Duty Shape
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SLICER);
     v16_slicer_st_t *st = &g_v16->slicer[sidx];
@@ -1227,7 +1232,7 @@ COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_BLOCK_SIZE], float r[
  * 2. Bitcrusher (FXCAT_DRIVE2, sub 3)
  *    p0=Bit Depth, p1=Sample Rate, p2=Mix, p3=Post LPF, ext[0]=Clock Jitter
  * ------------------------------------------------------------------------- */
-V16_COLD_OS void fx_v16_process_bitcrusher(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_bitcrusher(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_BITCRUSH);
     v16_bitcrush_st_t *st = &g_v16->bitcrush[sidx];
@@ -1307,7 +1312,7 @@ V16_LOCAL_OS v16_tape_voice_t v16_tape_voice(uint8_t voice, float drv_n, float w
     return v;
 }
 
-V16_COLD_OS void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_tape(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_TAPE);
     v16_tape_st_t *st = &g_v16->tape[sidx];
@@ -1319,7 +1324,7 @@ V16_COLD_OS void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[
     uint8_t voice = g_v16->ext_p[sidx][1];
     if (voice > 2u) voice = 0u;
 
-    float w[DSP_BLOCK_SIZE];
+    float w[DSP_MAX_BLOCK_SIZE];
     const int going = v16_go_over(&st->voice, voice, w);
     v16_tape_voice_t v = v16_tape_voice(st->voice.at, drv_n, wf_n, hf_n);
     if (going) {
@@ -1422,7 +1427,7 @@ V16_COLD_OS void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[
  *    ext[0]: 0=Voltage Sag, 1=Env Filter, 2=Blowup Fuzz/Gate
  *    Another mode: down to the dry sound, over, and back up.
  * ------------------------------------------------------------------------- */
-V16_COLD_OS void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_sag(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SAG);
     v16_sag_st_t *st = &g_v16->sag[sidx];
@@ -1435,7 +1440,7 @@ V16_COLD_OS void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[D
     float mix    = b->k[3] * (1.0f / 127.0f);
     uint8_t mode = g_v16->ext_p[sidx][0];
     if (mode > 2u) mode = 0u;
-    float w[DSP_BLOCK_SIZE];
+    float w[DSP_MAX_BLOCK_SIZE];
     const int going = v16_go_over(&st->mode, mode, w);
     mode = st->mode.at;
     uint8_t col_cc = g_v16->ext_p[sidx][1] & 0x7Fu;
@@ -1576,7 +1581,7 @@ V16_COLD_OS void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[D
  *    p0=Sensitivity, p1=Attack (20..2000 ms exp), p2=Tone LPF, p3=Mix,
  *    ext[0]=Curve (0=Violin Exp, 1=Linear, 2=S-Curve)
  * ------------------------------------------------------------------------- */
-V16_COLD_OS void fx_v16_process_auto_swell(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_auto_swell(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SWELL);
     v16_swell_st_t *st = &g_v16->swell[sidx];
@@ -1673,7 +1678,7 @@ V16_INLINE void v16_grab_heads(const v16_grab_st_t *st, uint32_t wr, uint32_t va
        + v16_read_ring_lin_valid(st->buf_r, V16_GRAB_LEN, wr, valid, d2) * w2;
 }
 
-COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int trig_held) {
+COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int trig_held) {
     int inst = v16_pick_inst(V16_POOL_GRABBER, sidx);
     if (inst < 0 || !b) return;
     v16_grab_st_t *st = &g_v16->grab[inst];
@@ -1819,7 +1824,7 @@ V16_INLINE float v16_line_ago(const int16_t *line, uint32_t len, uint32_t p, uin
     return v16_q152f(line[i]);
 }
 
-COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_GALACTIC, sidx);
     if (inst < 0 || !b) return;
     v16_gal_st_t *st = &g_v16->gal[inst];
@@ -1829,7 +1834,7 @@ COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_BLOCK_SIZE], flo
     float damp = 0.12f + (b->k[1] * (1.0f / 127.0f)) * 0.72f;
     float det_n = b->k[2] * (1.0f / 127.0f);
     float mix = v16_mix_gain(b->k[3], g_v16->preset_flags);
-    float w[DSP_BLOCK_SIZE];
+    float w[DSP_MAX_BLOCK_SIZE];
     const int going = v16_go_over(&st->big, g_v16->ext_p[sidx][0], w);
     const v16_gal_size_t at = v16_gal_size(st->big.at, det_n), to = v16_gal_size(st->big.to, det_n);
     float lfo_inc = (0.28f + det_n * 0.65f) * V16_INV_SR;
@@ -1919,7 +1924,7 @@ COLD_TEXT void fx_v16_process_aw_galactic(int sidx, float l[DSP_BLOCK_SIZE], flo
  *    p0=Regen/Decay, p1=Tone/Distance (higher=brighter), p2=Atmosphere/Air,
  *    p3=Mix (log taper), ext[0]=Voicing (0=kCyberCity Neon Space, 1=kRockstar Airy Hall)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_CYBERCITY, sidx);
     if (inst < 0 || !b) return;
     v16_cyb_st_t *st = &g_v16->cyb[inst];
@@ -2018,7 +2023,7 @@ COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_BLOCK_SIZE], fl
  *    ext[0]=Pitch Interval (0=0 st, 1..127 -> -12..+12 st centered at 64),
  *    ext[1]=Flutter/Degrad
  * ------------------------------------------------------------------------- */
-V16_COLD_OS void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_lofi_delay(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_LOFI_DLY, sidx);
     if (inst < 0 || !b) return;
     v16_lfd_st_t *st = &g_v16->lfd[inst];
@@ -2127,7 +2132,7 @@ V16_INLINE float v16_lfr_pre(uint8_t cc) {
     return v16_clamp(ms * 48.0f, 1.0f, (float)(V16_LFR_PD_LEN - 2u));
 }
 
-COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_LOFI_REV, sidx);
     if (inst < 0 || !b) return;
     v16_lfr_st_t *st = &g_v16->lfr[inst];
@@ -2137,7 +2142,7 @@ COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_BLOCK_SIZE], flo
     float warp = b->k[1] * (1.0f / 127.0f);
     float crush = b->k[2] * (1.0f / 127.0f);
     float mix = v16_mix_gain(b->k[3], g_v16->preset_flags);
-    float w[DSP_BLOCK_SIZE];
+    float w[DSP_MAX_BLOCK_SIZE];
     const int going = v16_go_over(&st->pre, g_v16->ext_p[sidx][0], w);
     const float pd_s = v16_lfr_pre(st->pre.at), pd_to = v16_lfr_pre(st->pre.to);
     float damp = 0.72f - crush * 0.45f;
@@ -2231,7 +2236,7 @@ COLD_TEXT void fx_v16_process_lofi_reverb(int sidx, float l[DSP_BLOCK_SIZE], flo
  * ------------------------------------------------------------------------- */
 #define V16_RES_MUTE_S 0.006f
 
-COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_RESONATOR, sidx);
     if (inst < 0 || !b) return;
     v16_res_st_t *st = &g_v16->res[inst];
@@ -2252,7 +2257,7 @@ COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float
     }
     int retune = st->note != note || st->chord != chord;
     const float step = (retune ? -1.0f : 1.0f) / (V16_RES_MUTE_S * V16_SR);
-    float g[DSP_BLOCK_SIZE]; /* an S-curve: no corner to hear */
+    float g[DSP_MAX_BLOCK_SIZE]; /* an S-curve: no corner to hear */
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         ring = v16_clamp(ring + step, 0.0f, 1.0f);
         g[i] = ring * ring * (3.0f - 2.0f * ring);
@@ -2260,7 +2265,7 @@ COLD_TEXT void fx_v16_process_resonator(int sidx, float l[DSP_BLOCK_SIZE], float
     st->ring = ring;
 
     float base_hz = k_res_root_hz[st->note];
-    float sum_l[DSP_BLOCK_SIZE], sum_r[DSP_BLOCK_SIZE];
+    float sum_l[DSP_MAX_BLOCK_SIZE], sum_r[DSP_MAX_BLOCK_SIZE];
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         sum_l[i] = 0.0f;
         sum_r[i] = 0.0f;
@@ -2331,7 +2336,7 @@ V16_LOCAL_OS v16_fbl_mode_t v16_fbl_mode(uint8_t mode, float flt_n) {
     return m;
 }
 
-V16_COLD_OS void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_fb_looper(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_FB_LOOPER, sidx);
     if (inst < 0 || !b) return;
     v16_fbl_st_t *st = &g_v16->fbl[inst];
@@ -2347,7 +2352,7 @@ V16_COLD_OS void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], flo
 
     float fc_hz = 250.0f * v16_exp2(flt_n * 4.9f);
     float f = v16_clamp(V16_TWO_PI * fc_hz * V16_INV_SR, 0.02f, 0.55f);
-    float w[DSP_BLOCK_SIZE];
+    float w[DSP_MAX_BLOCK_SIZE];
     const int going = v16_go_over(&st->mode, mode, w);
     const v16_fbl_mode_t at = v16_fbl_mode(st->mode.at, flt_n), to = v16_fbl_mode(st->mode.to, flt_n);
     float q = at.q, drv = at.drv, pol = at.pol, bp = at.bp;
@@ -2503,7 +2508,7 @@ V16_INLINE void v16_expander_weights(float w, float *out_a, float *out_b) {
     *out_b = 0.5f * (mid_g - side_g);
 }
 
-V16_COLD_OS void fx_v16_process_modern_stereo(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_modern_stereo(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_MOD_STEREO);
     v16_mod_stereo_st_t *st = &g_v16->mod_stereo[sidx];
@@ -2565,7 +2570,7 @@ V16_COLD_OS void fx_v16_process_modern_stereo(int sidx, float l[DSP_BLOCK_SIZE],
     st->wr = wr;
 }
 
-V16_COLD_OS void fx_v16_process_classic_stereo(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_classic_stereo(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_CLS_STEREO);
     v16_cls_stereo_st_t *st = &g_v16->cls_stereo[sidx];
@@ -2618,7 +2623,7 @@ V16_COLD_OS void fx_v16_process_classic_stereo(int sidx, float l[DSP_BLOCK_SIZE]
     st->wr = wr;
 }
 
-V16_COLD_OS void fx_v16_process_stereo_expander(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_stereo_expander(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_EXPANDER);
     v16_expander_st_t *st = &g_v16->expander[sidx];
@@ -2965,7 +2970,7 @@ V16_LOCAL_OS void v16_dbl_step_env_block(v16_doubler_st_t *st, float *out_start,
     }
 }
 
-V16_COLD_OS void fx_v16_process_doubler(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const float *sc, const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_doubler(int sidx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const float *sc, const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_DOUBLER);
     v16_doubler_st_t *st = &g_v16->dbl[sidx];

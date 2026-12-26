@@ -12,7 +12,7 @@
 #define CODEC_HIIR_ORDER 6u
 #endif
 
-#if CODEC_OSR >= 2u
+#if defined(DSP_RUNTIME_AUDIO_MODE) || (CODEC_OSR >= 2u)
 
 typedef struct { float z; } ap1_t;
 
@@ -64,7 +64,7 @@ static inline __attribute__((always_inline)) void hiir_s1_int(hiir_s1_t *s, floa
 #endif
 }
 
-#if CODEC_OSR == 4u
+#if defined(DSP_RUNTIME_AUDIO_MODE) || (CODEC_OSR == 4u)
 
 typedef struct { ap1_t a0[2]; ap1_t a1[2]; } hiir_s2_t;
 

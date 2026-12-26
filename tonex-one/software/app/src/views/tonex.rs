@@ -541,6 +541,14 @@ pub fn show_delay_cap_popup(ctx: &egui::Context, tonex: &TonexManager, out: &mut
     }
 }
 
+fn dsp_block_budget_label(tonex: &TonexManager) -> &'static str {
+    match tonex.audio_mode.map(|r| r.block_size) {
+        Some(48) => "1.0 ms",
+        Some(24) => "0.5 ms",
+        _ => "0.25 ms",
+    }
+}
+
 pub fn show_cpu_warn_popup(ctx: &egui::Context, tonex: &mut TonexManager) {
     let pedal = tonex.pedal_name();
     if !tonex.cpu_warn_popup {
@@ -551,16 +559,21 @@ pub fn show_cpu_warn_popup(ctx: &egui::Context, tonex: &mut TonexManager) {
         ui.set_width(adaptive::dialog_width(ui.ctx(), 430.0));
         ui.heading(RichText::new(format!("⚠ High {pedal} DSP CPU ({}%)", tonex.cpu_pct)).color(theme::ERR));
         ui.add_space(6.0);
+        let blk_ms = dsp_block_budget_label(tonex);
         ui.label(format!(
-            "{pedal} processes audio in 0.25 ms real-time blocks at 600 MHz. \
+            "{pedal} processes audio in {blk_ms} real-time blocks at 600 MHz. \
              Up to ~90-92% CPU is completely safe, but pushing past ~95% can cause occasional audio crackles or dropouts.",
         ));
         ui.add_space(6.0);
-        ui.label(
-            RichText::new("Tip: Bypassed effects cost 0% CPU. To free headroom, bypass an unused effect or disable NAM 2.")
-                .size(11.5)
-                .color(theme::MUTED),
-        );
+        let tip = if tonex
+            .audio_mode
+            .is_some_and(|r| r.can_switch() && r.mode == pod_midi::tonex::DspAudioMode::LowLatency)
+        {
+            "Tip: Bypassed effects cost 0% CPU. To free headroom, bypass an unused effect, disable NAM 2, or switch Audio mode to High Headroom in Output."
+        } else {
+            "Tip: Bypassed effects cost 0% CPU. To free headroom, bypass an unused effect or disable NAM 2."
+        };
+        ui.label(RichText::new(tip).size(11.5).color(theme::MUTED));
         ui.add_space(10.0);
         if ui.button(RichText::new("Got it").strong()).clicked() {
             close = true;
@@ -2489,10 +2502,19 @@ pub fn show_workspace(
 
     if tonex.cpu_pct >= 90 && !edit_only {
         ui.add_space(6.0);
+        let blk_ms = dsp_block_budget_label(tonex);
+        let hint = if tonex
+            .audio_mode
+            .is_some_and(|r| r.can_switch() && r.mode == pod_midi::tonex::DspAudioMode::LowLatency)
+        {
+            "Bypass an effect, disable NAM 2, or switch to High Headroom in Output."
+        } else {
+            "Bypass an effect or disable NAM 2 for more headroom."
+        };
         rig::toolbar::high_load_banner(
             ui,
             &format!(
-                "⚠ High DSP CPU ({}%): approaching {pedal}'s 0.25 ms real-time budget - audio may crackle/drop out above ~95%. Bypass an effect or disable NAM 2 for more headroom.",
+                "⚠ High DSP CPU ({}%): approaching {pedal}'s {blk_ms} real-time budget - audio may crackle/drop out above ~95%. {hint}",
                 tonex.cpu_pct
             ),
         );
@@ -4971,7 +4993,10 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
          tonex_out::PARAM_OUT_HP, tonex_out::PARAM_OUT_HP_OWN),
     ];
     // A form: names in one column, every row's choices starting at one x, all on one centre line.
-    let label_w = openrig_core::widgets::form_label_width(ui, &[rows[0].1, rows[1].1, USB_AUDIO_LABEL]) + 12.0;
+    let label_w = openrig_core::widgets::form_label_width(
+        ui,
+        &[rows[0].1, rows[1].1, USB_AUDIO_LABEL, DSP_AUDIO_MODE_LABEL],
+    ) + 12.0;
     const APPLY: [&str; 2] = ["Apply USB routing:", "Apply headphones routing:"];
     // One width for both "Apply …" texts, so Global / Per preset line up in both rows.
     let apply_w = ui.fonts(|f| APPLY.iter().map(|t| f.layout_no_wrap(t.to_string(), egui::FontId::proportional(11.5), theme::MUTED).size().x).fold(0.0, f32::max));
@@ -5022,9 +5047,12 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
     }
     ui.add_space(6.0);
     show_usb_audio_format(ui, tonex, label_w, out);
+    ui.add_space(6.0);
+    show_dsp_audio_mode(ui, tonex, label_w, out);
 }
 
 const USB_AUDIO_LABEL: &str = "USB audio format";
+const DSP_AUDIO_MODE_LABEL: &str = "Audio mode";
 
 /// The USB audio device the pedal offers the computer (firmware v1.3.53): 24-bit UAC2 over
 /// High-Speed USB, or the original 16-bit UAC1. A pedal setting; changing it reconnects the pedal.
@@ -5076,6 +5104,90 @@ fn show_usb_audio_format(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, 
     };
     openrig_core::widgets::form_row(ui, label_w, "", |ui| {
         ui.label(RichText::new(text).size(11.0).color(color));
+    });
+}
+
+/// Global runtime DSP audio mode (`0x6B 0x0A`): trades ~2–3 ms of extra latency for ~15% more
+/// CPU headroom on heavy dual-NAM + reverb presets without reflashing.
+fn show_dsp_audio_mode(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, out: &mut Vec<Intent>) {
+    let pedal = tonex.pedal_name();
+    use pod_midi::tonex::DspAudioMode;
+    let report = tonex.audio_mode;
+    let switching = tonex.audio_mode_switching();
+    let cur = report.map(|r| r.mode);
+    let can_switch = tonex.audio_mode_can_switch();
+    ui.add_enabled_ui(can_switch, |ui| {
+        openrig_core::widgets::form_row(ui, label_w, DSP_AUDIO_MODE_LABEL, |ui| {
+            let choices = [
+                (
+                    DspAudioMode::LowLatency,
+                    "Low Latency",
+                    "Lowest latency for the snappiest feel, with less headroom for heavy rigs",
+                ),
+                (
+                    DspAudioMode::HighHeadroom,
+                    "High Headroom",
+                    "Extra headroom (~15% less CPU load) for heavy dual-NAM + reverb rigs, at ~2–3 ms more latency",
+                ),
+            ];
+            for (m, label, hint) in choices {
+                let tip = format!(
+                    "{hint}.\nGlobal pedal setting: audio mutes briefly only when you change this setting — normal preset switching stays gapless."
+                );
+                if openrig_core::widgets::choice_chip(ui, cur == Some(m), label, theme::CYAN)
+                    .on_hover_text(tip)
+                    .clicked()
+                    && cur != Some(m)
+                {
+                    out.push(Intent::Tonex(TonexIntent::SetDspAudioMode(m)));
+                }
+            }
+        });
+    });
+    let (text, color, tech_tip) = match report {
+        Some(_) if switching => ("Switching audio mode…".to_string(), theme::MUTED, None),
+        Some(r) => {
+            let codec_khz = u32::from(r.codec_osr.max(1)) * 48;
+            let buf_ms = f32::from(r.tx_target_frames) / 48.0;
+            let tech = format!("{} smp blocks · {codec_khz} kHz codec · {buf_ms:.1} ms buffer", r.block_size);
+            if r.can_switch() {
+                let summary = match r.mode {
+                    DspAudioMode::LowLatency => {
+                        "Now: Low Latency — snappiest feel, less headroom for heavy rigs"
+                    }
+                    DspAudioMode::HighHeadroom => {
+                        "Now: High Headroom — extra headroom for heavy rigs (~2–3 ms more latency)"
+                    }
+                };
+                if r.saved == Some(3) {
+                    (format!("{summary} · not saved to flash"), theme::WARN, Some(tech))
+                } else {
+                    let ram_note = if tonex.fw_from_flash == Some(false) {
+                        " · until power-off (RAM boot)"
+                    } else if r.saved == Some(2) {
+                        " · until power-off"
+                    } else {
+                        ""
+                    };
+                    (format!("{summary}{ram_note}"), theme::OK, Some(tech))
+                }
+            } else {
+                (
+                    format!("Fixed firmware build ({buf_ms:.1} ms buffer, {} smp)", r.block_size),
+                    theme::MUTED,
+                    Some(tech),
+                )
+            }
+        }
+        None if !tonex.is_connected() => (format!("Connect {pedal} to view or change its audio mode."), theme::MUTED, None),
+        None if tonex.audio_mode_probing() => ("Reading the pedal's audio mode…".to_string(), theme::MUTED, None),
+        None => ("Update pedal firmware to switch between Low Latency and High Headroom.".to_string(), theme::WARN, None),
+    };
+    openrig_core::widgets::form_row(ui, label_w, "", |ui| {
+        let lbl = ui.label(RichText::new(text).size(11.0).color(color));
+        if let Some(tip) = tech_tip {
+            lbl.on_hover_text(tip);
+        }
     });
 }
 
@@ -9031,6 +9143,77 @@ mod tests {
         assert!(
             matches!(out.as_slice(), [Intent::Tonex(TonexIntent::SetUsbAudioMode(UsbAudioMode::Uac1))]),
             "a click on the other format switches"
+        );
+    }
+
+    #[test]
+    fn dsp_audio_mode_row_lines_up_and_switches() {
+        use pod_midi::tonex::{DspAudioMode, DspAudioModeReport};
+        let ctx = egui::Context::default();
+        openrig_core::theme::apply(&ctx);
+        let mut tonex = crate::tonex::TonexManager::new(ctx.clone());
+        tonex.fw_ver = Some((1, 4, 20));
+        tonex.demo_connected = true;
+        tonex.audio_mode = Some(DspAudioModeReport {
+            mode: DspAudioMode::LowLatency,
+            block_size: 12,
+            codec_osr: 4,
+            tx_target_frames: 48,
+            supported_mask: 0x03,
+            saved: None,
+        });
+        let run = |click: Option<egui::Pos2>| {
+            let mut out = Vec::new();
+            let mut shapes = Vec::new();
+            for frame in 0..3 {
+                let mut input = egui::RawInput::default();
+                if let (Some(p), 1) = (click, frame) {
+                    input.events.push(egui::Event::PointerMoved(p));
+                    input.events.push(egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    });
+                    input.events.push(egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    });
+                }
+                shapes = ctx
+                    .run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| show_output_modes(ui, &tonex, &mut out));
+                    })
+                    .shapes;
+            }
+            let texts: Vec<(String, egui::Pos2)> = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos + t.galley.rect.center().to_vec2())),
+                    _ => None,
+                })
+                .collect();
+            (texts, out)
+        };
+        let (texts, out) = run(None);
+        let at = |n: &str| texts.iter().find(|(t, _)| t == n).map(|(_, p)| *p).unwrap_or_else(|| panic!("{n:?} not drawn"));
+        let (name, low, high) = (
+            at(DSP_AUDIO_MODE_LABEL),
+            at("Low Latency"),
+            at("High Headroom"),
+        );
+        assert!((low.y - name.y).abs() <= 0.5 && (high.y - name.y).abs() <= 0.5, "one centre line");
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("Low Latency — snappiest feel, less headroom for heavy rigs")),
+            "shows plain-English active mode summary"
+        );
+        assert!(out.is_empty());
+        let (_, out) = run(Some(high));
+        assert!(
+            matches!(out.as_slice(), [Intent::Tonex(TonexIntent::SetDspAudioMode(DspAudioMode::HighHeadroom))]),
+            "a click on High Headroom emits SetDspAudioMode(HighHeadroom)"
         );
     }
 

@@ -165,7 +165,7 @@ void tuner_track(void) {
     g_track = (uint8_t)(3u * DSP_BLK_PER_MS);
 }
 
-void tuner_process_48(const float in_di[DSP_BLOCK_SIZE]) {
+void tuner_process_48(const float in_di[DSP_MAX_BLOCK_SIZE]) {
     if (!g_ts.active) {
         if (!g_track) { g_ts.level = 0.0f; return; }
         g_track--;

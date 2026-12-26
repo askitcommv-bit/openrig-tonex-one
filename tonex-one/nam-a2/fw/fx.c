@@ -164,7 +164,7 @@ typedef struct {
     uint8_t       whammy_inited;
 } pitch_inst_t;
 static pitch_inst_t g_pitch[FX_TIME_INSTANCES];
-#if DSP_BLOCK_SIZE <= 24
+#if DSP_HAS_SMALL_BLOCK
 typedef struct {
     pitch_inst_t *owner;
     uint32_t win_start;
@@ -466,7 +466,7 @@ void fx_set_time_fx_level(float g) {
 void fx_begin_block(void) {
     g_mod1_pool_idx   = 0u;
     g_rotary_pool_idx = 0u;
-#if DSP_BLOCK_SIZE <= 24
+#if DSP_HAS_SMALL_BLOCK
     if (g_harm_job.owner && g_harm_job.idle_blks < 255u) g_harm_job.idle_blks++;
 #endif
 #if defined(__arm__)
@@ -886,14 +886,14 @@ COLD_TEXT void fx_reset_pre_time_keep(uint16_t keep_slots, uint8_t keep_pitch) {
         g_pitch[k].harm_target    = 1.0f;
         g_pitch[k].harm_cand_semi = 0;
         g_pitch[k].harm_cand_cnt  = 0u;
-#if DSP_BLOCK_SIZE <= 24
+#if DSP_HAS_SMALL_BLOCK
         g_pitch[k].harm_tick      = (uint8_t)((uint32_t)k * (4u * DSP_BLK_PER_MS));
 #else
         g_pitch[k].harm_tick      = 0u;
 #endif
         g_pitch[k].harm_last_cfg  = 0xFFFFu;
         g_pitch[k].harm_pending   = 0u;
-#if DSP_BLOCK_SIZE <= 24
+#if DSP_HAS_SMALL_BLOCK
         if (g_harm_job.owner == &g_pitch[k]) g_harm_job.owner = 0;
 #endif
         g_pitch[k].glide_semi     = 0.0f;
@@ -1302,7 +1302,7 @@ void fx_init(void) {
  *      p3=Release 1.0..120 ms (with fixed ultra-fast 0.2 ms Attack)
  * ---------------------------------------------------------------------------- */
 __attribute__((optimize("Os")))
-void fx_process_gate(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+void fx_process_gate(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     uint8_t sub = fx_sub_model(b->model);
     float thresh_db = fx_curve_gate_thresh_db(b->k[0]);
@@ -1445,7 +1445,7 @@ void fx_process_gate(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SI
  * the largest magnitude, and the In / Out peaks. Blocks quieter than -70 dBFS in don't count. */
 #define COMP_METER_MIN_E (1e-7f * (float)DSP_BLOCK_SIZE) /* -70 dBFS mean square over a block */
 
-void fx_process_comp(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+void fx_process_comp(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     comp_process(&st->comp, fx_sub_model(b->model), b->k,
                  (uint8_t)((g_fx_tone.flags & FX_TONE_FLAG_COMP_NO_HISS) == 0u), l, r);
@@ -1592,7 +1592,7 @@ static void harm_track_finish(pitch_inst_t *P, int best_tau, int found_thresh, f
     }
 }
 
-#if DSP_BLOCK_SIZE <= 24
+#if DSP_HAS_SMALL_BLOCK
 #if defined(__arm__)
 __attribute__((section(".itcm"), optimize("O2", "fast-math")))
 #else
@@ -1600,7 +1600,7 @@ __attribute__((optimize("O2", "fast-math")))
 #endif
 static int harm_win_fill_step(pitch_inst_t *P) {
     const int n_win = HARM_W + HARM_MAX_LAG + 2;
-    const int chunk = (DSP_BLOCK_SIZE <= 12) ? 70 : 140;
+    const int chunk = (DSP_BLOCK_SIZE <= 12) ? 70 : (DSP_BLOCK_SIZE <= 24) ? 140 : 280;
     int i = (int)g_harm_job.win_pos;
     int end = i + chunk;
     if (end > n_win) end = n_win;
@@ -1669,7 +1669,7 @@ static void harm_track_step(pitch_inst_t *P) {
         return;
     }
     int   tau          = g_harm_job.tau;
-    int   end          = tau + ((DSP_BLOCK_SIZE <= 12) ? 8 : 16);
+    int   end          = tau + ((DSP_BLOCK_SIZE <= 12) ? 8 : (DSP_BLOCK_SIZE <= 24) ? 16 : 32);
     if (end > HARM_MAX_LAG + 2) end = HARM_MAX_LAG + 2;
     float run_sum      = g_harm_job.run_sum;
     int   best_tau     = g_harm_job.best_tau;
@@ -1834,7 +1834,7 @@ static void harm_track_update(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t
  * over ~5 ms at unison, where the shifter's small delay would click.
  * p0 Interval -24..+24 st, p1 Rise 5 ms..2 s, p2 Fall 5 ms..2 s, p3 Mix (100 % = only the glide).
  * Runs from ITCM via the cold blob. */
-EXT_ITCM static void pitch_glide_block(pitch_inst_t *P, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+EXT_ITCM static void pitch_glide_block(pitch_inst_t *P, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     if (!P->glide_active) {
         if (!b->enabled) { /* at rest: keep the ring fresh, leave the signal dry */
             for (int i = 0; i < DSP_BLOCK_SIZE; i++) P->buf[(P->wr + (uint32_t)i) & PITCH_BUF_MASK] = f_to_q15(0.5f * (l[i] + r[i]));
@@ -2013,7 +2013,7 @@ EXT_ITCM static void drop_job_step(drop_voice_t *V, const int16_t *dec) {
     V->lag_e = e;
 }
 
-EXT_ITCM static void drop_tune_block(pitch_inst_t *P, int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+EXT_ITCM static void drop_tune_block(pitch_inst_t *P, int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     drop_voice_t *V = &g_drop[inst];
     int16_t *dec = g_drop_dec[inst];
     int drop = (int)(((uint32_t)b->p[0] * 12u + 63u) / 127u);
@@ -2129,7 +2129,7 @@ EXT_ITCM static void drop_tune_block(pitch_inst_t *P, int inst, float l[DSP_BLOC
 }
 
 __attribute__((section(".itcm")))
-void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+void fx_process_pitch(int slot_idx, int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     (void)slot_idx;
     pitch_inst_t *P = &g_pitch[inst & (FX_TIME_INSTANCES - 1)];
     uint8_t m = fx_sub_model(b->model);
@@ -2138,7 +2138,7 @@ void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[D
     float lpr = P->lp_r;
 
     if (m != 4u) P->whammy_inited = 0u;
-#if DSP_BLOCK_SIZE <= 24
+#if DSP_HAS_SMALL_BLOCK
     if (m != 6u && g_harm_job.owner == P) g_harm_job.owner = 0;
 #endif
     if (m != 5u && P->v1.inited == DROP_OWNS) P->v1.inited = 0u;
@@ -2220,7 +2220,7 @@ void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[D
             wr++;
         }
         lpr = lpl;
-#if DSP_BLOCK_SIZE <= 24
+#if DSP_HAS_SMALL_BLOCK
         uint8_t tick_due = ((P->harm_tick++ & (8u * DSP_BLK_PER_MS - 1u)) == 0u);
         if (g_harm_job.owner == P) {
             harm_track_step(P);
@@ -2291,7 +2291,7 @@ void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[D
  *     p0=Sens / Pedal / Rate, p1=Resonance (Q), p2=Range/Base Freq, p3=Mix
  * ---------------------------------------------------------------------------- */
 __attribute__((section(".itcm")))
-void fx_process_filter(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+void fx_process_filter(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     uint8_t m = fx_sub_model(b->model);
     float p0 = b->k[0] * (1.0f / 127.0f);
@@ -2375,7 +2375,7 @@ void fx_process_filter(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_
  *    p0=Drive, p1=Tone, p2=Level, p3=Clean Blend
  * ---------------------------------------------------------------------------- */
 __attribute__((optimize("Os")))
-void fx_process_drive(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+void fx_process_drive(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     float drv_n  = b->k[0] * (1.0f / 127.0f);
     float ton_n  = b->k[1] * (1.0f / 127.0f);
@@ -2450,7 +2450,7 @@ void fx_process_drive(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_S
  *       p3=Input (the guitar's volume knob: rolling it back cleans the fuzz up and brightens it)
  * ---------------------------------------------------------------------------- */
 __attribute__((optimize("Os")))
-void fx_process_drive2(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+void fx_process_drive2(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     float p0  = b->k[0] * (1.0f / 127.0f);
     float p1  = b->k[1] * (1.0f / 127.0f);
@@ -2782,7 +2782,7 @@ void fx_set_eq_cut(uint8_t lo_cc, uint8_t hi_cc) {
     fx_set_eq_cut_slot(fx_slot_index(FX_EQ), lo_cc, hi_cc, lo_sl, hi_sl);
 }
 
-static inline void run_cut(const eq_biquad_t *bq, float z[2], float x[DSP_BLOCK_SIZE]) {
+static inline void run_cut(const eq_biquad_t *bq, float z[2], float x[DSP_MAX_BLOCK_SIZE]) {
     float z1 = z[0], z2 = z[1];
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float in = x[i];
@@ -2795,7 +2795,7 @@ static inline void run_cut(const eq_biquad_t *bq, float z[2], float x[DSP_BLOCK_
     z[1] = z2;
 }
 
-static inline void eq_apply_cuts(int slot_idx, fx_slot_state_t *st, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE]) {
+static inline void eq_apply_cuts(int slot_idx, fx_slot_state_t *st, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE]) {
     int sidx = (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? slot_idx : 0;
     for (int k = 0; k < 2; k++) {
         for (int s = 0; s < 2; s++) {
@@ -2813,7 +2813,7 @@ static inline float eq_curve(float k) {
 }
 
 __attribute__((section(".itcm")))
-void fx_process_eq(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+void fx_process_eq(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     uint8_t m = fx_sub_model(b->model);
 
@@ -2915,7 +2915,7 @@ void fx_mod_line_clear(void) {
 }
 
 __attribute__((section(".itcm")))
-void fx_process_mod(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+void fx_process_mod(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     uint8_t mode  = fx_sub_model(b->model);
     float rate_hz = fx_curve_mod_hz(mode, b->k[0]);
@@ -3045,7 +3045,7 @@ static inline float trem_shape_val(uint32_t ph, uint8_t shape_cc) {
 }
 
 __attribute__((section(".itcm")))
-void fx_process_mod2(int slot_idx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+void fx_process_mod2(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     fx_slot_state_t *st = slot_st(slot_idx);
     uint8_t mode  = fx_sub_model(b->model);
     float rate_hz = fx_curve_mod2_hz(mode, b->k[0]);
@@ -3292,7 +3292,7 @@ static inline DSP_ALWAYS_INLINE void dly_head(const fxs_t *dl, const fxs_t *dr, 
  * only the wet output mix (never the feedback loop) so repeats bloom cleanly in pauses. Echoes on their way
  * out (D->out) go down by the same gain. Gives what the block starts with and returns its step per sample. */
 __attribute__((section(".itcm"), noinline, optimize("Os")))
-static float dly_duck(dly_inst_t *D, const float l[DSP_BLOCK_SIZE], const float r[DSP_BLOCK_SIZE], int input_en, float *gain) {
+static float dly_duck(dly_inst_t *D, const float l[DSP_MAX_BLOCK_SIZE], const float r[DSP_MAX_BLOCK_SIZE], int input_en, float *gain) {
     float duck_g = (D->duck_gain > 0.0f || D->out > 0.0f) ? D->duck_gain : 1.0f, duck_tgt = 1.0f;
     const uint8_t duck_cc = g_fx_tone.dly_duck_cc;
     if (duck_cc > 0u) {
@@ -3352,13 +3352,13 @@ static inline int dly_twin_ready(const dly_inst_t *D, int inst) {
     return ext_itcm_ready() && own[0] && own[1] && D->len == DELAY_SDRAM_SAMPLES;
 }
 
-EXT_ITCM static void twin_cut(const eq_biquad_t *f, float z[2][2], float x[2][DSP_BLOCK_SIZE]) {
+EXT_ITCM static void twin_cut(const eq_biquad_t *f, float z[2][2], float x[2][DSP_MAX_BLOCK_SIZE]) {
     for (int c = 0; f->active && c < 2; c++) {
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) x[c][i] = wet_bq_step(f, z[c], x[c][i]);
     }
 }
 
-EXT_ITCM __attribute__((optimize("Os"))) static void dly_twin_trails(dly_inst_t *D, int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE],
+EXT_ITCM __attribute__((optimize("Os"))) static void dly_twin_trails(dly_inst_t *D, int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE],
                                      const fx_run_t *b, int input_en) {
     fxs_t *const *own = g_twin_sdram[inst & (FX_TIME_INSTANCES - 1)];
     twin_line_t one = { own[0], own[1], TWIN_LINE, 0u, 0u }, two = { D->buf_l, D->buf_r, D->len, D->wr, D->heard };
@@ -3376,7 +3376,7 @@ EXT_ITCM __attribute__((optimize("Os"))) static void dly_twin_trails(dly_inst_t 
     const float fb0 = D->fb_slew, fb1 = fb0 + pace * (b->k[1] * (0.96f / 127.0f) - fb0);
     float mix = D->mix_slew, ins = D->in_slew, in_pk = 0.0f, wet_pk = 0.0f;
     const float dmix = pace * (fx_time_mix_tgt(b->k[2], 1.0f) - mix) * (1.0f / (float)DSP_BLOCK_SIZE);
-    float in_l[DSP_BLOCK_SIZE], in_r[DSP_BLOCK_SIZE];
+    float in_l[DSP_MAX_BLOCK_SIZE], in_r[DSP_MAX_BLOCK_SIZE];
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         mix    += dmix;
         duck_g += duck_step;
@@ -3411,7 +3411,7 @@ EXT_ITCM __attribute__((optimize("Os"))) static void dly_twin_trails(dly_inst_t 
 }
 
 /* The eight types that play on one line */
-static inline DSP_ALWAYS_INLINE void dly_line_trails(dly_inst_t *D, const mtap_rt_t *M, uint8_t mode, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE],
+static inline DSP_ALWAYS_INLINE void dly_line_trails(dly_inst_t *D, const mtap_rt_t *M, uint8_t mode, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE],
                                                      const fx_run_t *b, int input_en) {
     float cut = D->cut;
     const float dcut = D->dcut;
@@ -3771,7 +3771,7 @@ COLD_TEXT __attribute__((optimize("Os"))) static void dly_turn_line(dly_inst_t *
 }
 
 __attribute__((section(".itcm"), optimize("O2", "fast-math")))
-void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int input_en) {
+void fx_process_delay_trails(int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int input_en) {
     dly_inst_t *D = &g_dly[inst & (FX_TIME_INSTANCES - 1)];
     if (D->clear_req) dly_clear_inst(D);
     if (D->len < DLY_MARGIN || !D->buf_l || !D->buf_r) return; /* owns no part of the delay line right now */
@@ -3801,7 +3801,7 @@ void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOC
     if (D->turning) dly_turn_line(D, inst, out0);
 }
 
-void fx_process_delay(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+void fx_process_delay(int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
     fx_process_delay_trails(inst, l, r, b, 1);
 }
 
@@ -3933,7 +3933,7 @@ static inline void rev_mix_params(float k2, int input_en, float *mix_tgt, float 
  * Low / High Cuts, adding it to the dry signal (with slewed dry cut), and keeping track of whether
  * a tail still rings. */
 __attribute__((section(".itcm"), noinline, optimize("Os")))
-static void rev_finish(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], float wbl[DSP_BLOCK_SIZE], float wbr[DSP_BLOCK_SIZE],
+static void rev_finish(rev_inst_t *R, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], float wbl[DSP_MAX_BLOCK_SIZE], float wbr[DSP_MAX_BLOCK_SIZE],
                        float in_pk, int input_en, float dry_cut_tgt) {
     const eq_biquad_t rlo = R->lo;
     const eq_biquad_t rhi = R->hi;
@@ -3982,10 +3982,10 @@ static void rev_finish(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK
  * fx_plate.c in this reverb's memory. p0 Decay, p1 Damping, p2 Mix, p3 Width (Shimmer Plate:
  * Shimmer, the amount pitch-shifted, at full width; its interval is the preset's reverb extras).
  * Runs from ITCM via the cold blob. */
-EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b,
+EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b,
                                      int input_en, int kind) {
     const int shimmer = (kind == PLATE_SHIMMER);
-    float in[DSP_BLOCK_SIZE], wl[DSP_BLOCK_SIZE], wr[DSP_BLOCK_SIZE];
+    float in[DSP_MAX_BLOCK_SIZE], wl[DSP_MAX_BLOCK_SIZE], wr[DSP_MAX_BLOCK_SIZE];
     float in_pk = 0.0f;
     float ins = R->in_slew;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -4017,8 +4017,8 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[DSP_BLOCK_SIZE], flo
 }
 
 static inline __attribute__((always_inline)) void rev_clear_dry_step(rev_inst_t *R,
-                                                                       float l[DSP_BLOCK_SIZE],
-                                                                       float r[DSP_BLOCK_SIZE],
+                                                                       float l[DSP_MAX_BLOCK_SIZE],
+                                                                       float r[DSP_MAX_BLOCK_SIZE],
                                                                        const fx_run_t *b,
                                                                        int input_en) {
     float mix_tgt, dry_cut_tgt;
@@ -4040,7 +4040,7 @@ static inline __attribute__((always_inline)) void rev_clear_dry_step(rev_inst_t 
 }
 
 __attribute__((section(".itcm"), optimize("Os")))
-void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int input_en) {
+void fx_process_reverb_trails(int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int input_en) {
     rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
     if (R->clear_req) rev_begin_clear(R, (R->pl.mode != 0u) ? 1 : 0);
     if (rev_clear_step(R)) { rev_clear_dry_step(R, l, r, b, input_en); return; }
@@ -4096,7 +4096,7 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
             R->last_mode = 2u;
         }
         R->tank_dirty = 1u;
-        float in[DSP_BLOCK_SIZE], wl[DSP_BLOCK_SIZE], wr[DSP_BLOCK_SIZE];
+        float in[DSP_MAX_BLOCK_SIZE], wl[DSP_MAX_BLOCK_SIZE], wr[DSP_MAX_BLOCK_SIZE];
         float in_pk = 0.0f;
         float ins = R->in_slew;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -4180,7 +4180,7 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
     uint32_t swr = R->shim_wr;
     float slp = R->shim_lp, sdx = R->shim_dc_x, sdy = R->shim_dc_y;
     float in_pk = 0.0f;
-    float wbl[DSP_BLOCK_SIZE], wbr[DSP_BLOCK_SIZE];
+    float wbl[DSP_MAX_BLOCK_SIZE], wbr[DSP_MAX_BLOCK_SIZE];
     float ins = R->in_slew;
 
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
@@ -4241,4 +4241,21 @@ void fx_process_reverb_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLO
     R->shim_wr = swr;
     R->shim_lp = slp; R->shim_dc_x = sdx; R->shim_dc_y = sdy;
     rev_finish(R, l, r, wbl, wbr, in_pk, input_en, dry_cut_tgt);
+}
+
+COLD_TEXT void fx_on_audio_mode_change(void) {
+#if DSP_HAS_SMALL_BLOCK
+    g_harm_job.owner = 0;
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        g_pitch[k].harm_tick    = (uint8_t)((uint32_t)k * (4u * DSP_BLK_PER_MS));
+        g_pitch[k].harm_pending = 0u;
+    }
+#endif
+    for (int k = 0; k < FX_TIME_INSTANCES; k++) {
+        g_dly[k].drain_blocks = 0u;
+        g_dly[k].trails_age   = 0u;
+        g_dly[k].twin.on      = 0u;
+        g_rev[k].drain_blocks = 0u;
+        g_rev[k].trails_age   = 0u;
+    }
 }

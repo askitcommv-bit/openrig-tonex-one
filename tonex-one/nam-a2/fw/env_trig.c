@@ -45,7 +45,7 @@ COLD_TEXT void env_trig_reset(void) {
     g_meter_hold = 0u;
 }
 
-COLD_TEXT void env_trig_process_block(const env_trig_cfg_t *cfg, const float key[DSP_BLOCK_SIZE], env_trig_out_t *out) {
+COLD_TEXT void env_trig_process_block(const env_trig_cfg_t *cfg, const float key[DSP_MAX_BLOCK_SIZE], env_trig_out_t *out) {
     if (!out) return;
     out->mod_val_f = 0.0f;
     out->mod_cc = 0u;

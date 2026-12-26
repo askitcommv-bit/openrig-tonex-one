@@ -94,8 +94,8 @@ COLD_TEXT void spring_reset(spring_state_t *s, float *mem) {
 #define SP_DRIP_A1 (-1.7657048325f)
 #define SP_DRIP_A2   0.8565719305f
 
-EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_BLOCK_SIZE],
-                           float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE],
+EXT_ITCM void spring_block(spring_state_t *s, float *mem, const float in[DSP_MAX_BLOCK_SIZE],
+                           float out_l[DSP_MAX_BLOCK_SIZE], float out_r[DSP_MAX_BLOCK_SIZE],
                            float decay_n, float tone_n, float dwell_n,
                            uint8_t mod_cc, uint8_t drip_cc) {
     if (!s || !mem) return;

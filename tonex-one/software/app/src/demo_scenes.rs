@@ -886,14 +886,26 @@ pub fn maintain(tonex: &mut TonexManager) {
             tonex.cpu_pct = 94;
             tonex.cpu_warn_popup = true;
         }
-        // The OUT card's USB audio row: a live pedal's own report wins; without one, 24-bit.
-        "fx-output" if tonex.usb_audio.is_none() && tonex.demo_connected => {
-            tonex.usb_audio = Some(pod_midi::tonex::UsbAudioReport {
-                mode: pod_midi::tonex::UsbAudioMode::Uac2,
-                link: pod_midi::tonex::UsbLink::Uac2,
-                uac2_possible: true,
-                stats: Default::default(),
-            });
+        // The OUT card's USB audio and DSP audio mode rows: a live pedal's own report wins.
+        "fx-output" if tonex.demo_connected => {
+            if tonex.usb_audio.is_none() {
+                tonex.usb_audio = Some(pod_midi::tonex::UsbAudioReport {
+                    mode: pod_midi::tonex::UsbAudioMode::Uac2,
+                    link: pod_midi::tonex::UsbLink::Uac2,
+                    uac2_possible: true,
+                    stats: Default::default(),
+                });
+            }
+            if tonex.audio_mode.is_none() {
+                tonex.audio_mode = Some(pod_midi::tonex::DspAudioModeReport {
+                    mode: pod_midi::tonex::DspAudioMode::LowLatency,
+                    block_size: 12,
+                    codec_osr: 4,
+                    tx_target_frames: 48,
+                    supported_mask: 0x03,
+                    saved: None,
+                });
+            }
         }
         "tuner" => {
             tonex.tuner_active = true;
