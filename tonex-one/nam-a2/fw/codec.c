@@ -564,7 +564,11 @@ int codec_init(void) {
 
     int ok = 1;
     ok &= i2c_write_reg(0x10, 0x00, 0x00); /* RSTN=0, standby during setup */
-    ok &= i2c_write_reg(0x10, 0x01, 0xAC); /* TDM128 I2S compatible, 32-bit slot, BCKP=0 */
+#if CODEC_OSR == 4u
+    ok &= i2c_write_reg(0x10, 0x01, 0xAD); /* TDM128 I2S compatible, 32-bit slot, BCKP=0, SDOPH=1 (BICK > 12.288 MHz, #175) */
+#else
+    ok &= i2c_write_reg(0x10, 0x01, 0xAC); /* TDM128 I2S compatible, 32-bit slot, BCKP=0, SDOPH=0 */
+#endif
     ok &= i2c_write_reg(0x10, 0x02, 0x1C); /* SLOT=1, 32-bit DAC, 24-bit ADC */
 #if CODEC_OSR == 4u
     ok &= i2c_write_reg(0x10, 0x03, 0x04); /* FS[2:0]=100: 128fs @ 192 kHz */

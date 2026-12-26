@@ -2,6 +2,14 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.5] - 2026-12-26
+
+Test build with firmware **v1.4.20**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **AK4619VN `SDOPH=1` timing margin at 192 kHz TDM128 (`#175`):** Set AK4619VN register `0x01` to `0xAD` (`SDOPH=1`) when `CODEC_OSR == 4u` (`24.576 MHz` BICK > `12.288 MHz`), keeping `0xAC` at 96/48 kHz, restoring full SDOUT setup margin with zero bit shift on ToneX One and TONEX ONE+ (`ik129` uses PCM186x/PCM1789 and is unaffected). Reported by `@Dezmond2`; datasheet and live hardware verified by `@AgenticElemental`.
+- **Bundled firmware version constant (`tonex-sdp`):** Updated `BUNDLED_FW_VER` / `BUNDLED_FW_VERSION` to `(1, 4, 20)` / `"v1.4.20"` (was left at `v1.4.18` in `v1.6.3-rc.4`, which blocked Step 3 Install to Flash / Restore Stock and update prompts after RAM-booting the newer firmware).
+
 ## [v1.6.3-rc.4] - 2026-12-26
 
 Test build with firmware **v1.4.19**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
