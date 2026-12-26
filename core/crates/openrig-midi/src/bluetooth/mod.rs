@@ -81,6 +81,24 @@ pub const MIDI_SERVICE_UUID: &str = "03b80e5a-ede8-4b33-a751-6ce34ec4c700";
 /// The BLE-MIDI I/O characteristic UUID.
 pub const MIDI_IO_UUID: &str = "7772e5db-3868-4112-a1a9-f2669d106bf3";
 
+/// Device-specific raw byte-stream GATT profile for hardware bridging raw MIDI/SysEx bytes over
+/// a custom GATT service rather than standard BLE-MIDI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawGattProfile {
+    /// 128-bit GATT service UUID.
+    pub service_uuid: u128,
+    /// 128-bit GATT write characteristic UUID (host -> device).
+    pub write_uuid: u128,
+    /// 128-bit GATT notify characteristic UUID (device -> host).
+    pub notify_uuid: u128,
+    /// Case-sensitive substring that must appear in the advertised local name.
+    pub adv_name_contains: String,
+    /// Case-sensitive substring that must appear in the uncached GAP Device Name (`0x2A00`).
+    pub gap_name_contains: String,
+    /// Error returned when the uncached GAP Device Name does not match `gap_name_contains`.
+    pub incompatible_fw_error: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothConfig {
     /// JSON file of remembered controllers (written by the worker, only when it changes). `None`:
@@ -92,11 +110,19 @@ pub struct BluetoothConfig {
     pub scan_time: Duration,
     /// Ask the OS for a short connection interval (MIDI timing) where it allows one (Windows 11).
     pub low_latency: bool,
+    /// Optional raw byte-stream GATT profiles discovered alongside standard BLE-MIDI devices.
+    pub raw_gatt_profiles: Vec<RawGattProfile>,
 }
 
 impl Default for BluetoothConfig {
     fn default() -> Self {
-        BluetoothConfig { store: None, auto_connect: true, scan_time: Duration::from_secs(20), low_latency: true }
+        BluetoothConfig {
+            store: None,
+            auto_connect: true,
+            scan_time: Duration::from_secs(20),
+            low_latency: true,
+            raw_gatt_profiles: Vec::new(),
+        }
     }
 }
 
@@ -250,7 +276,8 @@ impl Bluetooth {
     /// Starts the worker (loads the remembered controllers and connects the enabled ones). Returns
     /// at once.
     pub fn start(config: BluetoothConfig, waker: Waker) -> Bluetooth {
-        Self::start_with(config, waker, platform::make)
+        let profiles = config.raw_gatt_profiles.clone();
+        Self::start_with(config, waker, move |tx| platform::make(tx, profiles))
     }
 
     pub(crate) fn start_with(config: BluetoothConfig, waker: Waker, make: impl FnOnce(PlatformTx) -> Box<dyn Platform> + Send + 'static) -> Bluetooth {

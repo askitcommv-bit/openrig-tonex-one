@@ -676,7 +676,7 @@ pub fn read_legacy(
 /// one: an image or backup for the ToneX One must never land on a TONEX Pedal, or the other way
 /// round. Firmware without the board bytes is a ToneX One (every release before v1.3.74).
 fn confirm_board(dev: &mut TonexMidi, want: Board, cancel: &AtomicBool) -> Result<(), String> {
-    if matches!(want, Board::Other(_) | Board::ToneXOnePlus) {
+    if matches!(want, Board::Other(_)) {
         return Err("This OpenRig carries no firmware for that pedal. Nothing was written.".into());
     }
     for _ in 0..3 {
@@ -1159,21 +1159,43 @@ pub fn pending_backup_notes(bin_path: &Path) -> Option<Vec<String>> {
     Some(text.lines().filter_map(|l| l.strip_prefix("#   ")).map(str::to_string).collect())
 }
 
-/// The newest backup in `backups_dir` waiting for the user's OK.
+/// The newest backup in `backups_dir` waiting for the user's OK (ToneX One).
 pub fn find_pending_backup(backups_dir: &Path) -> Option<PathBuf> {
+    find_pending_backup_for(backups_dir, Board::ToneXOne)
+}
+
+/// The newest backup of `board` in `backups_dir` waiting for the user's OK.
+pub fn find_pending_backup_for(backups_dir: &Path, board: Board) -> Option<PathBuf> {
+    let device_tag = format!("# Device: {} (MIMXRT1061)", board.usb_name());
     std::fs::read_dir(backups_dir)
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "bin") && pending_backup_notes(p).is_some())
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "bin")
+                && std::fs::read_to_string(p.with_extension("sha256"))
+                    .is_ok_and(|t| t.contains(AWAITING_OK) && t.contains(&device_tag))
+        })
         .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
 }
 
-/// The user keeps a backup that was waiting for their OK: from now on Restore uses it, the weak
-/// bits as saved (each the value most of the pedal's reads gave).
+/// The user keeps a ToneX One backup that was waiting for their OK.
 pub fn keep_backup(bin_path: &Path) -> Result<(), String> {
+    keep_backup_for(bin_path, Board::ToneXOne)
+}
+
+/// The user keeps a backup of `board` that was waiting for their OK: from now on Restore uses it,
+/// the weak bits as saved (each the value most of the pedal's reads gave).
+pub fn keep_backup_for(bin_path: &Path, board: Board) -> Result<(), String> {
     let sha_path = bin_path.with_extension("sha256");
     let text = std::fs::read_to_string(&sha_path).map_err(|e| format!("Couldn't read {}: {e}", sha_path.display()))?;
+    let device_tag = format!("# Device: {} (MIMXRT1061)", board.usb_name());
+    if !text.contains(&device_tag) {
+        return Err(format!(
+            "The .sha256 file was not created by OpenRig's verified {} backup - refused.",
+            board.usb_name()
+        ));
+    }
     if !text.contains(AWAITING_OK) {
         return Ok(());
     }
@@ -1186,7 +1208,7 @@ pub fn keep_backup(bin_path: &Path) -> Result<(), String> {
     std::fs::write(&tmp, kept)
         .and_then(|_| std::fs::rename(&tmp, &sha_path))
         .map_err(|e| format!("Couldn't update {}: {e}", sha_path.display()))?;
-    validate_stock_backup_file(bin_path).map(|_| ())
+    validate_stock_backup_file_for(bin_path, board).map(|_| ())
 }
 
 /// Deletes a backup that was waiting for the user's OK (never a kept one).

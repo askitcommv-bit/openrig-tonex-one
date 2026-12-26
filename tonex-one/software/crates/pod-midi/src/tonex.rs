@@ -67,9 +67,9 @@ impl Board {
     pub const fn can_install(self, board_build: u8) -> bool {
         match self {
             // A ToneX One test build (the hardware check, pedal.8) is for RAM only.
-            Board::ToneXOne => board_build == 0,
+            Board::ToneXOne | Board::ToneXOnePlus => board_build == 0,
             Board::ToneXPedal => board_build == 0 || board_build >= 6,
-            Board::ToneXOnePlus | Board::Other(_) => false,
+            Board::Other(_) => false,
         }
     }
 
@@ -87,9 +87,9 @@ impl Board {
 
     pub const fn can_back_up(self, board_build: u8) -> bool {
         match self {
-            Board::ToneXOne => true,
+            Board::ToneXOne | Board::ToneXOnePlus => true,
             Board::ToneXPedal => board_build == 0 || board_build >= 2,
-            Board::ToneXOnePlus | Board::Other(_) => false,
+            Board::Other(_) => false,
         }
     }
 
@@ -101,6 +101,20 @@ impl Board {
             Board::ToneXOnePlus => "tonex_one_plus",
             Board::Other(_) => "tonex",
         }
+    }
+}
+
+/// Returns the raw byte-stream GATT profile for OpenRig firmware running on TONEX ONE+
+/// (`CYBT-343026-01`, stock IK BLE bridge). Case-sensitive `"ToneX One+"` matching ensures
+/// stock `"TONEX ONE+"` firmware is rejected cleanly.
+pub fn tonex_one_plus_raw_gatt_profile() -> openrig_midi::bluetooth::RawGattProfile {
+    openrig_midi::bluetooth::RawGattProfile {
+        service_uuid: 0x19438AC1_3F08_4E1A_86B8_8B4E9B6D0DB5,
+        write_uuid: 0x9A47E9D3_9059_4A42_8B00_CFBACB7DA421,
+        notify_uuid: 0x7C600189_2966_4519_AE4B_CEC7D308B5B3,
+        adv_name_contains: "ToneX One+".into(),
+        gap_name_contains: "ToneX One+".into(),
+        incompatible_fw_error: "not running OpenRig firmware (stock TONEX ONE+ detected)".into(),
     }
 }
 
@@ -275,6 +289,10 @@ pub const FXCAT_DRIVE: u8 = 3;
 pub const FXCAT_EQ: u8 = 4;
 pub const FXCAT_FILTER: u8 = 5;
 pub const FXCAT_MOD: u8 = 6;
+/// Mod 1 sub-models 5..7: stereo expanding blocks (per-slot SDRAM in fx_v16).
+pub const FXMOD_MODERN_STEREO: u8 = 5;
+pub const FXMOD_CLASSIC_STEREO: u8 = 6;
+pub const FXMOD_STEREO_EXPANDER: u8 = 7;
 pub const FXCAT_MOD2: u8 = 7;
 /// Mod 2 sub-model 6: Pattern Slicer (FW v1.4.0 / app v1.6.0).
 pub const FXMOD2_SLICER: u8 = 6;
@@ -306,6 +324,7 @@ pub const FXEXT_LOFI_DELAY: u8 = 3;
 pub const FXEXT_LOFI_REVERB: u8 = 4;
 pub const FXEXT_RESONATOR: u8 = 5;
 pub const FXEXT_FB_LOOPER: u8 = 6;
+pub const FXEXT_DOUBLER: u8 = 7;
 pub const FX_MODEL_DYNEQ: u8 = (FXCAT_EXT << 3) | FXEXT_DYNEQ;
 /// The Twin Echo's model byte, in every slot. A category has room for eight types and the Delay's
 /// eight are taken, so its ninth goes by a number no Gate uses (fw fx.h). Only [`fx_type_parts`]
@@ -381,14 +400,68 @@ pub const fn fx_slot_index(blk: usize) -> Option<usize> {
     }
 }
 
-/// How many copies of an effect type one preset can hold, when limited: Delay, Reverb, Pitch and
-/// Mod 1 keep their own memory on the pedal, two of each (Firmware v1.3.3; before it, one Delay,
-/// Reverb and Pitch). The others any number.
+/// How many copies of an effect type one preset can hold, when limited: Delay, Reverb and Pitch
+/// keep their own memory on the pedal, two of each (Firmware v1.3.3; before it, one Delay, Reverb
+/// and Pitch). Mod 1 Chorus/Flanger/Vibrato (subs 0..4) also share a 2-ring pool
+/// ([`mod1_uses_pool`] / [`MOD1_POOL_LIMIT`]), while subs 5..7 use per-slot SDRAM with no limit.
 pub const fn fx_category_limit(cat_block: usize) -> Option<usize> {
     match cat_block {
-        FX_DELAY | FX_REVERB | FX_PITCH | FX_MOD => Some(2),
+        FX_DELAY | FX_REVERB | FX_PITCH => Some(2),
         _ => None,
     }
+}
+
+/// Mod 1 sub-models 0..4 (Chorus, Tri-Chorus, Flanger, Jet, Vibrato) share a 2-ring pool;
+/// sub-models 5..7 (Modern Stereo Widener, Classic Haas Widener, Stereo Expander) use per-slot SDRAM.
+pub const MOD1_POOL_LIMIT: usize = 2;
+
+#[inline]
+pub const fn mod1_uses_pool(sub: u8) -> bool {
+    (sub & 7) < FXMOD_MODERN_STEREO
+}
+
+/// Exact-midpoint 0..1 curve (`64 -> 0.5`) shared by Modern/Classic Stereo Widener knobs.
+pub fn stereo_unit_cc(cc: u8) -> f32 {
+    let v = cc & 0x7F;
+    if v <= 64 {
+        v as f32 * (0.5 / 64.0)
+    } else {
+        0.5 + (v - 64) as f32 * (0.5 / 63.0)
+    }
+}
+
+/// Stereo widener delay in ms (`modern`: 2.00..20.00 ms, `classic`: 0.00..20.00 ms).
+pub fn stereo_delay_ms(modern: bool, cc: u8) -> f32 {
+    let u = stereo_unit_cc(cc);
+    if modern { 2.0 + 18.0 * u } else { 20.0 * u }
+}
+
+/// Modern Stereo Widener High Cut frequency in Hz (`20.0 kHz -> 2.00 kHz`).
+pub fn stereo_hicut_hz(cc: u8) -> f32 {
+    let hi = stereo_unit_cc(cc).clamp(0.0, 1.0).sqrt();
+    2000.0 + 18_000.0 * (1.0 - hi)
+}
+
+/// Stereo Expander Width (`0..300%`, anchored at 0/21/42/85/127 -> 0/50/100/200/300%).
+pub fn stereo_expander_width_pct(cc: u8) -> f32 {
+    let v = cc & 0x7F;
+    if v <= 42 {
+        v as f32 * (100.0 / 42.0)
+    } else if v <= 85 {
+        100.0 + (v - 42) as f32 * (100.0 / 43.0)
+    } else {
+        200.0 + (v - 85) as f32 * (100.0 / 42.0)
+    }
+}
+
+/// Attack Doubler Spread (`3.00..20.00 ms`).
+pub fn doubler_spread_ms(cc: u8) -> f32 {
+    3.0 + (cc & 0x7F) as f32 * (17.0 / 127.0)
+}
+
+/// Attack Doubler Doubled Level (`-12.0..+6.0 dB`).
+pub fn doubler_level_db(cc: u8) -> f32 {
+    -12.0 + (cc & 0x7F) as f32 * (18.0 / 127.0)
 }
 
 /// Rotary Speaker (Mod 2 model 5) needs one of two buffers: at most two per preset.
@@ -651,6 +724,7 @@ pub const fn ext_circuit_defaults(sub: u8) -> [u8; 4] {
         FXEXT_LOFI_REVERB => [72, 52, 48, 56],
         FXEXT_RESONATOR => [80, 48, 64, 56],
         FXEXT_FB_LOOPER => [76, 48, 64, 52],
+        FXEXT_DOUBLER => [22, 94, 0, 0],
         _ => [64, 64, 64, 64],
     }
 }
@@ -661,6 +735,26 @@ pub const PITCH_GLIDE: u8 = 7;
 /// Pitch Glide's knobs: +12 st, 150 ms rise, 300 ms fall, 100 % glide (no dry).
 pub const PITCH_GLIDE_DEFAULTS: [u8; 4] = [95, 34, 49, 127];
 
+/// Mod 1 circuit groups: Chorus/Flanger/Vibrato (0..4), Modern Stereo Widener (5),
+/// Classic Haas Widener (6), Stereo Expander (7).
+const fn mod1_circuit(sub: u8) -> u8 {
+    match sub {
+        FXMOD_MODERN_STEREO => 1,
+        FXMOD_CLASSIC_STEREO => 2,
+        FXMOD_STEREO_EXPANDER => 3,
+        _ => 0,
+    }
+}
+
+pub const fn mod1_circuit_defaults(sub: u8) -> [u8; 4] {
+    match sub {
+        FXMOD_MODERN_STEREO => [127, 64, 64, 64],
+        FXMOD_CLASSIC_STEREO => [64, 42, 64, 64],
+        FXMOD_STEREO_EXPANDER => [85, 0, 0, 0],
+        _ => default_fx_params_for_category(FX_MOD).1,
+    }
+}
+
 /// Mod 2 Pattern Slicer defaults: Rate, Depth, Mix, Pattern.
 pub const MOD2_SLICER_DEFAULTS: [u8; 4] = [44, 100, 127, 0];
 
@@ -670,6 +764,7 @@ pub const fn circuit_switch_defaults(eff_blk: usize, prev_sub: u8, sub: u8) -> O
     match eff_blk {
         FX_DRIVE2 if drive2_circuit(prev_sub) != drive2_circuit(sub) => Some(drive2_circuit_defaults(sub)),
         FX_FREEZE if freeze_circuit(prev_sub) != freeze_circuit(sub) => Some(freeze_circuit_defaults(sub)),
+        FX_MOD if mod1_circuit(prev_sub) != mod1_circuit(sub) => Some(mod1_circuit_defaults(sub)),
         FX_MOD2 if (prev_sub == FXMOD2_SLICER) != (sub == FXMOD2_SLICER) => {
             Some(if sub == FXMOD2_SLICER { MOD2_SLICER_DEFAULTS } else { default_fx_params_for_category(FX_MOD2).1 })
         }
@@ -2478,6 +2573,8 @@ pub const DLY_KILL_DRY_OFF: u8 = 1;
 pub const DLY_KILL_DRY_ON: u8 = 2;
 /// First firmware with per-block Delay Kill Dry (#90) and Spring Reverb Drip (#76).
 pub const V148_FW: (u8, u8, u8) = (1, 4, 8);
+/// First firmware with Stereo Expanders (Mod 1 subs 5..7) and Attack Doubler (Extended FX sub 7).
+pub const STEREO_EXPANDERS_FW: (u8, u8, u8) = (1, 4, 18);
 /// First firmware with [`CC_PEDAL_LOCK`].
 pub const PEDAL_LOCK_FW: (u8, u8, u8) = (1, 3, 70);
 /// First firmware whose codec diagnostic ends with its board check ([`TonexEvent::BoardCheck`]).
@@ -3295,6 +3392,8 @@ struct TxMsg {
     pace_us: u32,
     /// A flow-control barrier: after sending, the TX thread waits for the pedal to echo this token.
     barrier: Option<u8>,
+    /// Included in `AsyncMidiOut::queued` (false for input-side `Redeclare` messages).
+    counted: bool,
 }
 
 /// What a message sets, when a later message setting the same thing makes it pointless: a CC
@@ -3403,7 +3502,7 @@ impl Redeclare {
         let Some(tx) = guard.as_ref() else { return false };
         self.last_ms.store(now, Ordering::Relaxed);
         for m in &self.opening {
-            let _ = tx.try_send(TxMsg { bytes: m.clone(), pace_us: 0, barrier: None });
+            let _ = tx.try_send(TxMsg { bytes: m.clone(), pace_us: 0, barrier: None, counted: false });
         }
         true
     }
@@ -3589,8 +3688,11 @@ impl AsyncMidiOut {
                     }
                     i += 1;
                 }
-                // The whole batch is out (coalesced ones included).
-                queued_bg.fetch_sub(pending.len(), Ordering::Relaxed);
+                // The whole batch is out (coalesced ones included); skip uncounted Redeclare frames.
+                let counted = pending.iter().filter(|m| m.counted).count();
+                if counted > 0 {
+                    queued_bg.fetch_sub(counted, Ordering::Relaxed);
+                }
             }
         });
 
@@ -3604,7 +3706,9 @@ impl AsyncMidiOut {
         let started = self.in_flight_ms.load(Ordering::Relaxed);
         if started != 0 {
             let now = self.epoch.elapsed().as_millis() as u64;
-            if now.saturating_sub(started) > 1500 {
+            // Align above RawMidi BLE write_paced() (3000 ms per chunk in windows.rs) so slow
+            // low-MTU BLE transfers do not false-trip stall disconnects at 1500 ms.
+            if now.saturating_sub(started) > 3500 {
                 self.dead.store(true, Ordering::Relaxed);
                 return true;
             }
@@ -3620,14 +3724,14 @@ impl AsyncMidiOut {
     /// Enqueues a MIDI/SysEx message with mandatory post-send pacing executed ON the TX worker
     /// thread so multi-chunk SysEx uploads (NAM, IR, QSPI flash sectors) never overrun USB-MIDI RX.
     fn send_paced(&mut self, bytes: &[u8], pace_us: u32) -> Result<()> {
-        self.enqueue(TxMsg { bytes: bytes.to_vec(), pace_us, barrier: None })
+        self.enqueue(TxMsg { bytes: bytes.to_vec(), pace_us, barrier: None, counted: true })
     }
 
     /// Holds everything queued after it until the pedal has handled everything queued before it,
     /// so a busy pedal (dual NAM, a capture commit) can never lose chunks of an upload.
     fn barrier(&mut self) -> Result<()> {
         let token = self.next_token;
-        self.enqueue(TxMsg { bytes: vec![0xF0, 0x7D, 0x4E, 0x32, 0x36, 5, token, 0xF7], pace_us: 0, barrier: Some(token) })?;
+        self.enqueue(TxMsg { bytes: vec![0xF0, 0x7D, 0x4E, 0x32, 0x36, 5, token, 0xF7], pace_us: 0, barrier: Some(token), counted: true })?;
         self.next_token = if token == 127 { BARRIER_TOKEN_FIRST } else { token + 1 };
         Ok(())
     }
@@ -6336,8 +6440,17 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                 }
             }
             0x2E if bytes.len() >= 9 && bytes[5] == 0x10 => {
-                let end = bytes.len() - usize::from(*bytes.last().unwrap_or(&0) == 0xF7);
+                if bytes.last() != Some(&0xF7) {
+                    return None;
+                }
+                let end = bytes.len() - 1;
+                if (end - 8) % 8 == 1 {
+                    return None;
+                }
                 let raw = unpack_7bit(&bytes[8..end]);
+                if raw.len() % 4 != 0 {
+                    return None;
+                }
                 let crcs = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
                 return Some(TonexEvent::FlashCheckCrcs { part: bytes[6], parts: bytes[7], crcs });
             }
@@ -8156,6 +8269,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_malformed_flash_check_crc_replies() {
+        let mut pkt = vec![0xF0, 0x7D, 0x4E, 0x32, 0x2E, 0x10, 0, 1];
+        pack_7bit_into(&[1, 2, 3, 4], &mut pkt);
+        // Valid with trailing F7.
+        let mut ok = pkt.clone();
+        ok.push(0xF7);
+        assert_eq!(
+            parse_incoming(&ok),
+            Some(TonexEvent::FlashCheckCrcs { part: 0, parts: 1, crcs: vec![0x04030201] })
+        );
+        // Missing closing F7 must be rejected (#172).
+        assert_eq!(parse_incoming(&pkt), None);
+        // Stray 1-byte trailing 7-bit MSB group must be rejected.
+        let mut stray = pkt.clone();
+        stray.push(0);
+        stray.push(0xF7);
+        assert_eq!(parse_incoming(&stray), None);
+        // Partial CRC (< 4 raw bytes / not divisible by 4) must be rejected.
+        let mut partial = vec![0xF0, 0x7D, 0x4E, 0x32, 0x2E, 0x10, 0, 1];
+        pack_7bit_into(&[1, 2, 3], &mut partial);
+        partial.push(0xF7);
+        assert_eq!(parse_incoming(&partial), None);
+    }
+
+    #[test]
     fn pedal_midi_map_holds_the_first_64_pedal_mappings() {
         use crate::map::{Control, MidiMap, Target};
         let mut map = MidiMap::default();
@@ -9054,17 +9192,17 @@ mod tests {
 
         // Rapid unpaced Volume slider drags coalesce to the final value.
         let drags = vec![
-            TxMsg { bytes: vec![0xB0, CC_VOLUME, 10], pace_us: 0, barrier: None },
-            TxMsg { bytes: vec![0xB0, CC_VOLUME, 40], pace_us: 0, barrier: None },
-            TxMsg { bytes: vec![0xB0, CC_VOLUME, 95], pace_us: 0, barrier: None },
+            TxMsg { bytes: vec![0xB0, CC_VOLUME, 10], pace_us: 0, barrier: None, counted: true },
+            TxMsg { bytes: vec![0xB0, CC_VOLUME, 40], pace_us: 0, barrier: None, counted: true },
+            TxMsg { bytes: vec![0xB0, CC_VOLUME, 95], pace_us: 0, barrier: None, counted: true },
         ];
         assert_eq!(send_seq(&drags), vec![vec![0xB0, CC_VOLUME, 95]]);
 
         // Audio Freeze Latch pulse_cc(CC_FREEZE): 0 -> 127 -> 0 with pace_us = 2000 must NEVER coalesce.
         let freeze_pulse = vec![
-            TxMsg { bytes: vec![0xB0, CC_FREEZE, 0], pace_us: 2000, barrier: None },
-            TxMsg { bytes: vec![0xB0, CC_FREEZE, 127], pace_us: 2000, barrier: None },
-            TxMsg { bytes: vec![0xB0, CC_FREEZE, 0], pace_us: 2000, barrier: None },
+            TxMsg { bytes: vec![0xB0, CC_FREEZE, 0], pace_us: 2000, barrier: None, counted: true },
+            TxMsg { bytes: vec![0xB0, CC_FREEZE, 127], pace_us: 2000, barrier: None, counted: true },
+            TxMsg { bytes: vec![0xB0, CC_FREEZE, 0], pace_us: 2000, barrier: None, counted: true },
         ];
         assert_eq!(
             send_seq(&freeze_pulse),
@@ -9100,7 +9238,7 @@ mod tests {
 
     #[test]
     fn sysex_params_slider_drags_coalesce_per_parameter() {
-        let msg = |id: u8, v: u8, pace_us: u32| TxMsg { bytes: set_param_msg(false, id, v), pace_us, barrier: None };
+        let msg = |id: u8, v: u8, pace_us: u32| TxMsg { bytes: set_param_msg(false, id, v), pace_us, barrier: None, counted: true };
         let send_seq = |batch: &[TxMsg]| -> Vec<Vec<u8>> {
             let mut out = Vec::new();
             let mut i = 0;
@@ -9115,7 +9253,7 @@ mod tests {
         assert_eq!(send_seq(&drags), vec![set_param_msg(false, CC_VOLUME, 95), set_param_msg(false, CC_GAIN, 6)]);
         let pulse = [msg(CC_FREEZE, 0, 2000), msg(CC_FREEZE, 127, 2000), msg(CC_FREEZE, 0, 2000)];
         assert_eq!(send_seq(&pulse).len(), 3, "freeze latch edges never merge");
-        let other = [TxMsg { bytes: select_slot_msg(false, 1), pace_us: 0, barrier: None }, TxMsg { bytes: select_slot_msg(false, 2), pace_us: 0, barrier: None }];
+        let other = [TxMsg { bytes: select_slot_msg(false, 1), pace_us: 0, barrier: None, counted: true }, TxMsg { bytes: select_slot_msg(false, 2), pace_us: 0, barrier: None, counted: true }];
         assert_eq!(send_seq(&other).len(), 2, "preset selects are not slider drags");
     }
 
@@ -9240,6 +9378,24 @@ mod session_tests {
         std::thread::sleep(Duration::from_millis(REDECLARE_GAP_MS + 20));
         side.handle(&refused);
         assert_eq!(queue.1.try_iter().count(), 2, "again after the gap");
+    }
+
+    #[test]
+    fn redeclare_does_not_underflow_queued_counter() {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let queue = tx_channel();
+        let shared: SharedTx = Arc::new(Mutex::new(Some(queue.0.clone())));
+        let out = AsyncMidiOut::new(Box::new(Recorder(Arc::clone(&log))), Arc::new(BarrierSignal::new()), queue, None);
+        let r = Redeclare::new(shared, proto::editor_opening("OpenRig test"));
+        assert!(r.on_refused());
+        let sent = wait_for(&log, 2);
+        assert_eq!(sent.len(), 2);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while out.sending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(out.queued.load(Ordering::Relaxed), 0, "uncounted redeclare frames must not underflow queued");
+        assert!(!out.sending());
     }
 
     #[test]

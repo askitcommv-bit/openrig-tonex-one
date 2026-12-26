@@ -47,8 +47,10 @@ const ENTER_LOADER_IK129: [u8; 16] =
 
 /// The ToneX One (1963:00D1) isn't here: its firmware's command hasn't been checked, so it still
 /// enters the loader by its footswitch.
-pub static STOCK_PEDALS: [StockPedal; 1] =
-    [StockPedal { pid: 0x0068, name: "ToneX Pedal", enter_loader: &ENTER_LOADER_IK129 }];
+pub static STOCK_PEDALS: [StockPedal; 2] = [
+    StockPedal { pid: 0x0068, name: "ToneX Pedal", enter_loader: &ENTER_LOADER_IK129 },
+    StockPedal { pid: 0x00EB, name: "ToneX One+", enter_loader: &ENTER_LOADER_IK129 },
+];
 
 /// The first pedal plugged in that runs IK's firmware and has a known switch command. Cheap enough
 /// to poll every second, but call it off the UI thread.

@@ -208,7 +208,7 @@ impl Smoothed {
 }
 
 /// The smoothed levels kept for the panel `id`, moved to now with `feed`.
-pub(crate) fn smoothed(ctx: &egui::Context, id: egui::Id, feed: Option<SpectrumFeed>) -> Smoothed {
+pub fn smoothed(ctx: &egui::Context, id: egui::Id, feed: Option<SpectrumFeed>) -> Smoothed {
     let time = ctx.input(|i| i.time);
     let id = id.with("eq_spectrum");
     let mut s = ctx
@@ -277,7 +277,7 @@ const OUT_LINE: Color32 = Color32::from_rgba_premultiplied(190, 198, 212, 210);
 const SUBSTEPS: usize = 4;
 
 /// The spectrum behind a response graph. `hz_to_x` places a frequency across `rect`.
-pub(crate) fn paint_curves(
+pub fn paint_curves(
     p: &Painter,
     rect: Rect,
     s: &Smoothed,
@@ -367,7 +367,7 @@ pub(crate) fn paint_curves(
 }
 
 /// Level columns behind one graphic fader `track`, for the band `lo_hz..hi_hz`.
-pub(crate) fn paint_columns(
+pub fn paint_columns(
     p: &Painter,
     track: Rect,
     s: &Smoothed,
@@ -405,7 +405,7 @@ pub(crate) fn paint_columns(
 }
 
 /// "Live signal: Off | In | Out | In + Out", right-aligned on its own row. Returns the choice.
-pub(crate) fn show_picker(ui: &mut egui::Ui, live: bool) -> SpectrumShow {
+pub fn show_picker(ui: &mut egui::Ui, live: bool) -> SpectrumShow {
     let mut cur = show(ui.ctx());
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

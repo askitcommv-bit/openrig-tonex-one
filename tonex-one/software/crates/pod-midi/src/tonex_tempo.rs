@@ -12,8 +12,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::tonex::{
-    fx_effective_block, fx_sub_model, FXEXT_LOFI_DELAY, FXMOD2_SLICER, FX_DELAY, FX_DYNEQ, FX_MOD,
-    FX_MOD2, FX_NUM_BLOCKS,
+    fx_effective_block, fx_sub_model, FXEXT_LOFI_DELAY, FXMOD2_SLICER, FXMOD_MODERN_STEREO, FX_DELAY, FX_DYNEQ,
+    FX_MOD, FX_MOD2, FX_NUM_BLOCKS,
 };
 
 /// First firmware that keeps the tempo and counts taps itself.
@@ -272,7 +272,7 @@ pub fn tempo_kind(blk: usize, raw_model: u8) -> Option<(TempoKind, u8)> {
     let sub = fx_sub_model(blk, raw_model);
     let kind = match fx_effective_block(blk, raw_model) {
         FX_DELAY => TempoKind::Delay,
-        FX_MOD => TempoKind::Mod,
+        FX_MOD if sub < FXMOD_MODERN_STEREO => TempoKind::Mod,
         FX_MOD2 => TempoKind::Mod2,
         FX_DYNEQ if sub == FXEXT_LOFI_DELAY => TempoKind::LofiDelay,
         _ => return None,

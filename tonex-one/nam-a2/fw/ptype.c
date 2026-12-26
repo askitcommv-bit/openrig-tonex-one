@@ -365,6 +365,17 @@ COLD_TEXT static uint32_t pt_count_cat(const dsp_state_t *st, uint8_t block, uin
     return n;
 }
 
+COLD_TEXT static uint32_t pt_count_mod1_pool(const dsp_state_t *st, uint8_t block) {
+    uint32_t n = 0u;
+    for (uint8_t b = 0u; b < FX_NUM_BLOCKS; b++) {
+        if (b == block || !pt_assignable(b)) continue;
+        if (fx_effective_cat(b, st->fx[b].model) != FXCAT_MOD) continue;
+        if (fx_sub_model(st->fx[b].model) >= FXMOD_MODERN_STEREO) continue;
+        n++;
+    }
+    return n;
+}
+
 /* Settings shared by every block of a category (the delays' wet cuts, the EQs' cuts and bands...)
  * follow a type only while no other block of that category is in the preset. */
 COLD_TEXT static int pt_owns_shared(const dsp_state_t *st, uint8_t block, uint8_t model) {
@@ -537,9 +548,25 @@ COLD_TEXT int pt_switch_type(uint8_t block, uint8_t model, uint8_t flags, uint8_
     }
     if (assign) {
         const uint8_t cat = fx_effective_cat(block, key_new), was = fx_effective_cat(block, key_old);
-        int limited = cat == FXCAT_DELAY || cat == FXCAT_REVERB || cat == FXCAT_PITCH || cat == FXCAT_MOD;
+        const uint8_t sub_new = (uint8_t)(key_new & 7u);
+        int limited = cat == FXCAT_DELAY || cat == FXCAT_REVERB || cat == FXCAT_PITCH;
         if (limited && was != cat && pt_count_cat(st, block, cat, 0) >= PT_CAT_LIMIT) return PT_LIMIT;
-        if (cat == FXCAT_MOD2 && (key_new & 7u) == PT_ROTARY_SUB && pt_count_cat(st, block, FXCAT_MOD2, 1) >= PT_ROTARY_LIMIT) {
+        if (cat == FXCAT_MOD && sub_new < FXMOD_MODERN_STEREO && pt_count_mod1_pool(st, block) >= PT_CAT_LIMIT) {
+            if (flags & PT_SW_CATEGORY) {
+                model = (fx_default_cat(block) == FXCAT_MOD)
+                    ? (uint8_t)FXMOD_MODERN_STEREO
+                    : (uint8_t)((FXCAT_MOD << 3) | FXMOD_MODERN_STEREO);
+                key_new = pt_key(block, model);
+                if (key_new == key_old) {
+                    if (model != prev) dsp_set_fx_model(block, model);
+                    if (model_out) *model_out = model;
+                    return PT_SAME;
+                }
+            } else {
+                return PT_LIMIT;
+            }
+        }
+        if (cat == FXCAT_MOD2 && sub_new == PT_ROTARY_SUB && pt_count_cat(st, block, FXCAT_MOD2, 1) >= PT_ROTARY_LIMIT) {
             return PT_ROTARY;
         }
         /* Audio Freeze switched to Momentary lets go of a latched drone (as the app did). */

@@ -72,6 +72,17 @@ int  usb_midi_send(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2);
 /* Convenience: send a SysEx buffer (must start with 0xF0 and end with 0xF7) */
 void usb_midi_send_sysex(const uint8_t *data, int len);
 
+/* Route SysEx replies to the originating transport (ALL = broadcast unsolicited updates). */
+#define USB_MIDI_DST_ALL 0u
+#define USB_MIDI_DST_USB 1u
+#define USB_MIDI_DST_BLE 2u
+#ifdef TONEX_ONE_PLUS
+#include "cold.h"
+COLD_TEXT void usb_midi_set_tx_dst(uint8_t dst);
+#else
+static inline void usb_midi_set_tx_dst(uint8_t dst) { (void)dst; }
+#endif
+
 /* Returns 1 when MIDI IN endpoint and TX queue are completely idle (safe for periodic meters) */
 int  usb_midi_tx_idle(void);
 

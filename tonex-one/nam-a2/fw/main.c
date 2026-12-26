@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include "../deps/imxrt.h"
 #include "board.h"
+#include "bt_cybt.h"
 #include "chip_uid.h"
 #include "tempmon.h"
 #include "sdram.h"
@@ -92,6 +93,14 @@ static char     g_ul_name[24];
 static uint8_t  g_ul_slot = 0;
 static uint8_t  g_ul_nam_unit = 0; /* 0 = NAM 1 (Amp), 1 = NAM 2 (Pedal / 2nd Amp) */
 static uint32_t g_ul_bytes_written = 0;
+enum { UL_KIND_NONE = 0, UL_KIND_NAM = 1, UL_KIND_IR_SHORT = 2, UL_KIND_IR_LONG = 3 };
+static uint8_t  g_ul_owner = 0u;
+static uint8_t  g_ul_kind = UL_KIND_NONE;
+static uint8_t  g_ul_corrupt = 0u;
+static uint32_t g_ul_last_tick = 0u;
+#ifdef TONEX_ONE_PLUS
+static uint32_t g_ul_bt_err_gen = 0u;
+#endif
 
 /* Single shared 48-frame audio block buffer for fw_main() and flash_hold_pump_once()
  * (never concurrent; saves 1,536 B of stack across the main loop + flash-hold save path). */
@@ -108,10 +117,12 @@ static uint32_t g_fw_start = 0u;
 static uint32_t g_fw_total = 0u;
 static uint32_t g_fw_done_bytes = 0u;
 
+#ifndef TONEX_ONE_PLUS
 /* Saved FlexSPI1A SD_B1_10/11 mux/pad state to coexist cleanly with AK4619VN bit-banged I2C */
 static uint32_t g_qspi_mux10 = 0u, g_qspi_pad10 = 0u;
 static uint32_t g_qspi_mux11 = 0u, g_qspi_pad11 = 0u;
 static uint8_t  g_qspi_pins_saved = 0u;
+#endif
 
 /* The MIDI map (midi_map.h): the only way a controller reaches the pedal's functions (v1.3.46). */
 
@@ -160,9 +171,94 @@ static inline float cc_to_f(uint8_t v) {
     return (float)(v & 0x7Fu) * (1.0f / 127.0f);
 }
 
-/* The USB host's session (controller_proto.h): its role (none / controller / editor), the streams
- * it subscribed to and the block records it last heard. Ends at a USB reset, unplug or suspend. */
+/* Per-transport protocol session (controller_proto.h): role (none / controller / editor),
+ * subscribed streams, and block shadow. USB and BLE maintain independent sessions on TONEX ONE+
+ * so concurrent links cannot demote or promote each other. */
+#ifdef TONEX_ONE_PLUS
+static proto_session_t g_proto_usb;
+static proto_session_t g_proto_ble;
+static proto_session_t *g_proto_cur = &g_proto_usb;
+#define g_proto (*g_proto_cur)
+static uint8_t  g_sysex_rx_src = USB_MIDI_DST_USB;
+static uint8_t  g_in_sysex_dispatch = 0u;
+
+#define PROTO_EACH_TARGET(body) do { \
+    if (g_in_sysex_dispatch) { \
+        body \
+    } else if (cold_code_ready()) { \
+        g_in_sysex_dispatch = 1u; \
+        if (usb_dev_stats()->configured) { \
+            g_proto_cur = &g_proto_usb; \
+            usb_midi_set_tx_dst(USB_MIDI_DST_USB); \
+            body \
+        } \
+        if (bt_cybt_connected()) { \
+            g_proto_cur = &g_proto_ble; \
+            usb_midi_set_tx_dst(USB_MIDI_DST_BLE); \
+            body \
+        } \
+        g_in_sysex_dispatch = 0u; \
+        g_proto_cur = &g_proto_usb; \
+        usb_midi_set_tx_dst(USB_MIDI_DST_ALL); \
+    } \
+} while (0)
+
+#define METERS_SYSEX_LEN (8u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + (FX_ASSIGNABLE_SLOTS * DYNEQ_BANDS) + 1u)
+
+COLD_TEXT static void send_tuner_sysex(void);
+COLD_TEXT static uint32_t build_meters_sysex(uint8_t *msg);
+COLD_TEXT static void proto_tick_ex(uint32_t now, uint8_t *want_meters);
+
+COLD_TEXT static void proto_watch_and_tick_cold(uint32_t tick_count, int allow_streams) {
+    const usb_stats_t *us = usb_dev_stats();
+    uint32_t ble_up = bt_cybt_connected() ? 1u : 0u;
+    proto_session_watch(&g_proto_usb, us->configured, us->bus_resets + us->suspends);
+    proto_session_watch(&g_proto_ble, ble_up, bt_cybt_disconnect_gen());
+    if (!allow_streams) return;
+    proto_session_t *sessions[2] = { &g_proto_usb, &g_proto_ble };
+    uint8_t dsts[2] = { USB_MIDI_DST_USB, USB_MIDI_DST_BLE };
+    uint32_t ups[2] = { us->configured, ble_up };
+    uint8_t meter_mask = 0u;
+    g_in_sysex_dispatch = 1u;
+    for (int ti = 0; ti < 2; ti++) {
+        if (!ups[ti]) continue;
+        g_proto_cur = sessions[ti];
+        usb_midi_set_tx_dst(dsts[ti]);
+        if (g_proto.role == PROTO_ROLE_EDITOR) {
+            if (usb_midi_tx_idle() && (uint32_t)(tick_count - g_proto.last_rx) < 400u) {
+                if (tuner_state()->active) {
+                    if ((tick_count & 3u) == 0u) send_tuner_sysex();
+                    else if ((tick_count & 3u) == 2u) meter_mask |= dsts[ti];
+                } else if ((tick_count & 3u) == 0u) {
+                    meter_mask |= dsts[ti];
+                }
+            }
+        } else {
+            uint8_t want_m = 0u;
+            proto_tick_ex(tick_count, &want_m);
+            if (want_m) meter_mask |= dsts[ti];
+        }
+    }
+    if (meter_mask != 0u) {
+        uint8_t msg[METERS_SYSEX_LEN];
+        uint32_t n = build_meters_sysex(msg);
+        for (int ti = 0; ti < 2; ti++) {
+            if (meter_mask & dsts[ti]) {
+                g_proto_cur = sessions[ti];
+                usb_midi_set_tx_dst(dsts[ti]);
+                usb_midi_send_sysex(msg, (int)n);
+            }
+        }
+    }
+    g_in_sysex_dispatch = 0u;
+    g_proto_cur = &g_proto_usb;
+    usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
+}
+#else
+#define METERS_SYSEX_LEN (8u + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + (FX_ASSIGNABLE_SLOTS * DYNEQ_BANDS) + 1u)
 static proto_session_t g_proto;
+#define PROTO_EACH_TARGET(body) do { body } while (0)
+#endif
 
 /* A change made on the pedal, for the USB host (param_sysex.h). Before v1.3.46: CC <param> on
  * channel 1. Parameters can move block settings too (Gain, Bass..), so block reports follow. */
@@ -170,7 +266,12 @@ static void send_param_report(uint8_t param, uint8_t val) {
     uint8_t msg[PARAM_REPORT_LEN];
     param_report_sysex(msg, param, val);
     usb_midi_send_sysex(msg, sizeof(msg));
+#ifdef TONEX_ONE_PLUS
+    g_proto_usb.blocks_dirty = 1u;
+    g_proto_ble.blocks_dirty = 1u;
+#else
     g_proto.blocks_dirty = 1u;
+#endif
 }
 
 static int g_ext_slot_override = -1;
@@ -225,7 +326,7 @@ COLD_TEXT static uint8_t peak_to_db7(float pk) {
  *       [v1.3.59+: <block out pk x 14, FX_* index order>] [v1.3.60+: <out lim GR: 0.5 dB/step>]
  *       [v1.3.61+: <dyneq band gain x 4: 64 + 2 dB>, the first enabled Dynamic EQ block]
  *       [v1.3.73+: <dyneq band gain x 4 x 10, per assignable slot in fx_slot_index order>] F7 */
-COLD_TEXT static void send_meters_sysex(void) {
+COLD_TEXT static uint32_t build_meters_sysex(uint8_t *msg) {
     float pk_in = 0.0f, pk_out = 0.0f;
     float c_in[FX_ASSIGNABLE_SLOTS], c_out[FX_ASSIGNABLE_SLOTS];
     float lp[3];
@@ -238,9 +339,13 @@ COLD_TEXT static void send_meters_sysex(void) {
     float lim_min_g = dsp_take_out_lim_min_g();
     dsp_take_dyneq_meters(dq);
     dsp_take_dyneq_block_meters(dqb);
-    uint8_t msg[8 + 3u * FX_ASSIGNABLE_SLOTS + 3u + FX_NUM_BLOCKS + 1u + DYNEQ_BANDS + sizeof(dqb) + 1u] = {
-        0xF0, 0x7D, 0x4E, 0x32, 0x42, peak_to_db7(pk_in), peak_to_db7(pk_out)
-    };
+    msg[0] = 0xF0u;
+    msg[1] = 0x7Du;
+    msg[2] = 0x4Eu;
+    msg[3] = 0x32u;
+    msg[4] = 0x42u;
+    msg[5] = peak_to_db7(pk_in);
+    msg[6] = peak_to_db7(pk_out);
     fx_take_comp_meters(&msg[7], c_in, c_out);
     for (unsigned i = 0; i < FX_ASSIGNABLE_SLOTS; i++) {
         msg[7u + FX_ASSIGNABLE_SLOTS + i]      = peak_to_db7(c_in[i]);
@@ -277,15 +382,22 @@ COLD_TEXT static void send_meters_sysex(void) {
             msg[dyneq_off + i] = 64u;
         }
     }
-    msg[sizeof(msg) - 2u] = (tuner_state()->active && dsp_state()->tuner_mute)
-                          ? 0u : (cold_code_ready() ? (env_trig_take_meter_cc() & 0x7Fu) : 0u);
-    msg[sizeof(msg) - 1u] = 0xF7;
-    usb_midi_send_sysex(msg, sizeof(msg));
+    msg[METERS_SYSEX_LEN - 2u] = (tuner_state()->active && dsp_state()->tuner_mute)
+                               ? 0u : (cold_code_ready() ? (env_trig_take_meter_cc() & 0x7Fu) : 0u);
+    msg[METERS_SYSEX_LEN - 1u] = 0xF7u;
+    return METERS_SYSEX_LEN;
 }
+
+#ifndef TONEX_ONE_PLUS
+COLD_TEXT static void send_meters_sysex(void) {
+    uint8_t msg[METERS_SYSEX_LEN];
+    uint32_t n = build_meters_sysex(msg);
+    usb_midi_send_sysex(msg, (int)n);
+}
+#endif
 
 /* 0x49 TUNER: to the editor, or to a host that subscribed to the tuner (controller_proto.h). */
 COLD_TEXT static void send_tuner_sysex(void) {
-    if (!proto_stream_on(&g_proto, PROTO_STREAM_TUNER)) return;
     const tuner_state_t *ts = tuner_state();
     int c64 = (int)ts->cents + 64;
     if (c64 < 0) c64 = 0;
@@ -298,7 +410,11 @@ COLD_TEXT static void send_tuner_sysex(void) {
         ts->locked & 1u,
         0xF7
     };
-    usb_midi_send_sysex(msg, sizeof(msg));
+    PROTO_EACH_TARGET({
+        if (proto_stream_on(&g_proto, PROTO_STREAM_TUNER)) {
+            usb_midi_send_sysex(msg, sizeof(msg));
+        }
+    });
 }
 
 /* 1 when this firmware was started from flash (it is the installed one), 0 when loaded into RAM. */
@@ -576,11 +692,13 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
 /* The live preset's blocks changed (on the pedal, or as the editor asked): the editor gets the
  * private 0x73 dump; any other host gets BLOCK (0x71) records for what changed (proto_tick). */
 static void send_fx_state_reply(void) {
-    if (g_proto.role != PROTO_ROLE_EDITOR) {
-        g_proto.blocks_dirty = 1u;
-        return;
-    }
-    if (cold_code_ready()) send_fx_state(dsp_state(), 0x73u, 0); /* an editor session implies it */
+    PROTO_EACH_TARGET({
+        if (g_proto.role != PROTO_ROLE_EDITOR) {
+            g_proto.blocks_dirty = 1u;
+        } else if (cold_code_ready()) {
+            send_fx_state(dsp_state(), 0x73u, 0);
+        }
+    });
 }
 
 /* TYPE_MEM (0x1B, v1.3.55): the per-type memory of a slot or of the live preset (`wire` 0x7F), in
@@ -615,8 +733,10 @@ COLD_TEXT static void send_type_mem(uint8_t wire) {
  * the preset's new state and the live per-type memory, other hosts their BLOCK records. */
 COLD_TEXT static void type_switch_notify(int result) {
     if (result != PT_OK && result != PT_SAME) return;
-    send_fx_state_reply();
-    if (result == PT_OK && g_proto.role == PROTO_ROLE_EDITOR) send_type_mem(PT_WIRE_LIVE);
+    PROTO_EACH_TARGET({
+        send_fx_state_reply();
+        if (result == PT_OK && g_proto.role == PROTO_ROLE_EDITOR) send_type_mem(PT_WIRE_LIVE);
+    });
 }
 
 COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int scalars) {
@@ -755,9 +875,11 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
 /* Mix-type settings: a knob on one of these also switches its block on (above ~2%) and off (at 0),
  * the way the built-in ALT Delay / Reverb mix knobs always have. */
 static int fx_param_is_mix(uint8_t blk, uint8_t pidx) {
-    uint8_t cat = fx_effective_cat(blk, dsp_state()->fx[blk].model);
+    uint8_t model = dsp_state()->fx[blk].model;
+    uint8_t cat = fx_effective_cat(blk, model);
     switch (cat) {
-    case FXCAT_MOD: case FXCAT_MOD2: case FXCAT_DELAY: case FXCAT_REVERB: return pidx == 2u;
+    case FXCAT_MOD: return fx_sub_model(model) < FXMOD_MODERN_STEREO && pidx == 2u;
+    case FXCAT_MOD2: case FXCAT_DELAY: case FXCAT_REVERB: return pidx == 2u;
     case FXCAT_ACOUSTIC: return pidx == 0u;
     case FXCAT_FILTER: return pidx == 3u;
     default: return 0;
@@ -899,7 +1021,7 @@ COLD_TEXT static float knob_current_pos(const dsp_state_t *st, uint8_t knob) {
     return (float)st->fx[ALT_BLOCK[knob]].p[ALT_PIDX[knob]] / 127.0f;
 }
 
-static void knob_turned(dsp_state_t *st, uint8_t knob, float pos, int fresh) {
+COLD_TEXT static void knob_turned(dsp_state_t *st, uint8_t knob, float pos, int fresh) {
     uint8_t v = f_to_cc(pos);
     /* Mode 4 Pedalboard Mode (#12): Bass/Mid/Treble/Main directly tweak focused slot's p[0..3]
      * (ALT layer Main stays Master Volume so stage volume is always one tap away). */
@@ -1115,17 +1237,20 @@ COLD_TEXT static void qspi_tx_keepalive(void) {
 }
 
 static void qspi_save_pins(void) {
+#ifndef TONEX_ONE_PLUS
     g_qspi_mux10 = IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10;
     g_qspi_pad10 = IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10;
     g_qspi_mux11 = IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11;
     g_qspi_pad11 = IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11;
     g_qspi_pins_saved = 1u;
+#endif
 }
 
 COLD_TEXT static int qspi_ensure_ready(void) {
     if (!qspi_ro_get_info()->ready) {
         if (!qspi_ro_init(NULL)) return 0;
         qspi_save_pins();
+#ifndef TONEX_ONE_PLUS
     } else if (g_qspi_pins_saved &&
                (IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 != g_qspi_mux10 ||
                 IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10 != g_qspi_pad10 ||
@@ -1136,6 +1261,7 @@ COLD_TEXT static int qspi_ensure_ready(void) {
         IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 = g_qspi_mux11;
         IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 = g_qspi_pad11;
         qspi_ro_reclaim_pins();
+#endif
     }
     return qspi_ro_get_info()->ready ? 1 : 0;
 }
@@ -1149,6 +1275,9 @@ COLD_TEXT static int qspi_ensure_ready(void) {
 static struct {
     uint8_t  active;
     uint8_t  stage; /* 0 = OCRAM FW image, 1 = cold blob (SDRAM part, then its ITCM part) */
+#ifdef TONEX_ONE_PLUS
+    uint8_t  dst;
+#endif
     uint32_t pos, len, cold_len;
     uint32_t mux10, pad10, mux11, pad11;
 } g_fwcmp;
@@ -1163,12 +1292,21 @@ static uint32_t fw_image_len(void) {
 COLD_TEXT static void fw_compare_finish(uint8_t status) {
     g_fwcmp.active = 0u;
     (void)flash_owner_release(&g_flash_owner, FLASH_COMPARE);
+#ifndef TONEX_ONE_PLUS
     IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10 = g_fwcmp.mux10; /* codec I2C pins back */
     IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10 = g_fwcmp.pad10;
     IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11 = g_fwcmp.mux11;
     IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11 = g_fwcmp.pad11;
+#endif
+#ifdef TONEX_ONE_PLUS
+    uint8_t restore_all = !g_in_sysex_dispatch;
+    usb_midi_set_tx_dst(g_fwcmp.dst ? g_fwcmp.dst : USB_MIDI_DST_USB);
+#endif
     uint8_t r[7] = { 0xF0, 0x7D, 0x4E, 0x32, 0x6F, status, 0xF7 };
     usb_midi_send_sysex(r, sizeof(r));
+#ifdef TONEX_ONE_PLUS
+    if (restore_all) usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
+#endif
 }
 
 COLD_TEXT static void fw_compare_start(void) {
@@ -1177,10 +1315,15 @@ COLD_TEXT static void fw_compare_start(void) {
         usb_midi_send_sysex(r, sizeof(r));
         return;
     }
+#ifdef TONEX_ONE_PLUS
+    g_fwcmp.dst = g_sysex_rx_src;
+#endif
+#ifndef TONEX_ONE_PLUS
     g_fwcmp.mux10 = IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_10;
     g_fwcmp.pad10 = IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_10;
     g_fwcmp.mux11 = IOMUXC_SW_MUX_CTL_PAD_GPIO_SD_B1_11;
     g_fwcmp.pad11 = IOMUXC_SW_PAD_CTL_PAD_GPIO_SD_B1_11;
+#endif
     if (!qspi_ensure_ready()) { fw_compare_finish(3u); return; }
     if (qspi_is_openrig_installed() != 1) { fw_compare_finish(2u); return; }
     uint32_t meta[4];
@@ -1661,8 +1804,16 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
                 leg_hdr.version == PERSIST_HDR_VERSION &&
                 leg_hdr.pool_size == QSPI_PERSIST_POOL_LEN &&
                 qspi_crc32((const uint8_t *)&leg_hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32)) == leg_hdr.hdr_crc32) {
-                legacy_pool_ok = (qspi_crc32((const uint8_t *)(0x60000000u + QSPI_PERSIST_POOL_OFF),
-                                             QSPI_PERSIST_POOL_LEN) == leg_hdr.pool_crc32);
+                {
+                    uint32_t crc = 0xFFFFFFFFu;
+                    for (uint32_t off = 0u; off < QSPI_PERSIST_POOL_LEN; off += 4096u) {
+                        const volatile uint32_t *src = (const volatile uint32_t *)(0x60000000u + QSPI_PERSIST_POOL_OFF + off);
+                        uint32_t *dst = (uint32_t *)g_fw_sec_buf;
+                        for (uint32_t j = 0u; j < 1024u; j++) dst[j] = src[j];
+                        crc = qspi_crc32_update(crc, g_fw_sec_buf, 4096u);
+                    }
+                    legacy_pool_ok = ((~crc) == leg_hdr.pool_crc32);
+                }
                 if (!v2_settings_ok) {
                     *hdr = leg_hdr;
                     hdr_ok = 1;
@@ -2167,9 +2318,15 @@ COLD_TEXT static void tempo_tap_now(void) {
  * when the USB MIDI line is idle. Anyone else, or no request for 3 s, turns it off. */
 static uint32_t g_spec_until;
 static uint32_t g_spec_next_tick;
+#ifdef TONEX_ONE_PLUS
+static uint8_t  g_spec_dst = USB_MIDI_DST_USB;
+#endif
 
 COLD_TEXT static void spectrum_request(uint8_t blk) {
     if (blk >= FX_NUM_BLOCKS) {
+#ifdef TONEX_ONE_PLUS
+        if (g_spec_block != SPEC_OFF && g_spec_dst != g_sysex_rx_src) return;
+#endif
         g_spec_block = SPEC_OFF;
         spectrum_reset();
         return;
@@ -2180,12 +2337,20 @@ COLD_TEXT static void spectrum_request(uint8_t blk) {
         g_spec_block = blk;
         g_spec_next_tick = g_ui_tick;
     }
+#ifdef TONEX_ONE_PLUS
+    g_spec_dst = g_sysex_rx_src;
+#endif
     g_spec_until = g_ui_tick + 300u;
 }
 
 COLD_TEXT static void spectrum_check_timeout(uint32_t now) {
     if (g_spec_block == SPEC_OFF) return;
-    if ((int32_t)(now - g_spec_until) >= 0 || g_proto.role != PROTO_ROLE_EDITOR) {
+#ifdef TONEX_ONE_PLUS
+    uint8_t role = (g_spec_dst == USB_MIDI_DST_BLE) ? g_proto_ble.role : g_proto_usb.role;
+#else
+    uint8_t role = g_proto.role;
+#endif
+    if ((int32_t)(now - g_spec_until) >= 0 || role != PROTO_ROLE_EDITOR) {
         g_spec_block = SPEC_OFF;
         spectrum_reset();
     }
@@ -2194,13 +2359,29 @@ COLD_TEXT static void spectrum_check_timeout(uint32_t now) {
 COLD_TEXT static void spectrum_tick(uint32_t now) {
     spectrum_check_timeout(now);
     if (g_spec_block == SPEC_OFF) return;
-    if ((int32_t)(now - g_spec_next_tick) < 0 || !usb_midi_tx_idle() || !ext_itcm_ready()) return;
+#ifdef TONEX_ONE_PLUS
+    usb_midi_set_tx_dst(g_spec_dst);
+#endif
+    if ((int32_t)(now - g_spec_next_tick) < 0 || !usb_midi_tx_idle() || !ext_itcm_ready()) {
+#ifdef TONEX_ONE_PLUS
+        usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
+#endif
+        return;
+    }
     uint8_t msg[6u + 2u * SPEC_BANDS + 1u];
     msg[0] = 0xF0u; msg[1] = 0x7Du; msg[2] = 0x4Eu; msg[3] = 0x32u; msg[4] = 0x7Au;
     msg[5] = g_spec_block;
-    if (!spectrum_step(&msg[6], &msg[6u + SPEC_BANDS])) return;
+    if (!spectrum_step(&msg[6], &msg[6u + SPEC_BANDS])) {
+#ifdef TONEX_ONE_PLUS
+        usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
+#endif
+        return;
+    }
     msg[sizeof msg - 1u] = 0xF7u;
     usb_midi_send_sysex(msg, (int)sizeof msg);
+#ifdef TONEX_ONE_PLUS
+    usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
+#endif
     g_spec_next_tick = now + 4u; /* max 25 fps */
 }
 
@@ -2543,40 +2724,56 @@ COLD_TEXT static void proto_send_presets(void) {
  * any other host gets the public PARAMS + BLOCKS. */
 COLD_TEXT static void preset_changed_reports(int pedal_slot) {
     if (pedal_slot >= 0) send_slot_report((uint8_t)pedal_slot);
-    if (g_proto.role == PROTO_ROLE_EDITOR) {
-        send_ping_reply();
-        send_fx_state_reply();
-    } else {
-        proto_send_params();
-        proto_send_blocks();
-    }
+    PROTO_EACH_TARGET({
+        if (g_proto.role == PROTO_ROLE_EDITOR) {
+            send_ping_reply();
+            send_fx_state_reply();
+        } else {
+            proto_send_params();
+            proto_send_blocks();
+        }
+    });
 }
 
 /* Looper state from the pedal's Looper mode (pedal_ui, 5 per second): the editor's stream. A
  * subscribed controller gets the same from proto_tick, in every footswitch mode. */
 COLD_TEXT static void looper_report_editor(void) {
-    if (g_proto.role == PROTO_ROLE_EDITOR) looper_send_state();
+    PROTO_EACH_TARGET({
+        if (g_proto.role == PROTO_ROLE_EDITOR) looper_send_state();
+    });
 }
 
 /* A looper change made through a mapping: to whoever follows the looper. */
 COLD_TEXT static void looper_report_change(void) {
-    if (proto_stream_on(&g_proto, PROTO_STREAM_LOOPER)) looper_send_state();
+    PROTO_EACH_TARGET({
+        if (proto_stream_on(&g_proto, PROTO_STREAM_LOOPER)) looper_send_state();
+    });
 }
 
 /* 100 Hz while a host other than the editor is connected (fw_main): block reports for changes made
  * on the pedal (at once when marked, and a 4 Hz sweep for what settles later, such as a capture
  * finishing loading), and the streams it subscribed to, which end after 5 s without a message. */
-COLD_TEXT static void proto_tick(uint32_t now) {
+COLD_TEXT static void proto_tick_ex(uint32_t now, uint8_t *want_meters) {
     uint8_t streams = proto_streams_live(&g_proto, now);
     if (g_proto.blocks_dirty || (now % 25u) == 0u) proto_report_blocks(1);
     if (streams == 0u || !usb_midi_tx_idle()) return;
     if ((now & 3u) == 0u) {
         if ((streams & PROTO_STREAM_TUNER) && tuner_state()->active) send_tuner_sysex();
-        else if (streams & PROTO_STREAM_METERS) send_meters_sysex();
+        else if (streams & PROTO_STREAM_METERS) {
+            if (want_meters) *want_meters = 1u;
+#ifndef TONEX_ONE_PLUS
+            else send_meters_sysex();
+#endif
+        }
     } else if ((streams & PROTO_STREAM_LOOPER) && (now % 20u) == 2u && looper_ready()) {
         looper_send_state();
     }
 }
+#ifndef TONEX_ONE_PLUS
+COLD_TEXT static void proto_tick(uint32_t now) {
+    proto_tick_ex(now, NULL);
+}
+#endif
 
 /* PRESETS_PAGE 0x0F: paged slice of all 150 slots. */
 COLD_TEXT static void proto_send_presets_page(const uint8_t *p) {
@@ -2968,7 +3165,65 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
     usb_midi_send_sysex(r, n);
 }
 
+COLD_TEXT static uint8_t ul_cur_src_cold(void) {
+#ifdef TONEX_ONE_PLUS
+    return g_sysex_rx_src;
+#else
+    return USB_MIDI_DST_USB;
+#endif
+}
+
+COLD_TEXT static int ul_owner_alive_cold(uint8_t owner) {
+    if (owner == 0u) return 0;
+    if ((uint32_t)(g_ui_tick - g_ul_last_tick) >= 500u) return 0;
+    if (owner == USB_MIDI_DST_USB) return usb_dev_stats()->configured ? 1 : 0;
+#ifdef TONEX_ONE_PLUS
+    if (owner == USB_MIDI_DST_BLE) {
+        return (bt_cybt_connected() && bt_cybt_rx_err_gen() == g_ul_bt_err_gen) ? 1 : 0;
+    }
+#endif
+    return 0;
+}
+
+COLD_TEXT static int ul_begin_cold(uint8_t cmd, uint8_t kind, int slot_i, uint8_t unit,
+                                   uint32_t clear_len, const uint8_t *name_p, int name_len) {
+    uint8_t src = ul_cur_src_cold();
+    if (g_ul_owner != 0u && g_ul_owner != src && ul_owner_alive_cold(g_ul_owner)) {
+        proto_send_error(cmd, PROTO_ERR_BUSY);
+        return 0;
+    }
+    g_ul_owner = src;
+    g_ul_kind = kind;
+    g_ul_corrupt = 0u;
+    g_ul_slot = (uint8_t)slot_i;
+    g_ul_nam_unit = unit;
+    g_ul_bytes_written = 0u;
+    g_ul_last_tick = g_ui_tick;
+#ifdef TONEX_ONE_PLUS
+    g_ul_bt_err_gen = (src == USB_MIDI_DST_BLE) ? bt_cybt_rx_err_gen() : 0u;
+#endif
+    memset(g_ul_raw, 0, clear_len);
+    int ni = 0;
+    for (int i = 0; i < name_len && ni < 23; i++) {
+        g_ul_name[ni++] = (char)(name_p[i] & 0x7Fu);
+    }
+    g_ul_name[ni] = '\0';
+    return 1;
+}
+
 COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) {
+#ifdef TONEX_ONE_PLUS
+    /* Block raw QSPI flash, reboot-to-SDP/RUN, USB audio mode switch, and raw codec/GPIO bench
+     * commands over BLE; those remain USB-C only. */
+    if (g_sysex_rx_src == USB_MIDI_DST_BLE &&
+        (cmd == 0x03u || cmd == 0x04u || cmd == 0x05u ||
+         cmd == 0x2Eu || cmd == 0x2Fu ||
+         (cmd >= 0x40u && cmd <= 0x49u) ||
+         cmd == 0x51u || cmd == 0x7Fu)) {
+        proto_send_error(cmd, PROTO_ERR_ROLE);
+        return;
+    }
+#endif
     if (cmd == 0x01u) { /* PING / INFO: the OpenRig app, an editor session */
         proto_on_ping(&g_proto);
         autosave_host_ping(); /* the OpenRig app is connected: it owns saving */
@@ -2990,7 +3245,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                   ((uint32_t)(p[9] & 0x7Fu) << 28);
         }
         uint32_t free_b = (uint32_t)sdram_bytes_free();
-        uint32_t errs = sdram_ok() ? sdram_march(off, len) : 0xFFFFFFFFu;
+        uint32_t errs = (sdram_ok() && cold_code_ready()) ? sdram_march(off, len) : 0xFFFFFFFFu;
         uint8_t msg[18];
         int k = 0;
         msg[k++] = 0xF0; msg[k++] = 0x7D; msg[k++] = 0x4E; msg[k++] = 0x32; msg[k++] = 0x59;
@@ -3056,15 +3311,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
     } else if (cmd == 0x10u && plen >= 1) { /* UPLOAD_BEGIN (NAM1): <slot> [name...] */
         int slot_i = resolve_slot_arg(p[0], 0, 0);
         if (slot_i < 0 || slot_i >= DSP_NUM_SLOTS) return;
-        g_ul_slot = (uint8_t)slot_i;
-        g_ul_nam_unit = 0u;
-        g_ul_bytes_written = 0;
-        memset(g_ul_raw, 0, sizeof(g_ul_raw));
-        int ni = 0;
-        for (int i = 1; i < plen && ni < 23; i++) {
-            g_ul_name[ni++] = (char)(p[i] & 0x7Fu);
-        }
-        g_ul_name[ni] = '\0';
+        if (!ul_begin_cold(cmd, UL_KIND_NAM, slot_i, 0u, sizeof(g_ul_raw), &p[1], plen - 1)) return;
         uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x50, (uint8_t)(slot_i & 0x7Fu), 0x00 };
         int an = 7;
         sysex_append_slot_hi(ack, &an, slot_i);
@@ -3074,15 +3321,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
     } else if (cmd == 0x13u && plen >= 2) { /* UPLOAD_BEGIN_NAM: <slot> <nam_unit 0|1> [name...] */
         int slot_i = resolve_slot_arg(p[0], 0, 0);
         if (slot_i < 0 || slot_i >= DSP_NUM_SLOTS) return;
-        g_ul_slot = (uint8_t)slot_i;
-        g_ul_nam_unit = p[1] & 1u;
-        g_ul_bytes_written = 0;
-        memset(g_ul_raw, 0, sizeof(g_ul_raw));
-        int ni = 0;
-        for (int i = 2; i < plen && ni < 23; i++) {
-            g_ul_name[ni++] = (char)(p[i] & 0x7Fu);
-        }
-        g_ul_name[ni] = '\0';
+        if (!ul_begin_cold(cmd, UL_KIND_NAM, slot_i, p[1] & 1u, sizeof(g_ul_raw), &p[2], plen - 2)) return;
         uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x50, (uint8_t)(slot_i & 0x7Fu), g_ul_nam_unit };
         int an = 7;
         sysex_append_slot_hi(ack, &an, slot_i);
@@ -3102,15 +3341,10 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
     } else if (cmd == 0x15u && plen >= 2) { /* UPLOAD_BEGIN_IR: <slot> <cab_unit 0|1 | 2 = long> [name...] */
         int slot_i = resolve_slot_arg(p[0], 0, 0);
         if (slot_i < 0 || slot_i >= DSP_NUM_SLOTS) return;
-        g_ul_slot = (uint8_t)slot_i;
-        g_ul_nam_unit = p[1] & 1u; /* reuse unit field for cab_unit 0=CAB1, 1=CAB2 */
-        g_ul_bytes_written = 0;
-        memset(g_ul_raw, 0, ((p[1] & 2u) ? CAB_LONG_SAMPLES : CAB_IR_SAMPLES) * 2u + 4u);
-        int ni = 0;
-        for (int i = 2; i < plen && ni < 23; i++) {
-            g_ul_name[ni++] = (char)(p[i] & 0x7Fu);
-        }
-        g_ul_name[ni] = '\0';
+        uint8_t is_long = (p[1] & 2u) ? 1u : 0u;
+        uint8_t kind = is_long ? UL_KIND_IR_LONG : UL_KIND_IR_SHORT;
+        uint32_t clen = (is_long ? CAB_LONG_SAMPLES : CAB_IR_SAMPLES) * 2u + 4u;
+        if (!ul_begin_cold(cmd, kind, slot_i, p[1] & 1u, clen, &p[2], plen - 2)) return;
         uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x55, (uint8_t)(slot_i & 0x7Fu), g_ul_nam_unit };
         int an = 7;
         sysex_append_slot_hi(ack, &an, slot_i);
@@ -3118,33 +3352,47 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         usb_midi_send_sysex(ack, (uint32_t)an);
         pedal_ui_flash_led(LED_ALT, 15u);
     } else if (cmd == 0x16u && plen >= 2) { /* UPLOAD_COMMIT_IR: <slot | (silent?0x40:0)> <cab_unit 0|1 | 2 = long> */
+        uint8_t src    = ul_cur_src_cold();
         int slot_i     = resolve_slot_arg(p[0], 0, 1);
         uint8_t silent = (p[0] & 0x40u) ? 1u : 0u;
-        uint8_t unit   = p[1] & 1u;
+        uint8_t is_long = (p[1] & 2u) ? 1u : 0u;
+        uint8_t unit   = is_long ? 0u : (p[1] & 1u);
+        uint8_t want_kind = is_long ? UL_KIND_IR_LONG : UL_KIND_IR_SHORT;
+        uint32_t want_len = (is_long ? CAB_LONG_SAMPLES : CAB_IR_SAMPLES) * 2u + 4u;
         int ok = 0;
-        if (slot_i >= 0 && slot_i < DSP_NUM_SLOTS) {
+        int tx_valid = (g_ul_owner == src && g_ul_kind == want_kind && !g_ul_corrupt &&
+                        slot_i == (int)g_ul_slot && (is_long || g_ul_nam_unit == unit) &&
+                        g_ul_bytes_written >= want_len);
+#ifdef TONEX_ONE_PLUS
+        if (tx_valid && src == USB_MIDI_DST_BLE && bt_cybt_rx_err_gen() != g_ul_bt_err_gen) {
+            tx_valid = 0;
+        }
+#endif
+        if (tx_valid && slot_i >= 0 && slot_i < DSP_NUM_SLOTS) {
             int was_draft = draft_get(slot_i);
             mark_live_load_draft((uint8_t)slot_i, (int)silent);
-            if ((p[1] & 2u) && g_ul_bytes_written >= (CAB_LONG_SAMPLES * 2u + 4u)) {
+            float scale = 1.0f / 32768.0f;
+            memcpy(&scale, g_ul_raw, 4u);
+            if (is_long) {
                 /* Long (2048-sample) IR: always CAB 1 (v1.2.11+) */
-                float scale = 1.0f / 32768.0f;
-                memcpy(&scale, g_ul_raw, 4u);
                 ok = dsp_load_ir_long_ex(slot_i, (const int16_t *)(g_ul_raw + 4u), scale, g_ul_name, (int)silent) != 0;
-                unit = 0u;
-            } else if (!(p[1] & 2u) && g_ul_bytes_written >= (CAB_IR_SAMPLES * 2u + 4u)) {
-                float scale = 1.0f / 32768.0f;
-                memcpy(&scale, g_ul_raw, 4u);
+            } else {
                 const int16_t *pcm = (const int16_t *)(g_ul_raw + 4u);
                 ok = dsp_load_ir_unit_ex(slot_i, (int)unit, pcm, scale, g_ul_name, (int)silent) != 0;
             }
             if (!ok && !was_draft) draft_clr(slot_i);
+        }
+        if (g_ul_owner == src) {
+            g_ul_owner = 0u;
+            g_ul_kind = UL_KIND_NONE;
+            g_ul_corrupt = 0u;
         }
         uint8_t ack[10] = { 0xF0, 0x7D, 0x4E, 0x32, 0x56, (uint8_t)(slot_i >= 0 ? (slot_i & 0x7Fu) : 0u), unit, (uint8_t)(ok ? 0 : 1) };
         int an = 8;
         sysex_append_slot_hi(ack, &an, slot_i);
         ack[an++] = 0xF7;
         usb_midi_send_sysex(ack, (uint32_t)an);
-        if (!silent) {
+        if (ok && !silent) {
             pedal_ui_flash_all(12u);
         }
     } else if (cmd == 0x17u && plen >= 2) { /* CLEAR_IR: <slot> <cab_unit 0|1> */
@@ -3160,7 +3408,24 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         ack[an++] = 0xF7;
         usb_midi_send_sysex(ack, (uint32_t)an);
     } else if (cmd == 0x11u && plen >= 4) { /* UPLOAD_CHUNK: <slot> <off_hi7> <off_lo7> <7-bit groups...> */
+        uint8_t src = ul_cur_src_cold();
+        if (g_ul_owner != src || g_ul_kind == UL_KIND_NONE) return;
+        int slot_i = resolve_slot_arg(p[0], 0, 0);
+        if (slot_i != (int)g_ul_slot || g_ul_corrupt) {
+            g_ul_corrupt = 1u;
+            return;
+        }
+#ifdef TONEX_ONE_PLUS
+        if (src == USB_MIDI_DST_BLE && bt_cybt_rx_err_gen() != g_ul_bt_err_gen) {
+            g_ul_corrupt = 1u;
+            return;
+        }
+#endif
         uint32_t off = ((uint32_t)(p[1] & 0x7Fu) << 7) | (uint32_t)(p[2] & 0x7Fu);
+        if (off != g_ul_bytes_written) {
+            g_ul_corrupt = 1u;
+            return;
+        }
         int i = 3;
         while (i < plen) {
             uint8_t msbs = p[i++];
@@ -3168,21 +3433,33 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                 uint8_t b = (uint8_t)((p[i++] & 0x7Fu) | (((msbs >> k) & 1u) << 7));
                 if (off < sizeof(g_ul_raw)) {
                     g_ul_raw[off++] = b;
-                    if (off > g_ul_bytes_written) g_ul_bytes_written = off;
+                } else {
+                    g_ul_corrupt = 1u;
+                    return;
                 }
             }
         }
+        g_ul_bytes_written = off;
+        g_ul_last_tick = g_ui_tick;
         pedal_ui_flash_led(LED_MID, 6u);
     } else if (cmd == 0x12u && plen >= 1) {
         /* UPLOAD_COMMIT: <slot | (silent?0x40:0)>
          *   NAM1: [gain bass mid treb vol color [block_level]]  (v1.3.18+: optional level CC)
          *   NAM2: [block_level]                                 (v1.3.18+: optional; older apps send none)
          * Optional Block Level is stored with the capture so Auto-Match survives slot reload (#14). */
+        uint8_t src    = ul_cur_src_cold();
         int slot_i     = resolve_slot_arg(p[0], 0, 1);
         uint8_t silent = (p[0] & 0x40u) ? 1u : 0u;
         uint8_t slot   = (slot_i >= 0) ? (uint8_t)slot_i : 0u;
         int ok = 0;
-        if (slot_i >= 0 && slot_i < DSP_NUM_SLOTS && g_ul_bytes_written >= sizeof(g_ul_raw)) {
+        int tx_valid = (g_ul_owner == src && g_ul_kind == UL_KIND_NAM && !g_ul_corrupt &&
+                        slot_i == (int)g_ul_slot && g_ul_bytes_written >= sizeof(g_ul_raw));
+#ifdef TONEX_ONE_PLUS
+        if (tx_valid && src == USB_MIDI_DST_BLE && bt_cybt_rx_err_gen() != g_ul_bt_err_gen) {
+            tx_valid = 0;
+        }
+#endif
+        if (tx_valid && slot_i >= 0 && slot_i < DSP_NUM_SLOTS) {
             int was_draft = draft_get((int)slot);
             mark_live_load_draft(slot, (int)silent);
             int res = dsp_load_raw_weights_unit_ex(slot, (int)g_ul_nam_unit, (const float *)g_ul_raw,
@@ -3237,12 +3514,17 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
                 draft_clr((int)slot);
             }
         }
+        if (g_ul_owner == src) {
+            g_ul_owner = 0u;
+            g_ul_kind = UL_KIND_NONE;
+            g_ul_corrupt = 0u;
+        }
         uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x52, (uint8_t)(slot & 0x7Fu), (uint8_t)(ok ? 0 : 1) };
         int an = 7;
         sysex_append_slot_hi(ack, &an, slot_i);
         ack[an++] = 0xF7;
         usb_midi_send_sysex(ack, (uint32_t)an);
-        if (!silent) {
+        if (ok && !silent) {
             pedal_ui_flash_all(20u);
         }
     } else if (cmd == SYSEX_SET_PARAM && plen >= 2) { /* SET_PARAM (v1.3.46): <param> <value> */
@@ -3983,7 +4265,11 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             codec_pause_for_flash();
             g_bk_codec_held = 1u;
         }
-        (void)qspi_ensure_ready();
+        if (!qspi_ensure_ready()) {
+            backup_release_codec();
+            (void)flash_owner_release(&g_flash_owner, FLASH_BACKUP);
+            return;
+        }
         const qspi_ro_info_t *qi = qspi_ro_get_info();
         g_backup_led_mode = 2u;
         g_backup_led_ticks = 300u; /* 3s watchdog */
@@ -4012,7 +4298,10 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         if (!already_bk && !flash_owner_try_acquire(&g_flash_owner, FLASH_BACKUP)) return;
         uint32_t off = unpack_u32_5(p);
         uint32_t len = ((uint32_t)(p[5] & 0x7Fu) << 7) | (uint32_t)(p[6] & 0x7Fu);
-        (void)qspi_ensure_ready();
+        if (!qspi_ensure_ready()) {
+            if (!already_bk) (void)flash_owner_release(&g_flash_owner, FLASH_BACKUP);
+            return;
+        }
         send_flash_chunk_reply(off, len);
         if (!already_bk) (void)flash_owner_release(&g_flash_owner, FLASH_BACKUP);
     } else if (cmd == 0x43u && plen >= 6) { /* FLASH_RO_READ_BURST: <off_5B> <count 1..16 x 512B> */
@@ -4029,7 +4318,11 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             codec_pause_for_flash();
             g_bk_codec_held = 1u;
         }
-        (void)qspi_ensure_ready();
+        if (!qspi_ensure_ready()) {
+            backup_release_codec();
+            (void)flash_owner_release(&g_flash_owner, FLASH_BACKUP);
+            return;
+        }
         const qspi_ro_info_t *qi = qspi_ro_get_info();
         g_backup_led_mode = 2u;
         g_backup_led_ticks = 300u; /* 3s watchdog */
@@ -4300,6 +4593,11 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
          * group 4 = SD_B1 (GPIO3, pin 0-11,  mux base 0x1D4)
          * group 5 = AD_B1 (GPIO1, pin 16-31, mux base 0x0FC, gpio_pin = pin+16)
          * value: 0=LOW, 1=HIGH, 2=restore (input, hi-Z) */
+#ifdef TONEX_ONE_PLUS
+        uint8_t ack[10] = { 0xF0, 0x7D, 0x4E, 0x32, 0x45,
+                            p[0] & 0x7Fu, p[1] & 0x7Fu, p[2] & 0x7Fu, 0x7Fu, 0xF7 };
+        usb_midi_send_sysex(ack, sizeof(ack));
+#else
         gpio_probe_pin_t gp;
         int is_ik129 = 0;
 #ifdef TONEX_PEDAL_IK129
@@ -4329,6 +4627,7 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
             uint8_t ack[10] = { 0xF0, 0x7D, 0x4E, 0x32, 0x45, grp, pin_idx, val, readback, 0xF7 };
             usb_midi_send_sysex(ack, sizeof(ack));
         }
+#endif
     } else if (cmd == 0x06u && plen >= 1) { /* LED_SET: <color_idx> [duration_hi7 duration_lo7]
          * color_idx 0-6 sets all LEDs to palette color. 7 = release override (back to normal).
          * duration: 0 = hold until released, >0 = auto-release after N×10ms */
@@ -4548,6 +4847,52 @@ COLD_TEXT static void handle_sysex(const uint8_t *buf, int len) {
     if (edits_blocks && g_proto.role != PROTO_ROLE_EDITOR) proto_report_blocks(0); /* not echoed */
 }
 
+static void sysex_dispatch_frame(const uint8_t *buf, int len, uint8_t reply_dst) {
+    /* Editor, backup and preset commands run from SDRAM. SDP reboot
+     * stays here so a failed memory start can still be replaced. */
+    if (!cold_code_ready()) {
+        if (sysex_is_sdp_reboot(buf, len)) {
+            board_reboot_to_sdp();
+        } else if (len == 6 && buf[0] == 0xF0u && buf[1] == 0x7Du && buf[2] == 0x4Eu
+                   && buf[3] == 0x32u && buf[4] == 0x01u && buf[5] == 0xF7u) {
+            /* Minimal OCRAM-only PING reply so the editor can identify a pedal in recovery mode. */
+            uint8_t msg[26] = {
+                0xF0, 0x7D, 0x4E, 0x32, 0x41,
+                FW_VERSION_MAJOR & 0x7Fu, FW_VERSION_MINOR & 0x7Fu,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                FW_VERSION_PATCH & 0x7Fu,
+                g_booted_from_flash & 1u,
+                board_info()->id & 0x7Fu,
+                FW_BOARD_BUILD & 0x7Fu,
+                0xF7
+            };
+            usb_midi_send_sysex(msg, sizeof(msg));
+        }
+        return;
+    }
+    usb_midi_set_tx_dst(reply_dst);
+#ifdef TONEX_ONE_PLUS
+    g_sysex_rx_src = reply_dst;
+    g_proto_cur = (reply_dst == USB_MIDI_DST_BLE) ? &g_proto_ble : &g_proto_usb;
+    g_in_sysex_dispatch = 1u;
+#endif
+    uint8_t mmc = midi_mmc_cmd(buf, len);
+    if (mmc) {
+        /* An MMC command from the computer (a DAW's transport): the MIDI map, like a
+         * Note or CC from the computer (v1.3.47). */
+        midi_map_msg_t m;
+        midi_map_mmc_msg(mmc, &m);
+        dispatch_midi_map(&m);
+    } else {
+        handle_sysex(buf, len);
+    }
+#ifdef TONEX_ONE_PLUS
+    g_in_sysex_dispatch = 0u;
+    g_proto_cur = &g_proto_usb;
+#endif
+    usb_midi_set_tx_dst(USB_MIDI_DST_ALL);
+}
+
 static void sysex_push(uint8_t b) {
     if (b == 0xF0u) {
         g_in_sysex = 1;
@@ -4558,25 +4903,7 @@ static void sysex_push(uint8_t b) {
         if (b == 0xF7u) {
             if (!g_sysex_ovf && g_sysex_len < (int)sizeof(g_sysex_buf)) {
                 g_sysex_buf[g_sysex_len++] = b;
-                /* Editor, backup and preset commands run from SDRAM. SDP reboot
-                 * stays here so a failed memory start can still be replaced. */
-                if (!cold_code_ready()) {
-                    /* Editor commands live in SDRAM. SDP reboot stays here so a
-                     * failed copy can still be replaced. Power-cycle also returns
-                     * the installed firmware. */
-                    if (sysex_is_sdp_reboot(g_sysex_buf, g_sysex_len)) board_reboot_to_sdp();
-                } else {
-                    uint8_t mmc = midi_mmc_cmd(g_sysex_buf, g_sysex_len);
-                    if (mmc) {
-                        /* An MMC command from the computer (a DAW's transport): the MIDI map, like a
-                         * Note or CC from the computer (v1.3.47). */
-                        midi_map_msg_t m;
-                        midi_map_mmc_msg(mmc, &m);
-                        dispatch_midi_map(&m);
-                    } else {
-                        handle_sysex(g_sysex_buf, g_sysex_len);
-                    }
-                }
+                sysex_dispatch_frame(g_sysex_buf, g_sysex_len, USB_MIDI_DST_USB);
             }
             g_in_sysex = 0;
             g_sysex_ovf = 0;
@@ -4588,6 +4915,12 @@ static void sysex_push(uint8_t b) {
         }
     }
 }
+
+#ifdef TONEX_ONE_PLUS
+static void on_ble_sysex(const uint8_t *buf, int len) {
+    sysex_dispatch_frame(buf, len, USB_MIDI_DST_BLE);
+}
+#endif
 
 COLD_TEXT static void apply_out_lim_param(uint8_t param, uint8_t val) {
     dsp_state_t *st = dsp_state();
@@ -4713,7 +5046,7 @@ COLD_TEXT static void apply_param(uint8_t param, uint8_t val) {
     }
 }
 
-static int mapping_state(const midi_map_entry_t *e);
+COLD_TEXT static int mapping_state(const midi_map_entry_t *e);
 
 /* arg1 bit of an on/off entry (v1.3.46, MM_ARG1_BY_VALUE in midi_map.h): follow the value (127 / Note On = on,
  * 0 / Note Off = off) instead of flipping on every press, for latching switches. Set by OpenRig per mapping. */
@@ -4830,7 +5163,9 @@ COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, i
     case MM_ACT_TOGGLE_BYPASS:
         st->bypass = st->bypass ? 0u : 1u;
         send_param_report(PARAM_BYPASS, st->bypass ? 127u : 0u);
-        if (g_proto.role == PROTO_ROLE_EDITOR) send_ping_reply();
+        PROTO_EACH_TARGET({
+            if (g_proto.role == PROTO_ROLE_EDITOR) send_ping_reply();
+        });
         return;
     case MM_ACT_TOGGLE_TUNER: {
         int next = tuner_state()->active ? 0 : 1;
@@ -5056,12 +5391,18 @@ static int controller_ready(void) {
 static uint8_t g_autosave_chase;    /* ticks left */
 static uint8_t g_autosave_chase_on; /* 1 = green (turned on), 0 = red (turned off) */
 
+COLD_TEXT static void autosave_notify_editors_cold(void) {
+    PROTO_EACH_TARGET({
+        if (g_proto.role == PROTO_ROLE_EDITOR) send_autosave_state(); /* OpenRig shows the new setting (private 0x62) */
+    });
+}
+
 static void autosave_apply_and_chase(int enabled) {
     autosave_set_enabled(enabled);
     g_autosave_chase_on = autosave_enabled() ? 1u : 0u;
     g_autosave_chase = (uint8_t)AUTOSAVE_CHASE_TICKS;
     (void)persist_save_header_settings(); /* survives power-off (installed firmware only) */
-    if (g_proto.role == PROTO_ROLE_EDITOR) send_autosave_state(); /* OpenRig shows the new setting (private 0x62) */
+    if (cold_code_ready()) autosave_notify_editors_cold();
 }
 
 static void autosave_toggle_on_pedal(void) {
@@ -5094,13 +5435,13 @@ static void autosave_write(void) {
     int ok = persist_save_to_flash();
     if (!ok) memcpy(g_draft_bits, prev_draft, sizeof(g_draft_bits));
     autosave_commit_end(ok);
-    if (autosave_host_present()) send_autosave_state();
+    if (cold_code_ready()) autosave_notify_editors_cold();
 }
 
 /* What a mapping's LED shows: 1 on, 0 off, -1 nothing (momentary or continuous functions).
  * Bypass is "on" while the pedal plays, lit like a stompbox LED. OpenRig's target_is_on()
  * (pod-midi) answers the same when the controller is plugged into the computer. */
-static int mapping_state(const midi_map_entry_t *e) {
+COLD_TEXT static int mapping_state(const midi_map_entry_t *e) {
     dsp_state_t *st = dsp_state();
     switch (e->action) {
     case MM_ACT_SELECT_SLOT:   return st->active_slot == midi_map_slot_arg(e);
@@ -5124,7 +5465,7 @@ static int mapping_state(const midi_map_entry_t *e) {
 
 /* 100 Hz: sends a mapping's LED value (its note / CC back, value = colour) whenever it changes,
  * and everything again when a controller is (re)connected. */
-static void controller_feedback_tick(void) {
+COLD_TEXT static void controller_feedback_tick(void) {
     if (!usb_role_is_host()) return;
     uint32_t gen = usb_host_midi_generation();
     if (gen != g_fb_generation) {
@@ -5149,7 +5490,7 @@ static void controller_feedback_tick(void) {
 /* ALT held + a controller button: that button now selects the current preset (stored on the pedal,
  * with LED feedback). A button already selecting a preset is moved to the current one; anything else
  * mapped to it stays and keeps running too. */
-static void controller_learn_button(uint8_t type, uint8_t ch, uint8_t num) {
+COLD_TEXT static void controller_learn_button(uint8_t type, uint8_t ch, uint8_t num) {
     int added;
     pedal_ui_mark_alt_learned();
     int idx = midi_map_learn_slot(g_midi_map, &g_midi_map_count, (uint8_t)MIDI_MAP_MAX, type, ch, num,
@@ -5182,6 +5523,7 @@ static midi_mmc_rx_t g_controller_mmc; /* MMC commands from a controller plugged
  * (the MIDI map, nothing built in), but channel messages and MMC commands only: a controller never
  * reaches the SysEx command set (saves, firmware, SDP). */
 static void on_controller_midi(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
+    if (!cold_code_ready()) return;
     if (cin >= 0x04u && cin <= 0x07u) { /* SysEx: only MMC transport commands (v1.3.47) */
         uint8_t cmd = midi_mmc_feed(&g_controller_mmc, cin, b0, b1, b2);
         if (!cmd) return;
@@ -5256,9 +5598,29 @@ void fw_main(void) {
 
     board_init_clocks_600mhz();
     board_init_io();
-    /* External 16 MB SDRAM (SEMC). Failure is non-fatal: audio keeps working;
-     * looper / cold-code / Acoustic Sim / Freeze / Align Delay simply stay unavailable. */
     (void)sdram_init();
+#if defined(TONEX_ONE_PLUS) || defined(TONEX_PEDAL_IK129)
+    if (!cold_code_ready()) {
+#else
+    if (!cold_code_ready() && sdram_ok() && sdram_is_32mb()) {
+#endif
+        /* Safe OCRAM-only recovery path when SDRAM self-test fails (e.g., 32 MB image RAM-booted
+         * onto a 16 MB ToneX One). Never enters .text.cold, codec unmute, flash, or BLE; stays
+         * muted and reachable on USB MIDI so the host can reboot back to SDP. */
+        usb_dev_init(0, 0, on_midi_rx);
+        uint32_t last_cyc = board_cycles();
+        uint8_t phase = 0u;
+        for (;;) {
+            usb_dev_poll();
+            board_led_pwm_tick();
+            uint32_t now = board_cycles();
+            if ((uint32_t)(now - last_cyc) >= (250u * 600000u)) {
+                last_cyc = now;
+                phase ^= 1u;
+                board_led_set(LED_ALT, phase, 0, 0);
+            }
+        }
+    }
     /* The ALT LED's colour order from its fingerprint (v1.3.76, #25), before the first light; an
      * order the user saved replaces it when the persisted header loads below. */
     if (cold_code_ready()) {
@@ -5283,9 +5645,20 @@ void fw_main(void) {
     }
     looper_init();
 
-    /* On cold QSPI boot ("FLSH" flag set by boot_stub), load persisted 16 slots directly via AHB (0 ROM calls!)
-     * On RAM-only SDP boot, this returns immediately without touching FlexSPI! */
-    persist_load_from_flash();
+    /* On cold QSPI boot ("FLSH" flag set by boot_stub), load persisted presets via AHB BEFORE
+     * codec_init() muxes shared SD_B1_10/11 I2C pins. On RAM boot, run codec_init() FIRST so
+     * codec_board_confirmed() gates qspi_ro_init() and a cross-board RAM boot never drives the
+     * wrong FlexSPI1 pinmux onto another pedal's pins. */
+    int from_flash_boot = (*(const volatile uint32_t *)COLD_FLASH_FLAG_ADDR == COLD_FLASH_FLAG_MAGIC);
+    if (!from_flash_boot) codec_init();
+    if (from_flash_boot) {
+        persist_load_from_flash();
+    } else if (codec_board_confirmed()) {
+        codec_pause_for_flash();
+        persist_load_from_flash();
+        codec_restore_i2c_pins();
+        codec_resume_after_flash();
+    }
     dsp_set_draft_bits(g_draft_bits);
     autosave_init_bits(g_booted_from_flash, g_boot_autosave_en, g_boot_autosave_bits);
 
@@ -5295,10 +5668,13 @@ void fw_main(void) {
     usb_role_init(dsp_on_usb_audio_rx, dsp_on_usb_audio_tx, on_midi_rx, on_controller_midi);
 
     /* Init onboard AKM AK4619VN audio codec + SAI1 48 kHz full-duplex (stays muted until below). */
-    codec_init();
+    if (from_flash_boot) codec_init();
     /* Flash writes only on the pedal this build is for (v1.3.74): RAM-booted onto another pedal
      * (e.g. the full-size TONEX Pedal), presets, installs and backups can never touch its flash. */
-    qspi_ro_allow_writes(codec_board_confirmed());
+    if (cold_code_ready()) qspi_ro_allow_writes(codec_board_confirmed());
+#ifdef TONEX_ONE_PLUS
+    if (codec_board_confirmed() && cold_code_ready() && ext_itcm_ready()) bt_cybt_init();
+#endif
     /* The full-size TONEX Pedal's front panel (a no-op in ToneX One builds): its pins are only driven
      * once this build's own codec answered, never on another pedal. */
     if (codec_board_confirmed()) ik125_panel_init();
@@ -5318,7 +5694,7 @@ void fw_main(void) {
             dsp_set_input_trim_cc(st->input_trim_cc);
         }
     }
-    codec_unmute();
+    if (codec_board_confirmed()) codec_unmute();
 
     /* Initial knob/button baseline delegated to pedal_ui */
     board_controls_t init_ctrl, cur_ctrl;
@@ -5357,6 +5733,9 @@ void fw_main(void) {
         usb_role_poll();
         (void)pump_audio_if_ready();
         board_din_midi_poll(on_controller_midi);
+#ifdef TONEX_ONE_PLUS
+        if (cold_code_ready()) bt_cybt_poll(on_ble_sysex, on_midi_rx);
+#endif
         ik125_panel_poll();
         board_led_pwm_tick();
         fw_compare_step();
@@ -5364,14 +5743,19 @@ void fw_main(void) {
         if (!pump_audio_if_ready()) {
             /* Run a preset-switch background slice only when ample runway remains before the next
              * audio block, or (on ik129) after 2 blocks with healthy TX cushion so switching never starves. */
-#if DSP_BLOCK_SIZE <= 24
-            const uint32_t bg_max_rx = ((uint32_t)DSP_BLOCK_SIZE * 2u) / 3u;
-            /* ik129 TX target is 72 frames (1.5 ms, 3 blocks); even at 95% CPU (rx=23)
+#if DSP_BLOCK_SIZE <= 12
+            const uint32_t bg_max_rx   = 5u;
+            const uint32_t spec_max_rx = ((uint32_t)DSP_BLOCK_SIZE * 2u) / 3u;
+            const uint32_t bg_min_tx   = (uint32_t)DSP_BLOCK_SIZE + 8u;
+#elif DSP_BLOCK_SIZE <= 24
+            const uint32_t bg_max_rx   = ((uint32_t)DSP_BLOCK_SIZE * 2u) / 3u;
+            const uint32_t spec_max_rx = bg_max_rx;
+            /* TX target is 72 frames (1.5 ms, 3 blocks); even at 95% CPU (rx=23)
              * steady-state tx=49 >= 32, so the 2-block fallback remains reachable while
              * keeping +142 us margin above a 75 us slice + 90%-CPU 450 us block. */
-            const uint32_t bg_min_tx = (uint32_t)DSP_BLOCK_SIZE + 8u;
+            const uint32_t bg_min_tx   = (uint32_t)DSP_BLOCK_SIZE + 8u;
 #else
-            const uint32_t bg_max_rx = 30u;
+            const uint32_t spec_max_rx = 30u;
 #endif
             const uint32_t spec_min_tx = (uint32_t)DSP_BLOCK_SIZE / 2u + 2u;
             int bg_ran = 0;
@@ -5391,7 +5775,7 @@ void fw_main(void) {
 #endif
             if (!bg_ran && g_spec_block != SPEC_OFF && cold_code_ready() && ext_itcm_ready() &&
                 !g_pending_reboot && !g_usb_reattach &&
-                codec_rx_available() <= bg_max_rx && codec_tx_buffered() >= spec_min_tx &&
+                codec_rx_available() <= spec_max_rx && codec_tx_buffered() >= spec_min_tx &&
                 !pump_audio_if_ready()) {
                 spectrum_tick(g_ui_tick);
                 (void)pump_audio_if_ready();
@@ -5411,11 +5795,12 @@ void fw_main(void) {
             g_ui_tick = tick_count;
 
             midi_press_tick(tick_count);
-            controller_feedback_tick();
             if (cold_code_ready()) {
+                controller_feedback_tick();
                 tempmon_tick(tick_count);
                 tempo_tick();
                 spectrum_check_timeout(tick_count);
+                bt_cybt_tick_100hz();
             }
             (void)pump_audio_if_ready();
             {
@@ -5442,9 +5827,17 @@ void fw_main(void) {
                 else            board_reboot_to_flash();
             }
 
+#ifdef TONEX_ONE_PLUS
+            if (cold_code_ready()) {
+                proto_watch_and_tick_cold(
+                    tick_count,
+                    g_backup_led_mode == 0u && g_pending_reboot == 0u && g_usb_reattach == 0u);
+            }
+#else
             const usb_stats_t *us = usb_dev_stats();
             proto_session_watch(&g_proto, us->configured, us->bus_resets + us->suspends);
-            if (us->configured && g_backup_led_mode == 0u && g_pending_reboot == 0u && g_usb_reattach == 0u) {
+            uint32_t link_up = us->configured;
+            if (link_up && g_backup_led_mode == 0u && g_pending_reboot == 0u && g_usb_reattach == 0u) {
                 if (g_proto.role == PROTO_ROLE_EDITOR) {
                     /* Meter/tuner SysEx only while the OpenRig app is present (PING within ~4 s).
                      * Otherwise a USB-MIDI host (e.g. CME H4MIDI) sees continuous TX with no listener
@@ -5464,6 +5857,7 @@ void fw_main(void) {
                     proto_tick(tick_count); /* any other host: block reports, the streams it asked for */
                 }
             }
+#endif
             (void)pump_audio_if_ready();
             /* Safety invariant: never leave codec eDMA paused without an active backup/install watchdog. */
             if (g_backup_led_mode == 0u && g_bk_codec_held) {

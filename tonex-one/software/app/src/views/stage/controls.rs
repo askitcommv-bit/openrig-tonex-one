@@ -25,7 +25,7 @@ use pod_midi::tonex::{
     default_fx_blocks, fx_effective_block, fx_is_dyneq, TonexCabMicCfg, TonexDynEqCfg,
     TonexFxToneCfg, TonexSplitCfg, CC_BASS, CC_GAIN, CC_HP_BOOST, CC_INPUT_TRIM, CC_MID,
     CC_PB_FOCUS, CC_TREBLE, CC_TUNER, CC_VOLUME, DYNEQ_BANDS, FX_CAB1, FX_CAB2, FX_COMP, FX_DELAY,
-    FX_DYNEQ, FX_EQ, FX_FREEZE, FX_MOD, FX_MOD2, FX_NAM1, FX_NAM2, FX_NUM_BLOCKS, FX_REVERB,
+    FX_DYNEQ, FX_EQ, FX_FREEZE, FX_NAM1, FX_NAM2, FX_NUM_BLOCKS, FX_REVERB,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -686,7 +686,11 @@ pub fn entries_for_block(ctx: &egui::Context, tonex: &TonexManager, b: usize) ->
         default_size: (3, 1),
     });
 
+    let sub_m = pod_midi::tonex::fx_sub_model(b, fb.model);
     for pidx in 0..4 {
+        if !knob_menu::param_used(eff, sub_m, pidx) {
+            continue;
+        }
         let lbl = knob_menu::setting_label(ctx, b, fb.model, pidx);
         let shown = format_fx_param(tonex, b, pidx, fb.p[pidx]);
         out.push(CatalogEntry {
@@ -2016,7 +2020,7 @@ fn show_default_tone(
     let amp = names([FX_NAM1, FX_NAM2]);
     let cab = names([FX_CAB1, FX_CAB2]);
     let synced = blocks.iter().find_map(|&(b, e)| {
-        if !matches!(e, FX_DELAY | FX_MOD | FX_MOD2) {
+        if pod_midi::tonex_tempo::tempo_kind(b, tonex.fx[b].model).is_none() {
             return None;
         }
         let sync = tonex.tempo.get(b);
@@ -2237,7 +2241,11 @@ fn fx_settings(ui: &mut egui::Ui, tonex: &TonexManager, block: usize, interactiv
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(gap, 8.0);
                 let is_delay = eff == FX_DELAY;
+                let sub_m = pod_midi::tonex::fx_sub_model(block, fb.model);
                 for pidx in 0..4 {
+                    if !knob_menu::param_used(eff, sub_m, pidx) {
+                        continue;
+                    }
                     let label = knob_menu::setting_label(ui.ctx(), block, fb.model, pidx).to_uppercase();
                     let value = fb.p[pidx];
                     let max = if is_delay && pidx == 0 {

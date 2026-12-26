@@ -242,12 +242,13 @@ mod tests {
     /// and each pedal's bundled firmware fits the 136 KB slot and the RAM code region.
     #[test]
     fn install_image_layout_matches_boot_meta() {
-        for image in [&crate::sdp::TONEX_ONE_FW, &crate::sdp::TONEX_PEDAL_FW] {
+        for image in [&crate::sdp::TONEX_ONE_FW, &crate::sdp::TONEX_PEDAL_FW, &crate::sdp::TONEX_ONE_PLUS_FW] {
             check_install_image(image);
         }
         // The installer's board check gets each image's own pedal.
         assert_eq!(bundled_images(&crate::sdp::TONEX_ONE_FW).board, Board::ToneXOne);
         assert_eq!(bundled_images(&crate::sdp::TONEX_PEDAL_FW).board, Board::ToneXPedal);
+        assert_eq!(bundled_images(&crate::sdp::TONEX_ONE_PLUS_FW).board, Board::ToneXOnePlus);
     }
 
     fn check_install_image(image: &'static FirmwareImage) {

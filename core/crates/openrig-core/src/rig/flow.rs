@@ -354,18 +354,32 @@ fn block_menu(
     mapping: &mut Option<MappingAction>,
 ) {
     if let Some(name) = &actions.copy_name {
-        if ui.button(format!("Copy {name} Settings")).clicked() {
+        if ui
+            .button(format!("Copy {name}"))
+            .on_hover_text("Copy this block and all its settings")
+            .clicked()
+        {
             events.push(RigEvent::Copy(block));
             ui.close_menu();
         }
     }
     if let Some(what) = &actions.paste {
         if ui
-            .button(format!("Paste {what} Here"))
-            .on_hover_text("Paste the copied block's type and all its settings onto this one")
+            .button(format!("Paste {what} (Overwrite)"))
+            .on_hover_text("Overwrite this block with the copied block and all its settings")
             .clicked()
         {
             events.push(RigEvent::Paste(block));
+            ui.close_menu();
+        }
+    }
+    if let Some(what) = &chain.paste_after {
+        if ui
+            .button(format!("Paste {what} After"))
+            .on_hover_text("Insert the copied block as a new block after this one")
+            .clicked()
+        {
+            chain_events.push(ChainEvent::PasteAfter(block));
             ui.close_menu();
         }
     }
@@ -397,7 +411,12 @@ fn block_menu(
             }
         });
     }
-    if chain.duplicate && ui.button("Duplicate").clicked() {
+    if chain.duplicate
+        && ui
+            .button("Duplicate Block")
+            .on_hover_text("Insert a copy of this block right after it")
+            .clicked()
+    {
         chain_events.push(ChainEvent::Duplicate(block));
         ui.close_menu();
     }
@@ -1980,5 +1999,89 @@ mod card_width_tests {
             (above - below).abs() <= 1.5,
             "SIGNAL FLOW label must be vertically centered: above={above:.2}, below={below:.2} (controls_bottom={controls_bottom:.2}, label={label_rect:?}, tiles_top={tiles_top:.2})"
         );
+    }
+
+    #[test]
+    fn block_menu_emits_copy_paste_overwrite_paste_after_and_duplicate() {
+        let click_label = |label: &str| {
+            let ctx = egui::Context::default();
+            let actions = BlockActions {
+                copy_name: Some("Delay".into()),
+                paste: Some("Reverb".into()),
+                types: Vec::new(),
+            };
+            let chain = ChainActions {
+                insert: Vec::new(),
+                paste_after: Some("Reverb".into()),
+                duplicate: true,
+                remove: false,
+            };
+            let mut events = Vec::new();
+            let mut chain_events = Vec::new();
+            let mut mapping = None;
+            let mut btn_center = None;
+            let run = |events_in: Vec<egui::Event>,
+                       ev: &mut Vec<RigEvent>,
+                       cev: &mut Vec<ChainEvent>,
+                       m: &mut Option<MappingAction>| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                    events: events_in,
+                    ..Default::default()
+                };
+                ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = ui.vertical(|ui| {
+                            block_menu(ui, &actions, &chain, None, 3, ev, cev, m);
+                        });
+                        let _ = out;
+                    });
+                })
+            };
+            let out = run(vec![], &mut events, &mut chain_events, &mut mapping);
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    if t.galley.text() == label {
+                        btn_center = Some(s.shape.visual_bounding_rect().center());
+                    }
+                }
+            }
+            let pt = btn_center.unwrap_or_else(|| panic!("missing menu item {label:?}"));
+            let _ = run(
+                vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                ],
+                &mut events,
+                &mut chain_events,
+                &mut mapping,
+            );
+            let _ = run(
+                vec![egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                }],
+                &mut events,
+                &mut chain_events,
+                &mut mapping,
+            );
+            (events, chain_events)
+        };
+
+        let (ev, _) = click_label("Copy Delay");
+        assert!(ev.iter().any(|e| matches!(e, RigEvent::Copy(3))));
+        let (ev, _) = click_label("Paste Reverb (Overwrite)");
+        assert!(ev.iter().any(|e| matches!(e, RigEvent::Paste(3))));
+        let (_, cev) = click_label("Paste Reverb After");
+        assert_eq!(cev, vec![ChainEvent::PasteAfter(3)]);
+        let (_, cev) = click_label("Duplicate Block");
+        assert_eq!(cev, vec![ChainEvent::Duplicate(3)]);
     }
 }

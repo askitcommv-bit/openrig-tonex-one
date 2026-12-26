@@ -1,5 +1,8 @@
 #include "cab_ir.h"
 #include "dsp_math.h"
+#ifdef __arm__
+#include "sdram.h"
+#endif
 #include <stddef.h>
 
 extern void *memset(void *dst, int c, size_t n);
@@ -122,11 +125,15 @@ typedef struct {
     float         cut_lo, cut_hi; /* where the knobs stood when the cuts were made */
     uint8_t       cut_slopes, cut_valid;
     float         gain;        /* the level last played, moved smoothly to a new one; < 0: take it at once */
+    float         lvl_k;
+    float         lvl_gain;
+    uint8_t       lvl_valid;
     float         align_d;     /* the align delay last played, in samples */
     cab_mic_cfg_t mic_cfg;
     uint8_t       loaded_model;
     uint8_t       has_custom;
     uint8_t       custom_active;
+    uint8_t       ir_valid;
     uint8_t       build_model; /* built-in cab being built in slices (cab_ir_switch_step), 0 = none */
     uint8_t       build_pos;   /* its next slice: synthesis phases, then partition groups */
 } cab_engine_t;
@@ -141,9 +148,27 @@ static float g_acc_re[CAB_BINS]       __attribute__((section(".dtcm")));
 static float g_acc_im[CAB_BINS]       __attribute__((section(".dtcm")));
 #endif
 static float g_time_out[CAB_FFT_N]    __attribute__((section(".dtcm")));
-static float g_synth_ir[CAB_IR_SAMPLES] __attribute__((section(".dtcm")));
-static float g_mic_ir1[CAB_IR_SAMPLES]  __attribute__((section(".dtcm")));
-static float g_mic_ir2[CAB_IR_SAMPLES]  __attribute__((section(".dtcm")));
+typedef struct {
+    float synth_ir[CAB_IR_SAMPLES];
+    float mic_ir1[CAB_IR_SAMPLES];
+    float mic_ir2[CAB_IR_SAMPLES];
+} cab_synth_scratch_t;
+#ifdef __arm__
+static cab_synth_scratch_t *g_cab_scratch;
+static inline cab_synth_scratch_t *cab_scratch_ensure(void) {
+    if (!g_cab_scratch && sdram_ok()) {
+        g_cab_scratch = (cab_synth_scratch_t *)sdram_alloc(sizeof(cab_synth_scratch_t));
+    }
+    return g_cab_scratch;
+}
+#else
+static cab_synth_scratch_t  g_cab_scratch_host;
+static cab_synth_scratch_t * const g_cab_scratch = &g_cab_scratch_host;
+static inline cab_synth_scratch_t *cab_scratch_ensure(void) { return g_cab_scratch; }
+#endif
+#define g_synth_ir (g_cab_scratch->synth_ir)
+#define g_mic_ir1  (g_cab_scratch->mic_ir1)
+#define g_mic_ir2  (g_cab_scratch->mic_ir2)
 
 __attribute__((section(".itcm")))
 static void fft64_complex(float re[CAB_FFT_HALF], float im[CAB_FFT_HALF], int inv) {
@@ -632,6 +657,7 @@ void cab_ir_init(void) {
         g_tables_ready = 1u;
     }
     memset(g_cab, 0, sizeof(g_cab));
+    (void)cab_scratch_ensure();
     g_long_mode = 0u;
     g_cab[0].part0 = 0u;             g_cab[0].nparts = CAB_NUM_PARTS;
     g_cab[1].part0 = CAB_NUM_PARTS;  g_cab[1].nparts = CAB_NUM_PARTS;
@@ -664,6 +690,7 @@ void cab_ir_reset(int unit) {
     memset(e->hp_z, 0, sizeof(e->hp_z));
     memset(e->lp_z, 0, sizeof(e->lp_z));
     e->cut_valid = 0u;
+    e->lvl_valid = 0u;
     e->gain      = -1.0f;
 }
 
@@ -683,10 +710,12 @@ static void set_layout(uint8_t long_mode) {
     g_cab[1].loaded_model  = 0xFFu;
     g_cab[1].has_custom    = 0u;
     g_cab[1].custom_active = 0u;
+    g_cab[1].ir_valid      = 0u;
     if (!long_mode) {
         g_cab[0].loaded_model  = 0xFFu;
         g_cab[0].has_custom    = 0u;
         g_cab[0].custom_active = 0u;
+        g_cab[0].ir_valid      = 0u;
     }
     cab_ir_reset(0);
     cab_ir_reset(1);
@@ -737,6 +766,7 @@ static void load_ir_partitions(cab_engine_t *e, const float *ir, const int16_t *
 static void mark_custom(cab_engine_t *e) {
     e->has_custom    = 1u;
     e->custom_active = 1u;
+    e->ir_valid      = 1u;
     e->loaded_model  = CAB_MODEL_CUSTOM;
 }
 
@@ -753,7 +783,7 @@ __attribute__((optimize("Os")))
 void cab_ir_load_dual_i16(const int16_t pcm1[CAB_IR_SAMPLES], float scale1,
                           const int16_t pcm2[CAB_IR_SAMPLES], float scale2,
                           const cab_mic_cfg_t *cfg) {
-    if (!pcm1 || !pcm2 || !cfg) return;
+    if (!pcm1 || !pcm2 || !cfg || !cab_scratch_ensure()) return;
     set_layout(0u);
     cab_engine_t *e = &g_cab[0];
     uint8_t b_cc = cfg->mic_blend & 0x7Fu;
@@ -778,7 +808,7 @@ void cab_ir_load_long(const int16_t head[CAB_IR_SAMPLES], const int16_t tail[CAB
 }
 
 void cab_ir_load_builtin(int unit, uint8_t model) {
-    if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
+    if (unit < 0 || unit >= (int)CAB_NUM_UNITS || !cab_scratch_ensure()) return;
     uint8_t m = (model >= 1u && model < CAB_NUM_MODELS) ? model : CAB_MODEL_MESA_412_V30;
     if (unit == 0) set_layout(0u);
     else if (g_long_mode) return;
@@ -789,6 +819,7 @@ void cab_ir_load_builtin(int unit, uint8_t model) {
     load_ir_partitions(e, g_synth_ir, 0, 0, 1.0f, CAB_IR_SAMPLES);
     e->loaded_model  = m;
     e->custom_active = 0u;
+    e->ir_valid      = 1u;
 }
 
 /* Stores a unit's mic setup; returns 1 when the setup the synthesis uses has changed. */
@@ -853,6 +884,10 @@ void cab_ir_switch_begin(int unit, const cab_mic_cfg_t *cfg, uint8_t fx_model) {
 }
 
 int cab_ir_switch_step(void) {
+    if (!cab_scratch_ensure()) {
+        for (uint32_t u = 0u; u < CAB_NUM_UNITS; u++) g_cab[u].build_model = 0u;
+        return 1;
+    }
     for (uint32_t u = 0u; u < CAB_NUM_UNITS; u++) {
         cab_engine_t *e = &g_cab[u];
         if (!e->build_model) continue;
@@ -868,6 +903,7 @@ int cab_ir_switch_step(void) {
         if (p1 >= e->nparts) {
             e->loaded_model  = e->build_model;
             e->custom_active = 0u;
+            e->ir_valid      = 1u;
             e->build_model   = 0u;
         }
         return 0;
@@ -1032,12 +1068,13 @@ void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], 
         want_model != CAB_MODEL_CUSTOM) {
         /* Background sliced cab synthesis in progress: keep playing the loaded IR until slices finish. */
     } else if (want_model == CAB_MODEL_CUSTOM) {
-        if (!e->custom_active && !e->has_custom && e->loaded_model != CAB_MODEL_MESA_412_V30) {
+        if (!e->custom_active && !e->has_custom && e->loaded_model != CAB_MODEL_MESA_412_V30 && cab_scratch_ensure()) {
             cab_ir_load_builtin(unit, CAB_MODEL_MESA_412_V30);
         }
-    } else if (e->loaded_model != want_model || e->custom_active) {
+    } else if ((e->loaded_model != want_model || e->custom_active) && cab_scratch_ensure()) {
         cab_ir_load_builtin(unit, want_model);
     }
+    if (!e->ir_valid) return;
 
     uint32_t np  = e->nparts;
     uint32_t p0  = e->part0;
@@ -1105,7 +1142,7 @@ void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], 
     if (sb == 0u) { k_lo = 0u; k_hi = 36u; }
     else          { k_lo = 36u; k_hi = CAB_BINS; }
 #elif CAB_SUB_COUNT == 4
-    static const uint8_t k_splits[5] = { 0u, 8u, 32u, 56u, (uint8_t)CAB_BINS };
+    static const uint8_t k_splits[5] = { 0u, 0u, 32u, (uint8_t)CAB_BINS, (uint8_t)CAB_BINS };
     k_lo = k_splits[sb];
     k_hi = k_splits[sb + 1u];
 #elif CAB_SUB_COUNT == 6
@@ -1147,9 +1184,13 @@ void cab_ir_process(int unit, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], 
     rfft128_inv(g_acc_re, g_acc_im, g_time_out);
 #endif
 
-    float p_lvl = b->k[2] * (1.0f / 127.0f);
-
-    const float gain_tgt = cab_pow2((p_lvl - 0.5f) * 4.0f);
+    if (!e->lvl_valid || e->lvl_k != b->k[2]) {
+        float p_lvl = b->k[2] * (1.0f / 127.0f);
+        e->lvl_gain  = cab_pow2((p_lvl - 0.5f) * 4.0f);
+        e->lvl_k     = b->k[2];
+        e->lvl_valid = 1u;
+    }
+    const float gain_tgt = e->lvl_gain;
     const int hp_on = b->p[0] > CAB_HP_OFF, lp_on = b->p[1] < CAB_LP_OFF;
     if (e->gain < 0.0f) {
         e->gain   = gain_tgt;

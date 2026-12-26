@@ -17,7 +17,7 @@ enum {
     FX_NAM1   = 3,  /* NAM A2-Lite Capture #1 (Primary Amp/Rig — fixed Amp/NAM slot) */
     FX_NAM2   = 4,  /* NAM A2-Lite Capture #2 (Pedal / 2nd Amp — fixed Amp/NAM slot) */
     FX_EQ     = 5,  /* Default: EQ (0=3-Band, 1=Mid-Scoop, 2=Warm British, 3=Studio Tilt, 4=3-Band Param, 5=10-Band GEQ, 6=10-Band Param) */
-    FX_MOD    = 6,  /* Default: Mod 1 (0=Stereo Chorus, 1=Tri-Chorus, 2=Classic Flanger, 3=Jet Flanger, 4=Pitch Vibrato) */
+    FX_MOD    = 6,  /* Default: Mod 1 (0=Stereo Chorus, 1=Tri-Chorus, 2=Classic Flanger, 3=Jet Flanger, 4=Pitch Vibrato, 5=Modern Stereo Widener, 6=Classic Haas Widener, 7=Stereo Expander) */
     FX_DELAY  = 7,  /* Default: Delay (0=Tape Stereo, 1=Ping-Pong, 2=Crisp Digital, 3=Analog BBD, 4=Mod Delay, 5=Slapback, 6=4-Tap, 7=Reverse) */
     FX_REVERB = 8,  /* Default: Reverb (0=Hall, 1=Plate, 2=Spring, 3=Studio Room, 4=Ambient Shimmer +1 Oct, 5=Studio Plate, 6=Cloud, 7=Shimmer Plate) */
     FX_PITCH  = 9,  /* Default: Pitch (0=Octave Down, 1=Octave Up, 2=Organ -1/+1, 3=Detune Doubler, 4=Whammy -12..+12) */
@@ -50,6 +50,11 @@ enum {
 
 /* Extended M3 FX sub-models (v1.6.0 / FW v1.4.0) */
 enum {
+    FXMOD_MODERN_STEREO   = 5,
+    FXMOD_CLASSIC_STEREO  = 6,
+    FXMOD_STEREO_EXPANDER = 7
+};
+enum {
     FXMOD2_SLICER = 6
 };
 enum {
@@ -69,7 +74,8 @@ enum {
     FXEXT_LOFI_DELAY   = 3, /* Lo-Fi / Glitch / Pitch Delay */
     FXEXT_LOFI_REVERB  = 4, /* Lo-Fi Reverb */
     FXEXT_RESONATOR    = 5, /* Sympathetic String Resonator */
-    FXEXT_FB_LOOPER    = 6  /* Internal FX Feedback Looper */
+    FXEXT_FB_LOOPER    = 6, /* Internal FX Feedback Looper */
+    FXEXT_DOUBLER      = 7  /* Attack-retargeted stereo doubler */
 };
 #define FX_MODEL_DYNEQ ((uint8_t)((FXCAT_EXT << 3) | FXEXT_DYNEQ))
 
@@ -95,14 +101,13 @@ enum {
 #define FX_MTAP_PREFETCH 1
 #endif
 /* Pitch's SOLA splice search reads a copy of the searched span (fx.c), not the OCRAM ring: the same
- * splice points, without one-block spikes of up to about 36 % on a TONEX Pedal. The TONEX Pedal only
- * until it is tried on a ToneX One (nothing in it is board-specific). */
-#if defined(TONEX_PEDAL_IK129) && !defined(FX_PITCH_SOLA_COPY)
+ * splice points, without one-block spikes of up to about 36 %. Enabled for all boards (#157). */
+#ifndef FX_PITCH_SOLA_COPY
 #define FX_PITCH_SOLA_COPY 1
 #endif
 /* The Harmonizer's pitch tracker works out four lags per pass (fx.c): the same result in half the time.
- * The TONEX Pedal only until it is tried on a ToneX One. */
-#if defined(TONEX_PEDAL_IK129) && !defined(FX_HARM_TAU4)
+ * Enabled for all boards (#157). */
+#ifndef FX_HARM_TAU4
 #define FX_HARM_TAU4 1
 #endif
 

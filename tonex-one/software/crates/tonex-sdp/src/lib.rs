@@ -34,9 +34,9 @@ const COLD_FLASH_MAX: usize = 0x4_0000;
 /// OCRAM image must stay inside this window (fw link_fw.ld; v1.3.53+ uses its whole 136 KB flash
 /// slot). Past it is the USB DMA region.
 const OCRAM_IMAGE_MAX: usize = 0x2_2000;
-/// The ToneX One's firmware. The TONEX Pedal's may be another version: [`TONEX_PEDAL_FW`] has its own.
-pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 4, 16);
-pub const BUNDLED_FW_VERSION: &str = "v1.4.16";
+/// The version of both pedals' firmware.
+pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 4, 18);
+pub const BUNDLED_FW_VERSION: &str = "v1.4.18";
 
 /// Compiled ToneX One Open Firmware binary (`nam-a2/fw/build/tonex_nam_a2.bin`) bundled in RAM.
 pub const BUNDLED_FW_BIN: &[u8] = include_bytes!("../../../assets/firmware/tonex_nam_a2.bin");
@@ -94,16 +94,29 @@ pub const TONEX_ONE_FW: FirmwareImage = FirmwareImage {
 /// installs on it too. It drives nothing
 /// pedal-specific, and writes no flash, until its own PCM1863 answered, so a wrong pick in loader
 /// mode leaves a ToneX One silent (at most its LEDs flicker during the check).
-/// Still v1.4.14: nobody has tried v1.4.15 on this pedal yet.
+/// Both pedals get the same version: they share the sound code.
 pub const TONEX_PEDAL_FW: FirmwareImage = FirmwareImage {
     pedal: "ToneX Pedal",
-    ver: (1, 4, 14),
+    ver: BUNDLED_FW_VER,
     board_build: 0,
-    version: "v1.4.14",
+    version: BUNDLED_FW_VERSION,
     fw_bin: include_bytes!("../../../assets/firmware/tonex_pedal.bin"),
     cold_bin: include_bytes!("../../../assets/firmware/tonex_pedal.cold.bin"),
     namb_bin: BUNDLED_NAMB_BIN,
     // Shared cold staging start for v1.4.0+: room for the expanded cold slot.
+    cold_staging: 0x2024_8000,
+};
+
+/// The ToneX One+ firmware (`nam-a2/fw/build_tonex_one_plus/tonex_one_plus.bin`), running with
+/// IK's untouched stock CYBT-343026-01 Bluetooth module firmware (never written to CYBT SFLASH).
+pub const TONEX_ONE_PLUS_FW: FirmwareImage = FirmwareImage {
+    pedal: "ToneX One+",
+    ver: BUNDLED_FW_VER,
+    board_build: 0,
+    version: BUNDLED_FW_VERSION,
+    fw_bin: include_bytes!("../../../assets/firmware/tonex_one_plus.bin"),
+    cold_bin: include_bytes!("../../../assets/firmware/tonex_one_plus.cold.bin"),
+    namb_bin: BUNDLED_NAMB_BIN,
     cold_staging: 0x2024_8000,
 };
 
@@ -278,7 +291,7 @@ mod bundled_version_tests {
     fn bundled_version_string_matches_tuple() {
         let (maj, min, pat) = BUNDLED_FW_VER;
         assert_eq!(BUNDLED_FW_VERSION, format!("v{maj}.{min}.{pat}"));
-        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW] {
+        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW, TONEX_ONE_PLUS_FW] {
             let (maj, min, pat) = fw.ver;
             let base = format!("v{maj}.{min}.{pat}");
             let want = if fw.board_build == 0 { base } else { format!("{base}-pedal.{}", fw.board_build) };
@@ -286,18 +299,19 @@ mod bundled_version_tests {
         }
     }
 
-    /// Both images fit the RAM boot's slots, neither carries its cold code inside the OCRAM image,
+    /// Every image fits the RAM boot's slots, neither carries its cold code inside the OCRAM image,
     /// and each enumerates under its own pedal's USB name.
     #[test]
     fn every_image_fits_the_ram_boot() {
         let has = |hay: &[u8], s: &str| hay.windows(s.len()).any(|w| w == s.as_bytes());
-        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW] {
+        for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW, TONEX_ONE_PLUS_FW] {
             assert!(build_ivt(fw.fw_bin).len() <= OCRAM_IMAGE_MAX, "{}", fw.pedal);
             assert!(!fw.cold_bin.is_empty() && fw.cold_bin.len() <= fw.cold_staging_max(), "{} cold blob reaches the preload flag", fw.pedal);
             assert!(!fw.fw_bin.windows(fw.cold_bin.len()).any(|w| w == fw.cold_bin), "{}", fw.pedal);
             assert!(has(fw.fw_bin, fw.pedal), "{} image doesn't name its pedal", fw.pedal);
         }
         assert!(!has(TONEX_PEDAL_FW.fw_bin, "ToneX One") && !has(TONEX_ONE_FW.fw_bin, "ToneX Pedal"));
+        assert!(!has(TONEX_ONE_FW.fw_bin, "ToneX One+") && !has(TONEX_PEDAL_FW.fw_bin, "ToneX One+"));
     }
 }
 

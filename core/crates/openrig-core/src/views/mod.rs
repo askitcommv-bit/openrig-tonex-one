@@ -7,5 +7,6 @@ pub mod eq_q_handles;
 pub mod eq_spectrum;
 pub mod io_audio_panel;
 pub mod looper_panel;
+pub mod setup_window;
 pub mod support;
 pub mod updater;

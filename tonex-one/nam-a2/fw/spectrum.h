@@ -15,6 +15,7 @@
 #define SPECTRUM_H
 
 #include <stdint.h>
+#include "cold.h"
 
 #define SPEC_N        2048u   /* FFT size: 42.7 ms at 48 kHz, 23.4 Hz per bin */
 #define SPEC_BANDS    64u     /* band k: 20 * 1000^(k/64) .. 20 * 1000^((k+1)/64) Hz */
@@ -36,6 +37,9 @@ int spectrum_step(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]);
 /* Main loop: analyses the last SPEC_N samples of both rings into SPEC_BANDS bytes each.
  * Thin wrapper around spectrum_step(). Returns 0 until the rings hold SPEC_N samples. */
 int spectrum_analyse(uint8_t in_bands[SPEC_BANDS], uint8_t out_bands[SPEC_BANDS]);
+
+/* Allocate SDRAM workspace once at boot (no-op on host). */
+COLD_CALL void spectrum_init(void);
 
 /* Forget the captured samples (a new block is analysed). */
 void spectrum_reset(void);

@@ -27,6 +27,10 @@
  *     HDR_ADC_ENV_CAP so loud transients switch on sample 0, avoid zero-crossing chatter, and let
  *     the 10 ms input DC blocker settle before blending back into ADC1L on note decay.
  *
+ * The input pad sits behind the hot path's gain, so the hot path is taken to overload at the same
+ * playing with the pad on (from the datasheets' pin limits and a player's report; not measured). The levels above are therefore judged as they would read without the pad (`pre_pad`):
+ * judged as they read, medium notes with the pad on came from an overloaded hot path.
+ *
  * Pure inline C header (zero OCRAM bloat, verified by fw/tests/test_hdr_adc.c). */
 #ifndef TONEX_HDR_ADC_H
 #define TONEX_HDR_ADC_H
@@ -50,6 +54,7 @@
 #define HDR_ADC_REF_DB   0.0f           /* 0.0 dB ADC1 analog + 0.0 dB digital = 0.0 dB net (~+12.3 dBu 0 dBFS) */
 #endif
 
+#define HDR_ADC_PAD_PRE  1.995f         /* the ToneX One's input pad: 6 dB in both paths (AK4619VN 0x00) */
 #define HDR_ADC_INV_GAIN (1.0f / HDR_ADC_GAIN)
 #define HDR_ADC_LO       0.65f          /* 100% normalized ADC2 (L) below this peak level */
 #define HDR_ADC_HI       0.90f          /* 100% aligned ADC1 (R) above this peak level (below 0.97 linear ceiling) */
@@ -60,11 +65,13 @@
 
 typedef struct {
     float env;
+    float pre_pad; /* what the input pad took off, 1 = no pad: the envelope is in levels before it */
     float r_prev; /* 1-sample delay aligns ADC1R with ADC1L from SAI1 TDM128 RX */
 } hdr_adc_t;
 
 static inline void hdr_adc_reset(hdr_adc_t *s) {
     s->env = 0.0f;
+    s->pre_pad = 1.0f;
     s->r_prev = 0.0f;
 }
 
@@ -74,7 +81,7 @@ static inline float hdr_adc_step_aligned(hdr_adc_t *s, float l, float r,
     float al = (l < 0.0f) ? -l : l;
     float ar = (r < 0.0f) ? -r : r;
     float ar_scaled = ar * gain;
-    float m = (al > ar_scaled) ? al : ar_scaled;
+    float m = ((al > ar_scaled) ? al : ar_scaled) * s->pre_pad;
 
     float env = s->env * HDR_ADC_RELEASE;
     if (m > env) env = m;

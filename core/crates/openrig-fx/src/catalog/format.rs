@@ -49,6 +49,14 @@ pub enum Curve {
     CombRt60 { len: f32, fb_min: f32, fb_span: f32 },
     /// Filter sweep range: the bottom (`top: false`) or top of the sweep, Hz.
     FilterSweep { top: bool },
+    /// Exact-midpoint 0..1 curve (`64 -> 0.5`): `lo + span * unit(v)`.
+    CenteredUnit { lo: f32, span: f32 },
+    /// Stereo widener delay in ms (`modern`: 2.00..20.00 ms, `classic`: 0.00..20.00 ms).
+    StereoDelayMs { modern: bool },
+    /// Modern Stereo Widener square-root High Cut curve (`20 kHz -> 2 kHz`).
+    StereoHiCutHz,
+    /// Stereo Expander Width (`0..300%`, anchored at 0/21/42/85/127 -> 0/50/100/200/300%).
+    StereoExpanderWidth,
 }
 
 impl Curve {
@@ -122,6 +130,16 @@ impl Curve {
                 let oct = if top { 0.6 * r + (1.6 + 1.8 * r) } else { 0.6 * r };
                 (260.0 * fast_exp2(oct)).min(4200.0)
             }
+            Curve::CenteredUnit { lo, span } => lo + span * crate::dsp::modulation::stereo_unit_cc(v.min(127)),
+            Curve::StereoDelayMs { modern } => {
+                let u = crate::dsp::modulation::stereo_unit_cc(v.min(127));
+                if modern { 2.0 + 18.0 * u } else { 20.0 * u }
+            }
+            Curve::StereoHiCutHz => {
+                let hi = crate::dsp::modulation::stereo_hicut_eval(crate::dsp::modulation::stereo_unit_cc(v.min(127)));
+                2000.0 + 18_000.0 * (1.0 - hi)
+            }
+            Curve::StereoExpanderWidth => crate::dsp::modulation::expander_width_cc(v.min(127)) * 100.0,
         }
     }
 }

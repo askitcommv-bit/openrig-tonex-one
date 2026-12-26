@@ -296,6 +296,7 @@ impl FlowHost for UnifiedFlowHost<'_> {
     fn chain_actions(&self, _block: usize) -> ChainActions {
         ChainActions {
             insert: Vec::new(),
+            paste_after: None,
             duplicate: false,
             remove: self.caps.chain.topology.can_add_remove(),
         }

@@ -139,8 +139,12 @@ pub fn section(
         })
         .unwrap_or_default();
     if !ble_candidates.is_empty() || ble_pedal_port.is_some() {
+        #[cfg(windows)]
+        let ble_pedal_heading = "Pedal via Bluetooth (ToneX One+ built-in BLE or WIDI UHost):";
+        #[cfg(not(windows))]
+        let ble_pedal_heading = "Pedal via Bluetooth (WIDI UHost):";
         ui.label(
-            RichText::new("Pedal via Bluetooth MIDI Adapter (Beta, e.g. WIDI UHost):")
+            RichText::new(ble_pedal_heading)
                 .size(11.5)
                 .strong()
                 .color(theme::MUTED),

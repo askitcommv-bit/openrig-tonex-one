@@ -31,6 +31,12 @@ pub struct TonexOneRig {
     /// The starter pack being downloaded (or the last one, for its results).
     starter_pack: Option<crate::starter_pack::Install>,
     tonex: crate::tonex::TonexManager,
+    /// Bluetooth pedal `Link::id`s the user manually switched away from (back to USB-C) so a later
+    /// radio reconnect does not hijack the pedal transport back to Bluetooth. Cleared when the user
+    /// selects the BLE pedal again or disconnects/forgets it in the Bluetooth panel.
+    ble_auto_attach_suppressed: std::collections::HashSet<String>,
+    /// Remembered BLE pedal waiting for an in-progress USB-C launch probe to finish before attaching.
+    pending_ble_auto_attach: Option<(String, String)>,
     fw_boot: crate::sdp::FirmwareBootState,
     ui: UiState,
 }
@@ -135,6 +141,8 @@ impl RigModule for TonexOneRig {
             tone3000_loads: Default::default(),
             starter_pack: None,
             tonex: crate::tonex::TonexManager::new(cc.egui_ctx.clone()),
+            ble_auto_attach_suppressed: std::collections::HashSet::new(),
+            pending_ble_auto_attach: None,
             fw_boot: crate::sdp::FirmwareBootState::new(),
             ui: UiState::default(),
         };
@@ -263,10 +271,45 @@ impl RigModule for TonexOneRig {
             self.tonex.set_ble_pedal_resolved_key(live_key.clone());
             let led_state = self.tonex.is_connected().then(|| self.tonex.led_state());
             let (actions, hold_due) = m.pump(led_state.as_ref());
+            self.ble_auto_attach_suppressed
+                .retain(|id| !m.is_bluetooth_link_disabled_or_gone(id));
+            if let Some((sel_id, _)) = self.tonex.ble_pedal_port().cloned() {
+                if m.is_bluetooth_link_disabled_or_gone(&sel_id) && !self.tonex.ble_switch_blocked() {
+                    m.set_claimed_pedal_port(None);
+                    self.tonex.set_ble_pedal_port_with_key(None, None);
+                }
+            }
+            if let Some((link_id, name)) = m.take_connected_ble_pedal() {
+                if !self.ble_auto_attach_suppressed.contains(&link_id) {
+                    self.pending_ble_auto_attach = Some((link_id, name));
+                }
+            }
+            if self.tonex.is_connected() || self.tonex.ble_pedal_port().is_some() {
+                self.pending_ble_auto_attach = None;
+            } else if !self.tonex.ble_switch_blocked() && !self.tonex.usb_auto_connect_pending() {
+                let candidate = self
+                    .pending_ble_auto_attach
+                    .take()
+                    .or_else(|| m.connected_ble_pedal(&self.ble_auto_attach_suppressed));
+                if let Some((link_id, name)) = candidate {
+                    if !self.ble_auto_attach_suppressed.contains(&link_id)
+                        && !m.is_bluetooth_link_disabled_or_gone(&link_id)
+                    {
+                        let key = m.resolve_bluetooth_port_key(&link_id);
+                        m.set_claimed_pedal_port(key.clone());
+                        self.tonex.set_ble_pedal_port_with_key(Some((link_id, name)), key);
+                    }
+                }
+            }
             if self.tonex.ble_pedal_port().is_some() {
-                let ready = live_key
+                let refreshed_key = self
+                    .tonex
+                    .ble_pedal_port()
+                    .and_then(|(link_id, _)| m.resolve_bluetooth_port_key(link_id));
+                let ready = refreshed_key
                     .as_deref()
                     .is_some_and(|k| m.is_bluetooth_port_connected(k));
+                self.tonex.set_ble_pedal_resolved_key(refreshed_key);
                 self.tonex.set_ble_pedal_link_ready(ready);
             }
             for act in actions {
@@ -1152,6 +1195,19 @@ impl TonexOneRig {
                 self.tone3000.rescan();
             }
             Intent::Tonex(crate::tonex::TonexIntent::SetBlePedalPort(port)) => {
+                self.pending_ble_auto_attach = None;
+                if !self.tonex.ble_switch_blocked() {
+                    match &port {
+                        None => {
+                            if let Some((prev_id, _)) = self.tonex.ble_pedal_port() {
+                                self.ble_auto_attach_suppressed.insert(prev_id.clone());
+                            }
+                        }
+                        Some((link_id, _)) => {
+                            self.ble_auto_attach_suppressed.remove(link_id);
+                        }
+                    }
+                }
                 let live_key = match (&self.midi, &port) {
                     (Some(m), Some((link_id, _))) => m.resolve_bluetooth_port_key(link_id),
                     _ => None,
@@ -1191,7 +1247,7 @@ impl TonexOneRig {
             Intent::FirmwareSettleBackup(path, keep) => {
                 use crate::flash_backup::BackupStatus;
                 let res = if keep {
-                    pod_midi::tonex_flash::keep_backup(&path)
+                    pod_midi::tonex_flash::keep_backup_for(&path, self.fw_board())
                 } else {
                     pod_midi::tonex_flash::discard_backup(&path)
                 };
@@ -1246,10 +1302,14 @@ impl TonexOneRig {
                         }
                         Err(reason) => self.fw_boot.backup_notice = Some(reason),
                     },
-                    // A TONEX Pedal installs over IK's firmware only with its own backup.
-                    None if board == pod_midi::tonex::Board::ToneXPedal && !self.tonex.openrig_installed() => {
-                        self.fw_boot.backup_notice =
-                            Some("Run Step 2 first: the ToneX Pedal installs only with its own verified backup.".into());
+                    // TONEX Pedal and TONEX One+ install over IK's firmware only with their own backup.
+                    None if matches!(board, pod_midi::tonex::Board::ToneXPedal | pod_midi::tonex::Board::ToneXOnePlus)
+                        && !self.tonex.openrig_installed() =>
+                    {
+                        self.fw_boot.backup_notice = Some(format!(
+                            "Run Step 2 first: the {} installs only with its own verified backup.",
+                            board.usb_name()
+                        ));
                     }
                     // Shift rescue install (Step 3 without a backup).
                     None => {

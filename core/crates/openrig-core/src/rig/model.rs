@@ -272,7 +272,7 @@ pub enum RigEvent {
 /// What a block's right-click menu offers, as the app decides for its device.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BlockActions {
-    /// Name used in "Copy <name> Settings"; `None` hides Copy (e.g. an empty slot).
+    /// Name used in "Copy <name>"; `None` hides Copy (e.g. an empty slot).
     pub copy_name: Option<String>,
     /// What the clipboard holds, when it can be pasted onto this block.
     pub paste: Option<String>,
@@ -286,6 +286,8 @@ pub struct BlockActions {
 pub struct ChainActions {
     /// Types that can be inserted after this block; empty hides "Insert After".
     pub insert: Vec<BlockType>,
+    /// What the clipboard holds, when it can be inserted as a new block after this one.
+    pub paste_after: Option<String>,
     pub duplicate: bool,
     pub remove: bool,
 }
@@ -294,6 +296,7 @@ pub struct ChainActions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainEvent {
     InsertAfter { block: BlockId, type_id: u32 },
+    PasteAfter(BlockId),
     Duplicate(BlockId),
     Remove(BlockId),
 }

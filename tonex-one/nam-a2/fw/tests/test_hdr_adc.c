@@ -106,11 +106,35 @@ static void test_dc_recovery_hold_keeps_clipped_l_out(void) {
     CHECK(fabsf(y - 0.005f) < 1e-6f);
 }
 
+/* The hot path's preamp overloads in front of the input pad: with the pad on the hot path is left at
+ * the same playing as with it off. */
+static void test_pad_on_keeps_an_overloaded_preamp_out(void) {
+    printf("input pad on: a chord at any level is clean, also with the hot path's preamp overloaded\n");
+    const float pad = 1.0f / HDR_ADC_PAD_PRE;
+    hdr_adc_t s;
+    hdr_adc_reset(&s);
+    s.pre_pad = HDR_ADC_PAD_PRE;
+    for (int db = -36; db <= 6; db += 3) {
+        const float peak = powf(10.0f, (float)db / 20.0f);
+        float max_err = 0.0f;
+        for (int n = 0; n < 48000; n++) {
+            const float t = 2.0f * 3.14159265f * (float)n / 48000.0f;
+            const float x = peak * (0.5f * sinf(110.0f * t) + 0.3f * sinf(165.0f * t) + 0.2f * sinf(220.0f * t));
+            const float y = hdr_adc_step_aligned(&s, clip1(HDR_ADC_GAIN * x) * pad, clip1(x * pad),
+                                                 HDR_ADC_GAIN, HDR_ADC_INV_GAIN, HDR_ADC_POLARITY);
+            const float e = fabsf(y - x * pad);
+            if (e > max_err) max_err = e;
+        }
+        CHECK(max_err < 1e-5f);
+    }
+}
+
 int main(void) {
     test_quiet_uses_low_noise_adc1l();
     test_hard_strum_switches_immediately_zero_clipping();
     test_crossfade_continuity_and_1_sample_alignment();
     test_dc_recovery_hold_keeps_clipped_l_out();
+    test_pad_on_keeps_an_overloaded_preamp_out();
     if (g_failed) return 1;
     printf("test_hdr_adc: OK\n");
     return 0;

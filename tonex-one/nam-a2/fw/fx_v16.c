@@ -32,6 +32,18 @@ extern void *memset(void *dst, int c, size_t n);
 #define V16_INLINE static inline
 #endif
 
+#if defined(__arm__)
+#define V16_COLD_OS  COLD_TEXT __attribute__((optimize("Os")))
+#define V16_LOCAL    static __attribute__((section(".coldtext"), noinline))
+#define V16_LOCAL_OS static __attribute__((section(".coldtext"), optimize("Os")))
+#define V16_HELPER   static __attribute__((section(".coldtext"), noinline, optimize("Os")))
+#else
+#define V16_COLD_OS  COLD_TEXT
+#define V16_LOCAL    static __attribute__((noinline))
+#define V16_LOCAL_OS static
+#define V16_HELPER   static __attribute__((noinline))
+#endif
+
 #define V16_SR          48000.0f
 #define V16_INV_SR      (1.0f / 48000.0f)
 #define V16_TWO_PI      6.2831853f
@@ -49,16 +61,44 @@ enum {
     V16_POOL_COUNT     = 7
 };
 
-/* Dirty-mask region IDs (bits 0..4: per-slot FX pools, bits 5..18: pooled instances) */
+/* Dirty-mask region IDs (bits 0..8: per-slot FX pools, bits 9..22: pooled instances) */
 #define V16_REG_SLICER      0u
 #define V16_REG_BITCRUSH    1u
 #define V16_REG_TAPE        2u
 #define V16_REG_SAG         3u
 #define V16_REG_SWELL       4u
-#define V16_REG_POOL_BASE   5u
+#define V16_REG_MOD_STEREO  5u
+#define V16_REG_CLS_STEREO  6u
+#define V16_REG_EXPANDER    7u
+#define V16_REG_DOUBLER     8u
+#define V16_REG_POOL_BASE   9u
 #define V16_REG_COUNT       (V16_REG_POOL_BASE + V16_POOL_COUNT * FX_V16_INSTANCES)
 #define V16_DIRTY_SLOT(r)   (1u << (r))
 #define V16_DIRTY_INST(p,k) (1u << (V16_REG_POOL_BASE + (uint32_t)(p) * FX_V16_INSTANCES + (uint32_t)(k)))
+
+#define V16_STEREO_LEN          1024u
+#define V16_STEREO_MASK         (V16_STEREO_LEN - 1u)
+
+#define V16_DBL_BLOCK           32
+#define V16_DBL_RING_BLOCKS     100
+#define V16_DBL_RING_SIZE       (V16_DBL_RING_BLOCKS * V16_DBL_BLOCK)
+#define V16_DBL_XFADE_LEN       384
+#define V16_DBL_INV_XFADE       (1.0f / 384.0f)
+#define V16_DBL_PRE_ATTACK      96
+#define V16_DBL_RISE_BLOCKS     2
+#define V16_DBL_DECAY_BLOCKS    60
+#define V16_DBL_HOLDOFF_BLOCKS  150
+#define V16_DBL_NO_CROSS        (-10000)
+#define V16_DBL_GAIN_SMOOTH     0.0014f
+#define V16_DBL_POWER_FLOOR     3.162e-6f
+#define V16_DBL_RISE_ALPHA      0.9794f
+#define V16_DBL_FALL_ALPHA      0.9998f
+#define V16_DBL_THRESHOLD       0.3f
+#define V16_DBL_MIN_WIN_MS      2.5f
+#define V16_DBL_BACK_MS         4.5f
+#define V16_DBL_FWD_MS          4.5f
+#define V16_DBL_ENV_DEPTH       0.5f
+#define V16_DBL_MAX_DELAY_MS    64.0f
 
 /* Buffer lengths (int16_t Q15 storage keeps SDRAM <= 2.2 MB) */
 #define V16_TAPE_LEN     512u
@@ -245,6 +285,7 @@ typedef struct {
 
 typedef struct {
     uint32_t wr;
+    uint32_t valid;
     float    d1;       /* explicit delay behind wr in [0, loop_len) */
     float    env;
     float    prev_env;
@@ -300,6 +341,7 @@ typedef struct {
 
 typedef struct {
     uint32_t wr;
+    uint32_t valid;
     float    smooth_dly;
     float    fb_lp_l, fb_lp_r;
     float    dc_xl, dc_yl, dc_xr, dc_yr;
@@ -348,6 +390,7 @@ typedef struct {
 
 typedef struct {
     uint32_t wr;
+    uint32_t valid;
     float    smooth_len;
     float    svf_lp_l, svf_bp_l;
     float    svf_lp_r, svf_bp_r;
@@ -359,31 +402,120 @@ typedef struct {
 } v16_fbl_st_t;
 
 typedef struct {
+    float b0, b1, b2, a1, a2;
+} v16_biquad_c_t;
+
+typedef struct {
+    float x1, x2, y1, y2;
+} v16_biquad_st_t;
+
+typedef struct {
+    uint32_t        wr;
+    uint8_t         inited;
+    float           tap;
+    float           depth;
+    float           low;
+    float           high;
+    v16_biquad_c_t  hp_c;
+    v16_biquad_c_t  lp_c;
+    v16_biquad_st_t lp_l, hp_l;
+    v16_biquad_st_t lp_r, hp_r;
+    float           buf_l[V16_STEREO_LEN];
+    float           buf_r[V16_STEREO_LEN];
+} v16_mod_stereo_st_t;
+
+typedef struct {
+    uint32_t wr;
+    uint8_t  inited;
+    float    tap;
+    float    delayed_gain;
+    float    direct_gain;
+    float    a_sign;
+    float    b_sign;
+    float    buf_l[V16_STEREO_LEN];
+} v16_cls_stereo_st_t;
+
+typedef struct {
+    uint8_t inited;
+    float   width;
+    float   wa;
+    float   wb;
+} v16_expander_st_t;
+
+typedef struct {
+    uint8_t  inited;
+    int      holdoff;
+    float    power_env;
+    float    hb_s1[6];
+    float    hb_s2[6];
+    float    hb_s3[6];
+    float    sm_zf[7];
+    float    sm_zs[7];
+    uint32_t delay_rng;
+    uint32_t gain_rng;
+    float    fx_gain_cur;
+    int16_t  last_cross_neg;
+    float    prev_sample;
+    int32_t  write_pos;
+    int32_t  write_blk;
+    int32_t  pos_dist;
+    int32_t  cur_delay_samples;
+    int32_t  old_delay_samples;
+    uint8_t  crossfading;
+    int32_t  xfade_pos;
+    int32_t  target_off_samp;
+    int32_t  last_sel_blk;
+    int32_t  prev_tap_pos;
+    int32_t  gain_countdown;
+    int32_t  env_blocks_left;
+    float    env_cur;
+    float    rise_step;
+    float    decay_step;
+    float    env_sample;
+    float    env_sample_step;
+    int32_t  env_samples_left;
+    int32_t  stage_pos;
+    float    stage_clean[V16_DBL_BLOCK];
+    float    stage_audio[V16_DBL_BLOCK];
+    int16_t  cross_off[V16_DBL_RING_BLOCKS];
+    int32_t  cross_dist[V16_DBL_RING_BLOCKS];
+    float    ring[V16_DBL_RING_SIZE];
+} v16_doubler_st_t;
+
+typedef struct {
     /* Config & bookkeeping at TOP: NEVER wiped by fx_v16_reset_all() or stepped clear */
-    uint16_t          preset_flags;
-    uint8_t           ext_p[FX_ASSIGNABLE_SLOTS][4];
-    int8_t            slot_inst[V16_POOL_COUNT][FX_ASSIGNABLE_SLOTS];
-    uint32_t          used_this_block[V16_POOL_COUNT];
-    uint32_t          used_last_block[V16_POOL_COUNT];
-    uint32_t          dirty_mask;
+    uint16_t            preset_flags;
+    uint8_t             ext_p[FX_ASSIGNABLE_SLOTS][4];
+    int8_t              slot_inst[V16_POOL_COUNT][FX_ASSIGNABLE_SLOTS];
+    uint32_t            used_this_block[V16_POOL_COUNT];
+    uint32_t            used_last_block[V16_POOL_COUNT];
+    uint32_t            dirty_mask;
+    uint32_t            pending_clear_mask;
+    uint32_t            bg_reg;
+    uint32_t            bg_off;
 
     /* Mutable DSP state & delay buffers (cleared per-region when dirty) */
-    v16_slicer_st_t   slicer[FX_ASSIGNABLE_SLOTS];
-    v16_bitcrush_st_t bitcrush[FX_ASSIGNABLE_SLOTS];
-    v16_tape_st_t     tape[FX_ASSIGNABLE_SLOTS];
-    v16_sag_st_t      sag[FX_ASSIGNABLE_SLOTS];
-    v16_swell_st_t    swell[FX_ASSIGNABLE_SLOTS];
-    v16_grab_st_t     grab[FX_V16_INSTANCES];
-    v16_gal_st_t      gal[FX_V16_INSTANCES];
-    v16_cyb_st_t      cyb[FX_V16_INSTANCES];
-    v16_lfd_st_t      lfd[FX_V16_INSTANCES];
-    v16_lfr_st_t      lfr[FX_V16_INSTANCES];
-    v16_res_st_t      res[FX_V16_INSTANCES];
-    v16_fbl_st_t      fbl[FX_V16_INSTANCES];
+    v16_slicer_st_t     slicer[FX_ASSIGNABLE_SLOTS];
+    v16_bitcrush_st_t   bitcrush[FX_ASSIGNABLE_SLOTS];
+    v16_tape_st_t       tape[FX_ASSIGNABLE_SLOTS];
+    v16_sag_st_t        sag[FX_ASSIGNABLE_SLOTS];
+    v16_swell_st_t      swell[FX_ASSIGNABLE_SLOTS];
+    v16_mod_stereo_st_t mod_stereo[FX_ASSIGNABLE_SLOTS];
+    v16_cls_stereo_st_t cls_stereo[FX_ASSIGNABLE_SLOTS];
+    v16_expander_st_t   expander[FX_ASSIGNABLE_SLOTS];
+    v16_doubler_st_t    dbl[FX_ASSIGNABLE_SLOTS];
+    v16_grab_st_t       grab[FX_V16_INSTANCES];
+    v16_gal_st_t        gal[FX_V16_INSTANCES];
+    v16_cyb_st_t        cyb[FX_V16_INSTANCES];
+    v16_lfd_st_t        lfd[FX_V16_INSTANCES];
+    v16_lfr_st_t        lfr[FX_V16_INSTANCES];
+    v16_res_st_t        res[FX_V16_INSTANCES];
+    v16_fbl_st_t        fbl[FX_V16_INSTANCES];
 } v16_mem_t;
 
 /* Single 4-byte DTCM pointer to all SDRAM state & buffers */
 static v16_mem_t *g_v16;
+uint8_t g_fx_v16_needs_tick;
 
 /* -------------------------------------------------------------------------
  * Forced-inline helpers (zero OCRAM leak)
@@ -415,7 +547,7 @@ V16_INLINE float v16_tanh(float x) {
     return x * (27.0f + x2) / (27.0f + 9.0f * x2);
 }
 
-V16_INLINE float v16_exp2(float p) {
+V16_HELPER float v16_exp2(float p) {
     int ip = (int)p;
     if (p < (float)ip) ip--;
     float fp = p - (float)ip;
@@ -469,24 +601,37 @@ V16_INLINE float v16_dc(float x, float *zx, float *zy) {
     return y;
 }
 
-V16_INLINE float v16_mix_gain(float k, uint16_t flags) {
+V16_LOCAL float v16_mix_gain(float k, uint16_t flags) {
     if (flags & V16_LOG_MIX_BIT) return fx_curve_time_mix_log(k);
     return k * (1.0f / 127.0f);
 }
 
-/* Conditional-wrap linear ring read (no integer division / modulo). */
-V16_INLINE float v16_read_ring_lin(const int16_t *buf, uint32_t len, uint32_t wr, float delay) {
+V16_LOCAL float v16_lofi_delay_ms(float k) {
+    return fx_curve_lofi_delay_ms(k);
+}
+
+/* Conditional-wrap linear ring read with logical valid-sample watermark so large delay/looper
+ * rings reset in O(1) by zeroing their scalar header (valid = 0) instead of a 288 KB memset. */
+V16_LOCAL float v16_read_ring_lin_valid(const int16_t *buf, uint32_t len, uint32_t wr, uint32_t valid, float delay) {
     if (delay < 0.0f) delay = 0.0f;
     float max_d = (float)(len - 2u);
     if (delay > max_d) delay = max_d;
     uint32_t id = (uint32_t)delay;
+    if (id >= valid) return 0.0f;
     float frac = delay - (float)id;
     int32_t i0 = (int32_t)wr - 1 - (int32_t)id;
     if (i0 < 0) i0 += (int32_t)len;
-    int32_t i1 = (i0 == 0) ? ((int32_t)len - 1) : (i0 - 1);
     float s0 = v16_q152f(buf[i0]);
+    if (id + 1u >= valid) return s0 * (1.0f - frac);
+    int32_t i1 = i0 - 1;
+    if (i1 < 0) i1 += (int32_t)len;
     float s1 = v16_q152f(buf[i1]);
     return s0 + (s1 - s0) * frac;
+}
+
+/* Conditional-wrap linear ring read (no integer division / modulo). */
+V16_INLINE float v16_read_ring_lin(const int16_t *buf, uint32_t len, uint32_t wr, float delay) {
+    return v16_read_ring_lin_valid(buf, len, wr, len, delay);
 }
 
 /* Power-of-2 bitmask linear ring read. */
@@ -503,7 +648,7 @@ V16_INLINE float v16_read_ring_pow2_lin(const int16_t *buf, uint32_t mask, uint3
     return s0 + (s1 - s0) * frac;
 }
 
-V16_INLINE float v16_allpass_step(int16_t *buf, uint32_t len, uint32_t *pos, float x, float g) {
+V16_LOCAL float v16_allpass_step(int16_t *buf, uint32_t len, uint32_t *pos, float x, float g) {
     uint32_t p = *pos;
     float d = v16_q152f(buf[p]);
     float y = -x * g + d;
@@ -518,7 +663,7 @@ V16_INLINE float v16_allpass_step(int16_t *buf, uint32_t len, uint32_t *pos, flo
 #define V16_OVER 480u /* 10 ms, a whole number of audio blocks */
 
 /* One audio block of `s` on its way to `want`. While it goes over (returns 1), w is the share of s->to. */
-V16_INLINE int v16_go_over(v16_over_t *s, uint8_t want, float w[DSP_BLOCK_SIZE]) {
+V16_HELPER int v16_go_over(v16_over_t *s, uint8_t want, float w[DSP_BLOCK_SIZE]) {
     if (!s->on) {
         s->on = 1u;
         s->to = want;
@@ -547,17 +692,44 @@ V16_INLINE int v16_slot_ok(int sidx) {
     return (sidx >= 0 && sidx < FX_ASSIGNABLE_SLOTS);
 }
 
+static int v16_region_info(uint32_t r, uint8_t **ptr, uint32_t *size);
+static void v16_restore_region_defaults(uint32_t r);
+static inline uint32_t v16_irq_save(void);
+static inline void v16_irq_restore(uint32_t pm);
+
+COLD_TEXT __attribute__((optimize("Os"))) static void v16_finish_pending_region(uint32_t r) {
+    uint8_t *p = NULL;
+    uint32_t n = 0u;
+    if (v16_region_info(r, &p, &n) && p && n > 0u) {
+        uint32_t start = (g_v16->bg_reg == r && g_v16->bg_off < n) ? g_v16->bg_off : 0u;
+        if (start < n) memset(p + start, 0, n - start);
+        v16_restore_region_defaults(r);
+    }
+    uint32_t pm = v16_irq_save();
+    g_v16->pending_clear_mask &= ~(1u << r);
+    g_v16->dirty_mask &= ~(1u << r);
+    if (g_v16->bg_reg == r) {
+        g_v16->bg_reg = (r + 1u < V16_REG_COUNT) ? (r + 1u) : 0u;
+        g_v16->bg_off = 0u;
+    }
+    v16_irq_restore(pm);
+}
+
 /* Sticky instance allocation: keeps a slot's owned instance across blocks;
- * a new slot only claims an unowned instance or one not used on the prior block. */
-COLD_TEXT static int v16_pick_inst(int pool, int sidx) {
+ * a new slot only claims an unowned instance or one not used on the prior block
+ * and not currently being cleared incrementally in SDRAM. */
+COLD_TEXT __attribute__((optimize("Os"))) static int v16_pick_inst(int pool, int sidx) {
     if (!g_v16 || !v16_slot_ok(sidx)) return -1;
+    uint32_t pend = (g_v16->pending_clear_mask >> (V16_REG_POOL_BASE + (uint32_t)pool * FX_V16_INSTANCES))
+                  & ((1u << FX_V16_INSTANCES) - 1u);
     int8_t inst = g_v16->slot_inst[pool][sidx];
-    if (inst >= 0 && inst < FX_V16_INSTANCES) {
+    if (inst >= 0 && inst < FX_V16_INSTANCES && ((pend >> (uint32_t)inst) & 1u) == 0u) {
         g_v16->used_this_block[pool] |= (1u << (uint32_t)inst);
         g_v16->dirty_mask |= V16_DIRTY_INST(pool, inst);
+        g_fx_v16_needs_tick = 1u;
         return (int)inst;
     }
-    /* Pass 1: find an unowned instance */
+    /* Pass 1: find an unowned, non-clearing instance */
     uint32_t owned = 0u;
     for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
         int8_t o = g_v16->slot_inst[pool][s];
@@ -565,15 +737,36 @@ COLD_TEXT static int v16_pick_inst(int pool, int sidx) {
     }
     for (int k = 0; k < FX_V16_INSTANCES; k++) {
         uint32_t bit = 1u << (uint32_t)k;
-        if ((owned & bit) == 0u && (g_v16->used_this_block[pool] & bit) == 0u) {
+        if (((owned | pend) & bit) == 0u && (g_v16->used_this_block[pool] & bit) == 0u) {
             g_v16->slot_inst[pool][sidx] = (int8_t)k;
             g_v16->used_this_block[pool] |= bit;
             g_v16->dirty_mask |= V16_DIRTY_INST(pool, k);
+            g_fx_v16_needs_tick = 1u;
             return k;
         }
     }
-    /* Pass 2: steal an instance not used on the previous or current block */
-    uint32_t busy = g_v16->used_this_block[pool] | g_v16->used_last_block[pool];
+    /* Pass 2: if an idle instance is pending background clear, finish clearing it before stealing
+     * another slot's idle, non-cleared instance so reset slots never inherit stale audio history. */
+    uint32_t active = g_v16->used_this_block[pool] | g_v16->used_last_block[pool];
+    for (int k = 0; k < FX_V16_INSTANCES; k++) {
+        uint32_t bit = 1u << (uint32_t)k;
+        if ((pend & bit) != 0u && (active & bit) == 0u) {
+            uint32_t r = V16_REG_POOL_BASE + (uint32_t)pool * FX_V16_INSTANCES + (uint32_t)k;
+            v16_finish_pending_region(r);
+            for (int s = 0; s < FX_ASSIGNABLE_SLOTS; s++) {
+                if (g_v16->slot_inst[pool][s] == (int8_t)k) {
+                    g_v16->slot_inst[pool][s] = -1;
+                }
+            }
+            g_v16->slot_inst[pool][sidx] = (int8_t)k;
+            g_v16->used_this_block[pool] |= bit;
+            g_v16->dirty_mask |= V16_DIRTY_INST(pool, k);
+            g_fx_v16_needs_tick = 1u;
+            return k;
+        }
+    }
+    /* Pass 3: steal an instance not used on the previous or current block and not clearing */
+    uint32_t busy = active | pend;
     for (int k = 0; k < FX_V16_INSTANCES; k++) {
         uint32_t bit = 1u << (uint32_t)k;
         if ((busy & bit) == 0u) {
@@ -585,6 +778,7 @@ COLD_TEXT static int v16_pick_inst(int pool, int sidx) {
             g_v16->slot_inst[pool][sidx] = (int8_t)k;
             g_v16->used_this_block[pool] |= bit;
             g_v16->dirty_mask |= V16_DIRTY_INST(pool, k);
+            g_fx_v16_needs_tick = 1u;
             return k;
         }
     }
@@ -595,7 +789,7 @@ COLD_TEXT static int v16_pick_inst(int pool, int sidx) {
  * Region table & default restoration (for stepped dirty clear)
  * ------------------------------------------------------------------------- */
 
-COLD_TEXT static int v16_region_info(uint32_t r, uint8_t **ptr, uint32_t *size) {
+COLD_TEXT __attribute__((optimize("Os"))) static int v16_region_info(uint32_t r, uint8_t **ptr, uint32_t *size) {
     if (!g_v16 || r >= V16_REG_COUNT) return 0;
     if (r < V16_REG_POOL_BASE) {
         switch (r) {
@@ -603,7 +797,11 @@ COLD_TEXT static int v16_region_info(uint32_t r, uint8_t **ptr, uint32_t *size) 
         case V16_REG_BITCRUSH: *ptr = (uint8_t *)g_v16->bitcrush; *size = sizeof(g_v16->bitcrush); return 1;
         case V16_REG_TAPE:     *ptr = (uint8_t *)g_v16->tape;     *size = sizeof(g_v16->tape);     return 1;
         case V16_REG_SAG:      *ptr = (uint8_t *)g_v16->sag;      *size = sizeof(g_v16->sag);      return 1;
-        case V16_REG_SWELL:    *ptr = (uint8_t *)g_v16->swell;    *size = sizeof(g_v16->swell);    return 1;
+        case V16_REG_SWELL:      *ptr = (uint8_t *)g_v16->swell;      *size = sizeof(g_v16->swell);      return 1;
+        case V16_REG_MOD_STEREO: *ptr = (uint8_t *)g_v16->mod_stereo; *size = sizeof(g_v16->mod_stereo); return 1;
+        case V16_REG_CLS_STEREO: *ptr = (uint8_t *)g_v16->cls_stereo; *size = sizeof(g_v16->cls_stereo); return 1;
+        case V16_REG_EXPANDER:   *ptr = (uint8_t *)g_v16->expander;   *size = sizeof(g_v16->expander);   return 1;
+        case V16_REG_DOUBLER:    *ptr = (uint8_t *)g_v16->dbl;        *size = sizeof(g_v16->dbl);        return 1;
         default: return 0;
         }
     }
@@ -611,18 +809,18 @@ COLD_TEXT static int v16_region_info(uint32_t r, uint8_t **ptr, uint32_t *size) 
     uint32_t pool = idx / FX_V16_INSTANCES;
     uint32_t k    = idx % FX_V16_INSTANCES;
     switch (pool) {
-    case V16_POOL_GRABBER:   *ptr = (uint8_t *)&g_v16->grab[k]; *size = sizeof(v16_grab_st_t); return 1;
+    case V16_POOL_GRABBER:   *ptr = (uint8_t *)&g_v16->grab[k]; *size = (uint32_t)offsetof(v16_grab_st_t, buf_l); return 1;
     case V16_POOL_GALACTIC:  *ptr = (uint8_t *)&g_v16->gal[k];  *size = sizeof(v16_gal_st_t);  return 1;
     case V16_POOL_CYBERCITY: *ptr = (uint8_t *)&g_v16->cyb[k];  *size = sizeof(v16_cyb_st_t);  return 1;
-    case V16_POOL_LOFI_DLY:  *ptr = (uint8_t *)&g_v16->lfd[k];  *size = sizeof(v16_lfd_st_t);  return 1;
+    case V16_POOL_LOFI_DLY:  *ptr = (uint8_t *)&g_v16->lfd[k];  *size = (uint32_t)offsetof(v16_lfd_st_t, buf_l); return 1;
     case V16_POOL_LOFI_REV:  *ptr = (uint8_t *)&g_v16->lfr[k];  *size = sizeof(v16_lfr_st_t);  return 1;
     case V16_POOL_RESONATOR: *ptr = (uint8_t *)&g_v16->res[k];  *size = sizeof(v16_res_st_t);  return 1;
-    case V16_POOL_FB_LOOPER: *ptr = (uint8_t *)&g_v16->fbl[k];  *size = sizeof(v16_fbl_st_t);  return 1;
+    case V16_POOL_FB_LOOPER: *ptr = (uint8_t *)&g_v16->fbl[k];  *size = (uint32_t)offsetof(v16_fbl_st_t, buf_l); return 1;
     default: return 0;
     }
 }
 
-COLD_TEXT static void v16_restore_region_defaults(uint32_t r) {
+COLD_TEXT __attribute__((optimize("Os"))) static void v16_restore_region_defaults(uint32_t r) {
     if (!g_v16) return;
     if (r < V16_REG_POOL_BASE) {
         switch (r) {
@@ -689,7 +887,7 @@ COLD_TEXT static void v16_restore_region_defaults(uint32_t r) {
  * Lifecycle
  * ------------------------------------------------------------------------- */
 
-COLD_TEXT int fx_v16_init(void) {
+COLD_TEXT __attribute__((optimize("Os"))) int fx_v16_init(void) {
     if (g_v16) return 1;
     if (!sdram_ok()) return 0;
     size_t sz = sizeof(v16_mem_t);
@@ -713,21 +911,88 @@ COLD_TEXT size_t fx_v16_sdram_bytes(void) {
     return g_v16 ? sizeof(v16_mem_t) : 0u;
 }
 
-COLD_TEXT void fx_v16_begin_block(void) {
-    if (!g_v16) return;
-    for (int p = 0; p < V16_POOL_COUNT; p++) {
-        g_v16->used_last_block[p] = g_v16->used_this_block[p];
-        g_v16->used_this_block[p] = 0u;
+#if defined(__arm__)
+static inline uint32_t v16_irq_save(void) {
+    uint32_t pm;
+    __asm__ volatile("mrs %0, primask\ncpsid i" : "=r"(pm) :: "memory");
+    return pm;
+}
+static inline void v16_irq_restore(uint32_t pm) {
+    if (!pm) __asm__ volatile("cpsie i" ::: "memory");
+}
+#else
+static inline uint32_t v16_irq_save(void) { return 0u; }
+static inline void v16_irq_restore(uint32_t pm) { (void)pm; }
+#endif
+
+COLD_TEXT __attribute__((optimize("Os"))) static void v16_bg_clear_step(uint32_t max_bytes) {
+    if (!g_v16 || g_v16->pending_clear_mask == 0u || max_bytes == 0u) return;
+    if (g_v16->bg_reg >= V16_REG_COUNT) {
+        g_v16->bg_reg = 0u;
+        g_v16->bg_off = 0u;
     }
+    for (uint32_t tries = 0u; tries < V16_REG_COUNT; tries++) {
+        uint32_t r = g_v16->bg_reg;
+        if (((g_v16->pending_clear_mask >> r) & 1u) == 0u) {
+            g_v16->bg_reg = (r + 1u < V16_REG_COUNT) ? (r + 1u) : 0u;
+            g_v16->bg_off = 0u;
+            continue;
+        }
+        uint8_t *p = NULL;
+        uint32_t n = 0u;
+        if (!v16_region_info(r, &p, &n) || !p || n == 0u) {
+            uint32_t pm = v16_irq_save();
+            g_v16->pending_clear_mask &= ~(1u << r);
+            g_v16->dirty_mask &= ~(1u << r);
+            v16_irq_restore(pm);
+            g_v16->bg_reg = (r + 1u < V16_REG_COUNT) ? (r + 1u) : 0u;
+            g_v16->bg_off = 0u;
+            continue;
+        }
+        uint32_t c = n - g_v16->bg_off;
+        if (c > max_bytes) c = max_bytes;
+        memset(p + g_v16->bg_off, 0, c);
+        g_v16->bg_off += c;
+        if (g_v16->bg_off >= n) {
+            v16_restore_region_defaults(r);
+            uint32_t pm = v16_irq_save();
+            g_v16->pending_clear_mask &= ~(1u << r);
+            g_v16->dirty_mask &= ~(1u << r);
+            v16_irq_restore(pm);
+            g_v16->bg_reg = (r + 1u < V16_REG_COUNT) ? (r + 1u) : 0u;
+            g_v16->bg_off = 0u;
+        }
+        return;
+    }
+}
+
+COLD_TEXT void fx_v16_begin_block(void) {
+    if (!g_v16) { g_fx_v16_needs_tick = 0u; return; }
+    uint32_t any = 0u;
+    for (int p = 0; p < V16_POOL_COUNT; p++) {
+        uint32_t u = g_v16->used_this_block[p];
+        g_v16->used_last_block[p] = u;
+        g_v16->used_this_block[p] = 0u;
+        any |= u;
+    }
+    if (g_v16->pending_clear_mask != 0u) {
+        v16_bg_clear_step(2048u);
+        any |= g_v16->pending_clear_mask;
+    }
+    if (any == 0u) g_fx_v16_needs_tick = 0u;
 }
 
 /* Full synchronous reset of mutable DSP state & buffers.
  * NEVER zeroes preset_flags or ext_p (those are only zeroed in fx_v16_init). */
-COLD_TEXT void fx_v16_reset_all(void) {
+COLD_TEXT __attribute__((optimize("Os"))) void fx_v16_reset_all(void) {
     if (!g_v16) return;
     const size_t state_off = offsetof(v16_mem_t, slicer);
     memset((uint8_t *)g_v16 + state_off, 0, sizeof(v16_mem_t) - state_off);
     g_v16->dirty_mask = 0u;
+    g_v16->pending_clear_mask = 0u;
+    g_v16->bg_reg = 0u;
+    g_v16->bg_off = 0u;
+    g_fx_v16_needs_tick = 0u;
     for (int p = 0; p < V16_POOL_COUNT; p++) {
         g_v16->used_this_block[p] = 0u;
         g_v16->used_last_block[p] = 0u;
@@ -743,20 +1008,21 @@ COLD_TEXT void fx_v16_reset_all(void) {
 /* Stepped clear of ONLY dirty v16 FX state/buffers in chunks of <= max_bytes.
  * Returns 1 when all dirty regions are cleared (0 bytes cleared if none dirty).
  * NEVER touches preset_flags or ext_p. */
-COLD_TEXT int fx_v16_clear_dirty_step(uint32_t *region, uint32_t *off, uint32_t max_bytes) {
+COLD_TEXT __attribute__((optimize("Os"))) int fx_v16_clear_dirty_step(uint32_t *region, uint32_t *off, uint32_t max_bytes) {
     if (!g_v16 || !region || !off) return 1;
-    if (g_v16->dirty_mask == 0u) {
+    if ((g_v16->dirty_mask | g_v16->pending_clear_mask) == 0u) {
         for (int p = 0; p < V16_POOL_COUNT; p++) {
             g_v16->used_this_block[p] = 0u;
             g_v16->used_last_block[p] = 0u;
         }
+        g_fx_v16_needs_tick = 0u;
         return 1;
     }
     if (max_bytes == 0u) return 0;
 
     while (*region < V16_REG_COUNT) {
         uint32_t r = *region;
-        if (((g_v16->dirty_mask >> r) & 1u) == 0u) {
+        if ((((g_v16->dirty_mask | g_v16->pending_clear_mask) >> r) & 1u) == 0u) {
             (*region)++;
             *off = 0u;
             continue;
@@ -764,7 +1030,10 @@ COLD_TEXT int fx_v16_clear_dirty_step(uint32_t *region, uint32_t *off, uint32_t 
         uint8_t *p = NULL;
         uint32_t n = 0u;
         if (!v16_region_info(r, &p, &n) || !p || n == 0u) {
+            uint32_t pm = v16_irq_save();
             g_v16->dirty_mask &= ~(1u << r);
+            g_v16->pending_clear_mask &= ~(1u << r);
+            v16_irq_restore(pm);
             (*region)++;
             *off = 0u;
             continue;
@@ -775,7 +1044,14 @@ COLD_TEXT int fx_v16_clear_dirty_step(uint32_t *region, uint32_t *off, uint32_t 
         *off += c;
         if (*off >= n) {
             v16_restore_region_defaults(r);
+            uint32_t pm = v16_irq_save();
             g_v16->dirty_mask &= ~(1u << r);
+            g_v16->pending_clear_mask &= ~(1u << r);
+            if (g_v16->bg_reg == r) {
+                g_v16->bg_reg = (r + 1u < V16_REG_COUNT) ? (r + 1u) : 0u;
+                g_v16->bg_off = 0u;
+            }
+            v16_irq_restore(pm);
             if (r >= V16_REG_POOL_BASE) {
                 uint32_t idx  = r - V16_REG_POOL_BASE;
                 uint32_t pool = idx / FX_V16_INSTANCES;
@@ -801,7 +1077,7 @@ COLD_TEXT int fx_v16_clear_dirty_step(uint32_t *region, uint32_t *off, uint32_t 
     return 1;
 }
 
-COLD_TEXT void fx_v16_reset_slot(int sidx) {
+COLD_TEXT __attribute__((optimize("Os"))) void fx_v16_reset_slot(int sidx) {
     if (!g_v16 || !v16_slot_ok(sidx) || g_v16->dirty_mask == 0u) return;
     if (g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_SLICER)) {
         memset(&g_v16->slicer[sidx], 0, sizeof(v16_slicer_st_t));
@@ -830,23 +1106,59 @@ COLD_TEXT void fx_v16_reset_slot(int sidx) {
         memset(&g_v16->swell[sidx], 0, sizeof(v16_swell_st_t));
         g_v16->swell[sidx].swell_env = 1.0f;
     }
+    if ((g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_MOD_STEREO)) && g_v16->mod_stereo[sidx].inited) {
+        memset(&g_v16->mod_stereo[sidx], 0, sizeof(v16_mod_stereo_st_t));
+    }
+    if ((g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_CLS_STEREO)) && g_v16->cls_stereo[sidx].inited) {
+        memset(&g_v16->cls_stereo[sidx], 0, sizeof(v16_cls_stereo_st_t));
+    }
+    if ((g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_EXPANDER)) && g_v16->expander[sidx].inited) {
+        memset(&g_v16->expander[sidx], 0, sizeof(v16_expander_st_t));
+    }
+    if ((g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_DOUBLER)) && g_v16->dbl[sidx].inited) {
+        memset(&g_v16->dbl[sidx], 0, sizeof(v16_doubler_st_t));
+    }
 
-    /* Clear and release any pooled instance owned by this slot */
+    /* Release any pooled SDRAM instance owned by this slot immediately and queue its
+     * SDRAM buffer for non-blocking 2 KB/block incremental clearing so preset/category
+     * switches never stall the real-time audio loop. */
+    uint32_t pm = v16_irq_save();
     for (int p = 0; p < V16_POOL_COUNT; p++) {
         int8_t inst = g_v16->slot_inst[p][sidx];
         if (inst >= 0 && inst < FX_V16_INSTANCES) {
             uint32_t r = V16_REG_POOL_BASE + (uint32_t)p * FX_V16_INSTANCES + (uint32_t)inst;
-            uint8_t *ptr = NULL;
-            uint32_t sz  = 0u;
-            if (v16_region_info(r, &ptr, &sz) && ptr && sz > 0u) {
-                memset(ptr, 0, sz);
-                v16_restore_region_defaults(r);
-            }
-            g_v16->dirty_mask &= ~(1u << r);
+            g_v16->pending_clear_mask |= (1u << r);
+            g_v16->dirty_mask |= (1u << r);
             g_v16->used_this_block[p] &= ~(1u << (uint32_t)inst);
             g_v16->used_last_block[p] &= ~(1u << (uint32_t)inst);
             g_v16->slot_inst[p][sidx] = -1;
+            g_fx_v16_needs_tick = 1u;
         }
+    }
+    v16_irq_restore(pm);
+}
+
+V16_COLD_OS void fx_v16_reset_stereo_slot(int sidx, uint8_t sub) {
+    if (!g_v16 || !v16_slot_ok(sidx)) return;
+    if (sub == FXMOD_MODERN_STEREO) {
+        if ((g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_MOD_STEREO)) && g_v16->mod_stereo[sidx].inited) {
+            memset(&g_v16->mod_stereo[sidx], 0, sizeof(v16_mod_stereo_st_t));
+        }
+    } else if (sub == FXMOD_CLASSIC_STEREO) {
+        if ((g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_CLS_STEREO)) && g_v16->cls_stereo[sidx].inited) {
+            memset(&g_v16->cls_stereo[sidx], 0, sizeof(v16_cls_stereo_st_t));
+        }
+    } else if (sub == FXMOD_STEREO_EXPANDER) {
+        if ((g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_EXPANDER)) && g_v16->expander[sidx].inited) {
+            memset(&g_v16->expander[sidx], 0, sizeof(v16_expander_st_t));
+        }
+    }
+}
+
+V16_COLD_OS void fx_v16_reset_doubler_slot(int sidx) {
+    if (!g_v16 || !v16_slot_ok(sidx)) return;
+    if ((g_v16->dirty_mask & V16_DIRTY_SLOT(V16_REG_DOUBLER)) && g_v16->dbl[sidx].inited) {
+        memset(&g_v16->dbl[sidx], 0, sizeof(v16_doubler_st_t));
     }
 }
 
@@ -915,7 +1227,7 @@ COLD_TEXT void fx_v16_process_slicer(int sidx, float l[DSP_BLOCK_SIZE], float r[
  * 2. Bitcrusher (FXCAT_DRIVE2, sub 3)
  *    p0=Bit Depth, p1=Sample Rate, p2=Mix, p3=Post LPF, ext[0]=Clock Jitter
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_bitcrusher(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_bitcrusher(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_BITCRUSH);
     v16_bitcrush_st_t *st = &g_v16->bitcrush[sidx];
@@ -979,7 +1291,7 @@ typedef struct {
     float drive, bump, slew, hf_c, wow, flutter;
 } v16_tape_voice_t;
 
-COLD_TEXT static v16_tape_voice_t v16_tape_voice(uint8_t voice, float drv_n, float wf_n, float hf_n) {
+V16_LOCAL_OS v16_tape_voice_t v16_tape_voice(uint8_t voice, float drv_n, float wf_n, float hf_n) {
     v16_tape_voice_t v;
     v.drive = 1.0f + drv_n * ((voice == 0u) ? 2.4f : (voice == 1u) ? 3.5f : 4.6f);
     v.bump = (voice == 0u) ? 0.14f : (voice == 1u) ? 0.22f : 0.28f;
@@ -995,7 +1307,7 @@ COLD_TEXT static v16_tape_voice_t v16_tape_voice(uint8_t voice, float drv_n, flo
     return v;
 }
 
-COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_TAPE);
     v16_tape_st_t *st = &g_v16->tape[sidx];
@@ -1110,7 +1422,7 @@ COLD_TEXT void fx_v16_process_tape(int sidx, float l[DSP_BLOCK_SIZE], float r[DS
  *    ext[0]: 0=Voltage Sag, 1=Env Filter, 2=Blowup Fuzz/Gate
  *    Another mode: down to the dry sound, over, and back up.
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SAG);
     v16_sag_st_t *st = &g_v16->sag[sidx];
@@ -1264,7 +1576,7 @@ COLD_TEXT void fx_v16_process_sag(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP
  *    p0=Sensitivity, p1=Attack (20..2000 ms exp), p2=Tone LPF, p3=Mix,
  *    ext[0]=Curve (0=Violin Exp, 1=Linear, 2=S-Curve)
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_auto_swell(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_auto_swell(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
     g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_SWELL);
     v16_swell_st_t *st = &g_v16->swell[sidx];
@@ -1328,8 +1640,9 @@ V16_INLINE float v16_seam_gain(uint32_t n) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-COLD_TEXT static void v16_grab_end_fade(v16_grab_st_t *st, uint32_t wr) {
-    for (uint32_t n = 0u; n < V16_GRAB_SEAM; n++) {
+COLD_TEXT static void v16_grab_end_fade(v16_grab_st_t *st, uint32_t wr, uint32_t valid) {
+    uint32_t lim = (valid < V16_GRAB_SEAM) ? valid : V16_GRAB_SEAM;
+    for (uint32_t n = 0u; n < lim; n++) {
         wr = wr ? wr - 1u : V16_GRAB_LEN - 1u;
         const float g = v16_seam_gain(n);
         st->buf_l[wr] = (int16_t)((float)st->buf_l[wr] * g);
@@ -1348,14 +1661,16 @@ V16_INLINE int v16_grab_on(float *d, float step, float len) {
 }
 
 /* The loop at `d1`: two heads half a loop apart, each silent (triangle crossfade) where it goes past an end */
-V16_INLINE void v16_grab_heads(const v16_grab_st_t *st, uint32_t wr, float d1, float len, float inv_len, float *l, float *r) {
+V16_INLINE void v16_grab_heads(const v16_grab_st_t *st, uint32_t wr, uint32_t valid, float d1, float len, float inv_len, float *l, float *r) {
     float d2 = d1 + 0.5f * len;
     if (d2 >= len) d2 -= len;
     const float t = d1 * inv_len;
     const float w1 = (t < 0.5f) ? (t * 2.0f) : ((1.0f - t) * 2.0f);
     const float w2 = 1.0f - w1;
-    *l = v16_read_ring_lin(st->buf_l, V16_GRAB_LEN, wr, d1) * w1 + v16_read_ring_lin(st->buf_l, V16_GRAB_LEN, wr, d2) * w2;
-    *r = v16_read_ring_lin(st->buf_r, V16_GRAB_LEN, wr, d1) * w1 + v16_read_ring_lin(st->buf_r, V16_GRAB_LEN, wr, d2) * w2;
+    *l = v16_read_ring_lin_valid(st->buf_l, V16_GRAB_LEN, wr, valid, d1) * w1
+       + v16_read_ring_lin_valid(st->buf_l, V16_GRAB_LEN, wr, valid, d2) * w2;
+    *r = v16_read_ring_lin_valid(st->buf_r, V16_GRAB_LEN, wr, valid, d1) * w1
+       + v16_read_ring_lin_valid(st->buf_r, V16_GRAB_LEN, wr, valid, d2) * w2;
 }
 
 COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int trig_held) {
@@ -1383,6 +1698,7 @@ COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r
     st->prev_trig = trig_now;
 
     uint32_t wr = st->wr;
+    uint32_t valid = st->valid;
     float d1 = st->d1;
     float len_f = (float)target_len;
     float inv_len = 1.0f / len_f;
@@ -1414,7 +1730,7 @@ COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r
 
         if (!freeze_rec) {
             if (st->frozen) {
-                v16_grab_end_fade(st, wr);
+                v16_grab_end_fade(st, wr, valid);
                 st->seam = 0u;
             }
             float g = 1.0f;
@@ -1423,6 +1739,7 @@ COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r
             st->buf_r[wr] = v16_f2q15(xr * g);
             wr++;
             if (wr >= V16_GRAB_LEN) wr = 0u;
+            if (valid < V16_GRAB_LEN) valid++;
         }
         st->frozen = (uint8_t)freeze_rec;
 
@@ -1447,10 +1764,10 @@ COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r
             if (jump) d1 = rval * (len_f - 2.0f);
         }
         float wl, wr_s;
-        v16_grab_heads(st, wr, d1, len_f, inv_len, &wl, &wr_s);
+        v16_grab_heads(st, wr, valid, d1, len_f, inv_len, &wl, &wr_s);
         if (st->hop) {
             float ol, or;
-            v16_grab_heads(st, wr, st->from, len_f, inv_len, &ol, &or);
+            v16_grab_heads(st, wr, valid, st->from, len_f, inv_len, &ol, &or);
             const float g = v16_seam_gain(st->hop);
             wl = v16_between(wl, ol, g);
             wr_s = v16_between(wr_s, or, g);
@@ -1460,6 +1777,7 @@ COLD_TEXT void fx_v16_process_grabber(int sidx, float l[DSP_BLOCK_SIZE], float r
         r[i] = xr * (1.0f - mix) + v16_clamp(wr_s, -1.5f, 1.5f) * mix;
     }
     st->wr = wr;
+    st->valid = valid;
     st->d1 = d1;
     st->env = env;
     st->prev_env = prev_env;
@@ -1479,7 +1797,7 @@ typedef struct {
     uint32_t tap_l[4], tap_r[4];
 } v16_gal_size_t;
 
-COLD_TEXT static v16_gal_size_t v16_gal_size(uint8_t cc, float det_n) {
+V16_LOCAL v16_gal_size_t v16_gal_size(uint8_t cc, float det_n) {
     v16_gal_size_t z;
     const float big = (cc == 0u) ? (64.0f / 127.0f) : ((float)(cc & 0x7Fu) * (1.0f / 127.0f));
     const float scale = 0.45f + big * 0.55f;
@@ -1700,11 +2018,11 @@ COLD_TEXT void fx_v16_process_aw_cybercity(int sidx, float l[DSP_BLOCK_SIZE], fl
  *    ext[0]=Pitch Interval (0=0 st, 1..127 -> -12..+12 st centered at 64),
  *    ext[1]=Flutter/Degrad
  * ------------------------------------------------------------------------- */
-COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_LOFI_DLY, sidx);
     if (inst < 0 || !b) return;
     v16_lfd_st_t *st = &g_v16->lfd[inst];
-    float dly_ms = fx_curve_lofi_delay_ms(b->k[0]);
+    float dly_ms = v16_lofi_delay_ms(b->k[0]);
     float target_dly = v16_clamp(dly_ms * 48.0f, 960.0f, (float)(V16_LFD_LEN - 4u));
     float fb = (b->k[1] * (1.0f / 127.0f)) * 0.94f;
     uint8_t mode_cc = b->p[2] & 0x7Fu;
@@ -1722,6 +2040,7 @@ COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], floa
     float lp_c = 0.45f - flt_n * 0.30f;
 
     uint32_t wr = st->wr;
+    uint32_t valid = st->valid;
     float sd = v16_san(st->smooth_dly);
     float lfo_ph = st->lfo_ph;
     float lfo_inc = (1.8f + flt_n * 3.5f) * V16_INV_SR;
@@ -1738,8 +2057,8 @@ COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], floa
         float rd_l, rd_r;
 
         if (mode_cc <= 42u) {
-            rd_l = v16_read_ring_lin(st->buf_l, V16_LFD_LEN, wr, sd + mod);
-            rd_r = v16_read_ring_lin(st->buf_r, V16_LFD_LEN, wr, sd - mod);
+            rd_l = v16_read_ring_lin_valid(st->buf_l, V16_LFD_LEN, wr, valid, sd + mod);
+            rd_r = v16_read_ring_lin_valid(st->buf_r, V16_LFD_LEN, wr, valid, sd - mod);
             st->sr_ph += sr_inc;
             if (st->sr_ph >= 1.0f) {
                 st->sr_ph -= 1.0f;
@@ -1749,8 +2068,8 @@ COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], floa
             rd_l = st->hold_l;
             rd_r = st->hold_r;
         } else if (mode_cc <= 84u) {
-            float d0 = v16_read_ring_lin(st->buf_l, V16_LFD_LEN, wr, sd);
-            float d1 = v16_read_ring_lin(st->buf_r, V16_LFD_LEN, wr, sd);
+            float d0 = v16_read_ring_lin_valid(st->buf_l, V16_LFD_LEN, wr, valid, sd);
+            float d1 = v16_read_ring_lin_valid(st->buf_r, V16_LFD_LEN, wr, valid, sd);
             st->p_ph += p_inc;
             if (st->p_ph >= 1.0f) st->p_ph -= 1.0f;
             else if (st->p_ph < 0.0f) st->p_ph += 1.0f;
@@ -1760,10 +2079,10 @@ COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], floa
             float w2 = 1.0f - w1;
             float o1 = sd + st->p_ph * 1024.0f;
             float o2 = sd + p2 * 1024.0f;
-            rd_l = 0.25f * d0 + 0.75f * (v16_read_ring_lin(st->buf_l, V16_LFD_LEN, wr, o1) * w1
-                                       + v16_read_ring_lin(st->buf_l, V16_LFD_LEN, wr, o2) * w2);
-            rd_r = 0.25f * d1 + 0.75f * (v16_read_ring_lin(st->buf_r, V16_LFD_LEN, wr, o1) * w1
-                                       + v16_read_ring_lin(st->buf_r, V16_LFD_LEN, wr, o2) * w2);
+            rd_l = 0.25f * d0 + 0.75f * (v16_read_ring_lin_valid(st->buf_l, V16_LFD_LEN, wr, valid, o1) * w1
+                                       + v16_read_ring_lin_valid(st->buf_l, V16_LFD_LEN, wr, valid, o2) * w2);
+            rd_r = 0.25f * d1 + 0.75f * (v16_read_ring_lin_valid(st->buf_r, V16_LFD_LEN, wr, valid, o1) * w1
+                                       + v16_read_ring_lin_valid(st->buf_r, V16_LFD_LEN, wr, valid, o2) * w2);
         } else {
             if (st->glitch_cnt == 0u) {
                 uint32_t gl = 600u + (uint32_t)((v16_noise(&st->rng) * 0.5f + 0.5f) * 3000.0f);
@@ -1776,8 +2095,8 @@ COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], floa
             if (st->glitch_pos == 0u) st->glitch_pos = st->glitch_half - 1u;
             else st->glitch_pos--;
             float gd = (float)(st->glitch_base + st->glitch_pos);
-            rd_l = v16_read_ring_lin(st->buf_l, V16_LFD_LEN, wr, gd + mod);
-            rd_r = v16_read_ring_lin(st->buf_r, V16_LFD_LEN, wr, gd - mod);
+            rd_l = v16_read_ring_lin_valid(st->buf_l, V16_LFD_LEN, wr, valid, gd + mod);
+            rd_r = v16_read_ring_lin_valid(st->buf_r, V16_LFD_LEN, wr, valid, gd - mod);
         }
 
         st->fb_lp_l += (rd_l - st->fb_lp_l) * lp_c;
@@ -1787,11 +2106,13 @@ COLD_TEXT void fx_v16_process_lofi_delay(int sidx, float l[DSP_BLOCK_SIZE], floa
         st->buf_l[wr] = v16_f2q15(fl);
         st->buf_r[wr] = v16_f2q15(fr);
         if (++wr >= V16_LFD_LEN) wr = 0u;
+        if (valid < V16_LFD_LEN) valid++;
 
         l[i] = xl * (1.0f - mix) + v16_tanh(rd_l) * mix;
         r[i] = xr * (1.0f - mix) + v16_tanh(rd_r) * mix;
     }
     st->wr = wr;
+    st->valid = valid;
     st->smooth_dly = sd;
     st->lfo_ph = lfo_ph;
 }
@@ -2001,7 +2322,7 @@ typedef struct {
     float q, drv, pol, bp; /* resonance, drive, polarity and how much of the band-pass goes round */
 } v16_fbl_mode_t;
 
-COLD_TEXT static v16_fbl_mode_t v16_fbl_mode(uint8_t mode, float flt_n) {
+V16_LOCAL_OS v16_fbl_mode_t v16_fbl_mode(uint8_t mode, float flt_n) {
     v16_fbl_mode_t m;
     m.q   = (mode == 2u) ? 0.25f : 0.65f;
     m.drv = 1.0f + flt_n * ((mode == 2u) ? 2.5f : 1.5f);
@@ -2010,7 +2331,7 @@ COLD_TEXT static v16_fbl_mode_t v16_fbl_mode(uint8_t mode, float flt_n) {
     return m;
 }
 
-COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+V16_COLD_OS void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
     int inst = v16_pick_inst(V16_POOL_FB_LOOPER, sidx);
     if (inst < 0 || !b) return;
     v16_fbl_st_t *st = &g_v16->fbl[inst];
@@ -2032,6 +2353,7 @@ COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float
     float q = at.q, drv = at.drv, pol = at.pol, bp = at.bp;
 
     uint32_t wr = st->wr;
+    uint32_t valid = st->valid;
     float sl = v16_san(st->smooth_len);
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float xl = v16_san(l[i]);
@@ -2043,8 +2365,8 @@ COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float
             bp  = v16_between(at.bp, to.bp, w[i]);
         }
         sl += (target_len - sl) * 0.004f;
-        float rd_l = v16_read_ring_lin(st->buf_l, V16_FBL_LEN, wr, sl);
-        float rd_r = v16_read_ring_lin(st->buf_r, V16_FBL_LEN, wr, sl);
+        float rd_l = v16_read_ring_lin_valid(st->buf_l, V16_FBL_LEN, wr, valid, sl);
+        float rd_r = v16_read_ring_lin_valid(st->buf_r, V16_FBL_LEN, wr, valid, sl);
 
         float sum_l = xl + rd_l * fb * pol;
         float sum_r = xr + rd_r * fb * pol;
@@ -2065,6 +2387,7 @@ COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float
         st->buf_l[wr] = v16_f2q15(fb_l);
         st->buf_r[wr] = v16_f2q15(fb_r);
         if (++wr >= V16_FBL_LEN) wr = 0u;
+        if (valid < V16_FBL_LEN) valid++;
 
         float out_l = xl * (1.0f - mix) + rd_l * mix;
         float out_r = xr * (1.0f - mix) + rd_r * mix;
@@ -2074,5 +2397,661 @@ COLD_TEXT void fx_v16_process_fb_looper(int sidx, float l[DSP_BLOCK_SIZE], float
         r[i] = v16_san(out_r);
     }
     st->wr = wr;
+    st->valid = valid;
     st->smooth_len = sl;
+}
+
+V16_INLINE float v16_approach(float v, float target, float step) {
+    float d = target - v;
+    if (d > step) return v + step;
+    if (d < -step) return v - step;
+    return target;
+}
+
+V16_INLINE float v16_unit_f(float k) {
+    float v = v16_clamp(k, 0.0f, 127.0f);
+    if (v <= 64.0f) return v * (0.5f / 64.0f);
+    return 0.5f + (v - 64.0f) * (0.5f / 63.0f);
+}
+
+V16_INLINE float v16_unit_cc(uint8_t cc) {
+    return v16_unit_f((float)(cc & 0x7Fu));
+}
+
+V16_INLINE float v16_expander_width_f(float k) {
+    float v = v16_clamp(k, 0.0f, 127.0f);
+    if (v <= 42.0f) return v * (1.0f / 42.0f);
+    if (v <= 85.0f) return 1.0f + (v - 42.0f) * (1.0f / 43.0f);
+    return 2.0f + (v - 85.0f) * (1.0f / 42.0f);
+}
+
+V16_INLINE float v16_expander_width_cc(uint8_t cc) {
+    return v16_expander_width_f((float)(cc & 0x7Fu));
+}
+
+V16_INLINE float v16_flush_denorm(float x) {
+    union { float f; uint32_t u; } v = { x };
+    uint32_t exp = v.u & 0x7F800000u;
+    if (exp == 0x7F800000u || exp == 0u) return 0.0f;
+    return (v16_abs(x) < 1e-24f) ? 0.0f : x;
+}
+
+V16_INLINE void v16_sin_cos_pos(float w, float *out_s, float *out_c) {
+    const float k_pi      = 3.14159265f;
+    const float k_half_pi = 1.57079633f;
+    float sign_c = 1.0f;
+    float x = w;
+    if (x > k_half_pi) {
+        x = k_pi - x;
+        sign_c = -1.0f;
+    }
+    float x2 = x * x;
+    *out_s = x * (1.0f + x2 * (-0.16666667f + x2 * (0.00833333f - x2 * 0.00019841f)));
+    *out_c = sign_c * (1.0f + x2 * (-0.5f + x2 * (0.04166667f + x2 * (-0.00138889f + x2 * 0.00002480f))));
+}
+
+V16_HELPER v16_biquad_c_t v16_stereo_biquad(float hz, int highpass) {
+    hz = v16_clamp(hz, 10.0f, 22000.0f);
+    float s, c;
+    v16_sin_cos_pos(V16_TWO_PI * hz * V16_INV_SR, &s, &c);
+    float alpha = s * (1.0f / (2.0f * 0.707f));
+    float norm  = 1.0f / (1.0f + alpha);
+    float b0    = 0.5f * (highpass ? (1.0f + c) : (1.0f - c)) * norm;
+    v16_biquad_c_t out;
+    out.b0 = b0;
+    out.b1 = (highpass ? -2.0f : 2.0f) * b0;
+    out.b2 = b0;
+    out.a1 = -2.0f * c * norm;
+    out.a2 = (1.0f - alpha) * norm;
+    return out;
+}
+
+V16_HELPER float v16_biquad_tick(v16_biquad_st_t *s, float x, const v16_biquad_c_t *c) {
+    float y = v16_san(c->b0 * x + c->b1 * s->x1 + c->b2 * s->x2 - c->a1 * s->y1 - c->a2 * s->y2);
+    s->x2 = s->x1;
+    s->x1 = x;
+    s->y2 = s->y1;
+    s->y1 = y;
+    return y;
+}
+
+V16_INLINE float v16_sqrtf(float x) {
+    if (x <= 0.0f) return 0.0f;
+#if defined(__arm__) && defined(__VFP_FP__) && !defined(__SOFTFP__)
+    float r;
+    __asm__("vsqrt.f32 %0, %1" : "=t"(r) : "t"(x));
+    return r;
+#else
+    return __builtin_sqrtf(x);
+#endif
+}
+
+V16_INLINE float v16_stereo_hicut(float norm) {
+    return v16_sqrtf(v16_clamp(norm, 0.0f, 1.0f));
+}
+
+V16_INLINE void v16_expander_weights(float w, float *out_a, float *out_b) {
+    if (w <= 1.0f) {
+        *out_a = 0.5f * (1.0f + w);
+        *out_b = 0.5f * (1.0f - w);
+        return;
+    }
+    float ex = w - 1.0f;
+    float mid_g = 1.0f / (1.0f + 0.08f * ex);
+    float side_g = 1.0f + 0.80f * ex;
+    *out_a = 0.5f * (mid_g + side_g);
+    *out_b = 0.5f * (mid_g - side_g);
+}
+
+V16_COLD_OS void fx_v16_process_modern_stereo(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+    if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
+    g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_MOD_STEREO);
+    v16_mod_stereo_st_t *st = &g_v16->mod_stereo[sidx];
+
+    float w_norm  = v16_unit_f(b->k[0]);
+    float d_tgt   = v16_unit_f(b->k[1]);
+    float lo_tgt  = v16_unit_f(b->k[2]);
+    float hi_tgt  = v16_stereo_hicut(v16_unit_f(b->k[3]));
+    float tap_tgt = 96.0f + 864.0f * w_norm;
+
+    if (!st->inited) {
+        st->tap    = tap_tgt;
+        st->depth  = d_tgt;
+        st->low    = lo_tgt;
+        st->high   = hi_tgt;
+        st->hp_c   = v16_stereo_biquad(20.0f + 380.0f * lo_tgt, 1);
+        st->lp_c   = v16_stereo_biquad(2000.0f + 18000.0f * (1.0f - hi_tgt), 0);
+        st->inited = 1u;
+    }
+
+    float tap_step    = v16_abs(tap_tgt - st->tap) * 0.00025f;
+    if (tap_step < 0.001f) tap_step = 0.001f;
+    const float pstep = 0.0001f;
+    const float pstep_blk = pstep * (float)DSP_BLOCK_SIZE;
+    if (st->low != lo_tgt) {
+        st->low  = v16_approach(st->low, lo_tgt, pstep_blk);
+        st->hp_c = v16_stereo_biquad(20.0f + 380.0f * st->low, 1);
+    }
+    if (st->high != hi_tgt) {
+        st->high = v16_approach(st->high, hi_tgt, pstep_blk);
+        st->lp_c = v16_stereo_biquad(2000.0f + 18000.0f * (1.0f - st->high), 0);
+    }
+    uint32_t wr = st->wr;
+
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        st->tap   = v16_approach(st->tap, tap_tgt, tap_step);
+        st->depth = v16_approach(st->depth, d_tgt, pstep);
+
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        st->buf_l[wr] = xl;
+        st->buf_r[wr] = xr;
+
+        uint32_t whole = (uint32_t)st->tap;
+        float frac     = st->tap - (float)whole;
+        uint32_t newer = (wr - whole) & V16_STEREO_MASK;
+        uint32_t older = (newer - 1u) & V16_STEREO_MASK;
+        wr = (wr + 1u) & V16_STEREO_MASK;
+
+        float dl = (1.0f - frac) * st->buf_l[newer] + frac * st->buf_l[older];
+        float dr = (1.0f - frac) * st->buf_r[newer] + frac * st->buf_r[older];
+
+        float wet_l = v16_biquad_tick(&st->hp_l, v16_biquad_tick(&st->lp_l, dl, &st->lp_c), &st->hp_c);
+        float wet_r = v16_biquad_tick(&st->hp_r, v16_biquad_tick(&st->lp_r, dr, &st->lp_c), &st->hp_c);
+
+        l[i] = v16_san(xl - st->depth * wet_l);
+        r[i] = v16_san(xr + st->depth * wet_r);
+    }
+    st->wr = wr;
+}
+
+V16_COLD_OS void fx_v16_process_classic_stereo(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+    if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
+    g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_CLS_STEREO);
+    v16_cls_stereo_st_t *st = &g_v16->cls_stereo[sidx];
+
+    float w_norm    = v16_unit_f(b->k[0]);
+    uint32_t pol    = ((uint32_t)(b->p[1] & 0x7Fu) * 3u + 63u) / 127u;
+    if (pol > 3u) pol = 3u;
+    float del_tgt   = v16_unit_f(b->k[2]);
+    float dir_tgt   = v16_unit_f(b->k[3]);
+    float tap_tgt   = 960.0f * w_norm;
+    float a_sign_t  = (pol & 1u) ? -1.0f : 1.0f;
+    float b_sign_t  = (pol & 2u) ? -1.0f : 1.0f;
+
+    if (!st->inited) {
+        st->tap          = tap_tgt;
+        st->delayed_gain = del_tgt;
+        st->direct_gain  = dir_tgt;
+        st->a_sign       = a_sign_t;
+        st->b_sign       = b_sign_t;
+        st->inited       = 1u;
+    }
+
+    float tap_step    = v16_abs(tap_tgt - st->tap) * 0.00025f;
+    if (tap_step < 0.001f) tap_step = 0.001f;
+    const float pstep = 0.0001f;
+    const float sstep = 1.0f / 240.0f;
+    uint32_t wr = st->wr;
+
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        st->tap          = v16_approach(st->tap, tap_tgt, tap_step);
+        st->delayed_gain = v16_approach(st->delayed_gain, del_tgt, pstep);
+        st->direct_gain  = v16_approach(st->direct_gain, dir_tgt, pstep);
+        st->a_sign       = v16_approach(st->a_sign, a_sign_t, sstep);
+        st->b_sign       = v16_approach(st->b_sign, b_sign_t, sstep);
+
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        st->buf_l[wr] = xl;
+
+        uint32_t whole = (uint32_t)st->tap;
+        float frac     = st->tap - (float)whole;
+        uint32_t newer = (wr - whole) & V16_STEREO_MASK;
+        uint32_t older = (newer - 1u) & V16_STEREO_MASK;
+        wr = (wr + 1u) & V16_STEREO_MASK;
+
+        float dl = (1.0f - frac) * st->buf_l[newer] + frac * st->buf_l[older];
+        l[i] = v16_san(2.0f * st->delayed_gain * st->a_sign * dl);
+        r[i] = v16_san(2.0f * st->direct_gain  * st->b_sign * xr);
+    }
+    st->wr = wr;
+}
+
+V16_COLD_OS void fx_v16_process_stereo_expander(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b) {
+    if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
+    g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_EXPANDER);
+    v16_expander_st_t *st = &g_v16->expander[sidx];
+
+    float w_tgt = v16_expander_width_f(b->k[0]);
+
+    if (!st->inited) {
+        st->width = w_tgt;
+        v16_expander_weights(w_tgt, &st->wa, &st->wb);
+        st->inited = 1u;
+    }
+
+    const float wstep = 0.002f;
+
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        if (st->width != w_tgt) {
+            st->width = v16_approach(st->width, w_tgt, wstep);
+            v16_expander_weights(st->width, &st->wa, &st->wb);
+        }
+
+        float xl = v16_san(l[i]);
+        float xr = v16_san(r[i]);
+        l[i] = v16_san(st->wa * xl + st->wb * xr);
+        r[i] = v16_san(st->wa * xr + st->wb * xl);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * 16. Attack Doubler (FXCAT_EXT, sub 7)
+ * ------------------------------------------------------------------------- */
+
+COLD_RODATA static const float k_dbl_gf[7] = {
+    0.0013072863f, 0.0026111642f, 0.0052087625f, 0.010363825f,
+    0.020517242f,  0.040226430f,  0.040226430f
+};
+COLD_RODATA static const float k_dbl_af[7] = {
+    0.99738543f, 0.99477767f, 0.98958247f, 0.97927235f,
+    0.95896552f, 0.91954714f, 0.91954714f
+};
+COLD_RODATA static const float k_dbl_gs[7] = {
+    0.00032714223f, 0.00065407058f, 0.0013072863f, 0.0026111642f,
+    0.0052087625f,  0.010363825f,   0.010363825f
+};
+COLD_RODATA static const float k_dbl_as[7] = {
+    0.99934572f, 0.99869186f, 0.99738543f, 0.99477767f,
+    0.98958247f, 0.97927235f, 0.97927235f
+};
+
+V16_INLINE int32_t v16_mod(int32_t v, int32_t m) {
+    int32_t r = v % m;
+    return (r < 0) ? (r + m) : r;
+}
+
+V16_INLINE int32_t v16_iabs(int32_t v) {
+    return (v < 0) ? -v : v;
+}
+
+V16_INLINE float v16_dbl_rand_u01(uint32_t *rng) {
+    uint32_t s = *rng;
+    if (s == 0u) s = 0x6D2B79F5u;
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    *rng = s;
+    return (float)(s >> 8) * (1.0f / 16777216.0f);
+}
+
+V16_HELPER float v16_dbl_band_smooth(v16_doubler_st_t *st, int band, const float *x, int n) {
+    float zf = st->sm_zf[band];
+    float zs = st->sm_zs[band];
+    float gf = k_dbl_gf[band];
+    float af = k_dbl_af[band];
+    float gs = k_dbl_gs[band];
+    float as = k_dbl_as[band];
+    int cascade = (band < 6);
+    float last_f = 0.0f;
+    float last_s = 0.0f;
+    for (int idx = 0; idx < n; idx++) {
+        float x2   = x[idx] * x[idx];
+        float wf   = zf * af + x2;
+        float yf   = (wf + zf) * gf;
+        zf         = wf;
+        float s_in = cascade ? yf : x2;
+        float ws   = zs * as + s_in;
+        float ys   = (ws + zs) * gs;
+        zs         = ws;
+        last_f     = yf;
+        last_s     = ys;
+    }
+    st->sm_zf[band] = v16_flush_denorm(zf);
+    st->sm_zs[band] = v16_flush_denorm(zs);
+    float denom = last_f + last_s;
+    if (denom < 1e-12f) denom = 1e-12f;
+    return (last_f - last_s) / denom;
+}
+
+V16_LOCAL_OS int v16_dbl_onset_process(v16_doubler_st_t *st, const float blk32[V16_DBL_BLOCK]) {
+    float pe = st->power_env;
+    for (int i = 0; i < V16_DBL_BLOCK; i++) {
+        float x = blk32[i];
+        float p = x * x;
+        float a = (p > pe) ? V16_DBL_RISE_ALPHA : V16_DBL_FALL_ALPHA;
+        pe      = (pe - p) * a + p;
+    }
+    st->power_env = v16_flush_denorm(pe);
+    int above = (st->power_env > V16_DBL_POWER_FLOOR);
+
+    float buf[V16_DBL_BLOCK];
+    float lo[V16_DBL_BLOCK];
+    float hi[V16_DBL_BLOCK];
+    for (int i = 0; i < V16_DBL_BLOCK; i++) buf[i] = blk32[i];
+
+    int len = V16_DBL_BLOCK;
+    float score_sum = 0.0f;
+    const float c1 = 1.0f / 3.0f;
+    const float c2 = 2.0f / 3.0f;
+    for (int stage = 0; stage < 6; stage++) {
+        float s1 = st->hb_s1[stage];
+        float s2 = st->hb_s2[stage];
+        float s3 = st->hb_s3[stage];
+        for (int idx = 0; idx < len; idx++) {
+            float v      = buf[idx];
+            float a      = c2 * s3 + c1 * s1;
+            float t      = (v - s2) * c1;
+            float b      = t + s2;
+            float old_s3 = s3;
+            s1           = b;
+            s2           = old_s3;
+            s3           = t + v;
+            lo[idx]      = 0.5f * (b + a);
+            hi[idx]      = 0.5f * (b - a);
+        }
+        st->hb_s1[stage] = v16_flush_denorm(s1);
+        st->hb_s2[stage] = v16_flush_denorm(s2);
+        st->hb_s3[stage] = v16_flush_denorm(s3);
+
+        score_sum += v16_dbl_band_smooth(st, stage, hi, len);
+        if (stage < 5) {
+            int next_len = len >> 1;
+            for (int k = 0; k < next_len; k++) buf[k] = lo[k << 1];
+            len = next_len;
+        } else {
+            score_sum += v16_dbl_band_smooth(st, 6, lo, len);
+        }
+    }
+
+    float avg = score_sum * (1.0f / 7.0f);
+    int fired = 0;
+    if (avg > V16_DBL_THRESHOLD && st->holdoff == 0 && above) {
+        st->holdoff = V16_DBL_HOLDOFF_BLOCKS;
+        fired = 1;
+    }
+    if (st->holdoff > 0) st->holdoff--;
+    return fired;
+}
+
+V16_LOCAL_OS void v16_dbl_record_crossings(v16_doubler_st_t *st, const float blk32[V16_DBL_BLOCK]) {
+    int32_t wb = st->write_pos >> 5;
+    st->write_blk = wb;
+    int32_t first_neg  = -1;
+    int32_t first_dist = -1;
+    float prev = st->prev_sample;
+    int32_t pdist = st->pos_dist;
+    for (int k = 0; k < V16_DBL_BLOCK; k++) {
+        float x = blk32[k];
+        int neg_c = (x < 0.0f && prev >= 0.0f);
+        int pos_c = (x > 0.0f && prev <= 0.0f);
+        prev  = x;
+        pdist = pos_c ? 0 : ((pdist < V16_DBL_RING_SIZE) ? (pdist + 1) : V16_DBL_RING_SIZE);
+        if (first_neg < 0 && neg_c) {
+            first_neg  = k;
+            first_dist = pdist;
+        }
+    }
+    st->prev_sample = prev;
+    st->pos_dist    = pdist;
+    if (first_neg >= 0) {
+        st->last_cross_neg = (int16_t)(-(wb + 1));
+        st->cross_off[wb]  = (int16_t)first_neg;
+        st->cross_dist[wb] = first_dist;
+    } else {
+        st->cross_off[wb]  = st->last_cross_neg;
+        st->cross_dist[wb] = 100;
+    }
+}
+
+V16_LOCAL_OS void v16_dbl_find_ref_crossing(v16_doubler_st_t *st, int32_t *out_delta, int32_t *out_ref_hp) {
+    int32_t start_blk = st->prev_tap_pos >> 5;
+    int32_t avail     = v16_mod(st->write_blk - start_blk + 1, V16_DBL_RING_BLOCKS);
+    int32_t max_ahead = (st->target_off_samp >> 5) - 1;
+    if (max_ahead > 7) max_ahead = 7;
+    if (max_ahead < 0) max_ahead = 0;
+    int32_t scan = (avail < max_ahead) ? avail : max_ahead;
+    int32_t off0 = (int32_t)st->cross_off[start_blk];
+
+    int valid0 = 0;
+    int32_t cand = start_blk;
+    if (off0 < 0) {
+        cand = -off0 - 1;
+        if (cand >= 0 && cand < V16_DBL_RING_BLOCKS) {
+            int32_t r8 = v16_mod(st->write_blk - start_blk, V16_DBL_RING_BLOCKS);
+            int32_t rc = v16_mod(start_blk - cand, V16_DBL_RING_BLOCKS);
+            valid0 = ((r8 + rc) < V16_DBL_RING_BLOCKS) ? 1 : 0;
+        }
+    } else {
+        valid0 = (off0 <= 31) ? 1 : 0;
+        cand   = start_blk;
+    }
+
+    int32_t dist_blk = v16_mod(start_blk - cand, V16_DBL_RING_BLOCKS);
+    int32_t c_hp     = (cand >= 0 && cand < V16_DBL_RING_BLOCKS) ? st->cross_dist[cand] : -1;
+    int32_t best_hp  = 1;
+    int32_t best_blk = start_blk;
+    if (valid0 != 0 && dist_blk < 16 && c_hp > -1) {
+        best_hp  = c_hp;
+        best_blk = cand;
+    }
+
+    for (int32_t step = 1; step < scan; step++) {
+        int32_t b  = v16_mod(start_blk + step, V16_DBL_RING_BLOCKS);
+        int32_t ob = (int32_t)st->cross_off[b];
+        if (ob >= 0 && ob <= 31) {
+            int32_t hp = st->cross_dist[b];
+            if (hp > best_hp) {
+                best_hp  = hp;
+                best_blk = b;
+            }
+        }
+    }
+
+    st->last_sel_blk = best_blk;
+    *out_ref_hp      = st->cross_dist[best_blk];
+    int32_t ob       = (int32_t)st->cross_off[best_blk];
+    int32_t best_smp = (best_blk << 5) + ((ob >= 0 && ob < 32) ? ob : 0);
+    int32_t p        = st->prev_tap_pos;
+    if (p >= best_smp) {
+        int32_t d_back = p - best_smp;
+        int32_t d_fwd  = best_smp - p + V16_DBL_RING_SIZE;
+        *out_delta     = (d_back < d_fwd) ? (best_smp - p) : (best_smp - p + V16_DBL_RING_SIZE);
+    } else {
+        int32_t d_fwd  = best_smp - p;
+        int32_t d_back = p - best_smp + V16_DBL_RING_SIZE;
+        *out_delta     = (d_fwd < d_back) ? (best_smp - p) : (best_smp - p - V16_DBL_RING_SIZE);
+    }
+}
+
+V16_LOCAL_OS int32_t v16_dbl_find_target_pos(const v16_doubler_st_t *st, int32_t ref_hp, int32_t ref_off, float arg_fwd, float arg_back) {
+    if (ref_off == V16_DBL_NO_CROSS) ref_off = V16_DBL_XFADE_LEN / 2;
+
+    int32_t center = ref_off - st->target_off_samp;
+    int32_t hi_lim = (ref_off < 31) ? ref_off : 31;
+    int32_t lo_lim = ((ref_off > 0) ? ref_off : 0) - (V16_DBL_RING_SIZE - V16_DBL_BLOCK);
+    int32_t hi_rel = center + (int32_t)(arg_back * 48.0f);
+    int32_t lo_rel = center - (int32_t)(arg_fwd  * 48.0f);
+    if (hi_rel > hi_lim) hi_rel = hi_lim;
+    if (lo_rel < lo_lim) lo_rel = lo_lim;
+    if (lo_rel > hi_rel) lo_rel = hi_rel;
+
+    int32_t hi_pos = v16_mod(st->write_pos + hi_rel, V16_DBL_RING_SIZE);
+    int32_t lo_pos = v16_mod(st->write_pos + lo_rel, V16_DBL_RING_SIZE);
+    int32_t hi_blk = hi_pos >> 5;
+    int32_t hi_sub = hi_pos & 31;
+    int32_t lo_blk = lo_pos >> 5;
+    int32_t lo_sub = lo_pos & 31;
+    int32_t clamped = center;
+    if (clamped > hi_rel) clamped = hi_rel;
+    if (clamped < lo_rel) clamped = lo_rel;
+    int32_t fb_pos = v16_mod(st->write_pos + clamped, V16_DBL_RING_SIZE);
+    int32_t fb_blk = fb_pos >> 5;
+
+    int32_t count = v16_mod(hi_blk - lo_blk, V16_DBL_RING_BLOCKS) + 1;
+    int32_t best_diff = 2000;
+    int32_t best_blk  = fb_blk;
+    for (int32_t i = 0; i < count; i++) {
+        int32_t b  = v16_mod(lo_blk + i, V16_DBL_RING_BLOCKS);
+        int32_t ob = (int32_t)st->cross_off[b];
+        if (ob < 0 || ob >= 32 || b == st->last_sel_blk) continue;
+        if (b == lo_blk && ob < lo_sub) continue;
+        if (b == hi_blk && ob > hi_sub) continue;
+        int32_t diff = v16_iabs(st->cross_dist[b] - ref_hp);
+        if (diff < best_diff) {
+            best_diff = diff;
+            best_blk  = b;
+        }
+    }
+    if (best_diff < 2000) {
+        int32_t ob = (int32_t)st->cross_off[best_blk];
+        return v16_mod((best_blk << 5) + ob - ref_off, V16_DBL_RING_SIZE);
+    }
+    return v16_mod(fb_pos - ref_off, V16_DBL_RING_SIZE);
+}
+
+V16_LOCAL_OS void v16_dbl_retarget(v16_doubler_st_t *st, float min_delay_ms, float span_ms) {
+    float u   = v16_dbl_rand_u01(&st->delay_rng);
+    float nom = u * span_ms + min_delay_ms;
+    if (nom > V16_DBL_MAX_DELAY_MS) nom = V16_DBL_MAX_DELAY_MS;
+    float back = V16_DBL_BACK_MS;
+    if (nom - back < V16_DBL_MIN_WIN_MS) {
+        back = nom - V16_DBL_MIN_WIN_MS;
+        if (back < 0.0f) back = 0.0f;
+    }
+    float factor  = ((V16_DBL_BACK_MS - back) <= 0.0f) ? 1.0f : 0.5f;
+    float arg_fwd = V16_DBL_FWD_MS + 0.2f * factor * (V16_DBL_BACK_MS - back);
+
+    st->target_off_samp = (int32_t)(nom * 48.0f);
+    st->prev_tap_pos    = v16_mod(st->write_pos - st->cur_delay_samples, V16_DBL_RING_SIZE);
+
+    int32_t ref_off = 0;
+    int32_t ref_hp  = 1;
+    v16_dbl_find_ref_crossing(st, &ref_off, &ref_hp);
+    int32_t new_pos  = v16_dbl_find_target_pos(st, ref_hp, ref_off, arg_fwd, back);
+    int32_t lag_samp = v16_mod(st->write_pos - new_pos, V16_DBL_RING_SIZE);
+    if (lag_samp < 0) lag_samp = 0;
+    if (lag_samp > V16_DBL_RING_SIZE - V16_DBL_BLOCK) lag_samp = V16_DBL_RING_SIZE - V16_DBL_BLOCK;
+
+    st->old_delay_samples = st->cur_delay_samples;
+    st->cur_delay_samples = lag_samp;
+    st->crossfading       = 1u;
+    st->xfade_pos         = 0;
+    st->gain_countdown    = lag_samp - V16_DBL_PRE_ATTACK;
+}
+
+V16_LOCAL_OS void v16_dbl_step_env_block(v16_doubler_st_t *st, float *out_start, float *out_step) {
+    if (st->gain_countdown > 0) {
+        st->gain_countdown -= V16_DBL_BLOCK;
+        if (st->gain_countdown <= 0) {
+            float ug   = v16_dbl_rand_u01(&st->gain_rng);
+            float peak = 1.0f + (ug - 0.5f) * V16_DBL_ENV_DEPTH;
+            st->rise_step       = (peak - 1.0f) * (1.0f / (float)V16_DBL_RISE_BLOCKS);
+            st->decay_step      = (1.0f - peak) * (1.0f / (float)V16_DBL_DECAY_BLOCKS);
+            st->env_blocks_left = V16_DBL_RISE_BLOCKS + V16_DBL_DECAY_BLOCKS;
+            st->env_cur         = 1.0f;
+        }
+    }
+    if (st->env_blocks_left > 0) {
+        float nxt = st->env_cur + ((st->env_blocks_left > V16_DBL_DECAY_BLOCKS) ? st->rise_step : st->decay_step);
+        *out_start = st->env_cur;
+        *out_step  = (nxt - st->env_cur) * (1.0f / (float)V16_DBL_BLOCK);
+        st->env_cur = nxt;
+        st->env_blocks_left--;
+    } else {
+        *out_start = 1.0f;
+        *out_step  = 0.0f;
+    }
+}
+
+V16_COLD_OS void fx_v16_process_doubler(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const float *sc, const fx_run_t *b) {
+    if (!g_v16 || !v16_slot_ok(sidx) || !b) return;
+    g_v16->dirty_mask |= V16_DIRTY_SLOT(V16_REG_DOUBLER);
+    v16_doubler_st_t *st = &g_v16->dbl[sidx];
+
+    float spread_ms   = 3.0f + (float)(b->p[0] & 0x7Fu) * (17.0f / 127.0f);
+    float level_db    = -12.0f + (float)(b->p[1] & 0x7Fu) * (18.0f / 127.0f);
+    float fx_gain_tgt = v16_exp2(level_db * 0.166096405f);
+    int use_sc        = ((b->p[2] & 0x7Fu) < 64u && sc != 0);
+
+    if (!st->inited) {
+        st->delay_rng         = 0x6D2B79F5u;
+        st->gain_rng          = 0x9E3779B9u;
+        st->last_cross_neg    = V16_DBL_NO_CROSS;
+        for (int i = 0; i < V16_DBL_RING_BLOCKS; i++) {
+            st->cross_off[i] = V16_DBL_NO_CROSS;
+        }
+        st->cur_delay_samples = 48;
+        st->old_delay_samples = 48;
+        st->target_off_samp   = 10;
+        st->last_sel_blk      = -1;
+        st->env_blocks_left   = -1;
+        st->env_cur           = 1.0f;
+        st->env_sample        = 1.0f;
+        st->fx_gain_cur       = fx_gain_tgt;
+        st->inited            = 1u;
+    }
+
+    for (int k = 0; k < DSP_BLOCK_SIZE; k++) {
+        float xl   = v16_san(l[k]);
+        float xr   = v16_san(r[k]);
+        float cln  = use_sc ? v16_san(sc[k]) : (0.5f * (xl + xr));
+        int32_t slot = st->write_pos + st->stage_pos;
+
+        st->ring[slot]                    = xr;
+        st->stage_audio[st->stage_pos]    = xr;
+        st->stage_clean[st->stage_pos]    = cln;
+
+        int32_t rd = slot - st->cur_delay_samples;
+        if (rd < 0) rd += V16_DBL_RING_SIZE;
+        float s_out = st->ring[rd];
+        if (st->crossfading) {
+            float t = v16_clamp((float)st->xfade_pos * V16_DBL_INV_XFADE, 0.0f, 1.0f);
+            int32_t old_rd = slot - st->old_delay_samples;
+            if (old_rd < 0) old_rd += V16_DBL_RING_SIZE;
+            float old_s = st->ring[old_rd];
+            s_out = (1.0f - t) * old_s + t * s_out;
+            if (++st->xfade_pos >= V16_DBL_XFADE_LEN) {
+                st->xfade_pos   = 0;
+                st->crossfading = 0u;
+            }
+        }
+
+        if (st->stage_pos == 0) {
+            float next_start = 1.0f;
+            float next_step  = 0.0f;
+            v16_dbl_step_env_block(st, &next_start, &next_step);
+            if (next_start != 1.0f || next_step != 0.0f) {
+                st->env_sample       = next_start;
+                st->env_sample_step  = next_step;
+                st->env_samples_left = V16_DBL_BLOCK;
+            } else {
+                st->env_sample       = 1.0f;
+                st->env_sample_step  = 0.0f;
+                st->env_samples_left = 0;
+            }
+        }
+
+        float env_g = 1.0f;
+        if (st->env_samples_left > 0) {
+            env_g = st->env_sample;
+            st->env_sample += st->env_sample_step;
+            st->env_samples_left--;
+        }
+
+        st->fx_gain_cur += V16_DBL_GAIN_SMOOTH * (fx_gain_tgt - st->fx_gain_cur);
+        l[k] = xl;
+        r[k] = v16_san(s_out * env_g * st->fx_gain_cur);
+
+        if (++st->stage_pos >= V16_DBL_BLOCK) {
+            st->stage_pos = 0;
+            int fired = v16_dbl_onset_process(st, st->stage_clean);
+            v16_dbl_record_crossings(st, st->stage_audio);
+            if (fired) v16_dbl_retarget(st, spread_ms, 10.0f);
+            st->write_pos += V16_DBL_BLOCK;
+            if (st->write_pos >= V16_DBL_RING_SIZE) st->write_pos -= V16_DBL_RING_SIZE;
+            st->write_blk = st->write_pos >> 5;
+        }
+    }
 }

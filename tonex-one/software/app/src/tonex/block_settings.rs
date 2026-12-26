@@ -91,7 +91,7 @@ impl TonexManager {
             FX_CAB1 | FX_CAB2 => x.cab_mic = Some(self.cab_mics[usize::from(block == FX_CAB2)]),
             _ => {}
         }
-        if matches!(category, FX_DELAY | FX_MOD | FX_MOD2) {
+        if pod_midi::tonex_tempo::tempo_kind(block, self.fx[block].model).is_some() {
             x.tempo = Some(self.tempo.get(block));
         }
         if block < FX_NUM_BLOCKS {

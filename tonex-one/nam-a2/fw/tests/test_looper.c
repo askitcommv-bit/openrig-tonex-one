@@ -730,6 +730,138 @@ static void all_loops_modes_skip_empty_loops(void) {
     CHECK(looper_mode_on(SEL_ALL, 0) == 2);
 }
 
+static void clearing_an_earlier_loop_reuses_its_sdram_gap(void) {
+    reset();
+    /* 4 MB mock SDRAM holds ~20.8 s (~1,000,000 frames). Alternating 2 s takes across loops 1 and 2
+     * while always keeping the other alive totals 48 s (>2.3x pool) and would exhaust a monotonic
+     * bump pointer around take 10. */
+    for (int cyc = 0; cyc < 24; cyc++) {
+        int cur = cyc & 1;
+        int oth = 1 - cur;
+        looper_select((uint8_t)cur);
+        tap_stomp();
+        CHECK(g_loop[cur].state == LOOP_REC);
+        if (g_loop[cur].state != LOOP_REC) break;
+        run_frames(96000u);
+        tap_stomp();
+        CHECK(g_loop[cur].state == LOOP_PLAY && g_loop[cur].length == 96000u);
+        for (int a = 0; a < LOOP_N; a++) {
+            if (g_loop[a].state == LOOP_EMPTY || g_loop[a].length == 0u) continue;
+            uint32_t as = g_loop[a].start, ae = as + g_loop[a].length;
+            CHECK(ae <= g_pool_frames);
+            for (int b = a + 1; b < LOOP_N; b++) {
+                if (g_loop[b].state == LOOP_EMPTY || g_loop[b].length == 0u) continue;
+                uint32_t bs = g_loop[b].start, be = bs + g_loop[b].length;
+                CHECK(ae <= bs || be <= as);
+            }
+        }
+        looper_cmd(10u, (uint8_t)oth, 0u, g_tick);
+        g_tick += 20u;
+    }
+    /* Reported memory % reflects active audio frames, not the high-water mark. */
+    looper_send_state();
+    uint32_t expected_pct = (96000u * 100u) / g_pool_frames;
+    CHECK(g_last_syx_n >= 7 && g_last_syx[6] == expected_pct);
+    looper_cmd(10u, SEL_ALL, 0u, g_tick);
+    CHECK(g_used == 0u && g_cycle == 0u);
+}
+
+static void starting_a_loop_while_another_is_closing_does_not_overlap(void) {
+    reset();
+    tap_stomp(); run_frames(48000u); tap_stomp();              /* loop 1: 1 s cycle */
+    looper_select(1u);
+    tap_stomp(); run_frames(24000u);
+    looper_select(2u);                                         /* loop 2 keeps recording until close_at=48k */
+    CHECK(g_loop[1].state == LOOP_REC && g_loop[1].close_at == 48000u);
+    CHECK(g_loop[1].max_end == g_loop[1].start + 48000u);
+    looper_cmd(8u, 2u, 0u, g_tick);                            /* loop 3 records silence: overlap would zero loop 2 */
+    tap_stomp();                                               /* loop 3 starts recording immediately */
+    CHECK(g_loop[2].state == LOOP_REC);
+    uint32_t l1_end = g_loop[1].start + g_loop[1].close_at;
+    CHECK(g_loop[2].start >= l1_end || g_loop[2].max_end <= g_loop[1].start);
+    for (uint32_t k = 0; k < 24000u; k++) { float l = 0.40f, r = -0.40f; looper_sample(&l, &r); }
+    CHECK(g_loop[1].state == LOOP_PLAY && g_loop[1].length == 48000u);
+    uint32_t l2_s = g_loop[2].start, l2_e = l2_s + g_loop[2].length;
+    CHECK(l2_s >= g_loop[1].start + g_loop[1].length || l2_e <= g_loop[1].start);
+    /* Sentinel frame written during loop 2's closing half was not zeroed by loop 3. */
+    CHECK(g_pool[(g_loop[1].start + 36000u) * 2u] > 10000);
+    /* Loop 3 recorded silence cleanly starting at frame 0 (exact boundary past loop 2's max_end). */
+    CHECK(g_pool[g_loop[2].start * 2u] == 0);
+    CHECK(g_pool[(g_loop[2].start + 12000u) * 2u] == 0);
+}
+
+static void recording_refuses_a_gap_smaller_than_the_cycle(void) {
+    reset();
+    tap_stomp(); run_frames(48000u); tap_stomp();              /* loop 1: 48k cycle */
+    looper_select(1u);
+    tap_stomp(); run_frames(48000u); tap_stomp();              /* loop 2: 48k */
+    uint32_t saved = g_pool_frames;
+    g_pool_frames = g_loop[1].start + g_loop[1].length + 24000u; /* only 0.5 cycle left */
+    looper_select(2u);
+    tap_stomp();
+    CHECK(g_loop[2].state == LOOP_EMPTY);
+    g_pool_frames = saved;
+}
+
+static void recording_in_a_front_gap_respects_max_end(void) {
+    reset();
+    /* Shrink pool to 4 cycles (192,000 frames) so clearing loop 1 creates a bounded front gap
+     * [0, 96000) directly ahead of loop 2 at [96000, 192000). */
+    uint32_t saved = g_pool_frames;
+    g_pool_frames = 4u * 48000u;
+    tap_stomp(); run_frames(96000u); tap_stomp();              /* loop 1: [0, 96000), cycle = 96k */
+    looper_select(1u);
+    tap_stomp();
+    for (uint32_t k = 0; k < 96000u; k++) { float l = 0.50f, r = -0.50f; looper_sample(&l, &r); }
+    CHECK(g_loop[1].state == LOOP_PLAY && g_loop[1].start == 96000u && g_loop[1].length == 96000u);
+    run_frames(512u);                                          /* finish loop 2's 384-frame seam bake */
+    CHECK(g_loop[1].tail_xfd_len == 0u);
+    int16_t sentinel = g_pool[96000u * 2u];
+    CHECK(sentinel > 5000);
+    looper_cmd(10u, 0u, 0u, g_tick);                           /* clear loop 1 -> front gap [0, 96000) */
+    looper_select(0u);
+    tap_stomp();                                               /* re-record loop 1 in [0, 96000) */
+    CHECK(g_loop[0].state == LOOP_REC && g_loop[0].start == 0u && g_loop[0].max_end == 96000u);
+    /* Stream past max_end (100,000 > 96,000): must auto-close at 96,000 and never touch loop 2. */
+    for (uint32_t k = 0; k < 100000u; k++) { float l = -0.25f, r = 0.25f; looper_sample(&l, &r); }
+    CHECK(g_loop[0].state == LOOP_PLAY && g_loop[0].length == 96000u);
+    CHECK(g_pool[96000u * 2u] == sentinel);
+    g_pool_frames = saved;
+}
+
+static void round_cycle_clamps_to_bounded_front_gap(void) {
+    reset();
+    /* Build a 1.9-cycle bounded front gap [0, 91200) ahead of loop 3 at [91200, 139200) using
+     * only real looper transitions (loop 2 stopped early at 0.9 cycles via stop_one). */
+    uint32_t saved = g_pool_frames;
+    g_pool_frames = 140000u;                                   /* trailing tail after loop 3 = 800 frames */
+    tap_stomp(); run_frames(48000u); tap_stomp();              /* loop 1: [0, 48000), cycle = 48k */
+    looper_select(1u);
+    tap_stomp(); run_frames(43200u);
+    looper_cmd(7u, 1u, 0u, g_tick);                            /* loop 2: [48000, 91200) */
+    looper_select(2u);
+    tap_stomp();
+    for (uint32_t k = 0; k < 48000u; k++) { float l = 0.50f, r = -0.50f; looper_sample(&l, &r); }
+    tap_stomp();                                               /* loop 3: [91200, 139200) */
+    CHECK(g_loop[2].start == 91200u && g_loop[2].length == 48000u);
+    run_frames(512u);                                          /* finish loop 3's 384-frame seam bake */
+    CHECK(g_loop[2].tail_xfd_len == 0u);
+    int16_t sentinel = g_pool[91200u * 2u];
+    CHECK(sentinel > 5000);
+    looper_cmd(10u, 0u, 0u, g_tick);                           /* clear loops 1 & 2 -> front gap [0, 91200) */
+    looper_cmd(10u, 1u, 0u, g_tick);
+    looper_select(0u);
+    tap_stomp();
+    CHECK(g_loop[0].state == LOOP_REC && g_loop[0].start == 0u && g_loop[0].max_end == 91200u);
+    /* 1.6 cycles (76,800 frames, opposite sign so any write flips sentinel) would round up to
+     * 2 cycles (96k > 91.2k) without max_end clamping; round_cycle must clamp back to 1 cycle. */
+    for (uint32_t k = 0; k < 76800u; k++) { float l = -0.25f, r = 0.25f; looper_sample(&l, &r); }
+    tap_stomp();
+    CHECK(g_loop[0].state == LOOP_PLAY && g_loop[0].length == 48000u);
+    CHECK(g_pool[91200u * 2u] == sentinel);
+    g_pool_frames = saved;
+}
+
 int main(void) {
     struct { const char *name; void (*fn)(void); } tests[] = {
         { "alt_out_of_recording_first_loop_closes_it", alt_out_of_recording_first_loop_closes_it },
@@ -765,6 +897,11 @@ int main(void) {
         { "modes_set_while_recording_line_up", modes_set_while_recording_line_up },
         { "a_new_take_starts_from_scratch", a_new_take_starts_from_scratch },
         { "all_loops_modes_skip_empty_loops", all_loops_modes_skip_empty_loops },
+        { "clearing_an_earlier_loop_reuses_its_sdram_gap", clearing_an_earlier_loop_reuses_its_sdram_gap },
+        { "starting_a_loop_while_another_is_closing_does_not_overlap", starting_a_loop_while_another_is_closing_does_not_overlap },
+        { "recording_refuses_a_gap_smaller_than_the_cycle", recording_refuses_a_gap_smaller_than_the_cycle },
+        { "recording_in_a_front_gap_respects_max_end", recording_in_a_front_gap_respects_max_end },
+        { "round_cycle_clamps_to_bounded_front_gap", round_cycle_clamps_to_bounded_front_gap },
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

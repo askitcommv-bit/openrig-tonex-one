@@ -386,6 +386,7 @@ COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk
         case FXEXT_LOFI_REVERB:  return "LFRV";
         case FXEXT_RESONATOR:    return "RESO";
         case FXEXT_FB_LOOPER:    return "FBLP";
+        case FXEXT_DOUBLER:      return "DBLR";
         default:                 return "EXT ";
         }
     default:             return "FX  ";
@@ -394,8 +395,10 @@ COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk
 
 COLD_TEXT static uint8_t default_param_for_block(const dsp_state_t *st, uint8_t blk) {
     if (blk == FX_NAM1 || blk == FX_NAM2 || blk == FX_CAB1 || blk == FX_CAB2) return 0u;
-    uint8_t cat = fx_effective_cat(blk, st->fx[blk].model);
-    if (cat == FXCAT_DELAY || cat == FXCAT_REVERB || cat == FXCAT_MOD || cat == FXCAT_MOD2) return 2u;
+    uint8_t model = st->fx[blk].model;
+    uint8_t cat = fx_effective_cat(blk, model);
+    if (cat == FXCAT_MOD) return fx_sub_model(model) < FXMOD_MODERN_STEREO ? 2u : 0u;
+    if (cat == FXCAT_DELAY || cat == FXCAT_REVERB || cat == FXCAT_MOD2) return 2u;
     return 0u;
 }
 
@@ -460,6 +463,7 @@ COLD_TEXT static void ik125_block_param_prefix3(const dsp_state_t *st, uint8_t b
             case FXEXT_LOFI_REVERB:  p = "LFR"; break;
             case FXEXT_RESONATOR:    p = "RES"; break;
             case FXEXT_FB_LOOPER:    p = "FBL"; break;
+            case FXEXT_DOUBLER:      p = "DBL"; break;
             default:                 p = "EXT"; break;
             }
             break;

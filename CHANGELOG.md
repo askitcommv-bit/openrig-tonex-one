@@ -2,6 +2,42 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.3-rc.3] - 2026-12-26
+
+Test build with firmware **v1.4.18**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### Fixed
+- **Desktop right-click context menus switch and click through in one click:** Clicking outside an open context menu with a mouse now closes the old menu and passes the click straight through to the underlying control (right-clicking another item opens its menu immediately; left-clicking activates it immediately). Touch screens (Android) keep the `#41` swallow behavior so an outside tap only closes the menu.
+- **Right-click Copy / Paste (Overwrite) / Paste After / Duplicate Block:** Renamed block menu items to `Copy <block>`, `Paste <block> (Overwrite)`, and `Duplicate Block`, and added `Paste <block> After` so you can either overwrite an existing block or insert a copy into a free slot without losing the clipboard on Duplicate.
+- **150-slot sidebar bank `<` button clipping:** Switched the bank selector row to left-to-right layout (`<`, bank dropdown, `>`, `...`) with tighter combo clipping and 2 px child clip padding so the `<` button is never pushed off or clipped at the left edge.
+- **Resetting an inactive dirty preset slot:** `Reset` on a slot other than the active one now restores that slot's saved RAM state, per-type memory, captures/IRs, and clears the pedal's draft flag (`0x3E`) so switching back no longer shows it as unsaved.
+- Includes everything from `v1.6.3-rc.2` (bundled FW `v1.4.18`, PRs `#153`/`#164`/`#173`/`#174`, `#172` backup hardening, `#171` Clean Blend unity test, CPU popup debounce).
+
+## [v1.6.3-rc.2] - 2026-12-25
+
+Test build with firmware **v1.4.18**, for the ToneX One, TONEX Pedal, and TONEX ONE+.
+
+### New
+- **Stereo Expanders and Attack Doubler (PR #153):** added Classic Haas Widener, Modern Stereo Widener, M/S Stereo Width, and Attack Doubler, gated on firmware v1.4.18 or newer.
+- **TONEX ONE+ BLE & hardware support (PR #174):** added hardware-agnostic `WireMode::RawMidi` / `RawGattProfile` BLE support on Windows (WinRT) and the `tonex-one-plus` firmware target, with safety guards for original ToneX One boards and an OCRAM-only recovery ping reply.
+
+### Fixed
+- **Looper recording ceiling (PR #173):** reset `max_end` cleanly on normal `finish_rec()` so later recordings are not stuck at an earlier limit.
+- **DSP CPU headroom & Split-mode efficiency (PR #164, #157):** kept `-ffast-math` enabled on `O2` DSP/FX hot functions (`dsp.c`, `fx.c`), skipped resting blocks across Split-mode lanes (`block_rests()`), outlined cold UI/control paths, and debounced the app's high-CPU popup to require two consecutive pings >= 90%.
+- **Windows TONEX Pedal Step 2 check-pass hardening (#172):** validated `0x2E 0x10` reply framing and CRC lengths, narrowed check-table windowing to 2 parts with 6 retry attempts, and added simulator tests for shortened/oversized part retries.
+- **BLE stall timeout & FX limit guards:** raised `AsyncMidiOut::is_stalled` threshold to 3500 ms for slow low-MTU BLE writes, enforced category limits in `ApplyFxBlock` on model change, reset tempo sync to `Free` when switching to a non-synced model, and gated stereo expander models on old firmware in both UI and `SetFxModel`.
+- **Compressor Clean Blend verification (#171):** added host test confirming `Clean Blend = 127` (100% dry) is bit-exact unity (`max_diff == 0.0f`) across Opto, Blend, and Squeezer even at max Drive/Level.
+
+## [v1.6.3-rc.1] - 2026-12-25
+
+Test build with firmware **v1.4.17**, for the ToneX One and the full-size TONEX Pedal.
+
+### Fixed
+- **The Input Pad no longer distorts medium playing** with a hot guitar. With the pad on, the pedal judged how hard you play by the quieter level behind the pad, and kept using its sensitive input while that was already overloaded. (prog n roll on The Gear Forum)
+
+### New on the full-size TONEX Pedal
+- **Everything v1.6.2 brought to the ToneX One:** preset changes, blocks and knobs without clicks, Twin Echo, every slider on MIDI, and the footswitch options.
+
 ## [v1.6.2] - 2026-12-24 (Bundled Firmware v1.4.16 for the ToneX One, v1.4.14 for the TONEX Pedal)
 
 Everything since v1.6.0 (bundled firmware v1.4.14). v1.6.1 was a local test build and was not published.

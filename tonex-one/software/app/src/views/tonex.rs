@@ -201,17 +201,88 @@ fn model_chips<'a>(
 
 const TYPE_UNSAVED_HOVER: &str = "Unsaved changes in this type";
 
-/// Category accent color, mapping extended reverb models under `FX_DYNEQ` to the Reverb color.
+/// Category accent color, mapping extended reverb/doubler models under `FX_DYNEQ` to their family colors.
 fn block_accent_color(eff_blk: usize, sub_m: u8) -> Color32 {
-    if eff_blk == FX_DYNEQ
-        && matches!(
+    if eff_blk == FX_DYNEQ {
+        if matches!(
             sub_m,
             pod_midi::tonex::FXEXT_AW_GALACTIC | pod_midi::tonex::FXEXT_LOFI_REVERB
-        )
-    {
-        return block_meta(FX_REVERB).2;
+        ) {
+            return block_meta(FX_REVERB).2;
+        }
+        if sub_m == pod_midi::tonex::FXEXT_DOUBLER {
+            return block_meta(FX_MOD).2;
+        }
     }
     block_meta(eff_blk).2
+}
+
+/// Unified 2-group Mod 1 / Stereo picker spanning `FX_MOD` (`0..=7`) and Attack Doubler (`FX_DYNEQ`, sub 7).
+fn unified_mod_picker(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    blk: usize,
+    eff_blk: usize,
+    sub_m: u8,
+    out: &mut Vec<Intent>,
+) {
+    let draw_group = |ui: &mut egui::Ui,
+                      group_lbl: &str,
+                      items: &[(usize, u8, &str)],
+                      out: &mut Vec<Intent>| {
+        ui.horizontal_wrapped(|ui| {
+            inline_label(ui, RichText::new(group_lbl).size(11.5).color(theme::MUTED));
+            for &(target_eff, sub, nm) in items {
+                let model = fx_encode_model(blk, target_eff, sub);
+                let selected = eff_blk == target_eff && sub == sub_m;
+                let is_dirty = unsaved::type_unsaved(ui.ctx(), blk, model);
+                let label: egui::WidgetText = if is_dirty && !selected {
+                    RichText::new(nm).color(rig::unsaved::UNSAVED).into()
+                } else {
+                    nm.into()
+                };
+                let mut picked = if selected { sub } else { u8::MAX };
+                let resp = chip_value(ui, &mut picked, sub, label, theme::CYAN);
+                if is_dirty {
+                    let dot_col = if selected {
+                        Color32::from_rgb(255, 160, 160)
+                    } else {
+                        rig::unsaved::UNSAVED
+                    };
+                    ui.painter().circle_filled(
+                        egui::pos2(resp.rect.right() - 6.0, resp.rect.top() + 6.0),
+                        2.5,
+                        dot_col,
+                    );
+                }
+                let resp = if is_dirty {
+                    resp.on_hover_text(TYPE_UNSAVED_HOVER)
+                } else {
+                    resp
+                };
+                type_mapping_menu(ui, &resp, blk, model, out);
+                if picked == sub && !selected {
+                    out.push(Intent::Tonex(TonexIntent::SetFxModel { block: blk, model }));
+                }
+            }
+        });
+    };
+
+    let modulation: Vec<(usize, u8, &str)> = tm::MOD_GROUPS[0]
+        .1
+        .iter()
+        .map(|&(sub, nm)| (FX_MOD, sub, nm))
+        .collect();
+    draw_group(ui, "Modulation:", &modulation, out);
+    if tonex.supports_stereo_expanders() {
+        let mut stereo: Vec<(usize, u8, &str)> = tm::MOD_GROUPS[1]
+            .1
+            .iter()
+            .map(|&(sub, nm)| (FX_MOD, sub, nm))
+            .collect();
+        stereo.push((FX_DYNEQ, pod_midi::tonex::FXEXT_DOUBLER, "Attack Doubler"));
+        draw_group(ui, "Stereo:", &stereo, out);
+    }
 }
 
 /// Unified 2-group Reverb picker spanning classic `FX_REVERB` models and v1.6 extended reverbs.
@@ -538,7 +609,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                     .max_rect(panel_body)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            child.set_clip_rect(panel_body.intersect(ui.clip_rect()));
+            child.set_clip_rect(panel_body.expand(2.0).intersect(ui.clip_rect()));
             let ui = &mut child;
             let panel_w = panel_body.width();
             let touch = layout.touch;
@@ -902,9 +973,14 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                     let bank_renaming: Option<String> = ui.ctx().data(|d| d.get_temp(bank_rename_id));
                     let bank_row_w = (panel_w - row_right_pad).max(120.0);
 
+                    let bank_row_layout = if bank_renaming.is_some() {
+                        egui::Layout::right_to_left(egui::Align::Center)
+                    } else {
+                        egui::Layout::left_to_right(egui::Align::Center)
+                    };
                     ui.allocate_ui_with_layout(
                         vec2(bank_row_w, row_h),
-                        egui::Layout::right_to_left(egui::Align::Center),
+                        bank_row_layout,
                         |ui| {
                             ui.set_max_width(bank_row_w);
                             ui.spacing_mut().item_spacing.x = row_gap;
@@ -953,6 +1029,99 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                 }
                             } else {
                                 ui.spacing_mut().button_padding = vec2(4.0, 2.0);
+                                let prev_target = Target::TonexPreviousBank;
+                                let prev_info = midi_menu::info_published(ui.ctx(), &prev_target);
+                                let prev_tip = match mapping_hint(&prev_info) {
+                                    Some(k) => format!("Previous bank ({k})"),
+                                    None => "Previous bank (right-click to map Key / MIDI)".to_string(),
+                                };
+                                let prev_btn = ui
+                                    .add_sized(vec2(btn_sq, row_h), egui::Button::new("<"))
+                                    .on_hover_text(prev_tip);
+                                midi_menu::attach_with_published(&prev_btn, prev_target, out, |_, _| {});
+                                if prev_btn.clicked() {
+                                    out.push(Intent::Tonex(TonexIntent::StepBank { forward: false }));
+                                }
+
+                                ui.spacing_mut().button_padding = saved_pad;
+                                ui.spacing_mut().interact_size.y = row_h;
+                                let bank_combo_w = (bank_row_w - 3.0 * btn_sq - 3.0 * row_gap).max(40.0);
+                                let bank_target = Target::TonexBank { bank: cur as u8 };
+                                let bank_info = midi_menu::info_published(ui.ctx(), &bank_target);
+                                let page = if pedal_banks {
+                                    format!("Banks {:02}-{:02}", (start_n - 1) / crate::tonex::PEDAL_BANK_SLOTS + 1, (end_n.max(start_n) - 1) / crate::tonex::PEDAL_BANK_SLOTS + 1)
+                                } else {
+                                    format!("Bank {:02}", cur + 1)
+                                };
+                                let bank_tip = match mapping_hint(&bank_info) {
+                                    Some(k) => format!("{page} (slots {start_n}-{end_n}) [{k}]"),
+                                    None => format!("{page} (slots {start_n}-{end_n}) - right-click to map Key / MIDI"),
+                                };
+                                let combo_resp = ui
+                                    .allocate_ui_with_layout(
+                                        vec2(bank_combo_w, row_h),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(bank_combo_w);
+                                            ui.set_max_width(bank_combo_w);
+                                            ui.set_clip_rect(ui.max_rect().expand(1.0).intersect(ui.clip_rect()));
+                                            egui::ComboBox::from_id_salt("tonex_bank_select")
+                                                .selected_text(&cur_bank_label)
+                                                .truncate()
+                                                .width(bank_combo_w)
+                                                .show_ui(ui, |ui| {
+                                                    for b in 0..num_banks {
+                                                        let bs = b * crate::tonex::BANK_SIZE + 1;
+                                                        let be = ((b + 1) * crate::tonex::BANK_SIZE).min(total_slots);
+                                                        let b_lbl = tonex.setlists[tonex.active_setlist].bank_label(b, total_slots, pedal_banks);
+                                                        let named = tonex.setlists[tonex.active_setlist]
+                                                            .bank_names
+                                                            .get(b)
+                                                            .is_some_and(|s| !s.trim().is_empty());
+                                                        let base = if named { format!("{b_lbl} ({bs}-{be})") } else { b_lbl };
+                                                        // What the page holds: the used pages of 150 slots at a glance.
+                                                        let item_text = match tonex.setlists[tonex.active_setlist].page_used(b) {
+                                                            0 => format!("{base} · empty"),
+                                                            1 => format!("{base} · 1 preset"),
+                                                            u => format!("{base} · {u} presets"),
+                                                        };
+                                                        let b_target = Target::TonexBank { bank: b as u8 };
+                                                        let b_info = midi_menu::info_published(ui.ctx(), &b_target);
+                                                        let b_tip = match mapping_hint(&b_info) {
+                                                            Some(k) => format!("Slots {bs}-{be} ({k})"),
+                                                            None => format!("Slots {bs}-{be} (right-click to map Key / MIDI)"),
+                                                        };
+                                                        let item_r = ui
+                                                            .selectable_label(cur == b, item_text)
+                                                            .on_hover_text(b_tip);
+                                                        midi_menu::attach_with_published(&item_r, b_target, out, |_, _| {});
+                                                        if item_r.clicked() {
+                                                            out.push(Intent::Tonex(TonexIntent::SelectBank(b)));
+                                                        }
+                                                    }
+                                                })
+                                                .response
+                                        },
+                                    )
+                                    .inner
+                                    .on_hover_text(bank_tip);
+                                midi_menu::attach_with_published(&combo_resp, bank_target, out, |_, _| {});
+
+                                ui.spacing_mut().button_padding = vec2(4.0, 2.0);
+                                let next_target = Target::TonexNextBank;
+                                let next_info = midi_menu::info_published(ui.ctx(), &next_target);
+                                let next_tip = match mapping_hint(&next_info) {
+                                    Some(k) => format!("Next bank ({k})"),
+                                    None => "Next bank (right-click to map Key / MIDI)".to_string(),
+                                };
+                                let next_btn = ui
+                                    .add_sized(vec2(btn_sq, row_h), egui::Button::new(">"))
+                                    .on_hover_text(next_tip);
+                                midi_menu::attach_with_published(&next_btn, next_target, out, |_, _| {});
+                                if next_btn.clicked() {
+                                    out.push(Intent::Tonex(TonexIntent::StepBank { forward: true }));
+                                }
+
                                 let more_btn = ui
                                     .add_sized(vec2(btn_sq, row_h), egui::Button::new(""))
                                     .on_hover_text("Rename bank or map Key / MIDI");
@@ -997,97 +1166,6 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                         }
                                     },
                                 );
-
-                                let next_target = Target::TonexNextBank;
-                                let next_info = midi_menu::info_published(ui.ctx(), &next_target);
-                                let next_tip = match mapping_hint(&next_info) {
-                                    Some(k) => format!("Next bank ({k})"),
-                                    None => "Next bank (right-click to map Key / MIDI)".to_string(),
-                                };
-                                let next_btn = ui
-                                    .add_sized(vec2(btn_sq, row_h), egui::Button::new(">"))
-                                    .on_hover_text(next_tip);
-                                midi_menu::attach_with_published(&next_btn, next_target, out, |_, _| {});
-                                if next_btn.clicked() {
-                                    out.push(Intent::Tonex(TonexIntent::StepBank { forward: true }));
-                                }
-
-                                ui.spacing_mut().button_padding = saved_pad;
-                                ui.spacing_mut().interact_size.y = row_h;
-                                let bank_combo_w = (bank_row_w - 3.0 * btn_sq - 3.0 * row_gap).max(60.0);
-                                let bank_target = Target::TonexBank { bank: cur as u8 };
-                                let bank_info = midi_menu::info_published(ui.ctx(), &bank_target);
-                                let page = if pedal_banks {
-                                    format!("Banks {:02}-{:02}", (start_n - 1) / crate::tonex::PEDAL_BANK_SLOTS + 1, (end_n.max(start_n) - 1) / crate::tonex::PEDAL_BANK_SLOTS + 1)
-                                } else {
-                                    format!("Bank {:02}", cur + 1)
-                                };
-                                let bank_tip = match mapping_hint(&bank_info) {
-                                    Some(k) => format!("{page} (slots {start_n}-{end_n}) [{k}]"),
-                                    None => format!("{page} (slots {start_n}-{end_n}) - right-click to map Key / MIDI"),
-                                };
-                                let combo_resp = ui
-                                    .allocate_ui_with_layout(
-                                        vec2(bank_combo_w, row_h),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.set_max_width(bank_combo_w);
-                                            egui::ComboBox::from_id_salt("tonex_bank_select")
-                                                .selected_text(&cur_bank_label)
-                                                .truncate()
-                                                .width(bank_combo_w)
-                                                .show_ui(ui, |ui| {
-                                                    for b in 0..num_banks {
-                                                        let bs = b * crate::tonex::BANK_SIZE + 1;
-                                                        let be = ((b + 1) * crate::tonex::BANK_SIZE).min(total_slots);
-                                                        let b_lbl = tonex.setlists[tonex.active_setlist].bank_label(b, total_slots, pedal_banks);
-                                                        let named = tonex.setlists[tonex.active_setlist]
-                                                            .bank_names
-                                                            .get(b)
-                                                            .is_some_and(|s| !s.trim().is_empty());
-                                                        let base = if named { format!("{b_lbl} ({bs}-{be})") } else { b_lbl };
-                                                        // What the page holds: the used pages of 150 slots at a glance.
-                                                        let item_text = match tonex.setlists[tonex.active_setlist].page_used(b) {
-                                                            0 => format!("{base} · empty"),
-                                                            1 => format!("{base} · 1 preset"),
-                                                            u => format!("{base} · {u} presets"),
-                                                        };
-                                                        let b_target = Target::TonexBank { bank: b as u8 };
-                                                        let b_info = midi_menu::info_published(ui.ctx(), &b_target);
-                                                        let b_tip = match mapping_hint(&b_info) {
-                                                            Some(k) => format!("Slots {bs}-{be} ({k})"),
-                                                            None => format!("Slots {bs}-{be} (right-click to map Key / MIDI)"),
-                                                        };
-                                                        let item_r = ui
-                                                            .selectable_label(cur == b, item_text)
-                                                            .on_hover_text(b_tip);
-                                                        midi_menu::attach_with_published(&item_r, b_target, out, |_, _| {});
-                                                        if item_r.clicked() {
-                                                            out.push(Intent::Tonex(TonexIntent::SelectBank(b)));
-                                                        }
-                                                    }
-                                                })
-                                                .response
-                                        },
-                                    )
-                                    .inner
-                                    .on_hover_text(bank_tip);
-                                midi_menu::attach_with_published(&combo_resp, bank_target, out, |_, _| {});
-
-                                ui.spacing_mut().button_padding = vec2(4.0, 2.0);
-                                let prev_target = Target::TonexPreviousBank;
-                                let prev_info = midi_menu::info_published(ui.ctx(), &prev_target);
-                                let prev_tip = match mapping_hint(&prev_info) {
-                                    Some(k) => format!("Previous bank ({k})"),
-                                    None => "Previous bank (right-click to map Key / MIDI)".to_string(),
-                                };
-                                let prev_btn = ui
-                                    .add_sized(vec2(btn_sq, row_h), egui::Button::new("<"))
-                                    .on_hover_text(prev_tip);
-                                midi_menu::attach_with_published(&prev_btn, prev_target, out, |_, _| {});
-                                if prev_btn.clicked() {
-                                    out.push(Intent::Tonex(TonexIntent::StepBank { forward: false }));
-                                }
                                 ui.spacing_mut().button_padding = saved_pad;
                             }
                         },
@@ -2552,6 +2630,7 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
                     pod_midi::tonex::FXEXT_LOFI_REVERB => "LOFI REV",
                     pod_midi::tonex::FXEXT_RESONATOR => "RESONATOR",
                     pod_midi::tonex::FXEXT_FB_LOOPER => "FB LOOP",
+                    pod_midi::tonex::FXEXT_DOUBLER => "DOUBLER",
                     _ => base_cat,
                 }
             } else {
@@ -2838,14 +2917,21 @@ impl FlowHost for TonexFlow<'_, '_> {
         }
     }
 
-    fn chain_actions(&self, _blk: usize) -> ChainActions {
+    fn chain_actions(&self, blk: usize) -> ChainActions {
+        let is_empty = self.tonex.empty_blocks.get(blk).copied().unwrap_or(false);
         ChainActions {
             insert: if self.tonex.has_free_flow_slot() {
                 flow_insert_choices(self.tonex)
             } else {
                 Vec::new()
             },
-            duplicate: false,
+            paste_after: self
+                .tonex
+                .copied_fx
+                .as_ref()
+                .filter(|c| self.tonex.can_paste_block_after(c, blk))
+                .map(|c| c.label.clone()),
+            duplicate: !is_empty && self.tonex.can_duplicate_block(blk),
             remove: true,
         }
     }
@@ -2858,10 +2944,17 @@ impl FlowHost for TonexFlow<'_, '_> {
                     after_block: Some(block),
                 }));
             }
+            ChainEvent::PasteAfter(block) => {
+                self.out.push(Intent::Tonex(TonexIntent::PasteFxBlockAfter {
+                    after_block: block,
+                }));
+            }
+            ChainEvent::Duplicate(block) => {
+                self.out.push(Intent::Tonex(TonexIntent::DuplicateFxBlock(block)));
+            }
             ChainEvent::Remove(block) => {
                 self.out.push(Intent::Tonex(TonexIntent::RemoveFlowBlock(block)));
             }
-            ChainEvent::Duplicate(_) => {}
         }
     }
 }
@@ -4939,9 +5032,10 @@ fn show_usb_audio_format(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, 
     let pedal = tonex.pedal_name();
     use pod_midi::tonex::{UsbAudioMode, UsbLink};
     let supported = tonex.pedal_fw().usb_audio_modes();
+    let is_ble = tonex.is_ble_transport();
     let report = tonex.usb_audio;
     let cur = report.map(|r| r.mode);
-    ui.add_enabled_ui(supported && report.is_some(), |ui| {
+    ui.add_enabled_ui(supported && !is_ble && report.is_some(), |ui| {
         openrig_core::widgets::form_row(ui, label_w, USB_AUDIO_LABEL, |ui| {
             let choices = [
                 (UsbAudioMode::Uac2, "24-bit · High-Speed",
@@ -4963,6 +5057,7 @@ fn show_usb_audio_format(ui: &mut egui::Ui, tonex: &TonexManager, label_w: f32, 
     });
     let (text, color) = match report {
         _ if !supported => ("Needs pedal firmware v1.3.53: update the firmware for 24-bit USB audio.".to_string(), theme::WARN),
+        _ if is_ble => ("USB audio format can only be viewed or changed over USB-C.".to_string(), theme::MUTED),
         None if !tonex.is_connected() => (format!("Connect {pedal} to view or change its USB audio format."), theme::MUTED),
         None => ("Reading the pedal's USB audio setting…".to_string(), theme::MUTED),
         Some(r) => match (r.link, r.mode) {
@@ -5057,6 +5152,7 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             pod_midi::tonex::FXEXT_LOFI_REVERB => "Lo-Fi Reverb".into(),
             pod_midi::tonex::FXEXT_RESONATOR => "String Resonator".into(),
             pod_midi::tonex::FXEXT_FB_LOOPER => "FX Feedback Looper".into(),
+            pod_midi::tonex::FXEXT_DOUBLER => "Attack Doubler".into(),
             _ => "Dynamic EQ".into(),
         },
         FX_NAM1 => {
@@ -5116,6 +5212,9 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             2 => "Classic Flanger".into(),
             3 => "Jet Flanger".into(),
             4 => "Pitch Vibrato".into(),
+            pod_midi::tonex::FXMOD_MODERN_STEREO => "Modern Widener".into(),
+            pod_midi::tonex::FXMOD_CLASSIC_STEREO => "Haas Widener".into(),
+            pod_midi::tonex::FXMOD_STEREO_EXPANDER => "Stereo Expander".into(),
             _ => "Stereo Chorus".into(),
         },
         FX_MOD2 => match sub_m {
@@ -5165,7 +5264,7 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
     }
 }
 
-/// Right-click menu of a block tile: copy / paste settings, change effect type, map key / MIDI.
+/// Right-click menu of a block tile: copy / paste (overwrite or after) / duplicate, change effect type, map key / MIDI.
 fn block_inspector_card(
     ui: &mut egui::Ui,
     tonex: &mut TonexManager,
@@ -6034,18 +6133,61 @@ fn block_inspector_card(
                 }
                 FX_DYNEQ => {
                     let v16 = tonex.supports_v16();
-                    let ext_models = if v16 { &tm::EXT_MODELS[..] } else { &tm::EXT_MODELS[..1] };
-                    let shown_sub = if v16 { sub_m.min(6) } else { 0 };
+                    let stereo_ok = tonex.supports_stereo_expanders();
+                    let ext_models = if stereo_ok {
+                        &tm::EXT_MODELS[..]
+                    } else if v16 {
+                        &tm::EXT_MODELS[..7]
+                    } else {
+                        &tm::EXT_MODELS[..1]
+                    };
+                    let shown_sub = if stereo_ok || sub_m == pod_midi::tonex::FXEXT_DOUBLER {
+                        sub_m.min(7)
+                    } else if v16 {
+                        sub_m.min(6)
+                    } else {
+                        0
+                    };
+                    if sub_m == pod_midi::tonex::FXEXT_DOUBLER && !stereo_ok {
+                        rig::note(ui, "The pedal's firmware bypasses this block: update it to v1.4.18 or newer for Attack Doubler.");
+                    }
                     if matches!(
-                        sub_m,
+                        shown_sub,
                         pod_midi::tonex::FXEXT_AW_GALACTIC | pod_midi::tonex::FXEXT_LOFI_REVERB
                     ) {
-                        unified_reverb_picker(ui, tonex, blk, eff_blk, sub_m, out);
+                        unified_reverb_picker(ui, tonex, blk, eff_blk, shown_sub, out);
                         if v16 {
-                            const OTHER_EXT: [u8; 5] = [
+                            const OTHER_EXT: [u8; 6] = [
                                 pod_midi::tonex::FXEXT_DYNEQ,
                                 pod_midi::tonex::FXEXT_AW_CYBERCITY,
                                 pod_midi::tonex::FXEXT_LOFI_DELAY,
+                                pod_midi::tonex::FXEXT_RESONATOR,
+                                pod_midi::tonex::FXEXT_FB_LOOPER,
+                                pod_midi::tonex::FXEXT_DOUBLER,
+                            ];
+                            ui.horizontal_wrapped(|ui| {
+                                inline_label(ui, RichText::new("Extended FX:").size(11.5).color(theme::MUTED));
+                                model_chips(
+                                    ui,
+                                    blk,
+                                    eff_blk,
+                                    shown_sub,
+                                    OTHER_EXT
+                                        .iter()
+                                        .filter_map(|&s| ext_models.get(s as usize).map(|&nm| (s, nm))),
+                                    out,
+                                );
+                            });
+                        }
+                    } else if shown_sub == pod_midi::tonex::FXEXT_DOUBLER {
+                        unified_mod_picker(ui, tonex, blk, eff_blk, shown_sub, out);
+                        if v16 {
+                            const OTHER_EXT: [u8; 7] = [
+                                pod_midi::tonex::FXEXT_DYNEQ,
+                                pod_midi::tonex::FXEXT_AW_GALACTIC,
+                                pod_midi::tonex::FXEXT_AW_CYBERCITY,
+                                pod_midi::tonex::FXEXT_LOFI_DELAY,
+                                pod_midi::tonex::FXEXT_LOFI_REVERB,
                                 pod_midi::tonex::FXEXT_RESONATOR,
                                 pod_midi::tonex::FXEXT_FB_LOOPER,
                             ];
@@ -6055,7 +6197,7 @@ fn block_inspector_card(
                                     ui,
                                     blk,
                                     eff_blk,
-                                    sub_m,
+                                    shown_sub,
                                     OTHER_EXT
                                         .iter()
                                         .filter_map(|&s| ext_models.get(s as usize).map(|&nm| (s, nm))),
@@ -6066,7 +6208,7 @@ fn block_inspector_card(
                     } else {
                         model_picker(ui, blk, eff_blk, "Effect:", shown_sub, ext_models, out);
                     }
-                    match sub_m {
+                    match shown_sub {
                         pod_midi::tonex::FXEXT_AW_GALACTIC => {
                             fx_slider(ui, blk, 0, "Replace / Decay", fb.p[0], pct_fmt, out);
                             fx_slider(ui, blk, 1, "Brightness", fb.p[1], pct_fmt, out);
@@ -6190,6 +6332,18 @@ fn block_inspector_card(
                                 &[(0, "Warm Tape FB"), (1, "Inverted Hollow"), (2, "Resonant Chaos")],
                                 out,
                             );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        pod_midi::tonex::FXEXT_DOUBLER => {
+                            fx_slider(ui, blk, 0, "Spread", fb.p[0], |v| {
+                                format!("{:.2} ms", pod_midi::tonex::doubler_spread_ms(v))
+                            }, out);
+                            fx_slider(ui, blk, 1, "Doubled Lvl", fb.p[1], |v| {
+                                format!("{:+.1} dB", pod_midi::tonex::doubler_level_db(v))
+                            }, out);
+                            fx_slider(ui, blk, 2, "Detector", fb.p[2], |v| {
+                                if v < 64 { "Clean In".into() } else { "Block In".into() }
+                            }, out);
                             v16_out_vol_row(ui, tonex, blk, out);
                         }
                         _ => {
@@ -6742,20 +6896,47 @@ fn block_inspector_card(
                     }
                 }
                 FX_MOD => {
-                    model_picker(
-                        ui,
-                        blk,
-                        eff_blk,
-                        "Type:",
-                        sub_m,
-                        &tm::MOD_MODELS,
-                        out,
-                    );
-                    tempo_sync_row(ui, blk, sync, bpm, None, on_pedal, sixteenth, out);
-                    fx_slider(ui, blk, 0, "Rate",     fb.p[0], move |v| format!("{:.2} Hz", tempo::mod_rate_hz(sub_m, v)), out);
-                    fx_slider(ui, blk, 1, "Depth",    fb.p[1], pct_fmt, out);
-                    fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
-                    fx_slider(ui, blk, 3, "Feedback", fb.p[3], pct_fmt, out);
+                    let stereo_ok = tonex.supports_stereo_expanders();
+                    let shown_sub = sub_m.min(7);
+                    unified_mod_picker(ui, tonex, blk, eff_blk, shown_sub, out);
+                    if shown_sub >= pod_midi::tonex::FXMOD_MODERN_STEREO && !stereo_ok {
+                        rig::note(ui, "The pedal's firmware plays this as Stereo Chorus: update it to v1.4.18 or newer for Stereo Wideners.");
+                    }
+                    match shown_sub {
+                        pod_midi::tonex::FXMOD_MODERN_STEREO => {
+                            fx_slider(ui, blk, 0, "Width", fb.p[0], |v| {
+                                let ms = pod_midi::tonex::stereo_delay_ms(true, v);
+                                if ms < 10.0 { format!("{ms:.2} ms") } else { format!("{ms:.1} ms") }
+                            }, out);
+                            fx_slider(ui, blk, 1, "Depth", fb.p[1], |v| format!("{:.0}%", pod_midi::tonex::stereo_unit_cc(v) * 100.0), out);
+                            fx_slider(ui, blk, 2, "Low Cut", fb.p[2], |v| format!("{:.0} Hz", 20.0 + 380.0 * pod_midi::tonex::stereo_unit_cc(v)), out);
+                            fx_slider(ui, blk, 3, "High Cut", fb.p[3], |v| {
+                                let hz = pod_midi::tonex::stereo_hicut_hz(v);
+                                if hz >= 10_000.0 { format!("{:.1} kHz", hz / 1000.0) } else { format!("{:.2} kHz", hz / 1000.0) }
+                            }, out);
+                        }
+                        pod_midi::tonex::FXMOD_CLASSIC_STEREO => {
+                            fx_slider(ui, blk, 0, "Width", fb.p[0], |v| {
+                                let ms = pod_midi::tonex::stereo_delay_ms(false, v);
+                                if ms < 10.0 { format!("{ms:.2} ms") } else { format!("{ms:.1} ms") }
+                            }, out);
+                            fx_slider(ui, blk, 1, "Phase Rev", fb.p[1], |v| {
+                                ["None (+/+)", "Left (-/+)", "Right (+/-)", "Both (-/-)"][((v as usize * 3 + 63) / 127).min(3)].into()
+                            }, out);
+                            fx_slider(ui, blk, 2, "Delayed Lvl", fb.p[2], |v| format!("{:.0}%", pod_midi::tonex::stereo_unit_cc(v) * 100.0), out);
+                            fx_slider(ui, blk, 3, "Direct Lvl", fb.p[3], |v| format!("{:.0}%", pod_midi::tonex::stereo_unit_cc(v) * 100.0), out);
+                        }
+                        pod_midi::tonex::FXMOD_STEREO_EXPANDER => {
+                            fx_slider(ui, blk, 0, "Width", fb.p[0], |v| format!("{:.0}%", pod_midi::tonex::stereo_expander_width_pct(v)), out);
+                        }
+                        _ => {
+                            tempo_sync_row(ui, blk, sync, bpm, None, on_pedal, sixteenth, out);
+                            fx_slider(ui, blk, 0, "Rate",     fb.p[0], move |v| format!("{:.2} Hz", tempo::mod_rate_hz(shown_sub, v)), out);
+                            fx_slider(ui, blk, 1, "Depth",    fb.p[1], pct_fmt, out);
+                            fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
+                            fx_slider(ui, blk, 3, "Feedback", fb.p[3], pct_fmt, out);
+                        }
+                    }
                     v16_out_vol_row(ui, tonex, blk, out);
                 }
                 FX_MOD2 => {
@@ -7758,6 +7939,32 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
             3 => if v == 0 { "0.0 ms".into() } else { format!("{:.2} ms", v as f32 * (5.0 / 127.0)) },
             _ => pct_fmt(v),
         },
+        FX_MOD if sub_m == pod_midi::tonex::FXMOD_MODERN_STEREO => match pidx {
+            0 => {
+                let ms = pod_midi::tonex::stereo_delay_ms(true, v);
+                if ms < 10.0 { format!("{ms:.2} ms") } else { format!("{ms:.1} ms") }
+            }
+            1 => format!("{:.0}%", pod_midi::tonex::stereo_unit_cc(v) * 100.0),
+            2 => format!("{:.0} Hz", 20.0 + 380.0 * pod_midi::tonex::stereo_unit_cc(v)),
+            3 => {
+                let hz = pod_midi::tonex::stereo_hicut_hz(v);
+                if hz >= 10_000.0 { format!("{:.1} kHz", hz / 1000.0) } else { format!("{:.2} kHz", hz / 1000.0) }
+            }
+            _ => pct_fmt(v),
+        },
+        FX_MOD if sub_m == pod_midi::tonex::FXMOD_CLASSIC_STEREO => match pidx {
+            0 => {
+                let ms = pod_midi::tonex::stereo_delay_ms(false, v);
+                if ms < 10.0 { format!("{ms:.2} ms") } else { format!("{ms:.1} ms") }
+            }
+            1 => ["None", "Left", "Right", "Both"][((v as usize * 3 + 63) / 127).min(3)].into(),
+            2 | 3 => format!("{:.0}%", pod_midi::tonex::stereo_unit_cc(v) * 100.0),
+            _ => pct_fmt(v),
+        },
+        FX_MOD if sub_m == pod_midi::tonex::FXMOD_STEREO_EXPANDER => match pidx {
+            0 => format!("{:.0}%", pod_midi::tonex::stereo_expander_width_pct(v)),
+            _ => pct_fmt(v),
+        },
         FX_MOD if pidx == 0 => format!("{:.2} Hz", tempo::mod_rate_hz(sub_m, v)),
         FX_MOD2 if sub_m == pod_midi::tonex::FXMOD2_SLICER => match pidx {
             0 => format!("{:.2} Hz", tempo::mod2_rate_hz(sub_m, v)),
@@ -7873,6 +8080,9 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
                 NOTES[((v as usize * 23 + 63) / 127).min(23)].into()
             }
             (pod_midi::tonex::FXEXT_FB_LOOPER, 1) => format!("{:.0} ms", 2.0 * 2.0_f32.powf(v as f32 * (7.965784 / 127.0))),
+            (pod_midi::tonex::FXEXT_DOUBLER, 0) => format!("{:.2} ms", pod_midi::tonex::doubler_spread_ms(v)),
+            (pod_midi::tonex::FXEXT_DOUBLER, 1) => format!("{:+.1} dB", pod_midi::tonex::doubler_level_db(v)),
+            (pod_midi::tonex::FXEXT_DOUBLER, 2) => if v < 64 { "Clean In".into() } else { "Block In".into() },
             _ => pct_fmt(v),
         },
         _ => pct_fmt(v),
@@ -9094,6 +9304,10 @@ mod tests {
             ("EQ 10-Param", FX_EQ, FX_EQ, 6),
             ("EQ 5-Mark", FX_EQ, FX_EQ, 7),
             ("Mod1 Chorus", FX_MOD, FX_MOD, 0),
+            ("Mod1 Modern Stereo", FX_MOD, FX_MOD, 5),
+            ("Mod1 Classic Stereo", FX_MOD, FX_MOD, 6),
+            ("Mod1 Stereo Expander", FX_MOD, FX_MOD, 7),
+            ("Ext Attack Doubler", FX_MOD, FX_DYNEQ, 7),
             ("Mod2 Phaser", FX_MOD2, FX_MOD2, 0),
             ("Mod2 Slicer", FX_MOD2, FX_MOD2, 6),
             ("Delay Digital", FX_DELAY, FX_DELAY, 0),
@@ -9165,7 +9379,7 @@ mod tests {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("openrig_layout"), lay));
             let mut tonex = crate::tonex::TonexManager::new(ctx.clone());
             // The feature gates of the newest type here, so every card renders in full.
-            tonex.fw_ver = Some(pod_midi::tonex::TWIN_ECHO_FW);
+            tonex.fw_ver = Some(pod_midi::tonex::STEREO_EXPANDERS_FW);
             tonex.fx[blk].enabled = true;
             if blk == FX_NAM1 || blk == FX_NAM2 || blk == FX_CAB1 || blk == FX_CAB2 {
                 tonex.fx[blk].model = sub;
@@ -9303,63 +9517,75 @@ mod tests {
 
     #[test]
     fn sidebar_150_slot_heading_and_bank_rows_fit_without_clipping() {
-        let sidebar_w = 240.0_f32;
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sidebar_w + 24.0, 720.0));
-        let ctx = egui::Context::default();
-        openrig_core::theme::apply(&ctx);
-        let lay = openrig_core::layout::Layout::classify(egui::vec2(1280.0, 720.0), false);
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("openrig_layout"), lay));
+        for (sidebar_w, bank_names) in [(240.0_f32, vec!["Clean".to_string()]), (176.0_f32, vec![])] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sidebar_w + 24.0, 720.0));
+            let ctx = egui::Context::default();
+            openrig_core::theme::apply(&ctx);
+            let lay = openrig_core::layout::Layout::classify(egui::vec2(1280.0, 720.0), false);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("openrig_layout"), lay));
 
-        let mut tonex = crate::tonex::TonexManager::new(ctx.clone());
-        tonex.fw_ver = Some((1, 4, 1));
-        tonex.setlists[0].slots.resize_with(150, Default::default);
-        tonex.setlists[0].bank_names = vec!["Clean".into()];
-        let mut shell = openrig_core::CoreShell::new(openrig_core::AppMeta::generic(
-            env!("CARGO_PKG_VERSION"),
-        ));
-        let midi: crate::views::midi_menu::Midi = None;
-        let mut out = Vec::new();
-        let mut max_text_right = 0.0_f32;
-        let mut saw_150_heading = false;
-        let mut saw_bank_label = false;
+            let mut tonex = crate::tonex::TonexManager::new(ctx.clone());
+            tonex.fw_ver = Some((1, 4, 1));
+            tonex.setlists[0].slots.resize_with(150, Default::default);
+            tonex.setlists[0].bank_names = bank_names.clone();
+            let mut shell = openrig_core::CoreShell::new(openrig_core::AppMeta::generic(
+                env!("CARGO_PKG_VERSION"),
+            ));
+            let midi: crate::views::midi_menu::Midi = None;
+            let mut out = Vec::new();
+            let mut max_text_right = 0.0_f32;
+            let mut min_prev_left = f32::INFINITY;
+            let mut saw_150_heading = false;
+            let mut saw_bank_label = false;
 
-        let panel_right = 12.0 + sidebar_w;
-        for _ in 0..2 {
-            let output = ctx.run(
-                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                |ctx| {
-                    egui::SidePanel::left("test_tonex_sidebar")
-                        .exact_width(sidebar_w + 24.0)
-                        .frame(egui::Frame::default().inner_margin(12.0))
-                        .show(ctx, |ui| {
-                            super::library_body(ui, &mut shell, lay, &mut tonex, midi, &mut out);
-                        });
-                },
-            );
-            saw_150_heading = false;
-            saw_bank_label = false;
-            max_text_right = 0.0;
-            for shape in &output.shapes {
-                if let egui::Shape::Text(t) = &shape.shape {
-                    let s = t.galley.job.text.as_str();
-                    if s.to_ascii_lowercase().contains("150 hardware preset slots") {
-                        saw_150_heading = true;
-                    }
-                    if s.contains("01 Clean") {
-                        saw_bank_label = true;
-                    }
-                    if s.contains("Main Setlist") || s == "+" || s == "<" || s == ">" || s.contains("01 Clean") {
-                        max_text_right = max_text_right.max(t.visual_bounding_rect().right());
+            let panel_left = 12.0_f32;
+            let panel_right = 12.0 + sidebar_w;
+            let expect_lbl = if bank_names.is_empty() { "Bank 01" } else { "01 Clean" };
+            for _ in 0..2 {
+                let output = ctx.run(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ctx| {
+                        egui::SidePanel::left("test_tonex_sidebar")
+                            .exact_width(sidebar_w + 24.0)
+                            .frame(egui::Frame::default().inner_margin(12.0))
+                            .show(ctx, |ui| {
+                                super::library_body(ui, &mut shell, lay, &mut tonex, midi, &mut out);
+                            });
+                    },
+                );
+                saw_150_heading = false;
+                saw_bank_label = false;
+                max_text_right = 0.0;
+                min_prev_left = f32::INFINITY;
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(t) = &shape.shape {
+                        let s = t.galley.job.text.as_str();
+                        if s.to_ascii_lowercase().contains("150 hardware preset slots") {
+                            saw_150_heading = true;
+                        }
+                        if s.contains(expect_lbl) {
+                            saw_bank_label = true;
+                        }
+                        if s == "<" {
+                            min_prev_left = min_prev_left.min(t.visual_bounding_rect().left());
+                        }
+                        if s.contains("Main Setlist") || s == "+" || s == "<" || s == ">" || s.contains(expect_lbl) {
+                            max_text_right = max_text_right.max(t.visual_bounding_rect().right());
+                        }
                     }
                 }
             }
+            assert!(saw_150_heading, "sidebar_w={sidebar_w}: missing '150 Hardware Preset Slots' heading");
+            assert!(saw_bank_label, "sidebar_w={sidebar_w}: missing bank label {expect_lbl:?}");
+            assert!(
+                min_prev_left >= panel_left - 1.5,
+                "sidebar_w={sidebar_w}: '<' button clipped past left edge: min_prev_left={min_prev_left:.1} < panel_left={panel_left:.1}"
+            );
+            assert!(
+                max_text_right <= panel_right + 1.0,
+                "sidebar_w={sidebar_w}: sidebar row widget clipped past right edge: max_text_right={max_text_right:.1} > panel_right={panel_right:.1}"
+            );
         }
-        assert!(saw_150_heading, "sidebar should show dynamic '150 Hardware Preset Slots' heading");
-        assert!(saw_bank_label, "sidebar should show custom bank name '01 Clean'");
-        assert!(
-            max_text_right <= panel_right + 1.0,
-            "sidebar row widget clipped past right edge: max_text_right={max_text_right:.1} > panel_right={panel_right:.1}"
-        );
     }
 
     #[test]

@@ -124,6 +124,8 @@ pub struct BrowserUi {
     seen_open: Option<u64>,
     /// Phone: the tone fills the sheet.
     detail: bool,
+    /// The tone whose long description is shown whole.
+    read_more: Option<u64>,
     was_signed_out: bool,
     focus_query: bool,
 }
@@ -153,6 +155,7 @@ impl Default for BrowserUi {
             selected: None,
             seen_open: None,
             detail: false,
+            read_more: None,
             was_signed_out: false,
             focus_query: false,
         }
@@ -829,8 +832,13 @@ fn tone_pane(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Target
     });
     if let Some(d) = tone.description.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
         ui.add_space(4.0);
-        let d: String = if d.chars().count() > 700 { d.chars().take(700).chain(['…']).collect() } else { d.to_string() };
-        ui.label(RichText::new(d).size(12.0).color(theme::MUTED));
+        let whole = st.read_more == Some(tone.id);
+        let start = beginning(d);
+        let text = start.as_deref().filter(|_| !whole).unwrap_or(d);
+        ui.label(RichText::new(text).size(12.0).color(theme::MUTED));
+        if start.is_some() && ui.button(if whole { "Read less" } else { "Read more" }).clicked() {
+            st.read_more = (!whole).then_some(tone.id);
+        }
     }
     ui.add_space(8.0);
     let format = tone_format(tone, models, st.format);
@@ -853,6 +861,19 @@ fn tone_pane(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Target
     for m in files {
         file_row(ui, b, st, target, tone, m, suggested == Some(m.id), out);
     }
+}
+
+/// The first words of a description that would push the files far down; `None` if it's short enough
+/// to show whole.
+fn beginning(description: &str) -> Option<String> {
+    const SHOWN: usize = 600;
+    // Not worth a click for a line or two.
+    const SPARE: usize = 150;
+    description.char_indices().nth(SHOWN + SPARE)?;
+    let (end, _) = description.char_indices().nth(SHOWN)?;
+    let cut = &description[..end];
+    let cut = cut.rfind(char::is_whitespace).map_or(cut, |at| &cut[..at]);
+    Some(format!("{}…", cut.trim_end()))
 }
 
 /// The order files are listed in: the ones this app loads first (as the picker sorts them),
@@ -1678,6 +1699,32 @@ mod tests {
         });
         let at = if last { hits.last() } else { hits.next() }?;
         Some(frame(ctx, size, b, st, &slots, Some(at)))
+    }
+
+    /// A long description was cut off for good, with nothing to scroll to.
+    #[test]
+    fn all_of_a_long_description_can_be_read() {
+        let (mut b, data) = browser("read");
+        let long = format!("{}Über the end.", "Größer words of a creator. ".repeat(60));
+        let tone = |id, text: &str| Tone { id, title: "Plexi".into(), description: Some(text.into()), ..Tone::default() };
+        let ctx = egui::Context::default();
+        for size in [egui::vec2(1280.0, 800.0), egui::vec2(400.0, 800.0)] {
+            let mut st = BrowserUi { open: true, detail: true, ..BrowserUi::default() };
+            let mut shows = |b: &Browser, st: &mut BrowserUi, text: &str| click(&ctx, size, b, st, text).is_some();
+            b.opened = Some((tone(42, &long), Vec::new()));
+            assert!(!shows(&b, &mut st, &long));
+            assert!(shows(&b, &mut st, "Read more"));
+            assert!(shows(&b, &mut st, &long), "all of it: {size:?}");
+            // Another tone starts short again.
+            b.opened = Some((tone(43, &long), Vec::new()));
+            st.selected = Some(43);
+            assert!(!shows(&b, &mut st, &long));
+            b.opened = Some((tone(43, "Short."), Vec::new()));
+            assert!(shows(&b, &mut st, "Short.") && !shows(&b, &mut st, "Read"));
+        }
+        let start = beginning(&long).unwrap();
+        assert!(start.ends_with("…") && long.starts_with(start.trim_end_matches('…')) && start.chars().count() <= 601);
+        let _ = std::fs::remove_dir_all(data);
     }
 
     fn searched(out: Vec<Action>) -> Search {

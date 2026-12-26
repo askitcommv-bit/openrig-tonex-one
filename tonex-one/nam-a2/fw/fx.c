@@ -153,6 +153,7 @@ typedef struct {
     int8_t        harm_cand_semi;
     uint8_t       harm_cand_cnt;
     uint8_t       harm_tick;
+    uint8_t       harm_pending;
     uint16_t      harm_last_cfg;
     /* Pitch Glide (model 7): where the pitch is (semitones), the wet fade, 1 while not at rest */
     float         glide_semi;
@@ -163,9 +164,12 @@ typedef struct {
     uint8_t       whammy_inited;
 } pitch_inst_t;
 static pitch_inst_t g_pitch[FX_TIME_INSTANCES];
-#if DSP_BLOCK_SIZE <= 12
+#if DSP_BLOCK_SIZE <= 24
 typedef struct {
     pitch_inst_t *owner;
+    uint32_t win_start;
+    uint16_t win_pos;
+    float    win_energy;
     int   tau;
     int   best_tau;
     int   found_thresh;
@@ -462,11 +466,11 @@ void fx_set_time_fx_level(float g) {
 void fx_begin_block(void) {
     g_mod1_pool_idx   = 0u;
     g_rotary_pool_idx = 0u;
-#if DSP_BLOCK_SIZE <= 12
+#if DSP_BLOCK_SIZE <= 24
     if (g_harm_job.owner && g_harm_job.idle_blks < 255u) g_harm_job.idle_blks++;
 #endif
 #if defined(__arm__)
-    if (cold_code_ready()) fx_v16_begin_block();
+    if (g_fx_v16_needs_tick && cold_code_ready()) fx_v16_begin_block();
 #endif
 }
 
@@ -882,13 +886,14 @@ COLD_TEXT void fx_reset_pre_time_keep(uint16_t keep_slots, uint8_t keep_pitch) {
         g_pitch[k].harm_target    = 1.0f;
         g_pitch[k].harm_cand_semi = 0;
         g_pitch[k].harm_cand_cnt  = 0u;
-#if DSP_BLOCK_SIZE <= 12
-        g_pitch[k].harm_tick      = (uint8_t)((uint32_t)k * 16u);
+#if DSP_BLOCK_SIZE <= 24
+        g_pitch[k].harm_tick      = (uint8_t)((uint32_t)k * (4u * DSP_BLK_PER_MS));
 #else
         g_pitch[k].harm_tick      = 0u;
 #endif
         g_pitch[k].harm_last_cfg  = 0xFFFFu;
-#if DSP_BLOCK_SIZE <= 12
+        g_pitch[k].harm_pending   = 0u;
+#if DSP_BLOCK_SIZE <= 24
         if (g_harm_job.owner == &g_pitch[k]) g_harm_job.owner = 0;
 #endif
         g_pitch[k].glide_semi     = 0.0f;
@@ -1498,7 +1503,11 @@ static const int8_t k_harm_steps5[8] = { -4, -3, -2, -1, 1, 2, 3, 4 };
  * the one before: the tracker took 245 000 cycles (41 % of a block) every 8th block on a TONEX Pedal,
  * about 117 000 this way (both with a note playing). */
 static int g_harm_tau4 = 1; /* host tests compare both paths */
-__attribute__((optimize("Os")))  /* like the tracker: small, not unrolled */
+#if defined(__arm__)
+__attribute__((section(".itcm"), optimize("O2", "fast-math")))
+#else
+__attribute__((optimize("O2", "fast-math")))
+#endif
 static void harm_diff_lags(int tau, int n, float *out) {
     const float *w = g_harm_win;
     if (n == 4) {
@@ -1583,36 +1592,59 @@ static void harm_track_finish(pitch_inst_t *P, int best_tau, int found_thresh, f
     }
 }
 
-#if DSP_BLOCK_SIZE <= 12
+#if DSP_BLOCK_SIZE <= 24
+#if defined(__arm__)
+__attribute__((section(".itcm"), optimize("O2", "fast-math")))
+#else
+__attribute__((optimize("O2", "fast-math")))
+#endif
+static int harm_win_fill_step(pitch_inst_t *P) {
+    const int n_win = HARM_W + HARM_MAX_LAG + 2;
+    const int chunk = (DSP_BLOCK_SIZE <= 12) ? 70 : 140;
+    int i = (int)g_harm_job.win_pos;
+    int end = i + chunk;
+    if (end > n_win) end = n_win;
+    uint32_t start = g_harm_job.win_start;
+    float energy = g_harm_job.win_energy;
+    const int16_t *buf = P->buf;
+    for (; i < end; i++) {
+        uint32_t idx = start + (uint32_t)(i * 4);
+        int32_t acc = (int32_t)buf[idx & PITCH_BUF_MASK]
+                    + (int32_t)buf[(idx + 1u) & PITCH_BUF_MASK]
+                    + (int32_t)buf[(idx + 2u) & PITCH_BUF_MASK]
+                    + (int32_t)buf[(idx + 3u) & PITCH_BUF_MASK];
+        float v = (float)acc * (0.25f / 32760.0f);
+        g_harm_win[i] = v;
+        if (i >= HARM_MAX_LAG) energy += v * v;
+    }
+    g_harm_job.win_pos    = (uint16_t)i;
+    g_harm_job.win_energy = energy;
+    if (i >= n_win) {
+        if (energy < 1.5e-4f) {
+            g_harm_job.owner = 0;
+            return 0;
+        }
+        g_harm_d[0] = 0.0f;
+        return 1;
+    }
+    return 0;
+}
+
 __attribute__((optimize("Os")))
-static void harm_track_start(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t scale, uint8_t iv) {
+static int harm_track_start(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t scale, uint8_t iv) {
     if (g_harm_job.owner && g_harm_job.owner != P) {
         if (g_harm_job.idle_blks >= 2u) {
             g_harm_job.owner = 0;
         } else {
             if (g_harm_job.idle_blks < 255u) g_harm_job.idle_blks++;
-            return;
+            return 0;
         }
     }
     const int n_win = HARM_W + HARM_MAX_LAG + 2;
-    uint32_t start = wr - (uint32_t)(n_win * 4);
-    float energy = 0.0f;
-    for (int i = 0; i < n_win; i++) {
-        uint32_t idx = start + (uint32_t)(i * 4);
-        int32_t acc = (int32_t)P->buf[idx & PITCH_BUF_MASK]
-                    + (int32_t)P->buf[(idx + 1u) & PITCH_BUF_MASK]
-                    + (int32_t)P->buf[(idx + 2u) & PITCH_BUF_MASK]
-                    + (int32_t)P->buf[(idx + 3u) & PITCH_BUF_MASK];
-        float v = (float)acc * (0.25f / 32760.0f);
-        g_harm_win[i] = v;
-        if (i >= HARM_MAX_LAG) energy += v * v;
-    }
-    if (energy < 1.5e-4f) {
-        g_harm_job.owner = 0;
-        return;
-    }
-    g_harm_d[0]             = 0.0f;
     g_harm_job.owner        = P;
+    g_harm_job.win_start    = wr - (uint32_t)(n_win * 4);
+    g_harm_job.win_pos      = 0u;
+    g_harm_job.win_energy   = 0.0f;
     g_harm_job.tau          = 1;
     g_harm_job.best_tau     = -1;
     g_harm_job.found_thresh = 0;
@@ -1623,14 +1655,21 @@ static void harm_track_start(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t 
     g_harm_job.scale        = scale;
     g_harm_job.iv           = iv;
     g_harm_job.idle_blks    = 0u;
+    (void)harm_win_fill_step(P);
+    return 1;
 }
 
 __attribute__((optimize("Os")))
 static void harm_track_step(pitch_inst_t *P) {
     if (g_harm_job.owner != P) return;
     g_harm_job.idle_blks = 0u;
+    const int n_win = HARM_W + HARM_MAX_LAG + 2;
+    if ((int)g_harm_job.win_pos < n_win) {
+        (void)harm_win_fill_step(P);
+        return;
+    }
     int   tau          = g_harm_job.tau;
-    int   end          = tau + 16;
+    int   end          = tau + ((DSP_BLOCK_SIZE <= 12) ? 8 : 16);
     if (end > HARM_MAX_LAG + 2) end = HARM_MAX_LAG + 2;
     float run_sum      = g_harm_job.run_sum;
     int   best_tau     = g_harm_job.best_tau;
@@ -2099,7 +2138,7 @@ void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[D
     float lpr = P->lp_r;
 
     if (m != 4u) P->whammy_inited = 0u;
-#if DSP_BLOCK_SIZE <= 12
+#if DSP_BLOCK_SIZE <= 24
     if (m != 6u && g_harm_job.owner == P) g_harm_job.owner = 0;
 #endif
     if (m != 5u && P->v1.inited == DROP_OWNS) P->v1.inited = 0u;
@@ -2181,11 +2220,12 @@ void fx_process_pitch(int slot_idx, int inst, float l[DSP_BLOCK_SIZE], float r[D
             wr++;
         }
         lpr = lpl;
-#if DSP_BLOCK_SIZE <= 12
-        if ((P->harm_tick++ & (8u * DSP_BLK_PER_MS - 1u)) == 0u) {
-            harm_track_start(P, wr, key, scale, iv);
-        } else if (g_harm_job.owner == P) {
+#if DSP_BLOCK_SIZE <= 24
+        uint8_t tick_due = ((P->harm_tick++ & (8u * DSP_BLK_PER_MS - 1u)) == 0u);
+        if (g_harm_job.owner == P) {
             harm_track_step(P);
+        } else if (tick_due || P->harm_pending) {
+            P->harm_pending = harm_track_start(P, wr, key, scale, iv) ? 0u : 1u;
         }
 #else
         if ((P->harm_tick++ & (8u * DSP_BLK_PER_MS - 1u)) == 0u) {
@@ -3730,7 +3770,7 @@ COLD_TEXT __attribute__((optimize("Os"))) static void dly_turn_line(dly_inst_t *
     }
 }
 
-__attribute__((section(".itcm"), optimize("O2")))
+__attribute__((section(".itcm"), optimize("O2", "fast-math")))
 void fx_process_delay_trails(int inst, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_run_t *b, int input_en) {
     dly_inst_t *D = &g_dly[inst & (FX_TIME_INSTANCES - 1)];
     if (D->clear_req) dly_clear_inst(D);

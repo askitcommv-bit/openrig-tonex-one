@@ -136,10 +136,45 @@ static void test_fx_tone_flag_wiring(void) {
     CHECK(dyna_no_hiss > dyna_default + 16.0, "NO_HISS flag disables Dyna hiss guard");
 }
 
+static void test_clean_blend_100pct_is_unity(void) {
+    printf("Clean Blend = 127 (100%% dry) is bit-exact unity for Opto, Blend, Squeezer (#171)\n");
+    const struct { uint8_t model; uint8_t blend_idx; const char *name; } cases[3] = {
+        { COMP_OPTO, 2u, "Opto" },
+        { COMP_BLEND, 1u, "Blend" },
+        { COMP_SQUEEZER, 2u, "Squeezer" },
+    };
+    for (int c = 0; c < 3; c++) {
+        for (uint8_t hg = 0u; hg <= 1u; hg++) {
+            float k[4] = { 127.0f, 127.0f, 127.0f, 127.0f };
+            comp_state_t st;
+            comp_reset(&st);
+            float max_diff = 0.0f;
+            long sample_t = 0;
+            for (int blk = 0; blk < 200; blk++) {
+                float l[COMP_BLOCK], r[COMP_BLOCK], dry[COMP_BLOCK];
+                for (int i = 0; i < (int)COMP_BLOCK; i++) {
+                    float x = 0.25f * (float)sin(PI2 * 220.0 * (double)(sample_t + i) / SR);
+                    dry[i] = l[i] = r[i] = x;
+                }
+                comp_process(&st, cases[c].model, k, hg, l, r);
+                for (int i = 0; i < (int)COMP_BLOCK; i++) {
+                    float dl = fabsf(l[i] - dry[i]);
+                    float dr = fabsf(r[i] - dry[i]);
+                    if (dl > max_diff) max_diff = dl;
+                    if (dr > max_diff) max_diff = dr;
+                }
+                sample_t += (long)COMP_BLOCK;
+            }
+            CHECK(max_diff == 0.0f, "%s (hiss_guard=%u) Clean Blend=127 max_diff=%g", cases[c].name, hg, max_diff);
+        }
+    }
+}
+
 int main(void) {
     test_feedforward_models();
     test_ota_feedback_models();
     test_fx_tone_flag_wiring();
+    test_clean_blend_100pct_is_unity();
     printf(g_failed ? "test_comp_hiss_guard: FAILED\n" : "test_comp_hiss_guard: all passed\n");
     return g_failed;
 }

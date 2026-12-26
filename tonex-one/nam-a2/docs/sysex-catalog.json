@@ -1262,6 +1262,102 @@
               "used": false
             }
           ]
+        },
+        {
+          "model": 5,
+          "id": "mod.modern_stereo",
+          "name": "Modern Stereo Widener",
+          "short": "Modern Widener",
+          "params": [
+            {
+              "label": "Width",
+              "short": "Width",
+              "default": 127,
+              "used": true
+            },
+            {
+              "label": "Depth",
+              "short": "Depth",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Low Cut",
+              "short": "LoCut",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "High Cut",
+              "short": "HiCut",
+              "default": 64,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 6,
+          "id": "mod.classic_stereo",
+          "name": "Classic Haas Widener",
+          "short": "Haas Widener",
+          "params": [
+            {
+              "label": "Width",
+              "short": "Width",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Phase Rev",
+              "short": "Phase",
+              "default": 42,
+              "used": true
+            },
+            {
+              "label": "Delayed Lvl",
+              "short": "Delay",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Direct Lvl",
+              "short": "Direct",
+              "default": 64,
+              "used": true
+            }
+          ]
+        },
+        {
+          "model": 7,
+          "id": "mod.stereo_expander",
+          "name": "Stereo Expander",
+          "short": "Stereo Expand",
+          "params": [
+            {
+              "label": "Width",
+              "short": "Width",
+              "default": 85,
+              "used": true
+            },
+            {
+              "label": "Unused",
+              "short": "-",
+              "default": 0,
+              "used": false
+            },
+            {
+              "label": "Unused",
+              "short": "-",
+              "default": 0,
+              "used": false
+            },
+            {
+              "label": "Unused",
+              "short": "-",
+              "default": 0,
+              "used": false
+            }
+          ]
         }
       ]
     },
@@ -3330,6 +3426,38 @@
               "short": "Mix",
               "default": 52,
               "used": true
+            }
+          ]
+        },
+        {
+          "model": 7,
+          "id": "ext.doubler",
+          "name": "Attack Doubler",
+          "short": "Doubler",
+          "params": [
+            {
+              "label": "Spread",
+              "short": "Spread",
+              "default": 22,
+              "used": true
+            },
+            {
+              "label": "Doubled Lvl",
+              "short": "Dbl Lvl",
+              "default": 94,
+              "used": true
+            },
+            {
+              "label": "Detector",
+              "short": "Det",
+              "default": 0,
+              "used": true
+            },
+            {
+              "label": "Unused",
+              "short": "-",
+              "default": 0,
+              "used": false
             }
           ]
         }

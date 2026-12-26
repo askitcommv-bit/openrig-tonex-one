@@ -99,10 +99,15 @@ fn desktop_bar(
                                 });
                             }
                             if tonex.is_ble_transport() {
+                                let (badge, tip) = if tonex.board == Some(pod_midi::tonex::Board::ToneXOnePlus) {
+                                    ("BLE", "Connected to ToneX One+ over onboard Bluetooth LE")
+                                } else {
+                                    ("BLE-MIDI", "Connected to pedal over Bluetooth LE MIDI adapter (Beta)")
+                                };
                                 CoreShell::badge_readout(ui, mono(10.5), |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new("BLE-MIDI")
+                                            RichText::new(badge)
                                                 .monospace()
                                                 .size(10.5)
                                                 .strong()
@@ -111,7 +116,7 @@ fn desktop_bar(
                                         .sense(egui::Sense::hover()),
                                     )
                                 })
-                                .on_hover_text("Connected to pedal over Bluetooth LE MIDI adapter (Beta)");
+                                .on_hover_text(tip);
                             }
                         } else {
                             // No pedal to measure it: the same number worked out from the chain (r/tonex #114)
@@ -472,7 +477,8 @@ fn paint_preset_title(ui: &egui::Ui, rect: egui::Rect, tonex: &TonexManager, dir
     let setlist = tonex.setlists.get(tonex.active_setlist).map(|s| s.name.as_str()).unwrap_or("");
     let (sub, sub_col) = if connected {
         if tonex.is_ble_transport() {
-            (format!("{setlist} · {}% CPU · BLE-MIDI", tonex.cpu_pct), cpu_color(tonex.cpu_pct))
+            let tag = if tonex.board == Some(pod_midi::tonex::Board::ToneXOnePlus) { "BLE" } else { "BLE-MIDI" };
+            (format!("{setlist} · {}% CPU · {tag}", tonex.cpu_pct), cpu_color(tonex.cpu_pct))
         } else {
             (format!("{setlist} · {}% CPU", tonex.cpu_pct), cpu_color(tonex.cpu_pct))
         }

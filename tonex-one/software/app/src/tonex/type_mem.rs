@@ -413,6 +413,11 @@ impl TonexManager {
         if fx_effective_block(block, m) == FX_FREEZE && fx_sub_model(block, m) & 1 == 1 {
             self.freeze_active = false; // Momentary lets go of a latched drone (the pedal did)
         }
+        if self.tempo.get(block) != pod_midi::tonex_tempo::TempoSubdiv::Free
+            && pod_midi::tonex_tempo::tempo_kind(block, m).is_none()
+        {
+            self.tempo.set(block, pod_midi::tonex_tempo::TempoSubdiv::Free);
+        }
     }
 
     /// The limit prompt for a switch the pedal refused.

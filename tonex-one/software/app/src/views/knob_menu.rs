@@ -63,6 +63,23 @@ pub fn publish(ctx: &egui::Context, tonex: &TonexManager) {
     for (m, fb) in models.iter_mut().zip(tonex.fx.iter()) {
         *m = fb.model;
     }
+    if let Some(prev) = current(ctx) {
+        if prev.models != models {
+            ctx.data_mut(|d| {
+                if let Some(existing) = d.get_temp::<Arc<HashMap<(u8, u8), String>>>(names_id()) {
+                    let mut m = (*existing).clone();
+                    let before = m.len();
+                    m.retain(|&(blk, _), _| {
+                        let b = blk as usize;
+                        b >= FX_NUM_BLOCKS || prev.models[b] == models[b]
+                    });
+                    if m.len() != before {
+                        d.insert_temp(names_id(), Arc::new(m));
+                    }
+                }
+            });
+        }
+    }
     let p = Arc::new(Published {
         map: tonex.effective_knobs(),
         mode: tonex.knob_mode,
@@ -287,11 +304,15 @@ pub fn toolbar_button(ui: &mut egui::Ui, tonex: &mut TonexManager) {
 pub(super) fn default_param_labels_for(eff_blk: usize, sub: u8) -> [&'static str; 4] {
     use pod_midi::tonex::{
         DELAY_TWIN, FXDRV2_BITCRUSH, FXDRV2_SAG, FXDRV2_TAPE, FXEXT_AW_CYBERCITY, FXEXT_AW_GALACTIC,
-        FXEXT_FB_LOOPER, FXEXT_LOFI_DELAY, FXEXT_LOFI_REVERB, FXEXT_RESONATOR, FXFRZ_AUTO_SWELL,
-        FXFRZ_GRABBER, FXMOD2_SLICER,
+        FXEXT_DOUBLER, FXEXT_FB_LOOPER, FXEXT_LOFI_DELAY, FXEXT_LOFI_REVERB, FXEXT_RESONATOR,
+        FXFRZ_AUTO_SWELL, FXFRZ_GRABBER, FXMOD2_SLICER, FXMOD_CLASSIC_STEREO,
+        FXMOD_MODERN_STEREO, FXMOD_STEREO_EXPANDER,
     };
     match (eff_blk, sub) {
         (FX_DELAY, 4 | 6 | DELAY_TWIN) => ["Time", "Feedback", "Mix", "Mod Depth"],
+        (FX_MOD, FXMOD_MODERN_STEREO) => ["Width", "Depth", "Low Cut", "High Cut"],
+        (FX_MOD, FXMOD_CLASSIC_STEREO) => ["Width", "Phase Rev", "Delayed Lvl", "Direct Lvl"],
+        (FX_MOD, FXMOD_STEREO_EXPANDER) => ["Width", "Unused", "Unused", "Unused"],
         (FX_MOD2, FXMOD2_SLICER) => ["Rate", "Depth", "Mix", "Pattern"],
         (FX_DRIVE2, FXDRV2_BITCRUSH) => ["Bit Depth", "Sample Rate", "Mix", "Filter"],
         (FX_DRIVE2, FXDRV2_TAPE) => ["Drive", "Wow & Flutter", "Head Tone", "Mix"],
@@ -304,6 +325,7 @@ pub(super) fn default_param_labels_for(eff_blk: usize, sub: u8) -> [&'static str
         (FX_DYNEQ, FXEXT_LOFI_REVERB) => ["Decay", "Warp", "Crush", "Mix"],
         (FX_DYNEQ, FXEXT_RESONATOR) => ["Decay", "Root Note", "Damping", "Mix"],
         (FX_DYNEQ, FXEXT_FB_LOOPER) => ["Feedback", "Loop Time", "Filter / Drive", "Mix"],
+        (FX_DYNEQ, FXEXT_DOUBLER) => ["Spread", "Doubled Lvl", "Detector", "Unused"],
         _ => default_param_labels(eff_blk),
     }
 }
@@ -329,6 +351,11 @@ fn default_param_labels(eff_blk: usize) -> [&'static str; 4] {
         FX_DYNEQ => ["Amount", "Level", "Threshold", "Unused"],
         _ => ["Setting 1", "Setting 2", "Setting 3", "Setting 4"],
     }
+}
+
+/// True if parameter slot `pidx` (0..4) is active for `(eff_blk, sub)` rather than `"Unused"`.
+pub fn param_used(eff_blk: usize, sub: u8, pidx: usize) -> bool {
+    default_param_labels_for(eff_blk, sub)[pidx.min(3)] != "Unused"
 }
 
 /// The name of block `blk`'s setting `pidx` (0-3) while it runs `model`: the editor slider's
@@ -433,6 +460,7 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
                                         continue;
                                     }
                                     let eff = fx_effective_block(blk, p.models[blk]);
+                                    let sub = pod_midi::tonex::fx_sub_model(blk, p.models[blk]);
                                     let (_, full_name, _) = block_meta(eff);
                                     ui.menu_button(full_name, |ui| {
                                         for pidx in 0..4usize {
@@ -440,6 +468,9 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
                                                 block: blk as u8,
                                                 pidx: pidx as u8,
                                             };
+                                            if !param_used(eff, sub, pidx) && cur_target != Some(tgt) {
+                                                continue;
+                                            }
                                             let lbl = param_label_for(ui.ctx(), &p, blk, pidx);
                                             if ui.selectable_label(cur_target == Some(tgt), lbl).clicked() {
                                                 out.push(Intent::Tonex(TonexIntent::SetKnob {

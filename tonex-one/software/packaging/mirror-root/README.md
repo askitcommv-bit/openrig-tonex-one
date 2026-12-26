@@ -69,7 +69,7 @@ The Windows file has no Authenticode signature yet, so SmartScreen or Smart App 
 - **Dual Amp & Dual Cab Studio** — Run real-time **NAM A2-Lite** neural captures (`.nam` / `.namb`) or **16 built-in 2×-oversampled tube & bass amp models**, paired with custom `.wav` IRs or **16 cabinets with an interactive Dual-Mic Studio**.
 - **2-Path Parallel Split & Merge** — Y-Split or Frequency Crossover routing with Path A/B Level, Stereo Pan, Phase 180°, and Blend.
 - **Click-Free Preset Changes and Knob Sweeps** — Presets that share a capture change around it while it plays on; others cross over once the new capture is ready. Knobs and expression pedals glide without zipper noise (new in v1.6.2).
-- **Nine Delays, Twin Echo Included** — Two echoes in a row, the second repeating the first, so a few notes bloom into a dense, reverb-like pattern (new in v1.6.2 for the ToneX One).
+- **Nine Delays, Twin Echo Included** — Two echoes in a row, the second repeating the first, so a few notes bloom into a dense, reverb-like pattern (new in v1.6.2; on the TONEX Pedal from firmware v1.4.17).
 - **Gapless Trails & Extended Footswitch Cycle** — Delay/reverb trails across preset switches, A/B, Stomp, and 2–16 slot Extended Cycle with 4-LED bank colors and long-press chromatic tuner.
 - **Low-Latency PC Audio Mirroring & Dry DI Looper (Windows)** — WASAPI Exclusive / `IAudioClient3` Shared monitoring with live Monitor Volume (`-24` to `+24 dB` soft-limited), USB Re-Amp send, and built-in PC Dry DI Riff Looper.
 - **Starter Pack: a Ready Setlist of NAM Captures** - Eighteen well-known full-rig captures from TONE3000, clean to metal and bass (six banks of three on the TONEX Pedal), with fitting effects and levels matched: as a setlist of their own, or, on firmware with 150 slots, into free banks of the setlist you have open. Find it in the **TONEX Setlists** panel: **... menu -> Starter pack... (TONE3000)**. It downloads with your own TONE3000 sign-in (nothing is shipped with the app); then **Push to Pedal**.
@@ -84,7 +84,7 @@ The Windows file has no Authenticode signature yet, so SmartScreen or Smart App 
 ## Repository Layout
 
 - [`tonex-one/software/`](tonex-one/software/) - Rust / `egui` desktop & Android editor (`OpenRig for ToneX One`)
-- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) - Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.4.16`; the TONEX Pedal image is `v1.4.14`)
+- [`tonex-one/nam-a2/`](tonex-one/nam-a2/) - Bare-metal Cortex-M7 (`i.MX RT1061`) NAM A2-Lite DSP, USB Audio & USB-MIDI firmware (`FW v1.4.18` for ToneX One, TONEX Pedal & TONEX ONE+)
 - [`core/`](core/) - Shared hardware-agnostic Rust crates (`openrig-core`, `openrig-audio`, `openrig-midi`, `openrig-usb`, `openrig-fx`, `openrig-nam`, `pod-tone3000`)
 
 ## Build from Source

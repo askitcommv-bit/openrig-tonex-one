@@ -790,8 +790,8 @@ impl<R: RigModule> eframe::App for OpenRigHost<R> {
         crate::android::window::copy_requested(ctx);
     }
 
-    /// A tap or click that closes a context menu from outside does nothing else (#41). Android:
-    /// egui's screen is the part the system bars and cutout leave free.
+    /// On touch, a tap outside a context menu only closes it (#41); on desktop mouse, it closes
+    /// the menu and passes the click through. Android: egui's screen is the part left free.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         #[cfg(target_os = "android")]
         crate::android::insets::apply(ctx, raw_input);

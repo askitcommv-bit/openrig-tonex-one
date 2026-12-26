@@ -403,18 +403,20 @@ pub fn read_verified_with(
 /// The check pass's CRC-32 per sector, `sectors` of them.
 fn read_check_crcs(dev: &mut TonexMidi, sectors: usize, cancel: &AtomicBool) -> Result<Vec<u32>, String> {
     const FAILED: &str = "The pedal's check-pass table didn't arrive whole. Nothing was saved; please run Step 2 again.";
-    // Each part is ~600 bytes of SysEx: a window of them fits the MIDI input's 16 buffers.
-    const WINDOW: usize = 8;
-    let mut parts: Vec<Option<Vec<u32>>> = Vec::new();
+    const PART_SECTORS: usize = 128;
+    // Small burst size avoids overflowing WinMM SysEx input buffers under CPU load (#172).
+    const WINDOW: usize = 2;
+    let want_parts = sectors.div_ceil(PART_SECTORS);
+    let mut parts: Vec<Option<Vec<u32>>> = vec![None; want_parts];
     let mut first = 0usize;
-    loop {
+    while first < want_parts {
+        let end = (first + WINDOW).min(want_parts);
         let mut attempts = 0;
         loop {
             // Ask again only for what is still missing in this window (all of it the first time).
-            let end = if parts.is_empty() { first + WINDOW } else { (first + WINDOW).min(parts.len()) };
-            let ask = (first..end).find(|&i| parts.get(i).is_none_or(Option::is_none));
+            let ask = (first..end).find(|&i| parts[i].is_none());
             let Some(from) = ask else { break };
-            if attempts == 3 {
+            if attempts == 6 {
                 return Err(FAILED.into());
             }
             attempts += 1;
@@ -426,16 +428,15 @@ fn read_check_crcs(dev: &mut TonexMidi, sectors: usize, cancel: &AtomicBool) -> 
                 }
                 match dev.poll_timeout(Duration::from_millis(40)) {
                     Some(TonexEvent::FlashCheckCrcs { part, parts: n, crcs }) => {
-                        if parts.len() != n as usize {
-                            if !parts.is_empty() {
-                                return Err(FAILED.into());
-                            }
-                            parts = vec![None; n as usize];
+                        let pi = part as usize;
+                        if n as usize != want_parts || pi >= want_parts {
+                            continue;
                         }
-                        if let Some(p) = parts.get_mut(part as usize) {
-                            *p = Some(crcs);
+                        let expected = (sectors - pi * PART_SECTORS).min(PART_SECTORS);
+                        if crcs.len() != expected {
+                            continue;
                         }
-                        let end = (first + WINDOW).min(parts.len());
+                        parts[pi] = Some(crcs);
                         if parts[first..end].iter().all(Option::is_some) {
                             break;
                         }
@@ -446,9 +447,6 @@ fn read_check_crcs(dev: &mut TonexMidi, sectors: usize, cancel: &AtomicBool) -> 
             }
         }
         first += WINDOW;
-        if !parts.is_empty() && first >= parts.len() {
-            break;
-        }
     }
     let all: Vec<u32> = parts.into_iter().flatten().flatten().collect();
     if all.len() == sectors {
@@ -641,6 +639,10 @@ mod tests {
             pub lose_part: BTreeSet<usize>,
             /// A check-table part that never arrives.
             pub always_lose_part: Option<usize>,
+            /// Check-table parts corrupted to drop the last CRC on their first trip.
+            pub shorten_part: BTreeSet<usize>,
+            /// Check-table parts corrupted to append an extra CRC (oversized/merged) on their first trip.
+            pub merge_part: BTreeSet<usize>,
             /// Chunk reported as status=3 (unstable sector).
             pub unstable: Option<usize>,
             pub served: usize,
@@ -681,7 +683,12 @@ mod tests {
                             if self.lose_part.remove(&i) || self.always_lose_part == Some(i) {
                                 continue;
                             }
-                            let raw: Vec<u8> = crcs[i * 128..((i + 1) * 128).min(crcs.len())].iter().flat_map(|c| c.to_le_bytes()).collect();
+                            let mut raw: Vec<u8> = crcs[i * 128..((i + 1) * 128).min(crcs.len())].iter().flat_map(|c| c.to_le_bytes()).collect();
+                            if self.shorten_part.remove(&i) && raw.len() >= 4 {
+                                raw.truncate(raw.len() - 4);
+                            } else if self.merge_part.remove(&i) {
+                                raw.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+                            }
                             self.private(0x2E, &[0x10, i as u8, parts as u8], &raw);
                         }
                     }
@@ -809,6 +816,23 @@ mod tests {
         shared.lock().unwrap().always_lose_part = Some(1);
         let err = read_check_crcs(&mut dev, 300, &AtomicBool::new(false)).unwrap_err();
         assert!(err.contains("didn't arrive whole"), "{err}");
+    }
+
+    #[test]
+    fn shortened_or_oversized_check_table_parts_are_retried() {
+        let img = image(VSECTOR * 400);
+        let want: Vec<u32> = img.chunks(VSECTOR).map(crc32_ieee).collect();
+        let (mut dev, shared) = sim::connect(sim::Pedal {
+            flash: img,
+            shorten_part: [0].into(),
+            merge_part: [2].into(),
+            ..Default::default()
+        });
+        let got = read_check_crcs(&mut dev, 400, &AtomicBool::new(false)).unwrap();
+        assert_eq!(got, want);
+        let st = shared.lock().unwrap();
+        assert!(st.shorten_part.is_empty(), "shortened part was retried");
+        assert!(st.merge_part.is_empty(), "oversized/merged part was retried");
     }
 
     #[test]
