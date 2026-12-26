@@ -2833,6 +2833,7 @@ pub const V16_SUB_FS_HOLD_CFG: u8 = 0x06;
 pub const V16_SUB_BULK_EXTRAS: u8 = 0x07;
 pub const V16_SUB_ENV_TRIG: u8 = 0x08;
 pub const V16_SUB_FS_OPTS: u8 = 0x09;
+pub const V16_SUB_AUDIO_MODE: u8 = 0x0A;
 
 pub const FS_TRIG_RELEASE: u8 = 0;
 pub const FS_TRIG_PRESS_CHORD: u8 = 1;
@@ -3141,6 +3142,58 @@ impl TonexFsOptsCfg {
     }
 }
 
+/// Global runtime DSP audio mode (`0x6B 0x0A` / `0x53 0x0A`): trades latency for extra CPU
+/// headroom on heavy dual-NAM + reverb chains without reflashing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DspAudioMode {
+    /// 12-sample DSP blocks, 192 kHz codec oversampling (`OSR=4`), lowest latency.
+    #[default]
+    LowLatency = 0,
+    /// 48-sample DSP blocks, 48 kHz codec (`OSR=1`), ~15% extra CPU headroom (~2–3 ms extra latency).
+    HighHeadroom = 1,
+}
+
+impl DspAudioMode {
+    pub fn from_wire(b: u8) -> Option<Self> {
+        match b & 0x7F {
+            0 => Some(Self::LowLatency),
+            1 => Some(Self::HighHeadroom),
+            _ => None,
+        }
+    }
+
+    pub const fn wire(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn mask_bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+}
+
+/// The pedal's answer to [`TonexMidi::get_v16_audio_mode`] / [`TonexMidi::set_v16_audio_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DspAudioModeReport {
+    pub mode: DspAudioMode,
+    pub block_size: u8,
+    pub codec_osr: u8,
+    pub tx_target_frames: u16,
+    /// Bitmask of modes compiled into this firmware (`bit 0` = Low Latency, `bit 1` = High Headroom).
+    pub supported_mask: u8,
+    /// Flash persist status from SET (`0` saved, `1` unchanged, `2` RAM boot, `3` failed), or `None` on GET / unsaved.
+    pub saved: Option<u8>,
+}
+
+impl DspAudioModeReport {
+    pub const fn supports(self, mode: DspAudioMode) -> bool {
+        (self.supported_mask & mode.mask_bit()) != 0
+    }
+
+    pub const fn can_switch(self) -> bool {
+        (self.supported_mask & 0x03) == 0x03
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TonexEvent {
     Telemetry(TonexTelemetry),
@@ -3256,6 +3309,8 @@ pub enum TonexEvent {
     V16EnvTrig { target: Option<u8>, cfg: TonexEnvTrigCfg },
     /// Global footswitch ergonomics options (`0x53 0x09`).
     V16FsOptsCfg(TonexFsOptsCfg),
+    /// Global runtime DSP audio mode (`0x53 0x0A`).
+    V16AudioMode(DspAudioModeReport),
     /// One live spectrum frame of `block`'s input and output ([`SPECTRUM_FW`]), about 25 a second
     /// while [`TonexMidi::request_spectrum`] keeps it going. Bytes: [`spectrum_byte_to_db`].
     Spectrum { block: u8, input: [u8; SPECTRUM_BANDS], output: [u8; SPECTRUM_BANDS] },
@@ -4394,6 +4449,17 @@ impl TonexMidi {
             0xF7,
         ]
     }
+    pub fn v16_get_audio_mode_msg() -> Vec<u8> {
+        vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_AUDIO_MODE, 0, 0xF7]
+    }
+    pub fn v16_set_audio_mode_msg(mode: DspAudioMode, save: bool) -> Vec<u8> {
+        vec![
+            0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_AUDIO_MODE, 1,
+            mode.wire(),
+            u8::from(save),
+            0xF7,
+        ]
+    }
     pub fn v16_get_bulk_extras_msg(slot: Option<u8>) -> Vec<u8> {
         Self::v16_slot_msg(slot, V16_SUB_BULK_EXTRAS, None, &[])
     }
@@ -4445,6 +4511,12 @@ impl TonexMidi {
     }
     pub fn set_v16_fs_opts_cfg(&mut self, cfg: &TonexFsOptsCfg) -> Result<()> {
         self.output.send(&Self::v16_set_fs_opts_cfg_msg(cfg)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn get_v16_audio_mode(&mut self) -> Result<()> {
+        self.output.send(&Self::v16_get_audio_mode_msg()).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn set_v16_audio_mode(&mut self, mode: DspAudioMode, save: bool) -> Result<()> {
+        self.output.send(&Self::v16_set_audio_mode_msg(mode, save)).map_err(|e| anyhow!("{e}"))
     }
     pub fn get_v16_bulk_extras(&mut self, slot: Option<u8>) -> Result<()> {
         self.output.send(&Self::v16_get_bulk_extras_msg(slot)).map_err(|e| anyhow!("{e}"))
@@ -6538,6 +6610,22 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                             }
                             .sanitized(),
                         ));
+                    }
+                    V16_SUB_AUDIO_MODE if p.len() >= 8 => {
+                        let mode = DspAudioMode::from_wire(p[1])?;
+                        let block_size = p[2] & 0x7F;
+                        let codec_osr = p[3] & 0x7F;
+                        let tx_target_frames = ((p[4] & 0x7F) as u16) | (((p[5] & 0x7F) as u16) << 7);
+                        let supported_mask = p[6] & 0x7F;
+                        let saved_raw = p[7] & 0x7F;
+                        return Some(TonexEvent::V16AudioMode(DspAudioModeReport {
+                            mode,
+                            block_size,
+                            codec_osr,
+                            tx_target_frames,
+                            supported_mask,
+                            saved: (saved_raw != 0x7F).then_some(saved_raw),
+                        }));
                     }
                     V16_SUB_BULK_EXTRAS if p.len() >= 5 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 4 => {
                         let ext_len = 5 + FX_NUM_BLOCKS + FX_NUM_BLOCKS * 4;
@@ -10502,6 +10590,46 @@ mod master_volume_tests {
         let opts_bad = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 9, 9, 99, 0xF7];
         assert_eq!(parse_incoming(&opts_bad), Some(TonexEvent::V16FsOptsCfg(TonexFsOptsCfg::default())));
         assert_eq!(TonexFsOptsCfg::default().bank_cycle_limit(), None);
+
+        // Runtime DSP audio mode (0x0A)
+        assert_eq!(
+            TonexMidi::v16_get_audio_mode_msg(),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_AUDIO_MODE, 0, 0xF7]
+        );
+        assert_eq!(
+            TonexMidi::v16_set_audio_mode_msg(DspAudioMode::HighHeadroom, true),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_AUDIO_MODE, 1, 1, 1, 0xF7]
+        );
+        assert_eq!(
+            TonexMidi::v16_set_audio_mode_msg(DspAudioMode::LowLatency, false),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_AUDIO_MODE, 1, 0, 0, 0xF7]
+        );
+        let am_low_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_AUDIO_MODE, 0, 12, 4, 48, 0, 0x03, 0x7F, 0xF7];
+        assert_eq!(
+            parse_incoming(&am_low_rx),
+            Some(TonexEvent::V16AudioMode(DspAudioModeReport {
+                mode: DspAudioMode::LowLatency,
+                block_size: 12,
+                codec_osr: 4,
+                tx_target_frames: 48,
+                supported_mask: 0x03,
+                saved: None,
+            }))
+        );
+        // 144 = 16 | (1 << 7) tests 14-bit tx_target_frames unpacking
+        let am_hi_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_AUDIO_MODE, 1, 48, 1, 16, 1, 0x03, 0, 0xF7];
+        let Some(TonexEvent::V16AudioMode(am_hi)) = parse_incoming(&am_hi_rx) else {
+            panic!("expected V16AudioMode HighHeadroom");
+        };
+        assert_eq!(am_hi.mode, DspAudioMode::HighHeadroom);
+        assert_eq!((am_hi.block_size, am_hi.codec_osr, am_hi.tx_target_frames, am_hi.saved), (48, 1, 144, Some(0)));
+        assert!(am_hi.can_switch());
+        assert!(am_hi.supports(DspAudioMode::LowLatency) && am_hi.supports(DspAudioMode::HighHeadroom));
+        // Invalid mode byte and truncated payload are rejected
+        let am_bad_mode = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_AUDIO_MODE, 2, 12, 4, 48, 0, 0x03, 0x7F, 0xF7];
+        assert_eq!(parse_incoming(&am_bad_mode), None);
+        let am_short = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_AUDIO_MODE, 0, 12, 4, 48, 0, 0x03, 0xF7];
+        assert_eq!(parse_incoming(&am_short), None);
 
         // Bulk extras (0x07) for stored slot 149
         let mut bulk_rx = vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_BULK_EXTRAS, 21, 0x03, 0x00, 1];

@@ -1889,6 +1889,8 @@ pub enum TonexIntent {
     SetV16FsHoldCfg(TonexFsHoldCfg),
     /// Global footswitch ergonomics options (trigger edge, active-switch action, bank-relative cycle).
     SetV16FsOptsCfg(TonexFsOptsCfg),
+    /// Global runtime DSP audio mode (`0x6B 0x0A`): Low Latency (12 smp / 192 kHz) vs High Headroom (48 smp / 48 kHz).
+    SetDspAudioMode(tonex::DspAudioMode),
     /// Reassign a pedal knob on the active preset: `layer` 0 = Main / 1 = ALT, `knob` 0..2 =
     /// Bass / Mid / Treble; `None` puts it back on its built-in job.
     SetKnob { layer: usize, knob: usize, target: Option<TonexKnobTarget> },
@@ -2748,6 +2750,11 @@ pub struct TonexManager {
     /// Bounded connect-time retry for `V16_SUB_FS_OPTS` (`0x09`) over lossy links (e.g. BLE-MIDI).
     fs_opts_probe_next: Option<Instant>,
     fs_opts_probe_retries: u8,
+    /// Global runtime DSP audio mode reported by the pedal (`0x53 0x0A`), `None` if offline or unsupported.
+    pub audio_mode: Option<tonex::DspAudioModeReport>,
+    audio_mode_probe_next: Option<Instant>,
+    audio_mode_probe_retries: u8,
+    audio_mode_switch_pending: Option<Instant>,
     pub nam_history: AssetHistory,
     pub ir_history: AssetHistory,
     /// The active preset's own knob map, and which map it uses (Factory / Global / Custom).
@@ -3180,6 +3187,10 @@ impl TonexManager {
             fs_opts_supported: false,
             fs_opts_probe_next: None,
             fs_opts_probe_retries: 0,
+            audio_mode: None,
+            audio_mode_probe_next: None,
+            audio_mode_probe_retries: 0,
+            audio_mode_switch_pending: None,
             nam_history: bank.nam_history,
             ir_history: bank.ir_history,
             knobs: TonexKnobMap::default(),
@@ -4478,6 +4489,25 @@ impl TonexManager {
         self.fw_ver.is_none() || self.fs_opts_supported
     }
 
+    /// True while awaiting an initial `0x53 0x0A` reply after connecting.
+    pub fn audio_mode_probing(&self) -> bool {
+        self.audio_mode.is_none() && self.audio_mode_probe_next.is_some()
+    }
+
+    /// True while a live DSP audio mode switch is awaiting pedal acknowledgement.
+    pub fn audio_mode_switching(&self) -> bool {
+        self.audio_mode_switch_pending.is_some()
+    }
+
+    /// True when the Audio mode chips in Output can accept a switch right now.
+    pub fn audio_mode_can_switch(&self) -> bool {
+        self.audio_mode.is_some_and(|r| r.can_switch())
+            && !self.audio_mode_switching()
+            && self.board_confirmed != Some(false)
+            && !self.job_has_pedal()
+            && (self.device.is_some() || self.demo_connected)
+    }
+
     /// True offline or when connected to OpenRig firmware with Stereo Expanders & Attack Doubler.
     pub fn supports_stereo_expanders(&self) -> bool {
         self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::STEREO_EXPANDERS_FW)
@@ -4714,6 +4744,19 @@ impl TonexManager {
                 self.fs_opts_supported = true;
                 self.fs_opts_probe_next = None;
                 self.fs_opts_probe_retries = 0;
+            }
+            TonexEvent::V16AudioMode(report) => {
+                self.audio_mode = Some(report);
+                self.audio_mode_probe_next = None;
+                self.audio_mode_probe_retries = 0;
+                self.audio_mode_switch_pending = None;
+                if report.saved == Some(3) {
+                    self.error = Some(
+                        "Switched audio mode, but couldn't save it to the pedal's flash. It will stay active until power-off.".into(),
+                    );
+                } else if self.error.as_deref().is_some_and(|e| e.contains("audio mode")) {
+                    self.error = None;
+                }
             }
             TonexEvent::V16BulkExtras { target, extras } => {
                 if other {
@@ -5842,6 +5885,25 @@ impl TonexManager {
                 }
             }
         }
+        if self.audio_mode_switch_pending.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
+            self.audio_mode_switch_pending = None;
+            self.error = Some(
+                "Didn't receive confirmation after changing audio mode — re-checking the pedal.".into(),
+            );
+            if let Some(dev) = self.device.as_mut() {
+                let _ = dev.get_v16_audio_mode();
+            }
+        }
+        if let Some(next_at) = self.audio_mode_probe_next {
+            if self.audio_mode.is_none() && self.audio_mode_probe_retries > 0 && Instant::now() >= next_at {
+                self.audio_mode_probe_retries -= 1;
+                self.audio_mode_probe_next = (self.audio_mode_probe_retries > 0)
+                    .then(|| Instant::now() + Duration::from_secs(1));
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.get_v16_audio_mode();
+                }
+            }
+        }
         if let Some((retry_start, count)) = self.presets_page_discovery.poll_timeout(Instant::now()) {
             if let Some(dev) = self.device.as_mut() {
                 let _ = dev.request_presets_page(retry_start, count);
@@ -5993,6 +6055,9 @@ impl TonexManager {
                 }
                 TonexEvent::V16FsOptsCfg(cfg) => {
                     self.apply_v16_event(TonexEvent::V16FsOptsCfg(cfg));
+                }
+                TonexEvent::V16AudioMode(report) => {
+                    self.apply_v16_event(TonexEvent::V16AudioMode(report));
                 }
                 TonexEvent::V16BulkExtras { target, extras } => {
                     self.apply_v16_event(TonexEvent::V16BulkExtras { target, extras });
@@ -6192,11 +6257,30 @@ impl TonexManager {
                     }
                 }
                 TonexEvent::PedalError { cmd, code } => {
-                    if cmd == pod_midi::tonex::SYSEX_V16_CMD
-                        && code == pod_midi::tonex::PedalErrorCode::UnknownCommand
-                    {
-                        self.fs_opts_probe_next = None;
-                        self.fs_opts_probe_retries = 0;
+                    if cmd == pod_midi::tonex::SYSEX_V16_CMD {
+                        if code == pod_midi::tonex::PedalErrorCode::UnknownCommand {
+                            self.fs_opts_probe_next = None;
+                            self.fs_opts_probe_retries = 0;
+                            self.audio_mode_probe_next = None;
+                            self.audio_mode_probe_retries = 0;
+                        } else if code == pod_midi::tonex::PedalErrorCode::TooShort
+                            && self.fs_opts_supported
+                            && self.audio_mode.is_none()
+                        {
+                            self.audio_mode_probe_next = None;
+                            self.audio_mode_probe_retries = 0;
+                        }
+                        if self.audio_mode_switch_pending.take().is_some() {
+                            self.error = Some(match code {
+                                pod_midi::tonex::PedalErrorCode::Busy => {
+                                    "The pedal is busy — try switching audio mode again once the current operation finishes.".into()
+                                }
+                                pod_midi::tonex::PedalErrorCode::NotAllowed => {
+                                    "The pedal refused the audio mode switch (not in editor session). Please try again.".into()
+                                }
+                                _ => "The pedal rejected the audio mode change.".into(),
+                            });
+                        }
                     }
                     let refusal = self.pedal_session.on_error(cmd, code);
                     if let Some(line) = refusal.log {
@@ -6234,6 +6318,10 @@ impl TonexManager {
         self.fs_opts_cfg = TonexFsOptsCfg::default();
         self.fs_opts_probe_next = None;
         self.fs_opts_probe_retries = 0;
+        self.audio_mode = None;
+        self.audio_mode_probe_next = None;
+        self.audio_mode_probe_retries = 0;
+        self.audio_mode_switch_pending = None;
         self.usb_audio = None;
         self.pedal_total_slots = LEGACY_NUM_SLOTS;
         self.slot_filled_150.fill(false);
@@ -6268,6 +6356,10 @@ impl TonexManager {
             self.fs_opts_cfg = TonexFsOptsCfg::default();
             self.fs_opts_probe_next = None;
             self.fs_opts_probe_retries = 0;
+            self.audio_mode = None;
+            self.audio_mode_probe_next = None;
+            self.audio_mode_probe_retries = 0;
+            self.audio_mode_switch_pending = None;
         }
         if let Some(dev) = self.device.as_mut() {
             dev.set_firmware(next_ver); // SysEx parameters from v1.3.46, CC before
@@ -6281,6 +6373,9 @@ impl TonexManager {
                 let _ = dev.get_v16_fs_opts_cfg();
                 self.fs_opts_probe_retries = 2;
                 self.fs_opts_probe_next = Some(Instant::now() + Duration::from_secs(1));
+                let _ = dev.get_v16_audio_mode();
+                self.audio_mode_probe_retries = 2;
+                self.audio_mode_probe_next = Some(Instant::now() + Duration::from_secs(1));
                 let _ = dev.get_v16_bulk_extras(None);
             }
             if boot_changed && !dev.is_ble_transport() && tonex::PedalFw(next_ver).usb_audio_modes() {
@@ -8530,7 +8625,7 @@ impl TonexManager {
             TonexIntent::SetV16FxExtP { block, .. } => record("Block extra param".into(), Some(format!("v16ext:{block}"))),
             TonexIntent::SetV16LooperPos(_) => record("Looper position".into(), Some("v16lp".into())),
             TonexIntent::SetV16EnvTrig(_) => record("Level Trigger".into(), Some("v16et".into())),
-            TonexIntent::SetV16FsModeCfg(_) | TonexIntent::SetV16FsHoldCfg(_) | TonexIntent::SetV16FsOptsCfg(_) | TonexIntent::BeatOne => UndoKind::Keep,
+            TonexIntent::SetV16FsModeCfg(_) | TonexIntent::SetV16FsHoldCfg(_) | TonexIntent::SetV16FsOptsCfg(_) | TonexIntent::SetDspAudioMode(_) | TonexIntent::BeatOne => UndoKind::Keep,
             TonexIntent::SetKnob { .. } | TonexIntent::SetKnobMode(_) => record("Knob assignment".into(), None),
             TonexIntent::TapTempo | TonexIntent::SetBpm(_) | TonexIntent::SetTempoSync { .. } => {
                 record("Tempo".into(), Some("tempo".into()))
@@ -10016,6 +10111,46 @@ impl TonexManager {
                 if self.hw_supports_v16() && self.fs_opts_supported {
                     if let Some(dev) = self.device.as_mut() {
                         if dev.set_v16_fs_opts_cfg(&clean).is_err() {
+                            self.handle_disconnect();
+                        }
+                    }
+                }
+            }
+            TonexIntent::SetDspAudioMode(mode) => {
+                if !self.audio_mode_can_switch() {
+                    return;
+                }
+                if let Some(cur) = self.audio_mode {
+                    if cur.mode == mode || !cur.supports(mode) {
+                        return;
+                    }
+                }
+                if self.demo_connected && self.device.is_none() {
+                    self.audio_mode = Some(match mode {
+                        tonex::DspAudioMode::LowLatency => tonex::DspAudioModeReport {
+                            mode,
+                            block_size: 12,
+                            codec_osr: 4,
+                            tx_target_frames: 48,
+                            supported_mask: 0x03,
+                            saved: Some(0),
+                        },
+                        tonex::DspAudioMode::HighHeadroom => tonex::DspAudioModeReport {
+                            mode,
+                            block_size: 48,
+                            codec_osr: 1,
+                            tx_target_frames: 144,
+                            supported_mask: 0x03,
+                            saved: Some(0),
+                        },
+                    });
+                    return;
+                }
+                if self.audio_mode.is_some() {
+                    if let Some(dev) = self.device.as_mut() {
+                        self.audio_mode_switch_pending = Some(Instant::now());
+                        if dev.set_v16_audio_mode(mode, true).is_err() {
+                            self.audio_mode_switch_pending = None;
                             self.handle_disconnect();
                         }
                     }
@@ -16937,6 +17072,39 @@ mod undo_tests {
             ext_cycle_bank: 99,
         }));
         assert_eq!(mgr.fs_opts_cfg, TonexFsOptsCfg::default());
+
+        assert!(mgr.audio_mode.is_none());
+        let am = pod_midi::tonex::DspAudioModeReport {
+            mode: pod_midi::tonex::DspAudioMode::HighHeadroom,
+            block_size: 48,
+            codec_osr: 1,
+            tx_target_frames: 144,
+            supported_mask: 0x03,
+            saved: Some(0),
+        };
+        mgr.apply_v16_event(TonexEvent::V16AudioMode(am));
+        assert_eq!(mgr.audio_mode, Some(am));
+        assert!(!mgr.audio_mode_switching());
+        assert!(!mgr.audio_mode_can_switch(), "offline manager with no device/demo cannot switch");
+        assert!(mgr.error.is_none());
+        let am_fail = pod_midi::tonex::DspAudioModeReport { saved: Some(3), ..am };
+        mgr.apply_v16_event(TonexEvent::V16AudioMode(am_fail));
+        assert!(mgr.error.as_deref().is_some_and(|e| e.contains("couldn't save")));
+        mgr.apply_v16_event(TonexEvent::V16AudioMode(am));
+        assert!(mgr.error.is_none(), "subsequent clean report clears stale audio mode error");
+        mgr.audio_mode_switch_pending = Some(Instant::now());
+        mgr.handle_arrived(vec![TonexEvent::PedalError {
+            cmd: pod_midi::tonex::SYSEX_V16_CMD,
+            code: pod_midi::tonex::PedalErrorCode::UnknownCommand,
+        }]);
+        assert!(!mgr.audio_mode_switching());
+        assert!(mgr.error.as_deref().is_some_and(|e| e.contains("rejected the audio mode")));
+        mgr.error = None;
+        mgr.demo_connected = true;
+        assert!(mgr.audio_mode_can_switch());
+        mgr.apply_intent(TonexIntent::SetDspAudioMode(pod_midi::tonex::DspAudioMode::LowLatency));
+        assert_eq!(mgr.audio_mode.map(|r| (r.mode, r.block_size, r.codec_osr, r.tx_target_frames)), Some((pod_midi::tonex::DspAudioMode::LowLatency, 12, 4, 48)));
+        mgr.demo_connected = false;
 
         // Active-slot reload clears unsaved draft & restores saved v16_extras cleanly
         mgr.active_slot = 2;
