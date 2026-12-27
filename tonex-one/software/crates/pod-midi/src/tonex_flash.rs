@@ -23,6 +23,10 @@ pub const NAMB_MAX_LEN: usize = 12 * 1024;
 pub const COLD_OFFSET: usize = NAMB_OFFSET + NAMB_MAX_LEN; // 0x2_8000
 pub const COLD_MAX_LEN: usize = 256 * 1024;
 pub const OPENRIG_IMAGE_SIZE: usize = COLD_OFFSET + COLD_MAX_LEN; // 416 KB (104 x 4 KB sectors)
+pub const CYBT_HCD_OFFSET: usize = COLD_OFFSET + COLD_MAX_LEN; // 0x6_8000
+pub const CYBT_HCD_MAX_LEN: usize = 96 * 1024; // 0x1_8000 (16 B BDCH header + RAM-only .hcd)
+pub const CYBT_HCD_MAGIC: u32 = 0x4843_4442; // "BDCH"
+pub const OPENRIG_IMAGE_SIZE_CYBT: usize = CYBT_HCD_OFFSET + CYBT_HCD_MAX_LEN; // 512 KB (128 x 4 KB sectors)
 const MAX_SECTOR_RETRIES: u8 = 3;
 
 const FLASH_CANCEL_MSG: &str = "Cancelled - sectors already committed stay on flash. If the pedal no \
@@ -37,8 +41,56 @@ pub struct BundledImages<'a> {
     pub fw_bin: &'a [u8],
     pub cold_bin: &'a [u8],
     pub namb_bin: &'a [u8],
+    pub cybt_hcd: Option<&'a [u8]>,
     pub fw_version: &'a str,
     pub fw_ver: (u8, u8, u8),
+}
+
+/// Validates that a CYW20706A2 `.hcd` image contains strictly volatile RAM downloads (`0xFC4C`
+/// below `0x0100_0000`) and a single final `0xFC4E` RAM launch (`< 0x0100_0000` or the
+/// `0xFFFF_FFFF` ROM default-entry sentinel) -- never any SFLASH write opcode.
+pub fn audit_cybt_hcd_ram_only(data: &[u8]) -> Result<(), String> {
+    let mut off = 0usize;
+    let mut launches = 0usize;
+    while off < data.len() {
+        if off + 3 > data.len() {
+            return Err("Truncated CYBT HCD record header.".into());
+        }
+        let op = u16::from_le_bytes([data[off], data[off + 1]]);
+        let plen = data[off + 2] as usize;
+        if off + 3 + plen > data.len() {
+            return Err("Truncated CYBT HCD record payload.".into());
+        }
+        let payload = &data[off + 3..off + 3 + plen];
+        off += 3 + plen;
+        match op {
+            0xFC4C => {
+                if plen < 4 {
+                    return Err("Short CYBT WRITE_RAM record.".into());
+                }
+                let addr = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let dlen = (plen - 4) as u32;
+                if addr >= 0x0100_0000 || dlen > 0x0100_0000 - addr {
+                    return Err(format!("Forbidden non-RAM CYBT WRITE_RAM range 0x{addr:08X}+{dlen}."));
+                }
+            }
+            0xFC4E => {
+                if plen != 4 || off != data.len() {
+                    return Err("CYBT LAUNCH_RAM must be a 4-byte final record.".into());
+                }
+                let addr = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if addr >= 0x0100_0000 && addr != 0xFFFF_FFFF {
+                    return Err(format!("Forbidden non-RAM CYBT LAUNCH_RAM address 0x{addr:08X}."));
+                }
+                launches += 1;
+            }
+            _ => return Err(format!("Forbidden CYBT HCD opcode 0x{op:04X}.")),
+        }
+    }
+    if launches != 1 {
+        return Err(format!("Expected 1 CYBT LAUNCH_RAM record, got {launches}."));
+    }
+    Ok(())
 }
 
 /// Progress snapshot emitted during flash backup, install, or stock restore.
@@ -146,17 +198,18 @@ pub fn kb_grouped(bytes: usize) -> String {
 
 /// The order sectors are written in, so an interrupted write leaves the pedal bootable as long
 /// as it can be:
-/// 1. everything past the OpenRig image ([`OPENRIG_IMAGE_SIZE`]): on a Restore after an Install,
-///    OpenRig still boots from flash for this whole part, ~98% of the transfer (FatherYamal, #32);
-/// 2. the rest of the image, from its end down to the boot stub at 0x2000;
+/// 1. everything past the largest OpenRig image ([`OPENRIG_IMAGE_SIZE_CYBT`]): on a Restore after
+///    an Install, OpenRig (including any opt-in ToneX One+ CYBT HCD) stays intact for ~97% of the transfer;
+/// 2. the rest of the image, from its end down to the boot stub at 0x2000 (so payload sectors
+///    land before the `BDCH` header at 0x68000 and before the boot stub);
 /// 3. the IVT (0x1000), then the FCB (0x0): boot-critical, last.
 ///
-/// An Install (the image alone) is steps 2 and 3.
+/// An Install (the image alone, 104 or 128 sectors) is steps 2 and 3.
 pub fn sector_write_order(total_sectors: usize) -> Vec<usize> {
     if total_sectors <= 2 {
         return (0..total_sectors).collect();
     }
-    let image_end = (OPENRIG_IMAGE_SIZE / SECTOR_SIZE).clamp(2, total_sectors);
+    let image_end = (OPENRIG_IMAGE_SIZE_CYBT / SECTOR_SIZE).clamp(2, total_sectors);
     let mut order: Vec<usize> = (image_end..total_sectors).collect();
     order.extend((2..image_end).rev());
     order.push(1);
@@ -794,8 +847,23 @@ pub fn build_openrig_qspi_image(
     if !imgs.cold_bin.is_empty() && imgs.cold_bin.get(0..4) != Some(b"COLD") {
         return Err("Bundled SDRAM cold blob is missing its 'COLD' magic header.".into());
     }
+    if let Some(hcd) = imgs.cybt_hcd {
+        audit_cybt_hcd_ram_only(hcd)?;
+        if 16 + hcd.len() > CYBT_HCD_MAX_LEN {
+            return Err(format!(
+                "Bundled CYBT HCD too large ({} B > {} B).",
+                16 + hcd.len(),
+                CYBT_HCD_MAX_LEN
+            ));
+        }
+    }
 
-    let mut img = vec![0xFFu8; OPENRIG_IMAGE_SIZE];
+    let image_size = if imgs.cybt_hcd.is_some() {
+        OPENRIG_IMAGE_SIZE_CYBT
+    } else {
+        OPENRIG_IMAGE_SIZE
+    };
+    let mut img = vec![0xFFu8; image_size];
     img[0x0000..0x0200].copy_from_slice(fcb);
 
     let ivt: [u32; 8] = [
@@ -812,7 +880,7 @@ pub fn build_openrig_qspi_image(
         write_u32_le(&mut img, 0x1000 + i * 4, w);
     }
 
-    let boot_data: [u32; 3] = [0x6000_0000, OPENRIG_IMAGE_SIZE as u32, 0];
+    let boot_data: [u32; 3] = [0x6000_0000, image_size as u32, 0];
     for (i, &w) in boot_data.iter().enumerate() {
         write_u32_le(&mut img, 0x1020 + i * 4, w);
     }
@@ -839,6 +907,13 @@ pub fn build_openrig_qspi_image(
     img[NAMB_OFFSET..NAMB_OFFSET + imgs.namb_bin.len()].copy_from_slice(imgs.namb_bin);
     if !imgs.cold_bin.is_empty() {
         img[COLD_OFFSET..COLD_OFFSET + imgs.cold_bin.len()].copy_from_slice(imgs.cold_bin);
+    }
+    if let Some(hcd) = imgs.cybt_hcd {
+        write_u32_le(&mut img, CYBT_HCD_OFFSET, CYBT_HCD_MAGIC);
+        write_u32_le(&mut img, CYBT_HCD_OFFSET + 4, hcd.len() as u32);
+        write_u32_le(&mut img, CYBT_HCD_OFFSET + 8, crc32_ieee(hcd));
+        write_u32_le(&mut img, CYBT_HCD_OFFSET + 12, 0);
+        img[CYBT_HCD_OFFSET + 16..CYBT_HCD_OFFSET + 16 + hcd.len()].copy_from_slice(hcd);
     }
     Ok(img)
 }
@@ -1066,12 +1141,22 @@ pub fn run_install(
         });
         let fcb = fetch_fcb_512(dev, imgs.fw_version, cancel)?;
 
+        let img_kb = if imgs.cybt_hcd.is_some() {
+            OPENRIG_IMAGE_SIZE_CYBT / 1024
+        } else {
+            OPENRIG_IMAGE_SIZE / 1024
+        };
+        let img_detail = if imgs.cybt_hcd.is_some() {
+            format!("{img_kb} KB (FCB + IVT + Boot Stub + FW + Default NAM + Cold Blob + RAM-only BLE)")
+        } else {
+            format!("{img_kb} KB (FCB + IVT + Boot Stub + FW + Default NAM + Cold Blob)")
+        };
         on_progress(FlashProgress {
             fraction: 0.08,
             stage: &format!("Building OpenRig {} boot image...", imgs.fw_version),
-            detail: "416 KB (FCB + IVT + Boot Stub + FW + Default NAM + Cold Blob)",
+            detail: &img_detail,
             bytes_done: None,
-            bytes_total: Some(OPENRIG_IMAGE_SIZE as u64),
+            bytes_total: Some((img_kb * 1024) as u64),
         });
         let image = build_openrig_qspi_image(&fcb, imgs)?;
         let expected_sha = sha256_bytes(&image);
@@ -1469,13 +1554,14 @@ mod tests {
         assert_eq!(order[order.len() - 3], 2);
         assert_eq!(order[order.len() - 2], 1);
         assert_eq!(order[order.len() - 1], 0);
-        // A whole-chip Restore: everything past the OpenRig image first, so an installed OpenRig
-        // keeps booting for ~98% of it; then the image down to the stub; IVT and FCB last.
+        // A whole-chip Restore: everything past the largest OpenRig image first, so an installed
+        // OpenRig (including any opt-in CYBT HCD) keeps booting for ~97% of it; then the image down
+        // to the stub; IVT and FCB last.
         let order = sector_write_order(4096);
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..4096).collect::<Vec<_>>(), "every sector once");
-        let image_end = OPENRIG_IMAGE_SIZE / SECTOR_SIZE;
+        let image_end = OPENRIG_IMAGE_SIZE_CYBT / SECTOR_SIZE;
         assert_eq!(&order[..2], &[image_end, image_end + 1]);
         assert_eq!(order[4096 - (image_end - 2) - 2], image_end - 1, "then the image from its end");
         assert_eq!(&order[4096 - 3..], &[2, 1, 0]);
@@ -1485,6 +1571,68 @@ mod tests {
     fn install_image_never_overlaps_persisted_preset_storage() {
         const QSPI_PERSIST_HDR_OFF: usize = 0x10_0000;
         assert!(OPENRIG_IMAGE_SIZE <= QSPI_PERSIST_HDR_OFF);
+        const { assert!(OPENRIG_IMAGE_SIZE_CYBT <= QSPI_PERSIST_HDR_OFF); }
+    }
+
+    #[test]
+    fn cybt_hcd_qspi_image_packs_bdch_header_and_rejects_flash_opcodes() {
+        let mut valid_hcd = Vec::new();
+        valid_hcd.extend_from_slice(&0xFC4Cu16.to_le_bytes());
+        valid_hcd.push(6);
+        valid_hcd.extend_from_slice(&0x0020_0000u32.to_le_bytes());
+        valid_hcd.extend_from_slice(&[0x12, 0x34]);
+        valid_hcd.extend_from_slice(&0xFC4Eu16.to_le_bytes());
+        valid_hcd.push(4);
+        valid_hcd.extend_from_slice(&0x0024_04F0u32.to_le_bytes());
+
+        let fcb = [0u8; 512];
+        let mut cold = vec![0u8; 64];
+        cold[0..4].copy_from_slice(b"COLD");
+        let imgs = BundledImages {
+            board: Board::ToneXOnePlus,
+            boot_stub: &[0u8; 64],
+            fw_bin: &[0u8; 64],
+            cold_bin: &cold,
+            namb_bin: &[0u8; 64],
+            cybt_hcd: Some(&valid_hcd),
+            fw_version: "v1.4.25",
+            fw_ver: (1, 4, 25),
+        };
+        let img = build_openrig_qspi_image(&fcb, &imgs).expect("512 KB CYBT image");
+        assert_eq!(img.len(), OPENRIG_IMAGE_SIZE_CYBT);
+        assert_eq!(
+            u32::from_le_bytes(img[0x1024..0x1028].try_into().unwrap()) as usize,
+            OPENRIG_IMAGE_SIZE_CYBT
+        );
+        assert_eq!(
+            u32::from_le_bytes(img[CYBT_HCD_OFFSET..CYBT_HCD_OFFSET + 4].try_into().unwrap()),
+            CYBT_HCD_MAGIC
+        );
+        assert_eq!(
+            u32::from_le_bytes(img[CYBT_HCD_OFFSET + 4..CYBT_HCD_OFFSET + 8].try_into().unwrap()) as usize,
+            valid_hcd.len()
+        );
+        assert_eq!(
+            u32::from_le_bytes(img[CYBT_HCD_OFFSET + 8..CYBT_HCD_OFFSET + 12].try_into().unwrap()),
+            crc32_ieee(&valid_hcd)
+        );
+        assert_eq!(&img[CYBT_HCD_OFFSET + 16..CYBT_HCD_OFFSET + 16 + valid_hcd.len()], &valid_hcd);
+
+        let mut bad_hcd = valid_hcd.clone();
+        bad_hcd[3..7].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        let bad_imgs = BundledImages { cybt_hcd: Some(&bad_hcd), ..imgs };
+        assert!(build_openrig_qspi_image(&fcb, &bad_imgs).is_err());
+
+        let mut sentinel_hcd = valid_hcd.clone();
+        let launch_off = sentinel_hcd.len() - 4;
+        sentinel_hcd[launch_off..].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let sentinel_imgs = BundledImages { cybt_hcd: Some(&sentinel_hcd), ..imgs };
+        assert!(build_openrig_qspi_image(&fcb, &sentinel_imgs).is_ok());
+
+        let mut bad_launch = valid_hcd.clone();
+        bad_launch[launch_off..].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        let bad_launch_imgs = BundledImages { cybt_hcd: Some(&bad_launch), ..imgs };
+        assert!(build_openrig_qspi_image(&fcb, &bad_launch_imgs).is_err());
     }
 
     pub(super) fn synthetic_stock_dump() -> Vec<u8> {

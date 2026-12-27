@@ -5,6 +5,13 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+# Opt-in local build: bundle a locally compiled RAM-only CYW20706A2 dual-role BLE-MIDI Central
+# image (`assets/firmware/openrig_cybt.hcd`) alongside the `--cybt-central` ToneX One+ firmware
+# (`assets/firmware/tonex_one_plus_cybt.{bin,cold.bin}`). Off in official releases because
+# Infineon's ModusToolbox BT SDK binaries are not redistributable. See `nam-a2/fw/cybt/README.md`.
+cybt-ble-central = []
+
 [dependencies]
 anyhow.workspace = true
 

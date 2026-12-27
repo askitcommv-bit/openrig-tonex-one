@@ -40,6 +40,15 @@ static int g_cold;
 int g_ext_itcm;
 static uint8_t *g_bump;
 static uint8_t *g_bump_end;
+#ifdef TONEX_ONE_PLUS_BLE_CENTRAL
+_Static_assert(CYBT_HCD_FLASH_OFFSET >= COLD_FLASH_OFFSET + COLD_FLASH_MAX,
+               "CYBT HCD flash slot overlaps cold blob");
+_Static_assert(CYBT_HCD_FLASH_OFFSET + CYBT_HCD_STAGING_MAX <= 0x00100000u,
+               "CYBT HCD flash slot overlaps persisted storage");
+static const uint8_t *g_cybt_hcd;
+static uint32_t g_cybt_hcd_len;
+static uint32_t g_cybt_hcd_crc;
+#endif
 
 static void sdram_pins(void) {
     /* GPIO_EMC_00..39 (00..40 on ik129 32 MB) → SEMC (ALT0). Pad = 0x110F9 matches the stock DCD.
@@ -301,6 +310,50 @@ static int sdram_selftest(void) {
     return 1;
 }
 
+#ifdef TONEX_ONE_PLUS_BLE_CENTRAL
+COLD_TEXT static void sdram_load_cybt_hcd_cold(int from_preload) {
+    g_cybt_hcd = 0;
+    g_cybt_hcd_len = 0u;
+    g_cybt_hcd_crc = 0u;
+    volatile uint32_t *hdr = (volatile uint32_t *)CYBT_HCD_STAGING_ADDR;
+    const volatile uint32_t *src_hdr = 0;
+    if (from_preload) {
+        if (hdr[0] == CYBT_HCD_MAGIC) src_hdr = hdr;
+    } else if (*(const volatile uint32_t *)COLD_FLASH_BOOT_FLAG == COLD_FLASH_BOOT_MAGIC) {
+        const volatile uint32_t *ahb = (const volatile uint32_t *)CYBT_HCD_FLASH_AHB_ADDR;
+        if (ahb[0] == CYBT_HCD_MAGIC) src_hdr = ahb;
+    }
+    if (src_hdr) {
+        uint32_t len = src_hdr[1];
+        uint32_t crc = src_hdr[2];
+        hdr[0] = 0u;
+        if (len > 0u && len <= (CYBT_HCD_STAGING_MAX - 16u)) {
+            uint32_t words = (len + 3u) / 4u;
+            uintptr_t p = ((uintptr_t)g_bump + 31u) & ~(uintptr_t)31u;
+            uint32_t alloc_bytes = words * 4u;
+            if (p + alloc_bytes >= p && (uint8_t *)(p + alloc_bytes) <= g_bump_end) {
+                g_bump = (uint8_t *)(p + alloc_bytes);
+                volatile uint32_t *dst32 = (volatile uint32_t *)p;
+                const volatile uint32_t *src32 = src_hdr + 4u;
+                for (uint32_t i = 0u; i < words; i++) dst32[i] = src32[i];
+                __asm__ volatile("dsb" ::: "memory");
+                g_cybt_hcd = (const uint8_t *)p;
+                g_cybt_hcd_len = len;
+                g_cybt_hcd_crc = crc;
+            }
+        }
+    } else {
+        hdr[0] = 0u;
+    }
+}
+
+COLD_TEXT const uint8_t *sdram_cybt_hcd(uint32_t *len_out, uint32_t *crc_out) {
+    if (len_out) *len_out = g_cybt_hcd_len;
+    if (crc_out) *crc_out = g_cybt_hcd_crc;
+    return g_cybt_hcd;
+}
+#endif
+
 int sdram_init(void) {
     g_ok = 0;
     g_is_32mb = 0;
@@ -344,11 +397,12 @@ int sdram_init(void) {
     }
 #endif
 
+    int from_preload = take_preload_flag();
     {
         const volatile uint32_t *src = 0;
         uint32_t max_words = SDRAM_COLD_RESERVE / 4u;
         uint32_t src_words = COLD_FLASH_MAX / 4u; /* the whole blob, ITCM part included */
-        if (take_preload_flag()) {
+        if (from_preload) {
             /* RAM boot (Step 1 SDP): host parked .cold.bin in OCRAM staging. */
             src = (const volatile uint32_t *)COLD_STAGING_ADDR;
             if ((COLD_STAGING_MAX / 4u) < max_words) max_words = COLD_STAGING_MAX / 4u;
@@ -382,6 +436,9 @@ int sdram_init(void) {
     g_bump = (uint8_t *)(SDRAM_BASE + SDRAM_COLD_RESERVE);
     g_bump_end = (uint8_t *)(SDRAM_BASE + SDRAM_SIZE);
     g_ok = 1;
+#ifdef TONEX_ONE_PLUS_BLE_CENTRAL
+    if (g_cold) sdram_load_cybt_hcd_cold(from_preload);
+#endif
     return 1;
 }
 

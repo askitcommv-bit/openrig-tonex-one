@@ -7,6 +7,10 @@
 #include "freeze.h"
 #include "tuner.h"
 #include "usb_host.h"
+#ifdef TONEX_ONE_PLUS_BLE_CENTRAL
+#include "bt_cybt.h"
+#include "cold.h"
+#endif
 
 enum {
     STOMP_CUE_NONE = 0,
@@ -138,6 +142,14 @@ static int knob_moved(float cur, float *prev, uint8_t *active_ticks) {
     return 0;
 }
 
+static uint32_t controller_ready_gen(void) {
+    uint32_t gen = usb_host_midi_generation();
+#ifdef TONEX_ONE_PLUS_BLE_CENTRAL
+    if (cold_code_ready()) gen += bt_cybt_ctrl_generation();
+#endif
+    return gen;
+}
+
 void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_ctrl) {
     g_host = *host;
     g_prev_ctrl = *initial_ctrl;
@@ -169,7 +181,7 @@ void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_
     g_alt_mode_changed = 0u;
 
     g_ready_blink = 0u;
-    g_ready_generation = usb_host_midi_generation();
+    g_ready_generation = controller_ready_gen();
     g_cue_ticks = 0u;
 }
 
@@ -264,7 +276,7 @@ static void draw_cues(int skip_leds) {
             return;
         }
     }
-    uint32_t gen = usb_host_midi_generation();
+    uint32_t gen = controller_ready_gen();
     if (gen != g_ready_generation) {
         g_ready_generation = gen;
         g_ready_blink = 90u; /* 3 x (150 ms blue + 150 ms off) */

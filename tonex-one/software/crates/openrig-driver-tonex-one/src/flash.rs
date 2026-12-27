@@ -30,6 +30,7 @@ fn bundled_images() -> BundledImages<'static> {
         fw_bin: BUNDLED_FW_BIN,
         cold_bin: BUNDLED_COLD_BIN,
         namb_bin: BUNDLED_NAMB_BIN,
+        cybt_hcd: None,
         fw_version: BUNDLED_FW_VERSION,
         fw_ver: BUNDLED_FW_VER,
     }

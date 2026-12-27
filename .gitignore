@@ -8,3 +8,10 @@ tone3000.key
 *.map
 .DS_Store
 Thumbs.db
+
+# Locally built opt-in TONEX ONE+ CYBT BLE-MIDI Central artifacts (BYO Infineon SDK; never commit)
+openrig_cybt.hcd
+tonex-one/software/assets/firmware/tonex_one_plus_cybt.bin
+tonex-one/software/assets/firmware/tonex_one_plus_cybt.cold.bin
+tonex-one/nam-a2/fw/cybt/_build/
+tonex-one/nam-a2/fw/build*/

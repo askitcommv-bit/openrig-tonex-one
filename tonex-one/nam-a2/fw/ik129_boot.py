@@ -30,6 +30,9 @@ COLD_MAGIC = 0x444C4F43
 NAMB_ADDR = 0x2027D000
 OCRAM_SAFE_START = 0x20220000
 OCRAM_SAFE_END = 0x20280000
+CYBT_HCD_STAGING_ADDR = 0x20208000
+CYBT_HCD_STAGING_MAX = 0x18000
+CYBT_HCD_MAGIC = 0x48434442
 
 
 def build_ivt(code: bytes) -> bytes:
@@ -84,6 +87,14 @@ class Ik129Sdp:
     def write_file_ocram(self, addr: int, data: bytes) -> tuple[int, int]:
         if not (OCRAM_SAFE_START <= addr and addr + len(data) <= OCRAM_SAFE_END):
             raise ValueError(f"REFUSED: SDP write outside OCRAM safe window: 0x{addr:08x}+{len(data)}")
+        return self._write_file_raw(addr, data)
+
+    def write_cybt_hcd_ocram(self, data: bytes) -> tuple[int, int]:
+        if not (0 < len(data) <= CYBT_HCD_STAGING_MAX):
+            raise ValueError(f"REFUSED: CYBT HCD staging size {len(data)} > {CYBT_HCD_STAGING_MAX}")
+        return self._write_file_raw(CYBT_HCD_STAGING_ADDR, data)
+
+    def _write_file_raw(self, addr: int, data: bytes) -> tuple[int, int]:
         self._send_cmd(0x0404, addr=addr, cnt=len(data))
         for off in range(0, len(data), 1024):
             chunk = data[off : off + 1024]

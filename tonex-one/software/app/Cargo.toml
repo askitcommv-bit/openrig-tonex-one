@@ -22,6 +22,10 @@ path = "src/main.rs"
 # The hardware check card (Firmware window): reads a board report for testers on the experimental
 # pedal track. Off in public releases; pedal.N test builds pass `--features hw-check`.
 hw-check = []
+# Opt-in local build: bundle locally built TONEX ONE+ RAM-only CYBT dual-role BLE-MIDI Central
+# firmware (`openrig_cybt.hcd` + `tonex_one_plus_cybt.{bin,cold.bin}`). Off in public releases
+# because Infineon's ModusToolbox BT SDK binaries are not redistributable.
+cybt-ble-central = ["tonex-sdp/cybt-ble-central"]
 
 [dependencies]
 pod-store.workspace = true

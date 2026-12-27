@@ -1357,14 +1357,20 @@ pub fn show(
                         .wrap(),
                     );
                 } else if is_one_plus {
+                    let bt_note = if tonex_sdp::TONEX_ONE_PLUS_FW.cybt_hcd.is_some() {
+                        "ToneX One+: install and restore are in beta (the onboard Bluetooth module stays \
+                         RAM-only with local dual-role BLE-MIDI Central and is never flashed). If it ever \
+                         doesn't start, hold the stomp switch while plugging in USB-C: it always comes up in \
+                         loader mode, and Step 1 then Restore Stock bring IK's firmware back."
+                    } else {
+                        "ToneX One+: install and restore are in beta (the onboard Bluetooth module stays \
+                         on IK's stock firmware and is never flashed). If it ever doesn't start, hold the \
+                         stomp switch while plugging in USB-C: it always comes up in loader mode, and \
+                         Step 1 then Restore Stock bring IK's firmware back."
+                    };
                     ui.add(
                         egui::Label::new(
-                            RichText::new(
-                                "ToneX One+: install and restore are in beta (the onboard Bluetooth module stays \
-                                 on IK's stock firmware and is never flashed). If it ever doesn't start, hold the \
-                                 stomp switch while plugging in USB-C: it always comes up in loader mode, and \
-                                 Step 1 then Restore Stock bring IK's firmware back.",
-                            )
+                            RichText::new(bt_note)
                             .size(11.5)
                             .color(theme::CYAN),
                         )
