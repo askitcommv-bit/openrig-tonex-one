@@ -19,7 +19,8 @@
  *   0x00250000..0x0038FFFF: 160 x 8 KB = 1280 KB (160 NAM captures + crc32, 2 sectors each)
  *   0x00390000..0x0042FFFF: 160 x 4 KB = 640 KB (160 Cab IRs + crc32, 1 sector each)
  *   0x00430000..0x00430FFF: 4 KB global settings sector (openrig_persist_sector_t)
- *   0x00431000..0x00434FFF: 16 KB (4 sectors) per-type memory (ptype) */
+ *   0x00431000..0x00434FFF: 16 KB (4 sectors) per-type memory (ptype)
+ *   0x00440000..0x0045DFFF: 6 x 20 KB = 120 KB (6 x 200 ms Acoustic IR slots, 5 sectors each) */
 #define PRESET_V2_FLASH_BASE    0x00200000u
 #define PRESET_V2_HDR_A_OFF     0x00200000u
 #define PRESET_V2_HDR_B_OFF     0x00201000u
@@ -33,6 +34,9 @@
 #define PRESET_V2_PTYPE_OFF     0x00431000u
 #define PRESET_V2_PTYPE_SECS    4u
 #define PRESET_V2_PTYPE_BYTES   (PRESET_V2_PTYPE_SECS * PRESET_V2_SECTOR_BYTES)
+#define PRESET_V2_AC200_OFF     0x00440000u
+#define PRESET_V2_AC200_SECS    5u
+#define PRESET_V2_AC200_STRIDE  (PRESET_V2_AC200_SECS * PRESET_V2_SECTOR_BYTES)
 
 #define PRESET_V2_SLOT_BYTES    2048u
 #define PRESET_V2_SECTOR_BYTES  4096u
@@ -51,6 +55,7 @@
 #define PRESET_V2_FLAG_LOG_MIX     0x01u
 #define PRESET_V2_FLAG_UNITY_DRIVE 0x02u
 #define PRESET_V2_FLAG_MTAP_LOUD   0x04u
+#define PRESET_V2_FLAG_PHASE_INV   0x08u /* v1.4.37: OUTPUT block 180 deg phase invert */
 
 /* Load result codes returned by preset_store_load_or_migrate(). */
 #define PRESET_LOAD_NONE        0
@@ -170,6 +175,10 @@ _Static_assert(PRESET_V2_IRS_OFF + CAB_IR_POOL_SIZE * PRESET_V2_IR_STRIDE <= PRE
                "v2 IRs overlap settings");
 _Static_assert(PRESET_V2_SETTINGS_OFF + PRESET_V2_SECTOR_BYTES <= PRESET_V2_PTYPE_OFF,
                "v2 settings overlap ptype");
+_Static_assert(PRESET_V2_PTYPE_OFF + PRESET_V2_PTYPE_BYTES <= PRESET_V2_AC200_OFF,
+               "v2 ptype overlaps ac200");
+_Static_assert(sizeof(cab_ac200_slot_t) <= PRESET_V2_AC200_STRIDE,
+               "ac200 IR slot fits 20 KB");
 
 /* Injectable IO backend (defaults to SDRAM + QSPI flash; overridable for host unit tests). */
 typedef struct {
@@ -192,6 +201,9 @@ COLD_TEXT int  preset_store_ready(void);
 COLD_TEXT preset_v2_t         *preset_store_slot(int slot);
 COLD_TEXT capture_pool_slot_t *preset_store_cap(int idx);
 COLD_TEXT cab_ir_pool_slot_t  *preset_store_ir(int idx);
+COLD_TEXT cab_ac200_slot_t    *preset_store_ac200(int idx);
+COLD_TEXT int                  preset_store_ac200_valid(int idx);
+COLD_TEXT int                  preset_store_ac200_save(int idx);
 
 /* Base array pointers (for fast iteration / dsp.c integration). */
 COLD_TEXT preset_v2_t         *preset_store_slots_base(void);

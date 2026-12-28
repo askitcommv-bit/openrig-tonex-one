@@ -2,6 +2,8 @@
 #include "dsp_math.h"
 #ifdef __arm__
 #include "sdram.h"
+#elif !defined(CAB_IR_AC200_INCLUDED)
+#include "cab_ir_ac200.c"
 #endif
 #include <stddef.h>
 
@@ -200,7 +202,7 @@ typedef struct {
     uint8_t       custom_active;
     uint8_t       ir_valid;
     uint8_t       build_model;  /* built-in cab being built in slices (cab_ir_switch_step), 0 = none */
-    uint8_t       build_custom; /* custom IR being loaded in slices: 0=none, 1=i16, 2=dual, 3=long */
+    uint8_t       build_custom; /* custom IR being loaded in slices: 0=none, 1=i16, 2=dual, 3=long, 4=ac200 */
     uint8_t       build_pos;    /* its next slice: synthesis/blend phases, then partition groups */
     const int16_t *build_pcm1;
     const int16_t *build_pcm2;
@@ -792,6 +794,13 @@ void cab_ir_reset(int unit) {
     e->cut_valid = 0u;
     e->lvl_valid = 0u;
     e->gain      = -1.0f;
+    if (unit == 0 && cab_ir_ac200_active()) {
+#ifdef __arm__
+        if (cold_code_ready()) cab_ir_ac200_reset();
+#else
+        cab_ir_ac200_reset();
+#endif
+    }
 }
 
 void cab_ir_reset_all(void) {
@@ -801,6 +810,7 @@ void cab_ir_reset_all(void) {
 
 COLD_TEXT void cab_ir_on_audio_mode_change(void) {
     g_long_mode = 0u;
+    g_cab_ac200_active = 0u;
     g_cab[0].part0 = 0u;             g_cab[0].nparts = CAB_NUM_PARTS;
     g_cab[1].part0 = CAB_NUM_PARTS;  g_cab[1].nparts = CAB_NUM_PARTS;
     for (int u = 0; u < (int)CAB_NUM_UNITS; u++) {
@@ -837,6 +847,7 @@ static void set_layout(uint8_t long_mode) {
     g_cab[1].build_custom  = 0u;
     g_cab[1].build_pos     = 0u;
     if (!long_mode) {
+        g_cab_ac200_active = 0u;
         g_cab[0].loaded_model  = 0xFFu;
         g_cab[0].has_custom    = 0u;
         g_cab[0].custom_active = 0u;
@@ -924,7 +935,7 @@ static void cab_blend_dual_i16(const int16_t *pcm1, float scale1,
 
 void cab_ir_load_i16(int unit, const int16_t pcm[CAB_IR_SAMPLES], float scale) {
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
-    if (unit == 0) set_layout(0u);
+    if (unit == 0) { set_layout(0u); g_cab_ac200_active = 0u; }
     else if (g_long_mode) return;
     cab_engine_t *e = &g_cab[unit];
     e->build_model  = 0u;
@@ -940,6 +951,7 @@ void cab_ir_load_dual_i16(const int16_t pcm1[CAB_IR_SAMPLES], float scale1,
                           const cab_mic_cfg_t *cfg) {
     if (!pcm1 || !pcm2 || !cfg || !cab_scratch_ensure()) return;
     set_layout(0u);
+    g_cab_ac200_active = 0u;
     cab_engine_t *e = &g_cab[0];
     e->build_model  = 0u;
     e->build_custom = 0u;
@@ -952,11 +964,29 @@ void cab_ir_load_dual_i16(const int16_t pcm1[CAB_IR_SAMPLES], float scale1,
 
 void cab_ir_load_long(const int16_t head[CAB_IR_SAMPLES], const int16_t tail[CAB_IR_SAMPLES], float scale) {
     set_layout(1u);
+    g_cab_ac200_active = 0u;
     cab_engine_t *e = &g_cab[0];
     e->build_model  = 0u;
     e->build_custom = 0u;
     e->build_pos    = 0u;
     load_ir_partitions(e, 0, head, tail, scale, CAB_LONG_SAMPLES);
+    mark_custom(e);
+}
+
+void cab_ir_load_ac200(const int16_t pcm[CAB_AC200_SAMPLES], float scale) {
+    if (!pcm) return;
+    set_layout(1u);
+    g_cab_ac200_active = 0u;
+    cab_engine_t *e = &g_cab[0];
+    e->build_model  = 0u;
+    e->build_custom = 0u;
+    e->build_pos    = 0u;
+    load_ir_partitions(e, 0, pcm, pcm + CAB_IR_SAMPLES, scale, CAB_AC200_HEAD_SAMPLES);
+#ifdef __arm__
+    if (cold_code_ready()) (void)cab_ir_ac200_load_all(pcm, scale);
+#else
+    (void)cab_ir_ac200_load_all(pcm, scale);
+#endif
     mark_custom(e);
 }
 
@@ -967,7 +997,7 @@ void cab_ir_load_builtin(int unit, uint8_t model) {
     if (!cold_code_ready()) return;
 #endif
     uint8_t m = (model >= 1u && model < CAB_NUM_MODELS) ? model : CAB_MODEL_MESA_412_V30;
-    if (unit == 0) set_layout(0u);
+    if (unit == 0) { set_layout(0u); g_cab_ac200_active = 0u; }
     else if (g_long_mode) return;
     cab_engine_t *e = &g_cab[unit];
     e->build_model  = 0u;
@@ -1029,7 +1059,7 @@ static uint8_t builtin_needed(const cab_engine_t *e, uint8_t fx_model, int resyn
 
 COLD_TEXT void cab_ir_switch_begin_custom_i16(int unit, const int16_t *pcm, float scale) {
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS || !pcm) return;
-    if (unit == 0) set_layout(0u);
+    if (unit == 0) { set_layout(0u); g_cab_ac200_active = 0u; }
     else if (g_long_mode) return;
     cab_engine_t *e = &g_cab[unit];
     e->build_model  = 0u;
@@ -1046,6 +1076,7 @@ COLD_TEXT void cab_ir_switch_begin_custom_dual_i16(const int16_t *pcm1, float sc
                                                    const cab_mic_cfg_t *cfg) {
     if (!pcm1 || !pcm2 || !cfg) return;
     set_layout(0u);
+    g_cab_ac200_active = 0u;
     cab_engine_t *e = &g_cab[0];
     e->build_model    = 0u;
     e->build_custom   = 2u;
@@ -1061,6 +1092,7 @@ COLD_TEXT void cab_ir_switch_begin_custom_dual_i16(const int16_t *pcm1, float sc
 COLD_TEXT void cab_ir_switch_begin_custom_long(const int16_t *head, const int16_t *tail, float scale) {
     if (!head || !tail) return;
     set_layout(1u);
+    g_cab_ac200_active = 0u;
     cab_engine_t *e = &g_cab[0];
     e->build_model  = 0u;
     e->build_custom = 3u;
@@ -1074,10 +1106,28 @@ COLD_TEXT void cab_ir_switch_begin_custom_long(const int16_t *head, const int16_
     g_cab[1].build_pos    = 0u;
 }
 
+COLD_TEXT void cab_ir_switch_begin_custom_ac200(const int16_t *pcm, float scale) {
+    if (!pcm) return;
+    set_layout(1u);
+    (void)cab_ir_ac200_begin_build();
+    cab_engine_t *e = &g_cab[0];
+    e->build_model  = 0u;
+    e->build_custom = 4u;
+    e->build_pos    = 0u;
+    e->build_pcm1   = pcm;
+    e->build_pcm2   = pcm + CAB_IR_SAMPLES;
+    e->build_scale1 = scale;
+    e->build_scale2 = scale;
+    g_cab[1].build_model  = 0u;
+    g_cab[1].build_custom = 0u;
+    g_cab[1].build_pos    = 0u;
+}
+
 COLD_TEXT void cab_ir_switch_cancel(int unit) {
     if (unit < 0 || unit >= (int)CAB_NUM_UNITS) return;
     cab_engine_t *e = &g_cab[unit];
     if (!e->build_model && !e->build_custom) return;
+    if (unit == 0) g_cab_ac200_active = 0u;
     e->loaded_model  = 0xFFu;
     e->has_custom    = 0u;
     e->custom_active = 0u;
@@ -1138,6 +1188,28 @@ int cab_ir_switch_step(void) {
         }
         if (e->build_custom) {
             uint32_t pos = e->build_pos++;
+            if (e->build_custom == 4u) {
+                uint32_t head_slices = (e->nparts + CAB_BUILD_PARTS - 1u) / CAB_BUILD_PARTS;
+                if (pos < head_slices) {
+                    uint32_t p0 = pos * CAB_BUILD_PARTS;
+                    uint32_t p1 = p0 + CAB_BUILD_PARTS;
+                    if (p1 > e->nparts) p1 = e->nparts;
+                    load_ir_partitions_range(e, 0, e->build_pcm1, e->build_pcm2, e->build_scale1,
+                                             CAB_AC200_HEAD_SAMPLES, p0, p1);
+                } else {
+                    uint32_t tp = pos - head_slices;
+                    if (tp < CAB_AC200_TAIL_PARTS) {
+                        (void)cab_ir_ac200_build_part(tp, e->build_pcm1, e->build_scale1);
+                    }
+                    if (tp + 1u >= CAB_AC200_TAIL_PARTS) {
+                        cab_ir_ac200_finish_build();
+                        mark_custom(e);
+                        e->build_custom = 0u;
+                        e->build_pos    = 0u;
+                    }
+                }
+                return 0;
+            }
             if (e->build_custom == 2u && pos == 0u) {
                 cab_blend_dual_i16(e->build_pcm1, e->build_scale1,
                                    e->build_pcm2, e->build_scale2,
@@ -1528,6 +1600,17 @@ void cab_ir_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK
     const float ddly = (e->align_d - dly_s) * per_smp;
     const int   do_dly = dly_s > 0.0f || e->align_d > 0.0f;
 
+    float ac200_tail[DSP_MAX_BLOCK_SIZE];
+    const int use_ac200 = (unit == 0 && cab_ir_ac200_active());
+    if (use_ac200) {
+#ifdef __arm__
+        if (cold_code_ready()) cab_ir_ac200_step(l, r, ac200_tail, (uint32_t)DSP_BLOCK_SIZE);
+        else for (uint32_t i = 0u; i < (uint32_t)DSP_BLOCK_SIZE; i++) ac200_tail[i] = 0.0f;
+#else
+        cab_ir_ac200_step(l, r, ac200_tail, (uint32_t)DSP_BLOCK_SIZE);
+#endif
+    }
+
     for (uint32_t i = 0u; i < (uint32_t)DSP_BLOCK_SIZE; i++) {
 #if CAB_NUPC
         float y;
@@ -1541,6 +1624,7 @@ void cab_ir_process(int unit, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK
         float y = g_time_out[i] + e->overlap[i];
         e->overlap[i] = g_time_out[CAB_PART_LEN + i];
 #endif
+        if (use_ac200) y += ac200_tail[i];
 
         if (do_hp0) {
             float c = cab_bq_step(&e->hp_bq[0], e->hp_z[0], y);

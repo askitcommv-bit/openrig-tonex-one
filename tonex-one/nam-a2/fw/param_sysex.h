@@ -67,7 +67,9 @@ enum {
     /* v1.4.6 (#202, #209): opt-in soft parameter takeover and hardware analog input pad */
     PARAM_KNOB_PICKUP = 45,     /* >= 64: Soft Takeover / Pickup mode ON, < 64: Jump mode OFF (default 0) */
     PARAM_INPUT_PAD = 46,       /* >= 64: Hardware Analog Input Pad ON, < 64: OFF (default 0) */
-    PARAM_FIRST = PARAM_GAIN, PARAM_LAST = PARAM_INPUT_PAD
+    /* v1.4.37: per-preset OUTPUT block 180 deg phase invert (anti-feedback for acoustic rigs) */
+    PARAM_OUT_PHASE = 47,       /* >= 64: Invert 180 deg, < 64: Normal (0 deg) */
+    PARAM_FIRST = PARAM_GAIN, PARAM_LAST = PARAM_OUT_PHASE
 };
 
 /* Knob lock 0 / 1 <-> PARAM_PEDAL_LOCK value. v1.3.70-73 had a third level at 86-127 (the footswitch

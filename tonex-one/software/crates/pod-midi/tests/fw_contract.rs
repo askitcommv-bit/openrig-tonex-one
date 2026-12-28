@@ -676,6 +676,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PARAM_PEDAL_LOCK", tonex::CC_PEDAL_LOCK),
         ("PARAM_KNOB_PICKUP", tonex::CC_KNOB_PICKUP),
         ("PARAM_INPUT_PAD", tonex::CC_INPUT_PAD),
+        ("PARAM_OUT_PHASE", tonex_out::PARAM_OUT_PHASE),
     ];
     let c_params: BTreeSet<&str> = env
         .keys()
@@ -844,6 +845,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("MM_ACT_TOGGLE_KNOB_LOCK", Some(tonex::PEDAL_ACT_KNOB_LOCK)),
         ("MM_ACT_BEAT_ONE", tonex::pedal_map_entry(&Target::TonexBeatOne).map(|e| e.0)),
         ("MM_ACT_SET_FX_EXTRA", tonex::pedal_map_entry(&Target::TonexFxExtra { block: 0, idx: 0 }).map(|e| e.0)),
+        ("MM_ACT_TOGGLE_OUT_PHASE", tonex::pedal_map_entry(&Target::TonexOutPhase).map(|e| e.0)),
     ];
     let c_acts: BTreeSet<&str> = env
         .keys()

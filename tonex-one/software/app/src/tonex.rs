@@ -355,6 +355,9 @@ pub struct TonexPreset {
     /// takes the preset's Cab 2 IR on the pedal, so Cab 2 stays off and its IR isn't uploaded.
     #[serde(default)]
     pub cab1_ir_long: bool,
+    /// Cab 1's assigned persistent 200 ms (9600-sample) Acoustic IR hardware slot `0..=5` (Firmware v1.4.37+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cab1_ac200_slot: Option<u8>,
     pub gain: u8,
     pub bass: u8,
     pub mid: u8,
@@ -551,6 +554,7 @@ impl Default for TonexPreset {
             cab2_ir_path: None,
             cab2_ir_name: String::new(),
             cab1_ir_long: false,
+            cab1_ac200_slot: None,
             gain: 64,
             bass: 64,
             mid: 64,
@@ -615,6 +619,7 @@ pub fn preset_holds_something(p: &TonexPreset) -> bool {
         || p.capture_path.is_some()
         || p.nam2_capture_path.is_some()
         || p.cab1_ir_path.is_some()
+        || p.cab1_ac200_slot.is_some()
         || p.cab2_ir_path.is_some()
 }
 
@@ -764,6 +769,7 @@ struct AutoPushCaps {
     v16_fw: bool,
     v144_fw: bool,
     ext_ctrl_fw: bool,
+    ac200_ir_fw: bool,
     dyneq_fw: bool,
     dyneq_block_fw: bool,
     nam_cal_fw: bool,
@@ -929,7 +935,13 @@ impl AutoPushJob {
                         }
                     }
                 }
-                if let Some(ir1) = &p.cab1_ir_path {
+                if let Some(ac_slot) = p.cab1_ac200_slot {
+                    if caps.ac200_ir_fw {
+                        if let Err(e) = dev.assign_ac200_to_slot(slot, Some(ac_slot), true) {
+                            record_err(slot, &mut slot_ok, &mut first_error, format!("Acoustic IR slot {}: {e}", ac_slot + 1));
+                        }
+                    }
+                } else if let Some(ir1) = &p.cab1_ir_path {
                     if !ir1.is_empty() && !Path::new(ir1).exists() {
                         record_err(slot, &mut slot_ok, &mut first_error, format!("Cab IR 1 file missing: {ir1}"));
                     } else if !ir1.is_empty() {
@@ -960,7 +972,7 @@ impl AutoPushJob {
                     }
                 }
                 if let Some(ir2) = &p.cab2_ir_path {
-                    if !p.cab1_ir_long {
+                    if !p.cab1_ir_long && p.cab1_ac200_slot.is_none() {
                         if !ir2.is_empty() && !Path::new(ir2).exists() {
                             record_err(slot, &mut slot_ok, &mut first_error, format!("Cab IR 2 file missing: {ir2}"));
                         } else if !ir2.is_empty() {
@@ -1396,6 +1408,7 @@ fn snapshot_into_preset(p: &mut TonexPreset, snap: &SavedSnapshot) {
     p.cab2_ir_path = snap.cab_ir[1].clone();
     p.cab2_ir_name = snap.cab_ir_name[1].clone();
     p.cab1_ir_long = snap.cab1_ir_long;
+    p.cab1_ac200_slot = snap.cab1_ac200_slot;
     p.set_nam_asset(0, &snap.nam[0]);
     p.set_nam_asset(1, &snap.nam[1]);
     p.eq_ext = snap.eq_ext.clone();
@@ -1593,6 +1606,7 @@ struct SavedSnapshot {
     cab_ir: [Option<String>; 2],
     cab_ir_name: [String; 2],
     cab1_ir_long: bool,
+    cab1_ac200_slot: Option<u8>,
     /// NAM 1 and NAM 2 captures.
     nam: [NamAsset; 2],
     eq_ext: TonexEqExtSet,
@@ -1774,6 +1788,7 @@ const STORED_NOTE: &str = " (saved to pedal flash)";
 pub enum PickedFile {
     Capture { slot: u8, nam_unit: u8, path: PathBuf },
     Ir { slot: u8, cab_unit: u8, path: PathBuf },
+    Ac200Ir { ac_slot: u8, assign_to_slot: Option<u8>, path: PathBuf },
     ExportPreset { slot: u8, path: PathBuf },
     ImportPreset { slot: u8, path: PathBuf },
     ExportSetlist(PathBuf),
@@ -1859,6 +1874,9 @@ pub enum TonexIntent {
     LoadCaptureWithCredit { slot: u8, nam_unit: u8, path: String, credit: String },
     ClearNam2(u8),
     PickIrFile { slot: u8, cab_unit: u8 },
+    PickAc200IrFile { ac_slot: u8, assign_to_slot: Option<u8> },
+    ClearAc200IrSlot { ac_slot: u8 },
+    AssignAc200Ir { slot: u8, ac_slot: Option<u8> },
     ClearIr { slot: u8, cab_unit: u8 },
     #[allow(dead_code)]
     SetAutoLevelNam(bool),
@@ -2044,6 +2062,7 @@ pub struct CopiedFxBlock {
     pub ir_path: Option<String>,
     pub ir_name: String,
     pub cab1_ir_long: bool,
+    pub cab1_ac200_slot: Option<u8>,
     /// The block's other types as they were set (FW v1.3.55+): they come with it.
     pub type_mem: Vec<TypeMemRecord>,
 }
@@ -2813,6 +2832,9 @@ pub struct TonexManager {
     pub live_cab_ir: [Option<String>; 2],
     pub live_cab_ir_name: [String; 2],
     pub live_cab1_ir_long: bool,
+    pub live_cab1_ac200_slot: Option<u8>,
+    /// Persistent 6 x 200 ms Acoustic IR slot names (`0..6`, FW v1.4.37+). `None` = empty slot.
+    pub ac200_slots: [Option<String>; tonex::CAB_AC200_SLOTS],
     /// Live NAM 1 / NAM 2 captures on the active slot (kept separate from `presets()` until Save).
     live_nam: [NamAsset; 2],
     /// Per-slot stored preset read back from the pedal (`0x25` -> `0x63`), never polluted by live edits.
@@ -3246,6 +3268,8 @@ impl TonexManager {
             live_cab_ir: [None, None],
             live_cab_ir_name: [String::new(), String::new()],
             live_cab1_ir_long: false,
+            live_cab1_ac200_slot: None,
+            ac200_slots: [None, None, None, None, None, None],
             live_nam: Default::default(),
             pedal_stored: vec![None; MAX_NUM_SLOTS],
             pedal_total_slots: LEGACY_NUM_SLOTS,
@@ -3437,6 +3461,7 @@ impl TonexManager {
                 | tonex_out::PARAM_OUT_HP
                 | tonex_out::PARAM_OUT_USB_OWN
                 | tonex_out::PARAM_OUT_HP_OWN
+                | tonex_out::PARAM_OUT_PHASE
         )
     }
 
@@ -3657,17 +3682,19 @@ impl TonexManager {
     /// The live IRs and captures = `slot`'s saved ones.
     fn sync_live_ir_from_preset(&mut self, slot: u8) {
         let idx = self.clamp_setlist_slot(slot) as usize;
-        let (ir, names, long) = {
+        let (ir, names, long, ac200) = {
             let p = &self.presets()[idx];
             (
                 [p.cab1_ir_path.clone(), p.cab2_ir_path.clone()],
                 [p.cab1_ir_name.clone(), p.cab2_ir_name.clone()],
                 p.cab1_ir_long,
+                p.cab1_ac200_slot,
             )
         };
         self.live_cab_ir = ir;
         self.live_cab_ir_name = names;
         self.live_cab1_ir_long = long;
+        self.live_cab1_ac200_slot = ac200;
         let p = &self.presets()[idx];
         self.live_nam = [p.nam_asset(0), p.nam_asset(1)];
     }
@@ -3689,6 +3716,7 @@ impl TonexManager {
             cab_ir: self.live_cab_ir.clone(),
             cab_ir_name: self.live_cab_ir_name.clone(),
             cab1_ir_long: self.live_cab1_ir_long,
+            cab1_ac200_slot: self.live_cab1_ac200_slot,
             nam: self.live_nam.clone(),
             eq_ext: self.eq_ext.clone(),
             fx_tone: self.fx_tone,
@@ -3718,7 +3746,8 @@ impl TonexManager {
             && a.split == b.split
             && a.cab_mics == b.cab_mics
             && a.cab_ir == b.cab_ir
-            && a.cab1_ir_long == b.cab1_ir_long
+            && (a.fx[FX_CAB1].model == 0).then_some((a.cab1_ir_long, a.cab1_ac200_slot))
+                == (b.fx[FX_CAB1].model == 0).then_some((b.cab1_ir_long, b.cab1_ac200_slot))
             && a.nam[0].path == b.nam[0].path
             && a.nam[1].path == b.nam[1].path
             && a.eq_ext.same_sound(&b.eq_ext, &a.fx, &b.fx)
@@ -4007,7 +4036,18 @@ impl TonexManager {
             cab_mics: sp.fx.cab_mics,
             cab_ir: [p.cab1_ir_path.clone(), p.cab2_ir_path.clone()],
             cab_ir_name: [p.cab1_ir_name.clone(), p.cab2_ir_name.clone()],
-            cab1_ir_long: p.cab1_ir_long,
+            cab1_ir_long: if tonex::PedalFw(self.fw_ver).ac200_ir() {
+                sp.fx.cab1_ir_mode == 1
+            } else {
+                p.cab1_ir_long
+            },
+            cab1_ac200_slot: if (2..=7).contains(&sp.fx.cab1_ir_mode) {
+                Some(sp.fx.cab1_ir_mode - 2)
+            } else if tonex::PedalFw(self.fw_ver).ac200_ir() {
+                None
+            } else {
+                p.cab1_ac200_slot
+            },
             nam: [p.nam_asset(0), p.nam_asset(1)],
             eq_ext,
             fx_tone: sp.fx.fx_tone.unwrap_or(p.fx_tone),
@@ -4133,6 +4173,7 @@ fn start_up_state(saved: &TonexPreset, slot: u8) -> SavedSnapshot {
         cab_ir: own.cab_ir,
         cab_ir_name: own.cab_ir_name,
         cab1_ir_long: own.cab1_ir_long,
+        cab1_ac200_slot: own.cab1_ac200_slot,
         ..snapshot_of(&TonexPreset::default(), slot)
     }
 }
@@ -4155,6 +4196,7 @@ fn snapshot_of(p: &TonexPreset, slot: u8) -> SavedSnapshot {
         cab_ir: [p.cab1_ir_path.clone(), p.cab2_ir_path.clone()],
         cab_ir_name: [p.cab1_ir_name.clone(), p.cab2_ir_name.clone()],
         cab1_ir_long: p.cab1_ir_long,
+        cab1_ac200_slot: p.cab1_ac200_slot,
         nam: [p.nam_asset(0), p.nam_asset(1)],
         eq_ext: p.eq_ext.clone(),
         fx_tone: p.fx_tone,
@@ -4281,6 +4323,7 @@ impl TonexManager {
         self.live_cab_ir = snap.cab_ir.clone();
         self.live_cab_ir_name = snap.cab_ir_name.clone();
         self.live_cab1_ir_long = snap.cab1_ir_long;
+        self.live_cab1_ac200_slot = snap.cab1_ac200_slot;
         self.live_nam = snap.nam.clone();
     }
 
@@ -5055,6 +5098,7 @@ impl TonexManager {
             v16_fw: self.hw_supports_v16(),
             v144_fw: self.connected_fw_from((1, 4, 4)),
             ext_ctrl_fw: self.has_ext_ctrl_fw(),
+            ac200_ir_fw: self.pedal_fw().ac200_ir(),
             dyneq_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW),
             dyneq_block_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_BLOCK_FW),
             nam_cal_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::NAM_CAL_FW),
@@ -6242,6 +6286,56 @@ impl TonexManager {
                 TonexEvent::V16ExtCtrl { target, ext_ctrl } => {
                     self.apply_v16_event(TonexEvent::V16ExtCtrl { target, ext_ctrl });
                 }
+                TonexEvent::V16Ac200Slot { ac_slot, present, name } => {
+                    if let Some(dst) = self.ac200_slots.get_mut(ac_slot as usize) {
+                        *dst = present.then_some(if name.is_empty() {
+                            format!("Acoustic IR {}", ac_slot + 1)
+                        } else {
+                            name
+                        });
+                    }
+                }
+                TonexEvent::V16Ac200Ack { op, ac_slot, ok, saved } => {
+                    if !ok {
+                        self.error = Some(format!(
+                            "200 ms Acoustic IR slot {} operation (op {op}) failed on pedal",
+                            ac_slot + 1
+                        ));
+                        // Re-sync hardware truth so optimistic UI state never diverges on failure.
+                        if (op == 0x03 || op == 0x04) && (ac_slot as usize) < tonex::CAB_AC200_SLOTS {
+                            if op == 0x03 && self.live_cab1_ac200_slot == Some(ac_slot) {
+                                self.live_cab1_ac200_slot = None;
+                            }
+                            if let Some(dev) = self.device.as_mut() {
+                                let _ = dev.get_ac200_slot(ac_slot);
+                                let _ = dev.request_fx_state();
+                            }
+                        }
+                    } else if op == 0x03 {
+                        let note = match saved {
+                            Some(true) => " (saved to flash)",
+                            Some(false) => " (RAM test boot: kept until reboot)",
+                            None => "",
+                        };
+                        self.status = Some(format!("Loaded 200 ms Acoustic IR into Slot {}{note}", ac_slot + 1));
+                    } else if op == 0x04 {
+                        self.status = Some(format!("Cleared 200 ms Acoustic IR Slot {}", ac_slot + 1));
+                    }
+                }
+                TonexEvent::V16Ac200AssignAck { slot, ac_slot, ok } => {
+                    if !ok {
+                        self.error = Some(format!(
+                            "Failed to assign 200 ms Acoustic IR {:?} on slot {}",
+                            ac_slot.map(|s| s + 1),
+                            slot + 1
+                        ));
+                        if slot == self.active_slot {
+                            if let Some(dev) = self.device.as_mut() {
+                                let _ = dev.request_fx_state();
+                            }
+                        }
+                    }
+                }
                 TonexEvent::Tuner { active, note, cents, locked } => {
                     self.tuner_active = active;
                     self.tuner_note = note;
@@ -6510,6 +6604,7 @@ impl TonexManager {
         self.env_trig_meter_cc = 0;
         self.knob_pickup = false;
         self.input_pad = false;
+        self.ac200_slots = Default::default();
         self.waits_for_fw = None;
         self.presets_page_discovery.reset();
     }
@@ -6542,6 +6637,9 @@ impl TonexManager {
             self.audio_mode_probe_next = None;
             self.audio_mode_probe_retries = 0;
             self.audio_mode_switch_pending = None;
+            if !tonex::PedalFw(next_ver).ac200_ir() {
+                self.ac200_slots = Default::default();
+            }
         }
         if let Some(dev) = self.device.as_mut() {
             dev.set_firmware(next_ver); // SysEx parameters from v1.3.46, CC before
@@ -6561,6 +6659,11 @@ impl TonexManager {
                 let _ = dev.get_v16_bulk_extras(None);
                 if next_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::EXT_CTRL_FW) {
                     let _ = dev.get_ext_ctrl(None);
+                }
+                if tonex::PedalFw(next_ver).ac200_ir() {
+                    for s in 0..tonex::CAB_AC200_SLOTS as u8 {
+                        let _ = dev.get_ac200_slot(s);
+                    }
                 }
             }
             if boot_changed && !dev.is_ble_transport() && tonex::PedalFw(next_ver).usb_audio_modes() {
@@ -7162,12 +7265,24 @@ impl TonexManager {
                         if assets[1].present && !assets[1].name.is_empty() {
                             p.nam2_name = assets[1].name.clone();
                         }
-                        if assets[2].present && !assets[2].name.is_empty() {
-                            p.cab1_ir_name = assets[2].name.clone();
+                        if assets[2].present {
+                            if !assets[2].name.is_empty() {
+                                p.cab1_ir_name = assets[2].name.clone();
+                            }
                             p.cab1_ir_long = assets[2].long_ir;
+                            p.cab1_ac200_slot = assets[2].ac200_slot;
                         }
                         if assets[3].present && !assets[3].name.is_empty() {
                             p.cab2_ir_name = assets[3].name.clone();
+                        }
+                    }
+                    if assets[2].ac200_slot.is_some() {
+                        if let Some(snap) = self.pedal_stored.get_mut(idx).and_then(|s| s.as_mut()) {
+                            snap.cab1_ac200_slot = assets[2].ac200_slot;
+                            snap.cab1_ir_long = false;
+                            if !assets[2].name.is_empty() {
+                                snap.cab_ir_name[0] = assets[2].name.clone();
+                            }
                         }
                     }
                 }
@@ -7436,8 +7551,26 @@ impl TonexManager {
                 if let Some(dev) = self.device.as_mut() {
                     let _ = dev.set_slot_draft(slot, true);
                 }
-                let shortened_cab1 = saved_p.cab1_ir_long && !draft.cab1_ir_long;
+                let saved_cab1_long = saved_p.cab1_ir_long || saved_p.cab1_ac200_slot.is_some();
+                let draft_cab1_long = draft.cab1_ir_long || draft.cab1_ac200_slot.is_some();
+                let shortened_cab1 = saved_cab1_long && !draft_cab1_long;
+                if draft.cab1_ac200_slot != saved_p.cab1_ac200_slot {
+                    if let Some(ac) = draft.cab1_ac200_slot {
+                        if let Some(dev) = self.device.as_mut() {
+                            let _ = dev.assign_ac200_to_slot(slot, Some(ac), true);
+                        }
+                    } else if let Some(path) = draft.cab_ir[0].as_deref() {
+                        if Path::new(path).exists() {
+                            let _ = self.upload_ir_file_with_len(slot, 0, path, draft.cab1_ir_long, true);
+                        }
+                    } else if let Some(dev) = self.device.as_mut() {
+                        let _ = dev.clear_ir_unit(slot, 0);
+                    }
+                }
                 for u in 0..2u8 {
+                    if u == 0 && (draft.cab1_ac200_slot.is_some() || draft.cab1_ac200_slot != saved_p.cab1_ac200_slot) {
+                        continue;
+                    }
                     let len_changed = (u == 0 && draft.cab1_ir_long != saved_p.cab1_ir_long)
                         || (u == 1 && shortened_cab1);
                     if draft.cab_ir[u as usize] != saved_p.cab_ir[u as usize] || len_changed {
@@ -7496,6 +7629,13 @@ impl TonexManager {
             nam2_ready: false,
             cab1_ir_ready: false,
             cab2_ir_ready: false,
+            cab1_ir_mode: if let Some(ac) = cur.cab1_ac200_slot {
+                2 + (ac & 7)
+            } else if cur.cab1_ir_long {
+                1
+            } else {
+                0
+            },
             order: cur.chain_order,
             lanes: cur.block_lane,
             split: cur.split,
@@ -7519,6 +7659,16 @@ impl TonexManager {
         // same preset keep what's loaded (a replayed draft's own included).
         if entering_slot {
             self.sync_live_ir_from_preset(slot);
+        }
+        if (2..=7).contains(&st.cab1_ir_mode) {
+            self.live_cab1_ac200_slot = Some(st.cab1_ir_mode - 2);
+            self.live_cab1_ir_long = false;
+        } else if st.cab1_ir_mode == 1 {
+            self.live_cab1_ac200_slot = None;
+            self.live_cab1_ir_long = true;
+        } else if tonex::PedalFw(self.fw_ver).ac200_ir() && (entering_slot || st.blocks[FX_CAB1].model == 0) {
+            self.live_cab1_ac200_slot = None;
+            self.live_cab1_ir_long = false;
         }
         self.chain_order = st.order;
         self.block_lane = st.lanes;
@@ -7650,6 +7800,15 @@ impl TonexManager {
         if let Some(p) = get(tonex::CC_INPUT_PAD) {
             self.input_pad = p >= 64;
         }
+        if let Some(p) = get(tonex_out::PARAM_OUT_PHASE) {
+            let active = self.clamp_slot(self.active_slot) as usize;
+            if !self.is_browsing_other_setlist()
+                && !self.suppress_hw_readback()
+                && self.unsaved_drafts.get(active).is_none_or(Option::is_none)
+            {
+                self.v16_extras.set_out_phase_inv(p >= 64);
+            }
+        }
     }
 
     /// What an output plays for the live preset.
@@ -7712,6 +7871,7 @@ impl TonexManager {
                 }
             }
             tonex_out::PARAM_OUT_LIM_CEIL => self.out_lim_ceil_cc = value.min(127),
+            tonex_out::PARAM_OUT_PHASE => self.v16_extras.set_out_phase_inv(value >= 64),
             CC_COLOR => self.color_idx = value & 7,
             CC_VOL_FOLLOW => self.vol_follow_knob = value >= 64,
             CC_HP_BOOST => self.hp_boost_cc = value.min(127),
@@ -7774,6 +7934,7 @@ impl TonexManager {
             loop_modes: self.looper_modes.unwrap_or_default(),
             autosave: self.autosave.is_some_and(|a| a.enabled),
             knob_lock: self.pedal_lock.is_on(),
+            out_phase_inv: self.v16_extras.out_phase_inv(),
             fx_models: std::array::from_fn(|i| self.fx[i].model),
         }
     }
@@ -7887,6 +8048,7 @@ impl TonexManager {
             Switch::DelayKillDry => (self.effective_delay_kill_dry(), TonexAction::ToggleDelayKillDry),
             Switch::Autosave => (self.autosave?.enabled, TonexAction::ToggleAutosave),
             Switch::KnobLock => (self.pedal_lock.is_on(), TonexAction::ToggleKnobLock),
+            Switch::OutPhase => (self.v16_extras.out_phase_inv(), TonexAction::ToggleOutPhase),
             Switch::LoopReverse(i) => (
                 tonex::loop_mode_on(&self.led_state(), i, tonex::LOOP_MODE_REVERSE)?,
                 TonexAction::ToggleLooperReverse(i),
@@ -8005,6 +8167,12 @@ impl TonexManager {
                 if self.pedal_fw().pedal_lock() {
                     let value = self.pedal_lock.flipped().value();
                     self.apply(TonexIntent::SetCc { cc: tonex::CC_PEDAL_LOCK, value });
+                }
+            }
+            TonexAction::ToggleOutPhase => {
+                if self.pedal_fw().out_phase() {
+                    let value = if self.v16_extras.out_phase_inv() { 0 } else { 127 };
+                    self.apply(TonexIntent::SetCc { cc: tonex_out::PARAM_OUT_PHASE, value });
                 }
             }
             // Which slot is previous / next depends on the footswitch mode, as Stage view steps:
@@ -8411,14 +8579,22 @@ impl TonexManager {
                 let _ = self.upload_file_unit_ex(slot, 1, path2, load);
             }
         }
-        if let Some(ir1) = &p.cab1_ir_path {
+        if let Some(ac) = p.cab1_ac200_slot {
+            if self.pedal_fw().ac200_ir() {
+                if let Some(dev) = self.device.as_mut() {
+                    let _ = dev.assign_ac200_to_slot(slot, Some(ac), silent);
+                }
+            }
+        } else if let Some(ir1) = &p.cab1_ir_path {
             if Path::new(ir1).exists() {
                 let _ = self.upload_ir_file_ex(slot, 0, ir1, silent);
             }
         }
-        if let Some(ir2) = &p.cab2_ir_path {
-            if Path::new(ir2).exists() {
-                let _ = self.upload_ir_file_ex(slot, 1, ir2, silent);
+        if !p.cab1_ir_long && p.cab1_ac200_slot.is_none() {
+            if let Some(ir2) = &p.cab2_ir_path {
+                if Path::new(ir2).exists() {
+                    let _ = self.upload_ir_file_ex(slot, 1, ir2, silent);
+                }
             }
         }
         let out_modes = self.pedal_fw().out_modes();
@@ -8796,6 +8972,7 @@ impl TonexManager {
                     CC_INPUT_TRIM => "Input Trim",
                     CC_HP_BOOST => "HP Boost",
                     CC_VOL_FOLLOW => "Volume follows knob",
+                    tonex_out::PARAM_OUT_PHASE => "Output phase",
                     _ => "Setting",
                 };
                 record(name.into(), Some(format!("cc{cc}")))
@@ -8928,8 +9105,11 @@ impl TonexManager {
             },
             // The dialogs only ask (`PickCaptureFile`…: nothing changes); the file picked changes things.
             TonexIntent::FilePicked(
-                PickedFile::Ir { slot, .. } | PickedFile::ImportPreset { slot, .. },
+                PickedFile::Ir { slot, .. }
+                | PickedFile::ImportPreset { slot, .. }
+                | PickedFile::Ac200Ir { assign_to_slot: Some(slot), .. },
             ) => UndoKind::ForgetIfChanged(Some(*slot)),
+            TonexIntent::AssignAc200Ir { slot, .. } => UndoKind::ForgetIfChanged(Some(*slot)),
             TonexIntent::FilePicked(PickedFile::ImportSetlist(_) | PickedFile::ImportFullBackup(_)) | TonexIntent::RestoreBackup => {
                 UndoKind::ForgetIfChanged(None)
             }
@@ -8973,7 +9153,10 @@ impl TonexManager {
         }
         let h_idx = self.clamp_slot(before.slot) as usize;
         let h = &mut self.undo[h_idx];
-        if before.cab_ir != after.cab_ir || before.cab1_ir_long != after.cab1_ir_long {
+        if before.cab_ir != after.cab_ir
+            || before.cab1_ir_long != after.cab1_ir_long
+            || before.cab1_ac200_slot != after.cab1_ac200_slot
+        {
             // A custom IR went on or off the pedal: earlier steps can't put the old one back.
             *h = UndoHistory::default();
             return;
@@ -9172,7 +9355,11 @@ impl TonexManager {
             return;
         };
         let cur = self.live_snapshot();
-        if step.before.slot != cur.slot || step.before.cab_ir != cur.cab_ir || step.before.cab1_ir_long != cur.cab1_ir_long {
+        if step.before.slot != cur.slot
+            || step.before.cab_ir != cur.cab_ir
+            || step.before.cab1_ir_long != cur.cab1_ir_long
+            || step.before.cab1_ac200_slot != cur.cab1_ac200_slot
+        {
             self.undo[slot] = UndoHistory::default();
             self.status = Some("Undo history cleared: this preset's cab IR changed since".into());
             return;
@@ -9528,10 +9715,11 @@ impl TonexManager {
                 };
                 self.apply_snapshot_to_preset(slot, &snap);
                 if slot == self.active_slot {
-                    let (ir, names, long) = (
+                    let (ir, names, long, ac200) = (
                         self.live_cab_ir.clone(),
                         self.live_cab_ir_name.clone(),
                         self.live_cab1_ir_long,
+                        self.live_cab1_ac200_slot,
                     );
                     if let Some(p) = self.presets_mut().get_mut(idx) {
                         p.cab1_ir_path = ir[0].clone();
@@ -9539,6 +9727,7 @@ impl TonexManager {
                         p.cab2_ir_path = ir[1].clone();
                         p.cab2_ir_name = names[1].clone();
                         p.cab1_ir_long = long;
+                        p.cab1_ac200_slot = ac200;
                     }
                 }
                 self.save_bank();
@@ -9759,8 +9948,8 @@ impl TonexManager {
                     if self.live_device().is_some() {
                         let mut base = self.effective_baseline(slot);
                         let saved = self.preset_snapshot(slot);
-                        (base.nam, base.cab_ir, base.cab_ir_name, base.cab1_ir_long) =
-                            (saved.nam, saved.cab_ir, saved.cab_ir_name, saved.cab1_ir_long);
+                        (base.nam, base.cab_ir, base.cab_ir_name, base.cab1_ir_long, base.cab1_ac200_slot) =
+                            (saved.nam, saved.cab_ir, saved.cab_ir_name, saved.cab1_ir_long, saved.cab1_ac200_slot);
                         let mut kept = false;
                         if let Some(ref draft) = prev_draft {
                             for unit in 0..2u8 {
@@ -9786,8 +9975,30 @@ impl TonexManager {
                                     }
                                 }
                             }
-                            let shortened_cab1 = draft.cab1_ir_long && !base.cab1_ir_long;
+                            let draft_cab1_long = draft.cab1_ir_long || draft.cab1_ac200_slot.is_some();
+                            let base_cab1_long = base.cab1_ir_long || base.cab1_ac200_slot.is_some();
+                            let shortened_cab1 = draft_cab1_long && !base_cab1_long;
+                            if draft.cab1_ac200_slot != base.cab1_ac200_slot {
+                                if let Some(ac) = base.cab1_ac200_slot {
+                                    if !self.refuses_load(slot) {
+                                        if let Some(dev) = self.device.as_mut() {
+                                            let _ = dev.assign_ac200_to_slot(slot, Some(ac), true);
+                                        }
+                                    }
+                                } else if let Some(path) = base.cab_ir[0].as_deref() {
+                                    if Path::new(path).exists() {
+                                        let _ = self.upload_ir_file_with_len(slot, 0, path, base.cab1_ir_long, true);
+                                    }
+                                } else if !self.refuses_load(slot) {
+                                    if let Some(dev) = self.device.as_mut() {
+                                        let _ = dev.clear_ir_unit(slot, 0);
+                                    }
+                                }
+                            }
                             for u in 0..2u8 {
+                                if u == 0 && (base.cab1_ac200_slot.is_some() || draft.cab1_ac200_slot != base.cab1_ac200_slot) {
+                                    continue;
+                                }
                                 let len_changed = (u == 0 && draft.cab1_ir_long != base.cab1_ir_long)
                                     || (u == 1 && shortened_cab1);
                                 if draft.cab_ir[u as usize] != base.cab_ir[u as usize] || len_changed {
@@ -9795,8 +10006,8 @@ impl TonexManager {
                                         if Path::new(path).exists() {
                                             let _ = self.upload_ir_file_with_len(slot, u, path, base.cab1_ir_long, true);
                                         }
-                                    } else if !self.refuses_load(slot) && !(u == 1 && base.cab1_ir_long) {
-                                        // Never clear unit 1 when Cab 1 holds a restored 2048-sample long IR (unit 1 reserves its tail).
+                                    } else if !self.refuses_load(slot) && !(u == 1 && base_cab1_long) {
+                                        // Never clear unit 1 when Cab 1 holds a restored 2048-sample or 200 ms long IR (unit 1 reserves its tail).
                                         if let Some(dev) = self.device.as_mut() {
                                             let _ = dev.clear_ir_unit(slot, u);
                                         }
@@ -9819,24 +10030,49 @@ impl TonexManager {
                     }
                 } else if let Some(mut base) = self.baseline.clone().filter(|b| b.slot == slot) {
                     let saved = self.preset_snapshot(slot);
-                    (base.nam, base.cab_ir, base.cab_ir_name, base.cab1_ir_long) =
-                        (saved.nam, saved.cab_ir, saved.cab_ir_name, saved.cab1_ir_long);
+                    (base.nam, base.cab_ir, base.cab_ir_name, base.cab1_ir_long, base.cab1_ac200_slot) =
+                        (saved.nam, saved.cab_ir, saved.cab_ir_name, saved.cab1_ir_long, saved.cab1_ac200_slot);
                     if self.live_device().is_none() {
                         self.set_from_snapshot(&base);
                         self.status = Some(format!("Reset unsaved changes on slot {}", slot + 1));
                         return;
                     }
                     let prev_ir = self.live_cab_ir.clone();
+                    let prev_ac200 = self.live_cab1_ac200_slot;
+                    let prev_long = self.live_cab1_ir_long;
                     let cur = self.live_snapshot();
                     let kept = self.play_snapshot(&cur, base.clone());
+                    let base_cab1_long = base.cab1_ir_long || base.cab1_ac200_slot.is_some();
+                    if prev_ac200 != base.cab1_ac200_slot {
+                        if let Some(ac) = base.cab1_ac200_slot {
+                            if !self.refuses_load(slot) {
+                                if let Some(dev) = self.device.as_mut() {
+                                    let _ = dev.assign_ac200_to_slot(slot, Some(ac), true);
+                                }
+                            }
+                        } else if let Some(path) = base.cab_ir[0].as_deref() {
+                            if Path::new(path).exists() {
+                                let _ = self.upload_ir_file_with_len(slot, 0, path, base.cab1_ir_long, true);
+                            }
+                        } else if !self.refuses_load(slot) {
+                            if let Some(dev) = self.device.as_mut() {
+                                let _ = dev.clear_ir_unit(slot, 0);
+                            }
+                        }
+                    }
                     // If custom IRs were swapped without saving, restore the saved IRs on the pedal too.
                     for u in 0..2u8 {
-                        if prev_ir[u as usize] != base.cab_ir[u as usize] {
+                        if u == 0 && (base.cab1_ac200_slot.is_some() || prev_ac200 != base.cab1_ac200_slot) {
+                            continue;
+                        }
+                        let len_changed = (u == 0 && prev_long != base.cab1_ir_long)
+                            || (u == 1 && (prev_long || prev_ac200.is_some()) && !base_cab1_long);
+                        if prev_ir[u as usize] != base.cab_ir[u as usize] || len_changed {
                             if let Some(path) = base.cab_ir[u as usize].as_deref() {
                                 if Path::new(path).exists() {
-                                    let _ = self.upload_ir_file_ex(slot, u, path, true);
+                                    let _ = self.upload_ir_file_with_len(slot, u, path, base.cab1_ir_long, true);
                                 }
-                            } else if !self.refuses_load(slot) {
+                            } else if !self.refuses_load(slot) && !(u == 1 && base_cab1_long) {
                                 if let Some(dev) = self.device.as_mut() {
                                     let _ = dev.clear_ir_unit(slot, u);
                                 }
@@ -10008,6 +10244,75 @@ impl TonexManager {
                     .keep_copy()
                     .then(move |path| Intent::Tonex(TonexIntent::FilePicked(PickedFile::Ir { slot, cab_unit, path })));
             }
+            TonexIntent::PickAc200IrFile { ac_slot, assign_to_slot } => {
+                let last_dir = self.ir_history.last_dir.clone();
+                crate::file_requests::open(
+                    "Load 200 ms Acoustic IR",
+                    "Acoustic Impulse Response (.wav)",
+                    &["wav", "WAV"],
+                )
+                .start_dir(last_dir)
+                .keep_copy()
+                .then(move |path| {
+                    Intent::Tonex(TonexIntent::FilePicked(PickedFile::Ac200Ir {
+                        ac_slot,
+                        assign_to_slot,
+                        path,
+                    }))
+                });
+            }
+            TonexIntent::ClearAc200IrSlot { ac_slot } => {
+                let ac = (ac_slot as usize).min(tonex::CAB_AC200_SLOTS - 1) as u8;
+                self.ac200_slots[ac as usize] = None;
+                if self.live_cab1_ac200_slot == Some(ac) {
+                    self.live_cab1_ac200_slot = None;
+                    self.live_cab_ir_name[0].clear();
+                    self.cab1_ir_ready = false;
+                    if self.fx[FX_CAB1].model == 0 {
+                        self.fx[FX_CAB1].model = 1;
+                    }
+                }
+                for sl in &mut self.setlists {
+                    for p in &mut sl.slots {
+                        if p.cab1_ac200_slot == Some(ac) {
+                            p.cab1_ac200_slot = None;
+                            p.cab1_ir_name.clear();
+                            if p.fx[FX_CAB1].model == 0 {
+                                p.fx[FX_CAB1].model = 1;
+                            }
+                        }
+                    }
+                }
+                let clear_snap = |snap: &mut SavedSnapshot| {
+                    if snap.cab1_ac200_slot == Some(ac) {
+                        snap.cab1_ac200_slot = None;
+                        snap.cab_ir_name[0].clear();
+                        if snap.fx[FX_CAB1].model == 0 {
+                            snap.fx[FX_CAB1].model = 1;
+                        }
+                    }
+                };
+                if let Some(b) = self.baseline.as_mut() {
+                    clear_snap(b);
+                }
+                for stored in self.pedal_stored.iter_mut().flatten() {
+                    clear_snap(stored);
+                }
+                for draft in self.unsaved_drafts.iter_mut().flatten() {
+                    clear_snap(draft);
+                }
+                self.save_bank();
+                if let Some(dev) = self.device.as_mut() {
+                    if let Err(e) = dev.clear_ac200_slot(ac) {
+                        self.error = Some(format!("Clear Acoustic IR slot {} failed: {e}", ac + 1));
+                    }
+                } else {
+                    self.status = Some(format!("Cleared 200 ms Acoustic IR Slot {} (offline)", ac + 1));
+                }
+            }
+            TonexIntent::AssignAc200Ir { slot, ac_slot } => {
+                let _ = self.assign_ac200_ir(slot, ac_slot);
+            }
             TonexIntent::IrPromptAnswer(choice) => self.answer_ir_prompt(choice),
             TonexIntent::ClearIr { slot, cab_unit } => {
                 let slot = self.clamp_slot(slot);
@@ -10023,6 +10328,7 @@ impl TonexManager {
                     if unit == 0 {
                         self.cab1_ir_ready = false;
                         self.live_cab1_ir_long = false;
+                        self.live_cab1_ac200_slot = None;
                     } else {
                         self.cab2_ir_ready = false;
                     }
@@ -10035,6 +10341,7 @@ impl TonexManager {
                             p.cab1_ir_path = None;
                             p.cab1_ir_name.clear();
                             p.cab1_ir_long = false;
+                            p.cab1_ac200_slot = None;
                         } else {
                             p.cab2_ir_path = None;
                             p.cab2_ir_name.clear();
@@ -11694,11 +12001,16 @@ impl TonexManager {
             }
             _ => (None, String::new(), String::new(), None, None),
         };
-        let (ir_path, ir_name, cab1_ir_long) = match block {
+        let (ir_path, ir_name, cab1_ir_long, cab1_ac200_slot) = match block {
             // The IR playing, like the mics (the saved one may differ until Save).
-            FX_CAB1 => (self.live_cab_ir[0].clone(), self.live_cab_ir_name[0].clone(), self.live_cab1_ir_long),
-            FX_CAB2 => (self.live_cab_ir[1].clone(), self.live_cab_ir_name[1].clone(), false),
-            _ => (None, String::new(), false),
+            FX_CAB1 => (
+                self.live_cab_ir[0].clone(),
+                self.live_cab_ir_name[0].clone(),
+                self.live_cab1_ir_long,
+                self.live_cab1_ac200_slot,
+            ),
+            FX_CAB2 => (self.live_cab_ir[1].clone(), self.live_cab_ir_name[1].clone(), false, None),
+            _ => (None, String::new(), false, None),
         };
         let label = block_category_title(eff_block).to_string();
         Some(CopiedFxBlock {
@@ -11715,6 +12027,7 @@ impl TonexManager {
             ir_path,
             ir_name,
             cab1_ir_long,
+            cab1_ac200_slot,
             type_mem: self.block_type_mem(block),
         })
     }
@@ -11847,7 +12160,11 @@ impl TonexManager {
             FX_CAB1 | FX_CAB2 => {
                 let dst_unit = if dst_block == FX_CAB1 { 0usize } else { 1usize };
                 let fb = copied.fx;
-                let loading = fb.model == 0
+                let ac200_paste = (dst_unit == 0 && fb.model == 0)
+                    .then_some(copied.cab1_ac200_slot)
+                    .flatten();
+                let loading = ac200_paste.is_none()
+                    && fb.model == 0
                     && copied.ir_path.as_deref().is_some_and(|path| Path::new(path).exists())
                     && live;
                 if live && !loading && dst_block == FX_CAB2 && fb.enabled && self.cab1_long(slot) {
@@ -11857,7 +12174,26 @@ impl TonexManager {
                     });
                     return false;
                 }
-                if loading {
+                if let Some(ac) = ac200_paste {
+                    if live {
+                        if !self.assign_ac200_ir(slot, Some(ac)) {
+                            return false;
+                        }
+                    } else if slot == self.active_slot {
+                        self.live_cab_ir[0] = None;
+                        self.live_cab_ir_name[0] = copied.ir_name.clone();
+                        self.live_cab1_ir_long = false;
+                        self.live_cab1_ac200_slot = Some(ac);
+                        self.fx[FX_CAB2].enabled = false;
+                    } else {
+                        let p = &mut self.presets_mut()[slot as usize];
+                        p.cab1_ir_path = None;
+                        p.cab1_ir_name = copied.ir_name.clone();
+                        p.cab1_ir_long = false;
+                        p.cab1_ac200_slot = Some(ac);
+                        p.fx[FX_CAB2].enabled = false;
+                    }
+                } else if loading {
                     let had_prompt = self.ir_prompt.is_some();
                     // Check and load the IR first so a LongIr/MemoryFull prompt never enables FX_CAB2 prematurely.
                     self.request_ir_load(slot, dst_unit as u8, copied.ir_path.clone().unwrap_or_default());
@@ -11871,14 +12207,17 @@ impl TonexManager {
                         self.live_cab_ir_name[dst_unit] = copied.ir_name.clone();
                         if dst_unit == 0 {
                             self.live_cab1_ir_long = copied.cab1_ir_long;
+                            self.live_cab1_ac200_slot = None;
                             if copied.cab1_ir_long {
                                 self.fx[FX_CAB2].enabled = false;
                             }
                         } else if fb.enabled || copied.ir_path.is_some() {
                             self.live_cab1_ir_long = false;
+                            self.live_cab1_ac200_slot = None;
                         }
                     } else if dst_unit == 1 && fb.enabled {
                         self.live_cab1_ir_long = false;
+                        self.live_cab1_ac200_slot = None;
                     }
                 } else {
                     let p = &mut self.presets_mut()[slot as usize];
@@ -11886,6 +12225,7 @@ impl TonexManager {
                         p.cab1_ir_path = copied.ir_path.clone();
                         p.cab1_ir_name = copied.ir_name.clone();
                         p.cab1_ir_long = copied.cab1_ir_long;
+                        p.cab1_ac200_slot = None;
                         if copied.cab1_ir_long {
                             p.fx[FX_CAB2].enabled = false;
                         }
@@ -11894,6 +12234,7 @@ impl TonexManager {
                         p.cab2_ir_name = copied.ir_name.clone();
                         if fb.enabled || copied.ir_path.is_some() {
                             p.cab1_ir_long = false;
+                            p.cab1_ac200_slot = None;
                         }
                     }
                 }
@@ -12550,6 +12891,10 @@ impl TonexManager {
                 let path_str = path.to_string_lossy().into_owned();
                 self.request_ir_load(slot, cab_unit, path_str);
             }
+            PickedFile::Ac200Ir { ac_slot, assign_to_slot, path } => {
+                let path_str = path.to_string_lossy().into_owned();
+                self.upload_ac200_ir_file(ac_slot, &path_str, assign_to_slot);
+            }
         }
     }
 
@@ -12768,15 +13113,109 @@ impl TonexManager {
     pub fn cpu_estimate(&self) -> pod_midi::tonex_cpu::CpuEstimate {
         let has = |path: &Option<String>| path.as_deref().is_some_and(|s| !s.is_empty());
         let nam = &self.live_nam;
-        pod_midi::tonex_cpu::estimate(&self.fx, [has(&nam[0].path), has(&nam[1].path)], self.cab1_long(self.active_slot))
+        let ac200 = self.cab1_ac200_slot(self.active_slot).is_some();
+        pod_midi::tonex_cpu::estimate_with_cab1(
+            &self.fx,
+            [has(&nam[0].path), has(&nam[1].path)],
+            self.cab1_long_2048(self.active_slot),
+            ac200,
+        )
     }
 
-    pub fn cab1_long(&self, slot: u8) -> bool {
+    pub fn cab1_ac200_slot(&self, slot: u8) -> Option<u8> {
+        let slot = self.clamp_slot(slot) as usize;
+        let is_active = slot == self.active_slot as usize;
+        let cab1_model = if is_active { self.fx[FX_CAB1].model } else { self.presets()[slot].fx[FX_CAB1].model };
+        let ac = if is_active { self.live_cab1_ac200_slot } else { self.presets()[slot].cab1_ac200_slot };
+        if cab1_model == 0 { ac } else { None }
+    }
+
+    fn cab1_long_2048(&self, slot: u8) -> bool {
         let slot = self.clamp_slot(slot) as usize;
         let is_active = slot == self.active_slot as usize;
         let cab1_model = if is_active { self.fx[FX_CAB1].model } else { self.presets()[slot].fx[FX_CAB1].model };
         let long = if is_active { self.live_cab1_ir_long } else { self.presets()[slot].cab1_ir_long };
-        long && cab1_model == 0
+        long && cab1_model == 0 && self.cab1_ac200_slot(slot as u8).is_none()
+    }
+
+    pub fn cab1_long(&self, slot: u8) -> bool {
+        self.cab1_long_2048(slot) || self.cab1_ac200_slot(slot).is_some()
+    }
+
+    fn upload_ac200_ir_file(&mut self, ac_slot: u8, path_str: &str, assign_to_slot: Option<u8>) {
+        let ac = (ac_slot as usize).min(tonex::CAB_AC200_SLOTS - 1) as u8;
+        let (name, pcm, scale) = match tonex::extract_wav_ir_200ms(Path::new(path_str)) {
+            Ok(v) => v,
+            Err(e) => {
+                self.error = Some(format!("200 ms Acoustic IR load failed: {e}"));
+                return;
+            }
+        };
+        self.ir_history.record(path_str);
+        if let Some(dev) = self.device.as_mut() {
+            if let Err(e) = dev.upload_ac200_slot(ac, &name, &pcm, scale) {
+                self.error = Some(format!("200 ms Acoustic IR upload failed: {e}"));
+                return;
+            }
+        }
+        self.ac200_slots[ac as usize] = Some(name.clone());
+        if let Some(slot) = assign_to_slot {
+            let _ = self.assign_ac200_ir(slot, Some(ac));
+        } else if self.device.is_none() {
+            self.status = Some(format!("Loaded \"{name}\" into 200 ms Acoustic IR Slot {} (offline)", ac + 1));
+        }
+    }
+
+    fn assign_ac200_ir(&mut self, slot: u8, ac_slot: Option<u8>) -> bool {
+        let slot = self.clamp_slot(slot);
+        if self.refuses_load(slot) {
+            return false;
+        }
+        if let Some(ac) = ac_slot {
+            if (ac as usize) >= tonex::CAB_AC200_SLOTS || self.ac200_slots[ac as usize].is_none() {
+                self.error = Some(format!("200 ms Acoustic IR Slot {} is empty - load a .wav first.", ac + 1));
+                return false;
+            }
+        }
+        let ac_name = ac_slot
+            .and_then(|ac| self.ac200_slots[ac as usize].clone())
+            .unwrap_or_default();
+        if slot == self.active_slot {
+            self.live_cab1_ac200_slot = ac_slot;
+            self.live_cab1_ir_long = false;
+            if let Some(ac) = ac_slot {
+                self.live_cab_ir[0] = None;
+                self.live_cab_ir_name[0] = ac_name.clone();
+                self.cab1_ir_ready = true;
+                self.fx[FX_CAB1].model = 0;
+                self.fx[FX_CAB1].enabled = true;
+                self.fx[FX_CAB2].enabled = false;
+                self.status = Some(format!("Cab 1 assigned to 200 ms Acoustic IR Slot {} ({ac_name})", ac + 1));
+            } else {
+                self.cab1_ir_ready = false;
+                if self.fx[FX_CAB1].model == 0 {
+                    self.fx[FX_CAB1].model = 1;
+                }
+            }
+        } else if let Some(p) = self.presets_mut().get_mut(slot as usize) {
+            p.cab1_ac200_slot = ac_slot;
+            p.cab1_ir_long = false;
+            if ac_slot.is_some() {
+                p.cab1_ir_path = None;
+                p.cab1_ir_name = ac_name;
+                p.fx[FX_CAB1].model = 0;
+                p.fx[FX_CAB1].enabled = true;
+                p.fx[FX_CAB2].enabled = false;
+            }
+            self.save_bank();
+        }
+        if let Some(dev) = self.device.as_mut() {
+            if let Err(e) = dev.assign_ac200_to_slot(slot, ac_slot, false) {
+                self.error = Some(format!("Assign 200 ms Acoustic IR failed: {e}"));
+                return false;
+            }
+        }
+        true
     }
 
     fn cab2_enabled(&self, slot: u8) -> bool {
@@ -12831,17 +13270,22 @@ impl TonexManager {
                 }
             }
             (IrPrompt::MemoryFull { slot, then }, IrPromptChoice::ShortenCab1) => {
-                // Re-load Cab 1's live IR at 1024 samples (with its fade-out), which frees Cab 2's memory.
-                let Some(path1) = self.file_in(slot as usize, 0, true).map(str::to_string) else {
-                    self.error = Some("Cannot shorten Cab 1 IR: no Cab 1 IR file is loaded.".into());
-                    return;
-                };
-                let Some(ir1) = read(self, &path1) else {
-                    return;
-                };
-                let ok = self.load_ir(slot, 0, &path1, &ir1, false, false);
-                if !ok && self.device.is_some() {
-                    return;
+                if self.cab1_ac200_slot(slot).is_some() {
+                    // Cab 1 holds a 200 ms Acoustic IR slot: unassign it from Cab 1 so Cab 2's memory is free.
+                    self.apply(TonexIntent::ClearIr { slot, cab_unit: 0 });
+                } else {
+                    // Re-load Cab 1's live IR at 1024 samples (with its fade-out), which frees Cab 2's memory.
+                    let Some(path1) = self.file_in(slot as usize, 0, true).map(str::to_string) else {
+                        self.error = Some("Cannot shorten Cab 1 IR: no Cab 1 IR file is loaded.".into());
+                        return;
+                    };
+                    let Some(ir1) = read(self, &path1) else {
+                        return;
+                    };
+                    let ok = self.load_ir(slot, 0, &path1, &ir1, false, false);
+                    if !ok && self.device.is_some() {
+                        return;
+                    }
                 }
                 match then {
                     Cab2Action::LoadIr(path) => {
@@ -12909,6 +13353,7 @@ impl TonexManager {
                 self.live_cab_ir_name[unit as usize] = name.clone();
                 if unit == 0 {
                     self.live_cab1_ir_long = long;
+                    self.live_cab1_ac200_slot = None;
                 } else {
                     self.live_cab1_ir_long = false;
                 }
@@ -12926,6 +13371,7 @@ impl TonexManager {
                     p.cab1_ir_path = Some(path_str.to_string());
                     p.cab1_ir_name = name.clone();
                     p.cab1_ir_long = long;
+                    p.cab1_ac200_slot = None;
                 } else {
                     p.cab2_ir_path = Some(path_str.to_string());
                     p.cab2_ir_name = name.clone();
@@ -13872,6 +14318,7 @@ mod preset_data_tests {
             nam2_ready: false,
             cab1_ir_ready: false,
             cab2_ir_ready: false,
+            cab1_ir_mode: 0,
             order: DEFAULT_CHAIN_ORDER,
             lanes: default_block_lanes(),
             split: TonexSplitCfg::default(),
@@ -13956,6 +14403,7 @@ mod preset_data_tests {
             nam2_ready: false,
             cab1_ir_ready: false,
             cab2_ir_ready: false,
+            cab1_ir_mode: 0,
             order: t.chain_order,
             lanes: t.block_lane,
             split: t.split,
@@ -14138,6 +14586,7 @@ mod preset_data_tests {
             nam2_ready: false,
             cab1_ir_ready: false,
             cab2_ir_ready: false,
+            cab1_ir_mode: 0,
             order: base0.chain_order,
             lanes: base0.block_lane,
             split: base0.split,
@@ -15006,6 +15455,7 @@ mod undo_tests {
                 nam2_ready: false,
                 cab1_ir_ready: false,
                 cab2_ir_ready: false,
+                cab1_ir_mode: 0,
                 order: p0.chain_order,
                 lanes: p0.block_lane,
                 split: p0.split,
@@ -15194,6 +15644,7 @@ mod undo_tests {
             nam2_ready: false,
             cab1_ir_ready: false,
             cab2_ir_ready: false,
+            cab1_ir_mode: 0,
             order: m.chain_order,
             lanes: m.block_lane,
             split: m.split,
@@ -15667,6 +16118,7 @@ mod undo_tests {
             nam2_ready: false,
             cab1_ir_ready: false,
             cab2_ir_ready: false,
+            cab1_ir_mode: 0,
             order: DEFAULT_CHAIN_ORDER,
             lanes: default_block_lanes(),
             split: TonexSplitCfg::default(),
@@ -16207,6 +16659,7 @@ mod undo_tests {
             nam2_ready: false,
             cab1_ir_ready: false,
             cab2_ir_ready: false,
+            cab1_ir_mode: 0,
             order: p2.chain_order,
             lanes: p2.block_lane,
             split: p2.split,
@@ -18453,6 +18906,7 @@ mod undo_tests {
             nam2_ready: false,
             cab1_ir_ready: false,
             cab2_ir_ready: false,
+            cab1_ir_mode: 0,
             order: DEFAULT_CHAIN_ORDER,
             lanes: default_block_lanes(),
             split: TonexSplitCfg::default(),
@@ -19038,6 +19492,7 @@ mod undo_tests {
             nam2_ready: false,
             cab1_ir_ready: false,
             cab2_ir_ready: false,
+            cab1_ir_mode: 0,
             order: conn_old.chain_order,
             lanes: conn_old.block_lane,
             split: conn_old.split,
@@ -19079,5 +19534,61 @@ mod undo_tests {
             !sent19.lock().unwrap().contains(&reset_msg),
             "FW >= 1.4.19 already clears fx_out_vol in dsp_set_fx_model"
         );
+    }
+
+    #[test]
+    fn output_phase_invert_and_ac200_slot_lifecycle() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.fw_ver = Some((1, 4, 37));
+        let slot = mgr.active_slot;
+        mgr.baseline = Some(mgr.live_snapshot());
+
+        // 1. Output phase invert toggles via PARAM_OUT_PHASE, dirties preset, and persists on Save.
+        assert!(!mgr.v16_extras.out_phase_inv());
+        mgr.apply(TonexIntent::SetCc { cc: tonex_out::PARAM_OUT_PHASE, value: 127 });
+        assert!(mgr.v16_extras.out_phase_inv());
+        assert!(mgr.has_unsaved_changes());
+        assert!(mgr.led_state().out_phase_inv);
+        mgr.apply(TonexIntent::SaveSlot(slot));
+        assert!(mgr.presets()[slot as usize].v16_extras.out_phase_inv());
+
+        // 2. MIDI ToggleOutPhase action flips phase invert back to normal.
+        mgr.apply_midi_action(pod_midi::router::TonexAction::ToggleOutPhase);
+        assert!(!mgr.v16_extras.out_phase_inv());
+        assert!(!mgr.led_state().out_phase_inv);
+
+        // 3. Assign 200 ms Acoustic IR slot 2 -> disables Cab 2, marks Cab 1 long & AC200, updates CPU.
+        mgr.ac200_slots[2] = Some("Martin D-28".into());
+        mgr.fx[FX_CAB2].enabled = true;
+        mgr.apply(TonexIntent::AssignAc200Ir { slot, ac_slot: Some(2) });
+        assert_eq!(mgr.cab1_ac200_slot(slot), Some(2));
+        assert!(mgr.cab1_long(slot));
+        assert!(!mgr.fx[FX_CAB2].enabled);
+        assert_eq!(mgr.fx[FX_CAB1].model, 0);
+        assert!(mgr.fx[FX_CAB1].enabled);
+
+        // 4. Copy/paste Cab 1 preserves cab1_ac200_slot.
+        mgr.apply(TonexIntent::CopyFxBlock(FX_CAB1));
+        assert_eq!(mgr.copied_fx.as_ref().and_then(|c| c.cab1_ac200_slot), Some(2));
+        mgr.live_cab1_ac200_slot = None;
+        mgr.apply(TonexIntent::PasteFxBlock(FX_CAB1));
+        assert_eq!(mgr.live_cab1_ac200_slot, Some(2));
+
+        // 5. Enabling Cab 2 while AC200 is active triggers MemoryFull prompt; ShortenCab1 clears AC200 & enables Cab 2.
+        mgr.apply(TonexIntent::SetFxEnable { block: FX_CAB2, enabled: true });
+        assert!(matches!(mgr.ir_prompt, Some(IrPrompt::MemoryFull { .. })));
+        mgr.apply(TonexIntent::IrPromptAnswer(IrPromptChoice::ShortenCab1));
+        assert_eq!(mgr.live_cab1_ac200_slot, None);
+        assert!(mgr.fx[FX_CAB2].enabled);
+
+        // 6. Save preset with AC200 slot 4, switch away and back -> RevertSlot restores AC200 slot 4.
+        mgr.ac200_slots[4] = Some("Gibson J-45".into());
+        mgr.apply(TonexIntent::AssignAc200Ir { slot, ac_slot: Some(4) });
+        mgr.apply(TonexIntent::SaveSlot(slot));
+        assert_eq!(mgr.presets()[slot as usize].cab1_ac200_slot, Some(4));
+        mgr.baseline = Some(mgr.preset_snapshot(slot));
+        mgr.live_cab1_ac200_slot = None;
+        mgr.apply(TonexIntent::RevertSlot(slot));
+        assert_eq!(mgr.live_cab1_ac200_slot, Some(4));
     }
 }

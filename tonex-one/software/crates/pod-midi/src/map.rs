@@ -161,6 +161,8 @@ pub enum Target {
     TonexAutosave,
     /// The pedal's knob lock (Pedal Lock) on/off: the 4 knobs do nothing (Firmware v1.3.74+).
     TonexKnobLock,
+    /// Per-preset OUTPUT block 180 deg phase invert on/off (anti-feedback, Firmware v1.4.37+).
+    TonexOutPhase,
     /// Switch `block` to the type `model` (its model byte), with that type's own settings in the
     /// preset; on/off stays as it was (firmware v1.3.55+, pedal MIDI map action 25).
     TonexSetBlockType { block: usize, model: u8 },
@@ -210,6 +212,7 @@ impl Target {
                 | Target::TonexDelayKillDry
                 | Target::TonexAutosave
                 | Target::TonexKnobLock
+                | Target::TonexOutPhase
                 | Target::TonexLoopReverse { .. }
                 | Target::TonexLoopHalf { .. }
         )
@@ -249,6 +252,7 @@ impl Target {
                 | Target::TonexLoopHalf { .. }
                 | Target::TonexAutosave
                 | Target::TonexKnobLock
+                | Target::TonexOutPhase
                 | Target::TonexSetBlockType { .. }
                 | Target::TonexPreviousPreset
                 | Target::TonexNextPreset
@@ -351,6 +355,7 @@ impl Target {
             Target::TonexLoopHalf { index } => format!("ToneX looper: loop {} half speed on/off", index + 1),
             Target::TonexAutosave => "ToneX auto-save on/off".into(),
             Target::TonexKnobLock => "ToneX knob lock on/off".into(),
+            Target::TonexOutPhase => "ToneX output phase 180° on/off".into(),
             Target::TonexSetBlockType { block, model } => {
                 format!("ToneX {} slot → {}", block_name(*block), crate::tonex_models::type_name(*block, *model))
             }

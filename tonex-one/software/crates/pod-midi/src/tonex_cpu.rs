@@ -23,6 +23,8 @@ pub const NAM_CAPTURE: f32 = 30.9;
 pub const CAB: f32 = 6.0;
 /// A 2048-sample IR: twice the partitions, the same FFTs (scaled 1.75x from the 1024 cost).
 pub const CAB_LONG: f32 = 10.5;
+/// A 200 ms (9600-sample) Acoustic IR: 40-partition DTCM head + evenly-sliced SDRAM 2048-pt tail.
+pub const CAB_AC200: f32 = 12.5;
 /// A Twin Echo: two lines, twice the reads of a Modulated Delay. Measured on the pedal (a 4-Tap: 5.0).
 const TWIN_ECHO: f32 = 6.0;
 /// Delay, Reverb and Pitch each have memory for two blocks; a third one doesn't run.
@@ -86,6 +88,17 @@ impl CpuEstimate {
 /// What the pedal would read for this chain. `nam_capture[i]`: NAM 1 / NAM 2 holds a capture (a NAM
 /// block on capture with none loaded costs nothing). `cab1_long`: Cab 1 plays a 2048-sample IR.
 pub fn estimate(fx: &[TonexFxBlock; FX_NUM_BLOCKS], nam_capture: [bool; 2], cab1_long: bool) -> CpuEstimate {
+    estimate_with_cab1(fx, nam_capture, cab1_long, false)
+}
+
+/// Like [`estimate`], distinguishing a 200 ms (9600-sample) Acoustic IR on Cab 1 (`cab1_ac200`).
+pub fn estimate_with_cab1(
+    fx: &[TonexFxBlock; FX_NUM_BLOCKS],
+    nam_capture: [bool; 2],
+    cab1_long: bool,
+    cab1_ac200: bool,
+) -> CpuEstimate {
+    let cab1_takes_cab2 = cab1_long || cab1_ac200;
     let mut parts = Vec::new();
     let mut cat_used = [0usize; 5]; // delay, reverb, pitch, mod, rotary
     for (blk, b) in fx.iter().enumerate() {
@@ -103,8 +116,8 @@ pub fn estimate(fx: &[TonexFxBlock; FX_NUM_BLOCKS], nam_capture: [bool; 2], cab1
                     0.0
                 }
             }
-            FX_CAB1 => if cab1_long { CAB_LONG } else { CAB },
-            FX_CAB2 => if cab1_long { 0.0 } else { CAB }, // a long Cab 1 IR takes Cab 2's memory
+            FX_CAB1 => if cab1_ac200 { CAB_AC200 } else if cab1_long { CAB_LONG } else { CAB },
+            FX_CAB2 => if cab1_takes_cab2 { 0.0 } else { CAB }, // a long/200ms Cab 1 IR takes Cab 2's memory
             _ => {
                 let sub = fx_sub_model(blk, b.model);
                 let kind = match eff {

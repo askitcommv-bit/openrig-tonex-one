@@ -1101,6 +1101,7 @@ pub fn default_fx_state(slot: u8) -> TonexFxState {
         nam2_ready: false,
         cab1_ir_ready: false,
         cab2_ir_ready: false,
+        cab1_ir_mode: 0,
         order: pod_midi::tonex::DEFAULT_CHAIN_ORDER,
         lanes: pod_midi::tonex::default_block_lanes(),
         split: TonexSplitCfg::default(),

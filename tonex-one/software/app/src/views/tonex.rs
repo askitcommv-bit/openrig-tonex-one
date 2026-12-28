@@ -467,18 +467,26 @@ pub fn show_ir_prompt(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<I
                     button(ui, "Load it shortened into Cab 2", IrPromptChoice::LoadShort, false);
                 }
             }
-            IrPrompt::MemoryFull { then, .. } => {
+            IrPrompt::MemoryFull { slot, then } => {
                 ui.heading("IR memory full");
                 ui.add_space(6.0);
                 let what = match then {
                     Cab2Action::LoadIr(path) => format!("load \"{}\" into Cab 2", file_name(path)),
                     Cab2Action::Enable => "switch Cab 2 on".to_string(),
                 };
-                ui.label(format!(
-                    "Cab 1 plays a 2048-sample IR, which uses Cab 2's memory. To {what}, Cab 1's IR has to be shortened to 1024 samples."
-                ));
-                ui.add_space(10.0);
-                button(ui, "Shorten Cab 1's IR and continue", IrPromptChoice::ShortenCab1, true);
+                if tonex.cab1_ac200_slot(*slot).is_some() {
+                    ui.label(format!(
+                        "Cab 1 plays a 200 ms Acoustic IR slot, which uses Cab 2's memory. To {what}, Cab 1's 200 ms IR assignment has to be cleared (the slot itself stays saved in hardware)."
+                    ));
+                    ui.add_space(10.0);
+                    button(ui, "Clear Cab 1's 200 ms IR and continue", IrPromptChoice::ShortenCab1, true);
+                } else {
+                    ui.label(format!(
+                        "Cab 1 plays a 2048-sample IR, which uses Cab 2's memory. To {what}, Cab 1's IR has to be shortened to 1024 samples."
+                    ));
+                    ui.add_space(10.0);
+                    button(ui, "Shorten Cab 1's IR and continue", IrPromptChoice::ShortenCab1, true);
+                }
             }
         }
         button(ui, "Cancel", IrPromptChoice::Cancel, false);
@@ -4954,6 +4962,39 @@ fn output_inspector_card(
                                     .color(theme::WARN),
                             );
                         }
+
+                        ui.add_space(6.0);
+                        let phase_supported = tonex.pedal_fw().out_phase();
+                        ui.add_enabled_ui(phase_supported, |ui| {
+                            let inv = tonex.v16_extras.out_phase_inv();
+                            adaptive::row(ui, |ui| {
+                                left_label(ui, 128.0, RichText::new("Output Phase").size(12.0));
+                                let norm_r = openrig_core::widgets::choice_chip(ui, !inv, "Normal (0°)", theme::CYAN)
+                                    .on_hover_text("Normal output polarity (0 deg, per-preset)");
+                                let inv_r = openrig_core::widgets::choice_chip(ui, inv, "Invert 180°", theme::WARN)
+                                    .on_hover_text("Clickless 180 deg output polarity flip to kill acoustic feedback on stage (per-preset, right-click to map MIDI/Key)");
+                                midi_menu::attach(&norm_r, Target::TonexOutPhase, midi, out);
+                                midi_menu::attach(&inv_r, Target::TonexOutPhase, midi, out);
+                                if (norm_r.clicked() && inv) || (inv_r.clicked() && !inv) {
+                                    out.push(Intent::Tonex(TonexIntent::SetCc {
+                                        cc: tonex_out::PARAM_OUT_PHASE,
+                                        value: if inv { 0 } else { 127 },
+                                    }));
+                                }
+                                ui.label(
+                                    RichText::new("Per-preset · anti-feedback")
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                            });
+                        });
+                        if !phase_supported {
+                            ui.label(
+                                RichText::new("Needs pedal firmware v1.4.37 for OUTPUT Phase Invert.")
+                                    .size(11.0)
+                                    .color(theme::WARN),
+                            );
+                        }
                     });
             };
             let show_alt_col = |ui: &mut egui::Ui, out: &mut Vec<Intent>| {
@@ -6748,7 +6789,9 @@ fn block_inspector_card(
                     });
                     ui.horizontal_wrapped(|ui| {
                         let has_ir = if unit == 0 {
-                            tonex.cab1_ir_ready || tonex.live_cab_ir[0].is_some()
+                            tonex.cab1_ir_ready
+                                || tonex.live_cab_ir[0].is_some()
+                                || tonex.live_cab1_ac200_slot.is_some()
                         } else {
                             tonex.cab2_ir_ready || tonex.live_cab_ir[1].is_some()
                         };
@@ -6764,13 +6807,130 @@ fn block_inspector_card(
                         if has_ir && ui.button("Clear IR").clicked() {
                             out.push(Intent::Tonex(TonexIntent::ClearIr { slot, cab_unit: unit as u8 }));
                         }
-                        if tonex.cab1_long(slot) {
+                        if let Some(ac_slot) = tonex.cab1_ac200_slot(slot) {
+                            let note = if unit == 0 {
+                                format!("200 ms Acoustic IR (Slot {}) · Cab 2 off", ac_slot + 1)
+                            } else {
+                                format!("Off: Cab 1 plays 200 ms Acoustic IR (Slot {})", ac_slot + 1)
+                            };
+                            ui.label(RichText::new(note).size(11.0).color(theme::CYAN)).on_hover_text(
+                                "A 200 ms (9600-sample) Acoustic IR runs on Cab 1 and uses Cab 2's head memory. Load a 1024-sample IR or a built-in cab in Cab 1 to use Cab 2 again.",
+                            );
+                        } else if tonex.cab1_long(slot) {
                             let note = if unit == 0 { "2048-sample IR · Cab 2 off" } else { "Off: Cab 1 plays a 2048-sample IR" };
                             ui.label(RichText::new(note).size(11.0).color(theme::CYAN)).on_hover_text(
                                 "A long IR runs on Cab 1 and uses Cab 2's memory. Load a 1024-sample IR or a built-in cab in Cab 1 to use Cab 2 again.",
                             );
                         }
                     });
+                    if unit == 0 {
+                        let ac_supported = tonex.pedal_fw().ac200_ir();
+                        ui.add_space(4.0);
+                        egui::Frame::group(ui.style())
+                            .fill(theme::PANEL)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("200 ms Acoustic IR Slots (1-6)")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(theme::CYAN),
+                                    );
+                                    ui.label(
+                                        RichText::new("9600 samples @ 48 kHz · stored in pedal flash")
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                let active_ac = tonex.cab1_ac200_slot(slot);
+                                let avail_w = ui.available_width();
+                                let cols = if avail_w < 380.0 {
+                                    1
+                                } else if avail_w < 560.0 {
+                                    2
+                                } else {
+                                    3
+                                };
+                                let max_chars = if cols == 1 { 18 } else { 13 };
+                                ui.add_enabled_ui(ac_supported, |ui| {
+                                    egui::Grid::new(("ac200_slots_grid", slot, cols))
+                                        .num_columns(cols)
+                                        .spacing(vec2(6.0, 4.0))
+                                        .show(ui, |ui| {
+                                            for i in 0..pod_midi::tonex::CAB_AC200_SLOTS {
+                                                let ac_u8 = i as u8;
+                                                let selected = active_ac == Some(ac_u8);
+                                                let nm = tonex.ac200_slots[i].as_deref();
+                                                let lbl = match nm {
+                                                    Some(n) => {
+                                                        let short: String = n.chars().take(max_chars).collect();
+                                                        if n.chars().count() > max_chars {
+                                                            format!("{}: {short}…", i + 1)
+                                                        } else {
+                                                            format!("{}: {n}", i + 1)
+                                                        }
+                                                    }
+                                                    None => format!("{}: Empty", i + 1),
+                                                };
+                                                let hover = match nm {
+                                                    Some(n) => format!(
+                                                        "{n}\nClick to use this 200 ms Acoustic IR on Cab 1 (turns Cab 2 off)"
+                                                    ),
+                                                    None => "Empty slot - click Load to upload a 200 ms .wav IR into this hardware slot".to_string(),
+                                                };
+                                                ui.horizontal(|ui| {
+                                                    let chip = openrig_core::widgets::choice_chip(
+                                                        ui,
+                                                        selected,
+                                                        &lbl,
+                                                        theme::CYAN,
+                                                    )
+                                                    .on_hover_text(hover);
+                                                    if chip.clicked() && !selected && nm.is_some() {
+                                                        out.push(Intent::Tonex(TonexIntent::AssignAc200Ir {
+                                                            slot,
+                                                            ac_slot: Some(ac_u8),
+                                                        }));
+                                                    }
+                                                    if ui
+                                                        .small_button("Load…")
+                                                        .on_hover_text("Load a .wav IR at full 200 ms (9600 samples) into this slot and assign to Cab 1")
+                                                        .clicked()
+                                                    {
+                                                        out.push(Intent::Tonex(TonexIntent::PickAc200IrFile {
+                                                            ac_slot: ac_u8,
+                                                            assign_to_slot: Some(slot),
+                                                        }));
+                                                    }
+                                                    if nm.is_some()
+                                                        && ui
+                                                            .small_button("×")
+                                                            .on_hover_text("Clear this 200 ms Acoustic IR slot from pedal flash")
+                                                            .clicked()
+                                                    {
+                                                        out.push(Intent::Tonex(TonexIntent::ClearAc200IrSlot {
+                                                            ac_slot: ac_u8,
+                                                        }));
+                                                    }
+                                                });
+                                                if (i + 1) % cols == 0 {
+                                                    ui.end_row();
+                                                }
+                                            }
+                                        });
+                                });
+                                if !ac_supported {
+                                    ui.label(
+                                        RichText::new("Needs pedal firmware v1.4.37 for 200 ms Acoustic IR slots.")
+                                            .size(10.5)
+                                            .color(theme::WARN),
+                                    );
+                                }
+                            });
+                    }
                     if fb.model == 0 {
                         if let Some(p) = ir_path {
                             let smp_lbl = if is_c1 && tonex.cab1_long(slot) {
@@ -6784,11 +6944,12 @@ fn block_inspector_card(
                             let mut mic_cfg = tonex.cab_mics[0];
                             let prev_mic = mic_cfg;
                             if tonex.cab1_long(slot) {
-                                ui.label(
-                                    RichText::new("Dual 1024-sample IR Mix is unavailable while a 2048-sample long IR is loaded.")
-                                        .size(10.5)
-                                        .color(theme::MUTED),
-                                );
+                                let msg = if tonex.cab1_ac200_slot(slot).is_some() {
+                                    "Dual 1024-sample IR Mix is unavailable while a 200 ms Acoustic IR is loaded."
+                                } else {
+                                    "Dual 1024-sample IR Mix is unavailable while a 2048-sample long IR is loaded."
+                                };
+                                ui.label(RichText::new(msg).size(10.5).color(theme::MUTED));
                             } else {
                                 ui.add_space(4.0);
                                 let mut dual_on = mic_cfg.dual_ir_mix();

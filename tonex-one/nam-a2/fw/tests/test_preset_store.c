@@ -1036,6 +1036,52 @@ static void test_save_slot_preserves_dirty_unflushed_slot_assets(void) {
     CHECK(ps_bit_get(h->ir_valid_bits, 52) == 1, "dirty unflushed slot B committed ir 52 NOT pruned");
 }
 
+static void test_ac200_flash_persistence_and_gc(void) {
+    sim_reset_flash();
+    preset_store_set_ops(&k_sim_ops);
+    CHECK(preset_store_init() == 1, "ac200 init");
+
+    /* Fill two 200 ms Acoustic IR slots and save them to disjoint QSPI flash 0x00440000+. */
+    for (int s = 0; s < (int)CAB_AC200_SLOTS; s++) {
+        if (s != 0 && s != 5) continue;
+        cab_ac200_slot_t *a = preset_store_ac200(s);
+        CHECK(a != NULL, "ac200 slot ptr non-null");
+        a->valid = CAB_AC200_MAGIC;
+        a->scale = 0.00025f * (float)(s + 1);
+        snprintf(a->name, sizeof(a->name), "MartinD28_%d", s);
+        for (uint32_t i = 0u; i < CAB_AC200_SAMPLES; i++) {
+            a->pcm[i] = (int16_t)(((i * 13u + (uint32_t)s * 97u) & 0x3FFFu) - 8192);
+        }
+        CHECK(preset_store_ac200_save(s) == 1, "ac200 save ok");
+    }
+    CHECK(g_legacy_writes == 0u, "ac200 never writes legacy QSPI");
+
+    /* Assign slot 5 (0xE5) to preset 10, commit v2 store, run GC -> no OOB and slot stays intact. */
+    uint32_t draft[PS_MASK_WORDS] = { 0 };
+    fill_slot(10, "Acoustic", DSP_CAP_NONE, DSP_CAP_NONE, cab_ir_ac200_slot_to_idx(5u), CAB_IR_NONE, 0.5f);
+    CHECK(preset_store_save_slot(10, draft) == 1, "save preset referencing AC200 slot 5");
+    CHECK(preset_store_gc() == 0, "GC ignores 0xE0..0xE5 sentinels safely");
+
+    /* Reload from simulated flash and verify CRC + exact payload round-trip. */
+    CHECK(preset_store_init() == 1, "ac200 re-init");
+    CHECK(preset_store_load_or_migrate(0, 0) == PRESET_LOAD_V2, "reload v2 + ac200");
+    CHECK(preset_store_ac200_valid(0) == 1, "ac200 slot 0 restored");
+    CHECK(preset_store_ac200_valid(1) == 0, "ac200 empty slot 1 stays empty");
+    CHECK(preset_store_ac200_valid(5) == 1, "ac200 slot 5 restored");
+    CHECK(strcmp(preset_store_ac200(5)->name, "MartinD28_5") == 0, "ac200 slot 5 name matches");
+    CHECK(preset_store_ac200(5)->pcm[9599] == (int16_t)(((9599u * 13u + 5u * 97u) & 0x3FFFu) - 8192),
+          "ac200 slot 5 last sample matches");
+    CHECK(preset_store_slot(10)->base.cab1_ir_idx == cab_ir_ac200_slot_to_idx(5u),
+          "preset 10 preserves AC200 slot 5 linkage");
+
+    /* Corrupt a byte inside slot 0 on flash -> CRC rejects it cleanly without affecting slot 5. */
+    g_flash[PRESET_V2_AC200_OFF + 123u] ^= 0x5Au;
+    CHECK(preset_store_init() == 1, "ac200 corrupt re-init");
+    CHECK(preset_store_load_or_migrate(0, 0) == PRESET_LOAD_V2, "reload after corrupt");
+    CHECK(preset_store_ac200_valid(0) == 0, "corrupt ac200 slot 0 rejected by CRC");
+    CHECK(preset_store_ac200_valid(5) == 1, "intact ac200 slot 5 unaffected");
+}
+
 int main(void) {
     test_crud_150_slots();
     test_refcount_and_gc();
@@ -1056,6 +1102,7 @@ int main(void) {
     test_journal_failed_hdr_retry_and_ro_boot_replay();
     test_read_committed_slot_uses_opj2_journal();
     test_save_slot_preserves_dirty_unflushed_slot_assets();
+    test_ac200_flash_persistence_and_gc();
     if (g_fails) {
         fprintf(stderr, "FAILED: %d check(s)\n", g_fails);
         return 1;

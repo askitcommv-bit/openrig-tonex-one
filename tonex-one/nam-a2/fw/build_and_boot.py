@@ -108,6 +108,7 @@ SOURCES = [
     ("env_trig.c", os.path.join(SCRIPT_DIR, "env_trig.c"), ["-Os", "-mlong-calls", "-ffast-math"]),
     ("dyneq.c",   os.path.join(SCRIPT_DIR, "dyneq.c"),   ["-O2", "-ffast-math"]),
     ("cab_ir.c",  os.path.join(SCRIPT_DIR, "cab_ir.c"),  ["-O3", "-ffast-math"]),
+    ("cab_ir_ac200.c", os.path.join(SCRIPT_DIR, "cab_ir_ac200.c"), ["-Os", "-mlong-calls", "-ffast-math"]),  # 200 ms Acoustic IR tail (SDRAM .coldtext)
     ("tuner.c",   os.path.join(SCRIPT_DIR, "tuner.c"),   ["-O3", "-ffast-math"]),
     ("spectrum.c", os.path.join(SCRIPT_DIR, "spectrum.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # EQ graph spectrum (ITCM via the cold blob)
     ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-Os", "-ffast-math"]),
@@ -353,6 +354,7 @@ PURE_COLD_OBJS = (
     "preset_store.o",
     "fx_v16.o",
     "fx_ringmod.o",
+    "cab_ir_ac200.o",
     "bt_cybt.o",
 )
 BASELINE_LEAK_OBJS = ("main.o",)

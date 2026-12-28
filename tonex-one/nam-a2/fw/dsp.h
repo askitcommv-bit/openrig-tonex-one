@@ -298,6 +298,10 @@ COLD_TEXT int  dsp_load_ir_unit_ex(int slot, int cab_unit, const int16_t pcm[CAB
  * CAB 2 IR entry and CAB 2 passes audio through (switched off unless `silent`). */
 COLD_TEXT int  dsp_load_ir_long_ex(int slot, const int16_t pcm[CAB_LONG_SAMPLES], float scale, const char *name, int silent);
 COLD_TEXT void dsp_clear_ir_unit(int slot, int cab_unit);
+/* 6 persistent 200 ms (9,600-sample) Acoustic IR slots (v1.4.37): store, clear, and assign to CAB 1. */
+COLD_TEXT int  dsp_store_ac200_slot(int ac_slot, const int16_t pcm[CAB_AC200_SAMPLES], float scale, const char *name, int *saved_out);
+COLD_TEXT int  dsp_clear_ac200_slot(int ac_slot, int *saved_out);
+COLD_TEXT int  dsp_assign_ac200_to_slot(int slot, int ac_slot, int silent);
 
 /* Switch active preset slot (loads NAM1 + optional NAM2 + custom IRs into DTCM & restores FX chain) */
 COLD_TEXT int  dsp_select_slot(int slot);

@@ -97,7 +97,7 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_PAGE_MAX        16u           /* max presets per PRESETS_PAGE (0x0F) response */
 #define PROTO_BLOCKS          FX_NUM_BLOCKS /* block id = the firmware's FX_* index */
 #define PROTO_PARAM_FIRST     14u           /* PARAM_GAIN (param_sysex.h) */
-#define PROTO_PARAM_COUNT     33u           /* 14..46 (v1.4.6: +Knob Pickup, +Input Pad; v1.3.70: +Pedal Lock) */
+#define PROTO_PARAM_COUNT     34u           /* 14..47 (v1.4.37: +Out Phase; v1.4.6: +Knob Pickup, +Input Pad) */
 #define PROTO_NAME_MAX        19u           /* preset_slot_t.name[20] */
 #define PROTO_STREAM_TIMEOUT  500u          /* 100 Hz ticks: subscriptions end after 5 s of silence */
 

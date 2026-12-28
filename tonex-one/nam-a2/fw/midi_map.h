@@ -52,8 +52,9 @@ enum {
                                   * stays (ptype.h, v1.3.55); the low arg1 bits are BY_VALUE / press as for every action */
     MM_ACT_TOGGLE_KNOB_LOCK = 26, /* the knob lock (Pedal Lock, PARAM_PEDAL_LOCK) on / off (v1.3.74) */
     MM_ACT_BEAT_ONE         = 27, /* v1.4.7 (#141): reset exact beat clock to Beat One */
-    MM_ACT_SET_FX_EXTRA     = 28  /* arg0 = block, arg1 = a setting besides its type's four knobs (MM_EX_*;
+    MM_ACT_SET_FX_EXTRA     = 28, /* arg0 = block, arg1 = a setting besides its type's four knobs (MM_EX_*;
                                    * continuous CC!, v1.4.15, #158) */
+    MM_ACT_TOGGLE_OUT_PHASE = 29  /* v1.4.37: flip OUTPUT block 180 deg phase invert on/off */
 };
 /* MM_ACT_SET_FX_EXTRA's settings. type_table.h says which types have which, and what 0..127 makes of them. */
 enum {

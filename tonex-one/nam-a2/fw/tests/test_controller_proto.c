@@ -192,12 +192,12 @@ static void params_bytes(void) {
     for (int k = 0; k < (int)PROTO_PARAM_COUNT; k++) v[k] = (uint8_t)(k * 5);
     v[0] = 0xFF; /* masked to 7 bits */
     int n = proto_params_msg(m, v);
-    CHECK(n == 41 && n == (int)PROTO_PARAMS_LEN, "PARAMS is 41 bytes (v1.4.6: 14..46)");
-    const uint8_t head[] = { 0xF0, 0x7D, 0x4E, 0x32, 0x77, 0x0E, 0x21 };
-    CHECK(memcmp(m, head, sizeof head) == 0 && m[7] == 0x7F && m[8] == 5 && m[39] == (160 & 0x7F) && m[40] == 0xF7,
-          "PARAMS <first=14> <count=33> <values, id 14 first>");
+    CHECK(n == 42 && n == (int)PROTO_PARAMS_LEN, "PARAMS is 42 bytes (v1.4.37: 14..47)");
+    const uint8_t head[] = { 0xF0, 0x7D, 0x4E, 0x32, 0x77, 0x0E, 0x22 };
+    CHECK(memcmp(m, head, sizeof head) == 0 && m[7] == 0x7F && m[8] == 5 && m[40] == (165 & 0x7F) && m[41] == 0xF7,
+          "PARAMS <first=14> <count=34> <values, id 14 first>");
     CHECK(PROTO_PARAM_FIRST == PARAM_FIRST && PROTO_PARAM_FIRST + PROTO_PARAM_COUNT - 1u == PARAM_LAST,
-          "PARAMS covers the SET_PARAM ids 14..46");
+          "PARAMS covers the SET_PARAM ids 14..47");
 }
 
 static void parameter_values_read_back_as_the_same_setting(void) {

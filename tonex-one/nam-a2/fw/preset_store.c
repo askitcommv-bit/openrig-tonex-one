@@ -49,6 +49,7 @@ typedef struct {
     preset_v2_t          *slots;
     capture_pool_slot_t  *caps;
     cab_ir_pool_slot_t   *irs;
+    cab_ac200_slot_t     *ac200;   /* 6 x 200 ms Acoustic IR slots (~115 KB) */
     uint8_t              *sec_buf; /* 8192 B scratch for sector reads/writes */
     uint8_t              *j_buf;   /* 8192 B scratch for OPJ2 undo journal */
     preset_v2_t          *tmp_rec; /* 2048 B scratch for committed draft-slot reads */
@@ -121,6 +122,15 @@ COLD_TEXT void preset_store_set_ops(const preset_store_ops_t *ops) {
 COLD_TEXT static int ps_valid_slot_idx(int slot) { return slot >= 0 && slot < DSP_NUM_SLOTS; }
 COLD_TEXT static int ps_valid_cap_idx(int idx)   { return idx >= 0 && idx < DSP_CAP_POOL_SIZE; }
 COLD_TEXT static int ps_valid_ir_idx(int idx)    { return idx >= 0 && idx < (int)CAB_IR_POOL_SIZE; }
+COLD_TEXT static int ps_valid_ac200_idx(int idx) { return idx >= 0 && idx < (int)CAB_AC200_SLOTS; }
+
+COLD_TEXT static uint32_t ps_ac200_crc(const cab_ac200_slot_t *a) {
+    return g_ops.crc32((const uint8_t *)a, (uint32_t)offsetof(cab_ac200_slot_t, crc32));
+}
+
+COLD_TEXT static uint32_t ps_ac200_flash_off(int idx) {
+    return PRESET_V2_AC200_OFF + (uint32_t)idx * PRESET_V2_AC200_STRIDE;
+}
 
 COLD_TEXT static uint32_t ps_hdr_crc(const preset_store_v2_hdr_t *h) {
     return g_ops.crc32((const uint8_t *)h, (uint32_t)offsetof(preset_store_v2_hdr_t, crc32));
@@ -181,7 +191,10 @@ COLD_TEXT int preset_store_init(void) {
         cab_ir_pool_slot_t *irs = caps
             ? (cab_ir_pool_slot_t *)g_ops.alloc((size_t)CAB_IR_POOL_SIZE * sizeof(cab_ir_pool_slot_t))
             : 0;
-        uint8_t *sec_buf = irs ? (uint8_t *)g_ops.alloc(PRESET_V2_CAP_STRIDE) : 0;
+        cab_ac200_slot_t *ac200 = irs
+            ? (cab_ac200_slot_t *)g_ops.alloc((size_t)CAB_AC200_SLOTS * sizeof(cab_ac200_slot_t))
+            : 0;
+        uint8_t *sec_buf = ac200 ? (uint8_t *)g_ops.alloc(PRESET_V2_CAP_STRIDE) : 0;
         uint8_t *j_buf = sec_buf ? (uint8_t *)g_ops.alloc(PRESET_V2_JOURNAL_BYTES) : 0;
         preset_v2_t *tmp_rec = j_buf ? (preset_v2_t *)g_ops.alloc(sizeof(preset_v2_t)) : 0;
         preset_v2_t *v1_base = tmp_rec
@@ -191,6 +204,7 @@ COLD_TEXT int preset_store_init(void) {
         g_ps.slots       = slots;
         g_ps.caps        = caps;
         g_ps.irs         = irs;
+        g_ps.ac200       = ac200;
         g_ps.sec_buf     = sec_buf;
         g_ps.j_buf       = j_buf;
         g_ps.tmp_rec     = tmp_rec;
@@ -200,6 +214,7 @@ COLD_TEXT int preset_store_init(void) {
     memset(g_ps.slots, 0, (size_t)DSP_NUM_SLOTS * sizeof(preset_v2_t));
     memset(g_ps.caps, 0, (size_t)DSP_CAP_POOL_SIZE * sizeof(capture_pool_slot_t));
     memset(g_ps.irs, 0, (size_t)CAB_IR_POOL_SIZE * sizeof(cab_ir_pool_slot_t));
+    memset(g_ps.ac200, 0, (size_t)CAB_AC200_SLOTS * sizeof(cab_ac200_slot_t));
     memset(g_ps.v1_baseline, 0, (size_t)PRESET_V1_NUM_SLOTS * sizeof(preset_v2_t));
     g_ps.v1_baseline_mask = 0u;
     g_ps.v1_migrated      = 0u;
@@ -224,6 +239,51 @@ COLD_TEXT capture_pool_slot_t *preset_store_cap(int idx) {
 
 COLD_TEXT cab_ir_pool_slot_t *preset_store_ir(int idx) {
     return (g_ps.ready && ps_valid_ir_idx(idx)) ? &g_ps.irs[idx] : 0;
+}
+
+COLD_TEXT cab_ac200_slot_t *preset_store_ac200(int idx) {
+    return (g_ps.ready && ps_valid_ac200_idx(idx)) ? &g_ps.ac200[idx] : 0;
+}
+
+COLD_TEXT int preset_store_ac200_valid(int idx) {
+    return g_ps.ready && ps_valid_ac200_idx(idx) && g_ps.ac200[idx].valid == CAB_AC200_MAGIC;
+}
+
+COLD_TEXT int preset_store_ac200_save(int idx) {
+    if (!g_ps.ready || !ps_valid_ac200_idx(idx)) return 0;
+    cab_ac200_slot_t *a = &g_ps.ac200[idx];
+    if (a->valid == CAB_AC200_MAGIC) {
+        a->name[23] = '\0';
+        a->crc32 = ps_ac200_crc(a);
+    } else {
+        memset(a, 0, sizeof(*a));
+    }
+    if (!g_ops.can_write()) return 0;
+    const uint8_t *raw = (const uint8_t *)a;
+    uint32_t base = ps_ac200_flash_off(idx);
+    uint32_t rem  = (uint32_t)sizeof(cab_ac200_slot_t);
+    for (uint32_t s = 0u; s < PRESET_V2_AC200_SECS; s++) {
+        uint32_t off = s * PRESET_V2_SECTOR_BYTES;
+        uint32_t chunk = (rem > off) ? (rem - off) : 0u;
+        if (chunk > PRESET_V2_SECTOR_BYTES) chunk = PRESET_V2_SECTOR_BYTES;
+        memset(g_ps.sec_buf, 0, PRESET_V2_SECTOR_BYTES);
+        if (chunk > 0u) memcpy(g_ps.sec_buf, raw + off, chunk);
+        if (!g_ops.write_sector(base + off, g_ps.sec_buf, PRESET_V2_SECTOR_BYTES)) return 0;
+    }
+    return 1;
+}
+
+COLD_TEXT static void ps_load_ac200_all(void) {
+    memset(g_ps.ac200, 0, (size_t)CAB_AC200_SLOTS * sizeof(cab_ac200_slot_t));
+    for (int i = 0; i < (int)CAB_AC200_SLOTS; i++) {
+        cab_ac200_slot_t *a = &g_ps.ac200[i];
+        if (!g_ops.read(ps_ac200_flash_off(i), (uint8_t *)a, (uint32_t)sizeof(cab_ac200_slot_t)) ||
+            a->valid != CAB_AC200_MAGIC || ps_ac200_crc(a) != a->crc32) {
+            memset(a, 0, sizeof(*a));
+        } else {
+            a->name[23] = '\0';
+        }
+    }
 }
 
 COLD_TEXT preset_v2_t *preset_store_slots_base(void) { return g_ps.ready ? g_ps.slots : 0; }
@@ -659,6 +719,7 @@ COLD_TEXT int preset_store_load_or_migrate(int from_flash, int legacy_ok) {
     memset(g_ps.slots, 0, (size_t)DSP_NUM_SLOTS * sizeof(preset_v2_t));
     memset(g_ps.caps, 0, (size_t)DSP_CAP_POOL_SIZE * sizeof(capture_pool_slot_t));
     memset(g_ps.irs, 0, (size_t)CAB_IR_POOL_SIZE * sizeof(cab_ir_pool_slot_t));
+    ps_load_ac200_all();
     memset(g_ps.v1_baseline, 0, (size_t)PRESET_V1_NUM_SLOTS * sizeof(preset_v2_t));
     g_ps.v1_baseline_mask = 0u;
     g_ps.v1_migrated      = 0u;
