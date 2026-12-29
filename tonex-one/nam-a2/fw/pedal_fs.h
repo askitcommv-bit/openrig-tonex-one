@@ -37,7 +37,10 @@ enum {
     PEDAL_FS_PREV_PRESET  = 10u,
     PEDAL_FS_NEXT_PRESET  = 11u,
     PEDAL_FS_SAVE         = 12u,
-    PEDAL_FS_ACT_MAX      = 12u
+    PEDAL_FS_SCENE        = 13u, /* arg = 0..3 (Scene 1..4) */
+    PEDAL_FS_NEXT_SCENE   = 14u,
+    PEDAL_FS_PREV_SCENE   = 15u,
+    PEDAL_FS_ACT_MAX      = 15u
 };
 
 typedef struct {
@@ -62,6 +65,14 @@ static inline void pedal_fs_sanitize_one(uint8_t *act, uint8_t *arg) {
     }
     if (a == PEDAL_FS_TOGGLE_BLOCK) {
         if (g >= FX_NUM_BLOCKS) {
+            *act = PEDAL_FS_NONE;
+            *arg = 0u;
+            return;
+        }
+        *act = a;
+        *arg = g;
+    } else if (a == PEDAL_FS_SCENE) {
+        if (g >= 4u) {
             *act = PEDAL_FS_NONE;
             *arg = 0u;
             return;

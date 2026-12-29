@@ -41,6 +41,7 @@ COLD_TEXT int  eqs_save_flash(uint16_t draft_mask); /* with a preset save: 1 ok/
 /* The live preset. `legacy` = the preset's setting (g_dsp.eq_ext). */
 COLD_TEXT void eqs_slot_load(int slot, const eq_ext_cfg_t *legacy);   /* live := the slot's */
 COLD_TEXT void eqs_live_apply(void);                                  /* the engine plays live */
+COLD_TEXT void eqs_live_stage(int sidx, const eq_ext_cfg_t *c);       /* one block, live buffer only */
 COLD_TEXT void eqs_live_set(int sidx, const eq_ext_cfg_t *c);         /* one block, live */
 COLD_TEXT void eqs_live_set_all(const eq_ext_cfg_t *c);               /* every block, live */
 COLD_TEXT void eqs_live_get(int sidx, const eq_ext_cfg_t *legacy, eq_ext_cfg_t *out);

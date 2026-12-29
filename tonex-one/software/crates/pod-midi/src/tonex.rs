@@ -1130,6 +1130,11 @@ impl PedalFw {
         self.0.is_none_or(|v| v >= crate::tonex_out::OUT_PHASE_FW)
     }
 
+    /// Has per-preset gapless Scenes / Snapshots ([`crate::tonex_scenes::SCENES_FW`]).
+    pub fn scenes(self) -> bool {
+        self.0.is_none_or(|v| v >= crate::tonex_scenes::SCENES_FW)
+    }
+
     /// Has the 6 x 200 ms (9600-sample) Acoustic IR slot bank ([`AC200_IR_FW`]).
     pub fn ac200_ir(self) -> bool {
         self.0.is_none_or(|v| v >= AC200_IR_FW)
@@ -1287,7 +1292,7 @@ fn clone_slot_msg(src_slot: u8, dst_slot: u8) -> Vec<u8> {
 }
 
 #[inline]
-fn slot_with_opt_hi(slot_lo: u8, opt_hi: Option<u8>) -> u8 {
+pub(crate) fn slot_with_opt_hi(slot_lo: u8, opt_hi: Option<u8>) -> u8 {
     match opt_hi {
         Some(hi) if hi != 0xF7 => {
             proto::decode_slot_u14(slot_lo, hi).min(u8::MAX as usize) as u8
@@ -1347,7 +1352,7 @@ where
 /// non-FX parameter (Input Trim, Headphone Boost, Split Blend/Xover/Levels/Pans, EQ Cuts,
 /// Cab Mics, Multi-band EQ bands) to the physical pedal knobs (Firmware v1.3.27+).
 pub const KNOB_BLK_EXT: u8 = 14;
-pub const KNOB_EXT_COUNT: u8 = 33;
+pub const KNOB_EXT_COUNT: u8 = 34;
 pub const KNOB_EXT_VOLUME: u8 = 0;
 pub const KNOB_EXT_INPUT_TRIM: u8 = 1;
 pub const KNOB_EXT_HP_BOOST: u8 = 2;
@@ -1371,6 +1376,7 @@ pub const KNOB_EXT_CAB2_MIC2_POS: u8 = 19;
 pub const KNOB_EXT_CAB2_MIC2_DIST: u8 = 20;
 pub const KNOB_EXT_CAB2_MIC_BLEND: u8 = 21;
 pub const KNOB_EXT_CAB2_ROOM: u8 = 22;
+pub const KNOB_EXT_SCENE: u8 = 33;
 
 #[inline]
 pub const fn knob_target_valid(block: u8, pidx: u8) -> bool {
@@ -1413,6 +1419,7 @@ pub fn knob_ext_label(pidx: u8) -> &'static str {
         30 => "EQ · Band 8 Gain",
         31 => "EQ · Band 9 Gain",
         32 => "EQ · Band 10 Gain",
+        33 => "Preset · Scene (1-4)",
         _ => "Extended Param",
     }
 }
@@ -2905,7 +2912,10 @@ pub const PEDAL_FS_OUT_PHASE: u8 = 9;
 pub const PEDAL_FS_PREV_PRESET: u8 = 10;
 pub const PEDAL_FS_NEXT_PRESET: u8 = 11;
 pub const PEDAL_FS_SAVE: u8 = 12;
-pub const PEDAL_FS_ACT_MAX: u8 = 12;
+pub const PEDAL_FS_SCENE: u8 = 13;
+pub const PEDAL_FS_NEXT_SCENE: u8 = 14;
+pub const PEDAL_FS_PREV_SCENE: u8 = 15;
+pub const PEDAL_FS_ACT_MAX: u8 = 15;
 
 /// One footswitch assignment for full-size TONEX Pedal Stomp Mode (FS A / B / C).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2919,6 +2929,9 @@ impl TonexPedalFsSlot {
     pub const fn toggle_block(blk: u8) -> Self {
         Self { act: PEDAL_FS_TOGGLE_BLOCK, arg: blk }
     }
+    pub const fn select_scene(scene: u8) -> Self {
+        Self { act: PEDAL_FS_SCENE, arg: scene }
+    }
     pub const fn simple(act: u8) -> Self {
         Self { act, arg: 0 }
     }
@@ -2929,6 +2942,12 @@ impl TonexPedalFsSlot {
             Self { act: PEDAL_FS_NONE, arg: 0 }
         } else if act == PEDAL_FS_TOGGLE_BLOCK {
             if (arg as usize) >= FX_NUM_BLOCKS {
+                Self { act: PEDAL_FS_NONE, arg: 0 }
+            } else {
+                Self { act, arg }
+            }
+        } else if act == PEDAL_FS_SCENE {
+            if (arg as usize) >= crate::tonex_scenes::SCENE_MAX_COUNT {
                 Self { act: PEDAL_FS_NONE, arg: 0 }
             } else {
                 Self { act, arg }
@@ -3495,6 +3514,26 @@ pub enum TonexEvent {
     V16ExtCtrl { target: Option<u8>, ext_ctrl: Option<TonexKnobTarget> },
     /// Per-preset TONEX Pedal Stomp Mode FS A/B/C assignments (`0x53 0x0D`, FW v1.4.39+).
     V16PedalFs { target: Option<u8>, cfg: TonexPedalFsCfg },
+    /// Per-preset Scenes metadata (`0x53 0x0E 0x00`, FW v1.4.40+).
+    V16ScenesMeta {
+        target: Option<u8>,
+        count: u8,
+        active: u8,
+        names: [String; crate::tonex_scenes::SCENE_MAX_COUNT],
+    },
+    /// Active scene changed on the pedal (`0x53 0x0E 0x01`, FW v1.4.40+).
+    V16SceneSelected { active: u8, count: u8 },
+    /// One 136-byte half of a scene snapshot (`0x53 0x0E 0x05`, FW v1.4.40+).
+    V16ScenePart {
+        target: Option<u8>,
+        scene: u8,
+        part: u8,
+        count: u8,
+        active: u8,
+        data: [u8; crate::tonex_scenes::SCENE_PART_RAW],
+    },
+    /// Ack for writing one 136-byte scene half (`0x53 0x0E 0x06`, FW v1.4.40+).
+    V16SceneSetAck { target: Option<u8>, scene: u8, part: u8, ok: bool },
     /// Info for one 200 ms Acoustic IR slot (`0x53 0x0C 0x00`).
     V16Ac200Slot { ac_slot: u8, present: bool, name: String },
     /// Ack for 200 ms Acoustic IR begin/commit/clear (`0x53 0x0C 0x01/0x03/0x04`).
@@ -4744,6 +4783,37 @@ impl TonexMidi {
     }
     pub fn set_pedal_fs(&mut self, slot: Option<u8>, cfg: &TonexPedalFsCfg) -> Result<()> {
         self.output.send(&Self::v16_set_pedal_fs_msg(slot, cfg)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn get_scenes_meta(&mut self, slot: Option<u8>) -> Result<()> {
+        self.output.send(&crate::tonex_scenes::v16_scenes_meta_get_msg(slot)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn select_scene(&mut self, scene_idx: u8) -> Result<()> {
+        self.output.send(&crate::tonex_scenes::v16_scene_select_msg(scene_idx)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn add_scene(&mut self, src_idx: u8) -> Result<()> {
+        self.output.send(&crate::tonex_scenes::v16_scene_add_msg(src_idx)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn delete_scene(&mut self, scene_idx: u8) -> Result<()> {
+        self.output.send(&crate::tonex_scenes::v16_scene_delete_msg(scene_idx)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn rename_scene(&mut self, slot: Option<u8>, scene_idx: u8, name: &str) -> Result<()> {
+        self.output.send(&crate::tonex_scenes::v16_scene_rename_msg(slot, scene_idx, name)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn get_scene_part(&mut self, slot: Option<u8>, scene_idx: u8, part: u8) -> Result<()> {
+        self.output.send(&crate::tonex_scenes::v16_scene_part_get_msg(slot, scene_idx, part)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn set_scene_part(
+        &mut self,
+        slot: Option<u8>,
+        scene_idx: u8,
+        part: u8,
+        count: u8,
+        active: u8,
+        raw_half: &[u8; crate::tonex_scenes::SCENE_PART_RAW],
+    ) -> Result<()> {
+        self.output
+            .send(&crate::tonex_scenes::v16_scene_part_set_msg(slot, scene_idx, part, count, active, raw_half))
+            .map_err(|e| anyhow!("{e}"))
     }
 
     /// Sets per-slot (`Some(0..=149)`) or live (`None`) Delay/Reverb Low & High Cut, Kill Dry, Gate Sidechain,
@@ -6922,7 +6992,7 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     }
                     V16_SUB_FS_HOLD_CFG if p.len() >= 3 => {
                         return Some(TonexEvent::V16FsHoldCfg(TonexFsHoldCfg {
-                            action: p[1].min(7),
+                            action: p[1].min(8),
                             arg0: p[2] & 0x7F,
                         }));
                     }
@@ -6946,6 +7016,9 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                         let target = decode_target(p[1], p.get(2 + PEDAL_FS_WIRE_LEN).copied());
                         let cfg = TonexPedalFsCfg::from_wire(&p[2..2 + PEDAL_FS_WIRE_LEN]);
                         return Some(TonexEvent::V16PedalFs { target, cfg });
+                    }
+                    crate::tonex_scenes::V16_SUB_SCENES => {
+                        return crate::tonex_scenes::parse_v16_scenes_reply(p);
                     }
                     V16_SUB_AC200_IR if p.len() >= 4 => {
                         let op = p[1] & 0x7F;
@@ -7310,6 +7383,12 @@ pub const PEDAL_ACT_KNOB_LOCK: u8 = 26;
 pub const PEDAL_ACT_SET_FX_EXTRA: u8 = 28;
 /// Flip OUTPUT block 180 deg phase invert on/off (Firmware v1.4.37+, `MM_ACT_TOGGLE_OUT_PHASE`).
 pub const PEDAL_ACT_OUT_PHASE: u8 = 29;
+/// Select per-preset Scene 0..3 (`arg0 = scene_idx`, Firmware v1.4.40+, `MM_ACT_SELECT_SCENE`).
+pub const PEDAL_ACT_SELECT_SCENE: u8 = 30;
+/// Cycle to next per-preset Scene (Firmware v1.4.40+, `MM_ACT_NEXT_SCENE`).
+pub const PEDAL_ACT_NEXT_SCENE: u8 = 31;
+/// Cycle to previous per-preset Scene (Firmware v1.4.40+, `MM_ACT_PREV_SCENE`).
+pub const PEDAL_ACT_PREV_SCENE: u8 = 32;
 pub const PEDAL_MAP_BLOCK_SHIFT: u8 = 3;
 
 /// The arg1 the pedal stores for `m`: its entry's own arg1 plus "by value" and tap / hold.
@@ -7359,6 +7438,9 @@ pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
         Target::TonexAutosave => Some((20, 0, 0)),
         Target::TonexKnobLock => Some((PEDAL_ACT_KNOB_LOCK, 0, 0)),
         Target::TonexOutPhase => Some((PEDAL_ACT_OUT_PHASE, 0, 0)),
+        Target::TonexScene { scene } => Some((PEDAL_ACT_SELECT_SCENE, (*scene).min(3), 0)),
+        Target::TonexNextScene => Some((PEDAL_ACT_NEXT_SCENE, 0, 0)),
+        Target::TonexPrevScene => Some((PEDAL_ACT_PREV_SCENE, 0, 0)),
         Target::TonexLoopTone { index, band } => Some((21, (*index).min(ALL_LOOPS), (*band).min(2))),
         Target::TonexLoopReverse { index } => Some((22, (*index).min(ALL_LOOPS), 0)),
         Target::TonexLoopHalf { index } => Some((23, (*index).min(ALL_LOOPS), 0)),
@@ -7420,6 +7502,9 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         20 => Target::TonexAutosave,
         PEDAL_ACT_KNOB_LOCK => Target::TonexKnobLock,
         PEDAL_ACT_OUT_PHASE => Target::TonexOutPhase,
+        PEDAL_ACT_SELECT_SCENE => Target::TonexScene { scene: e.arg0.min(3) },
+        PEDAL_ACT_NEXT_SCENE => Target::TonexNextScene,
+        PEDAL_ACT_PREV_SCENE => Target::TonexPrevScene,
         21 => Target::TonexLoopTone { index: e.arg0.min(ALL_LOOPS), band: e.arg1.min(2) },
         22 => Target::TonexLoopReverse { index: e.arg0.min(ALL_LOOPS) },
         23 => Target::TonexLoopHalf { index: e.arg0.min(ALL_LOOPS) },
@@ -7464,6 +7549,8 @@ pub struct TonexLedState {
     pub knob_lock: bool,
     /// OUTPUT block 180 deg phase invert (`PRESET_V2_FLAG_PHASE_INV`).
     pub out_phase_inv: bool,
+    /// Active per-preset scene 0..3 (`SCENE_MAX_COUNT`).
+    pub active_scene: u8,
     /// Each block's model byte: a Set Block Type light is lit while its block plays that type.
     pub fx_models: [u8; FX_NUM_BLOCKS],
 }
@@ -7506,6 +7593,7 @@ pub fn target_is_on(target: &crate::map::Target, s: &TonexLedState) -> Option<bo
         Target::TonexAutosave => s.autosave,
         Target::TonexKnobLock => s.knob_lock,
         Target::TonexOutPhase => s.out_phase_inv,
+        Target::TonexScene { scene } => *scene == s.active_scene,
         Target::TonexSetBlockType { block, model } => type_key(*block, *s.fx_models.get(*block)?) == type_key(*block, *model),
         _ => return None,
     })
@@ -7555,6 +7643,13 @@ pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
         && (fw.type_switch() || !matches!(m.target, crate::map::Target::TonexSetBlockType { .. }))
         && (fw.knob_lock() || m.target != crate::map::Target::TonexKnobLock)
         && (fw.out_phase() || m.target != crate::map::Target::TonexOutPhase)
+        && (fw.scenes()
+            || !matches!(
+                m.target,
+                crate::map::Target::TonexScene { .. }
+                    | crate::map::Target::TonexNextScene
+                    | crate::map::Target::TonexPrevScene
+            ))
         && (fw.fx_extra_map() || !matches!(m.target, crate::map::Target::TonexFxExtra { .. }))
         && !pedal_reserved(m.control, fw)
         && !(fw.legacy_cc() && !m.press.is_any())

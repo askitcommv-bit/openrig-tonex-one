@@ -626,6 +626,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PROTO_FEAT_BEAT", tonex_proto::FEATURE_BEAT),
         ("PROTO_FEAT_OUT_PHASE_INV", tonex_proto::FEATURE_OUT_PHASE_INV),
         ("PROTO_FEAT_PEDAL_FS", tonex_proto::FEATURE_PEDAL_FS),
+        ("PROTO_FEAT_SCENES", tonex_proto::FEATURE_SCENES),
     ];
     let c_feats: BTreeSet<&str> = env
         .keys()
@@ -848,6 +849,9 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("MM_ACT_BEAT_ONE", tonex::pedal_map_entry(&Target::TonexBeatOne).map(|e| e.0)),
         ("MM_ACT_SET_FX_EXTRA", tonex::pedal_map_entry(&Target::TonexFxExtra { block: 0, idx: 0 }).map(|e| e.0)),
         ("MM_ACT_TOGGLE_OUT_PHASE", tonex::pedal_map_entry(&Target::TonexOutPhase).map(|e| e.0)),
+        ("MM_ACT_SELECT_SCENE", tonex::pedal_map_entry(&Target::TonexScene { scene: 0 }).map(|e| e.0)),
+        ("MM_ACT_NEXT_SCENE", tonex::pedal_map_entry(&Target::TonexNextScene).map(|e| e.0)),
+        ("MM_ACT_PREV_SCENE", tonex::pedal_map_entry(&Target::TonexPrevScene).map(|e| e.0)),
     ];
     let c_acts: BTreeSet<&str> = env
         .keys()
@@ -976,6 +980,20 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         assert_eq!(c_u8(&et_env, "ENV_TGT_BLOCK_ENABLE"), tonex::ENV_TGT_BLOCK_ENABLE);
         assert_eq!(c_u8(&et_env, "ENV_TGT_BLOCK_PARAM"), tonex::ENV_TGT_BLOCK_PARAM);
         assert_eq!(c_u8(&et_env, "ENV_TGT_SPLIT_BLEND"), tonex::ENV_TGT_SPLIT_BLEND);
+    }
+    // 9. Firmware v1.4.40 Per-Preset Scenes & Pedal FS Scene actions contract constants.
+    if fw.join("fw/scenes.h").is_file() {
+        let sc_env = parse_headers(&fw, &["scenes.h", "pedal_fs.h"]);
+        assert_eq!(c_usize(&sc_env, "SCENE_MAX_COUNT"), pod_midi::tonex_scenes::SCENE_MAX_COUNT);
+        assert_eq!(c_u8(&sc_env, "SCENE_MAGIC"), pod_midi::tonex_scenes::SCENE_MAGIC);
+        assert_eq!(c_usize(&sc_env, "SCENE_NAME_LEN"), pod_midi::tonex_scenes::SCENE_NAME_LEN);
+        assert_eq!(c_usize(&sc_env, "SCENE_SNAP_BYTES"), pod_midi::tonex_scenes::SCENE_SNAP_BYTES);
+        assert_eq!(c_usize(&sc_env, "SCENE_PART_RAW"), pod_midi::tonex_scenes::SCENE_PART_RAW);
+        assert_eq!(c_usize(&sc_env, "SCENE_PART_WIRE"), pod_midi::tonex_scenes::SCENE_PART_WIRE);
+        assert_eq!(c_u8(&sc_env, "PEDAL_FS_SCENE"), tonex::PEDAL_FS_SCENE);
+        assert_eq!(c_u8(&sc_env, "PEDAL_FS_NEXT_SCENE"), tonex::PEDAL_FS_NEXT_SCENE);
+        assert_eq!(c_u8(&sc_env, "PEDAL_FS_PREV_SCENE"), tonex::PEDAL_FS_PREV_SCENE);
+        assert_eq!(c_u8(&sc_env, "PEDAL_FS_ACT_MAX"), tonex::PEDAL_FS_ACT_MAX);
     }
 }
 

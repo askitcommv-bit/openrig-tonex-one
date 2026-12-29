@@ -41,6 +41,10 @@ pub enum TonexAction {
     ToggleKnobLock,
     /// Per-preset OUTPUT block 180 deg phase invert flipped.
     ToggleOutPhase,
+    /// Select per-preset Scene 0..=3 (gapless snapshot).
+    SelectScene(u8),
+    /// Cycle to next (`forward: true`) or previous (`forward: false`) scene in the active preset.
+    StepScene { forward: bool },
     /// Switch a block to a type with its own settings (on/off stays).
     SetBlockType { block: usize, model: u8 },
     /// The previous (`forward: false`) or next preset, in the footswitch's order: the app works
@@ -115,6 +119,9 @@ pub fn press_action(target: &Target) -> Option<TonexAction> {
         Target::TonexAutosave => TonexAction::ToggleAutosave,
         Target::TonexKnobLock => TonexAction::ToggleKnobLock,
         Target::TonexOutPhase => TonexAction::ToggleOutPhase,
+        Target::TonexScene { scene } => TonexAction::SelectScene((*scene).min(3)),
+        Target::TonexNextScene => TonexAction::StepScene { forward: true },
+        Target::TonexPrevScene => TonexAction::StepScene { forward: false },
         Target::TonexLoopReverse { index } => TonexAction::ToggleLooperReverse(*index),
         Target::TonexLoopHalf { index } => TonexAction::ToggleLooperHalf(*index),
         Target::TonexSetBlockType { block, model } => TonexAction::SetBlockType { block: *block, model: *model },

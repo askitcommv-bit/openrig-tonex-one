@@ -127,6 +127,11 @@ COLD_TEXT void eqs_live_apply(void) {
     for (int b = 0; b < (int)EQS_BLOCKS; b++) fx_set_eq_ext_block(b, &g_eqs_live[b]);
 }
 
+COLD_TEXT void eqs_live_stage(int sidx, const eq_ext_cfg_t *c) {
+    if (!g_eqs_live || !eqs_ok_block(sidx)) return;
+    eqs_clean(&g_eqs_live[sidx], c);
+}
+
 COLD_TEXT void eqs_live_set(int sidx, const eq_ext_cfg_t *c) {
     if (!g_eqs_live || !eqs_ok_block(sidx)) return;
     eqs_clean(&g_eqs_live[sidx], c);

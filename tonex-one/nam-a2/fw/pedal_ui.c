@@ -698,6 +698,13 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
                     looper_stutter_set(1, st->bpm_x10);
                     g_hold_fast_fired = (uint8_t)act;
                     g_flash_ticks[LED_ALT] = 8u;
+                } else if (act == 8u) {
+                    if (st->scene_count > 1u && g_host.select_scene_and_notify) {
+                        uint8_t next = (uint8_t)((st->active_scene + 1u) % st->scene_count);
+                        (void)g_host.select_scene_and_notify(next);
+                    }
+                    g_hold_fast_fired = (uint8_t)act;
+                    g_flash_ticks[LED_ALT] = 10u;
                 }
             }
         }

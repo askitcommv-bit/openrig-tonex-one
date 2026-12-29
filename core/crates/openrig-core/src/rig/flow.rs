@@ -460,6 +460,420 @@ pub fn flow_title_row(ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut eg
     });
 }
 
+/// One tab in the shared per-preset Scene Tab Bar above the signal flow.
+#[derive(Debug, Clone)]
+pub struct SceneTab {
+    /// Display label (e.g. `"Scene 1"` or `"Lead Boost"`).
+    pub name: String,
+    /// Raw custom name for inline editing (empty when using the default `"Scene N"` label).
+    pub raw_name: String,
+    /// True when this scene differs from the saved preset.
+    pub unsaved: bool,
+    /// Compact assignment badges shown on the tab (e.g. `"1"`, `"CC 4"`, `"FS A"`).
+    pub badges: Vec<String>,
+    /// Tooltip shown on hover.
+    pub hover: String,
+}
+
+/// User actions emitted by [`scene_tabs_bar`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SceneTabEvent {
+    Select(usize),
+    Add { copy_from: Option<usize> },
+    Delete(usize),
+    Rename { idx: usize, name: String },
+}
+
+/// Host callbacks for the shared Scene Tab Bar (events + optional extra context-menu items such as
+/// Keyboard / MIDI / Footswitch / Knob mapping).
+pub trait SceneTabHost {
+    fn event(&mut self, ev: SceneTabEvent);
+    fn tab_menu(&mut self, _ui: &mut egui::Ui, _idx: usize) {}
+}
+
+#[derive(Clone, Debug)]
+struct SceneRenameState {
+    salt: &'static str,
+    idx: usize,
+    buf: String,
+    just_opened: bool,
+}
+
+fn scene_rename_id() -> egui::Id {
+    egui::Id::new("openrig_scene_tab_rename")
+}
+
+/// Draws a sleek, spacious attached Scene Tab Bar (`[ 1 Scene 1 ] [ 2 Lead ] [ + ]`) directly
+/// above the Signal Flow tiles, with a subtle bottom rail, active cyan top accent, inline rename,
+/// right-click Duplicate / Delete / Rename menu, and optional right-aligned subtle hint.
+#[allow(clippy::too_many_arguments)]
+pub fn scene_tabs_bar(
+    ui: &mut egui::Ui,
+    id_salt: &'static str,
+    tabs: &[SceneTab],
+    active: usize,
+    max_scenes: usize,
+    max_name_len: usize,
+    hint: &str,
+    host: &mut dyn SceneTabHost,
+) {
+    let ctx = ui.ctx().clone();
+    let touch = crate::layout::get(&ctx).touch;
+    let tab_h = if touch { 32.0 } else { 24.0 };
+    let mut rename: Option<SceneRenameState> = ctx.data(|d| d.get_temp(scene_rename_id()));
+    let mut rename_dirty = false;
+    if let Some(st) = &rename {
+        if st.salt == id_salt && st.idx >= tabs.len() {
+            rename = None;
+            rename_dirty = true;
+        }
+    }
+
+    let rail_col = theme::LINE;
+    let row_start_x = ui.cursor().left();
+    let full_w = ui.available_width();
+    let mut active_rect: Option<egui::Rect> = None;
+
+    let row_resp = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for (idx, tab) in tabs.iter().enumerate() {
+            let is_active = idx == active;
+            let is_renaming = rename
+                .as_ref()
+                .is_some_and(|st| st.salt == id_salt && st.idx == idx);
+
+            if is_renaming {
+                let st = rename.as_mut().unwrap();
+                let edit_id = ui.make_persistent_id((id_salt, "scene_rename", idx));
+                let out = egui::TextEdit::singleline(&mut st.buf)
+                    .id(edit_id)
+                    .char_limit(max_name_len)
+                    .desired_width(112.0)
+                    .hint_text(format!("Scene {}", idx + 1))
+                    .show(ui);
+                let resp = out.response;
+                let was_just_opened = st.just_opened;
+                if st.just_opened {
+                    resp.request_focus();
+                    let mut state = out.state;
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(st.buf.chars().count()),
+                    )));
+                    state.store(ui.ctx(), edit_id);
+                    st.just_opened = false;
+                }
+                if !was_just_opened {
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if esc {
+                        rename = None;
+                    } else if enter || resp.lost_focus() {
+                        let new_name = st.buf.trim().to_string();
+                        host.event(SceneTabEvent::Rename { idx, name: new_name });
+                        rename = None;
+                    }
+                }
+                rename_dirty = true;
+                continue;
+            }
+
+            let num_text = format!("{}", idx + 1);
+            let name_text = tab.name.as_str();
+            let badge_str = if tab.badges.is_empty() {
+                String::new()
+            } else {
+                tab.badges.join(" · ")
+            };
+
+            let font_num = egui::FontId::proportional(10.5);
+            let font_name = egui::FontId::proportional(if is_active { 12.0 } else { 11.5 });
+            let font_badge = egui::FontId::proportional(9.5);
+            let name_galley = ui.fonts(|f| {
+                f.layout_no_wrap(
+                    name_text.to_string(),
+                    font_name.clone(),
+                    if tab.unsaved {
+                        super::unsaved::UNSAVED
+                    } else if is_active {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    },
+                )
+            });
+            let badge_galley = (!badge_str.is_empty()).then(|| {
+                ui.fonts(|f| f.layout_no_wrap(badge_str.clone(), font_badge.clone(), theme::WARN))
+            });
+
+            let pad_x = 10.0;
+            let num_pill_w = 16.0;
+            let star_w = if tab.unsaved { 10.0 } else { 0.0 };
+            let badge_w = badge_galley.as_ref().map_or(0.0, |g| g.size().x + 8.0);
+            let tab_w = (pad_x * 2.0 + num_pill_w + 6.0 + name_galley.size().x + star_w + badge_w)
+                .max(if touch { 92.0 } else { 82.0 });
+
+            let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::click());
+            let hovered = resp.hovered();
+            let painter = ui.painter();
+
+            let rounding = CornerRadius {
+                nw: 6,
+                ne: 6,
+                sw: 0,
+                se: 0,
+            };
+            let fill = if is_active {
+                theme::PANEL
+            } else if hovered {
+                theme::CARD_HOVER
+            } else {
+                theme::CARD
+            };
+            painter.rect_filled(rect, rounding, fill);
+
+            // Subtle side/top outline; active tab opens cleanly downward into the Signal Flow.
+            let stroke = if is_active {
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(80, 195, 220, 130))
+            } else if hovered {
+                Stroke::new(1.0_f32, theme::LINE)
+            } else {
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22))
+            };
+            painter.rect_stroke(rect, rounding, stroke, egui::StrokeKind::Inside);
+
+            if is_active {
+                active_rect = Some(rect);
+                // Crisp 2 px cyan top accent bar on active tab.
+                let bar = egui::Rect::from_min_max(
+                    pos2(rect.left() + 4.0, rect.top()),
+                    pos2(rect.right() - 4.0, rect.top() + 2.5),
+                );
+                painter.rect_filled(bar, CornerRadius::same(2), theme::CYAN);
+                // Erase bottom border on active tab so it connects into the flow area below.
+                painter.line_segment(
+                    [
+                        pos2(rect.left() + 1.0, rect.bottom() - 0.5),
+                        pos2(rect.right() - 1.0, rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(2.0_f32, fill),
+                );
+            }
+
+            // Number pill (`1`..`4`)
+            let pill_rect = egui::Rect::from_center_size(
+                pos2(rect.left() + pad_x + num_pill_w * 0.5, rect.center().y),
+                vec2(num_pill_w, 16.0),
+            );
+            let pill_fill = if is_active {
+                Color32::from_rgba_unmultiplied(64, 196, 224, 42)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+            };
+            painter.rect_filled(pill_rect, CornerRadius::same(4), pill_fill);
+            painter.text(
+                pill_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                &num_text,
+                font_num,
+                if is_active { theme::CYAN } else { theme::MUTED },
+            );
+
+            // Scene name
+            let name_x = pill_rect.right() + 6.0;
+            let name_y = rect.center().y - name_galley.size().y * 0.5;
+            let name_col = if tab.unsaved {
+                super::unsaved::UNSAVED
+            } else if is_active || hovered {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            };
+            let name_w = name_galley.size().x;
+            painter.galley(pos2(name_x, name_y), name_galley, name_col);
+
+            let mut cur_x = name_x + name_w;
+            if tab.unsaved {
+                painter.text(
+                    pos2(cur_x + 3.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "*",
+                    font_name,
+                    super::unsaved::UNSAVED,
+                );
+                cur_x += star_w;
+            }
+            if let Some(bg) = badge_galley {
+                let by = rect.center().y - bg.size().y * 0.5;
+                painter.galley(pos2(cur_x + 6.0, by), bg, theme::WARN);
+            }
+
+            if resp.double_clicked() {
+                rename = Some(SceneRenameState {
+                    salt: id_salt,
+                    idx,
+                    buf: tab.raw_name.clone(),
+                    just_opened: true,
+                });
+                rename_dirty = true;
+            } else if resp.clicked() && !is_active {
+                host.event(SceneTabEvent::Select(idx));
+            }
+
+            let resp = if tab.hover.is_empty() {
+                resp
+            } else {
+                resp.on_hover_text(&tab.hover)
+            };
+
+            let tab_raw = tab.raw_name.clone();
+            let can_dup = tabs.len() < max_scenes;
+            let can_del = tabs.len() > 1;
+            resp.context_menu(|ui| {
+                ui.set_min_width(190.0);
+                if ui.button("Rename Scene...").clicked() {
+                    rename = Some(SceneRenameState {
+                        salt: id_salt,
+                        idx,
+                        buf: tab_raw.clone(),
+                        just_opened: true,
+                    });
+                    rename_dirty = true;
+                    ui.close_menu();
+                }
+                if can_dup
+                    && ui
+                        .button("Duplicate Scene")
+                        .on_hover_text("Create a new scene copying this scene's signal chain")
+                        .clicked()
+                {
+                    host.event(SceneTabEvent::Add { copy_from: Some(idx) });
+                    ui.close_menu();
+                }
+                if can_del
+                    && ui
+                        .button(RichText::new("Delete Scene").color(theme::ERR))
+                        .clicked()
+                {
+                    host.event(SceneTabEvent::Delete(idx));
+                    ui.close_menu();
+                }
+                host.tab_menu(ui, idx);
+            });
+        }
+
+        // `+` tab button to add a new scene duplicating the current scene.
+        if tabs.len() < max_scenes {
+            let add_w = if touch { 36.0 } else { 30.0 };
+            let (rect, resp) = ui.allocate_exact_size(vec2(add_w, tab_h), Sense::click());
+            let hovered = resp.hovered();
+            let rounding = CornerRadius {
+                nw: 6,
+                ne: 6,
+                sw: 0,
+                se: 0,
+            };
+            let fill = if hovered {
+                theme::CARD_HOVER
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+            };
+            ui.painter().rect_filled(rect, rounding, fill);
+            ui.painter().rect_stroke(
+                rect,
+                rounding,
+                Stroke::new(
+                    1.0_f32,
+                    if hovered {
+                        theme::CYAN
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "+",
+                egui::FontId::proportional(15.0),
+                if hovered { theme::CYAN } else { theme::MUTED },
+            );
+            if resp
+                .on_hover_text(format!(
+                    "Add Scene {} (copies the current scene; up to {max_scenes} gapless scenes per preset)",
+                    tabs.len() + 1
+                ))
+                .clicked()
+            {
+                host.event(SceneTabEvent::Add { copy_from: None });
+            }
+        }
+
+        // Subtle right-aligned hint when there is plenty of breathing room on the same row.
+        if !hint.is_empty() && ui.available_width() >= 200.0 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(hint).size(10.5).color(theme::MUTED));
+            });
+        }
+    });
+
+    // Bottom hairline rail spanning the full width, interrupted cleanly under the active tab
+    // (only when the active tab actually sits on the bottom row of a wrapped tab strip).
+    let rail_y = row_resp.response.rect.bottom();
+    let rail_left = row_start_x;
+    let rail_right = row_start_x + full_w;
+    let rail_stroke = Stroke::new(1.0_f32, rail_col);
+    if let Some(ar) = active_rect.filter(|r| (r.bottom() - rail_y).abs() <= 2.0) {
+        if ar.left() > rail_left {
+            ui.painter()
+                .line_segment([pos2(rail_left, rail_y), pos2(ar.left(), rail_y)], rail_stroke);
+        }
+        if rail_right > ar.right() {
+            ui.painter()
+                .line_segment([pos2(ar.right(), rail_y), pos2(rail_right, rail_y)], rail_stroke);
+        }
+    } else {
+        ui.painter()
+            .line_segment([pos2(rail_left, rail_y), pos2(rail_right, rail_y)], rail_stroke);
+    }
+
+    if rename_dirty {
+        match rename {
+            Some(st) => ctx.data_mut(|d| d.insert_temp(scene_rename_id(), st)),
+            None => ctx.data_mut(|d| d.remove::<SceneRenameState>(scene_rename_id())),
+        }
+    }
+}
+
+/// Toolbar row (`Blocks: Active Only · All | extra`), generous breathing room, and the shared
+/// attached [`scene_tabs_bar`] directly above the Signal Flow tiles.
+#[allow(clippy::too_many_arguments)]
+pub fn flow_title_bar_with_scenes(
+    ui: &mut egui::Ui,
+    view: &FlowView,
+    tabs: &[SceneTab],
+    active: usize,
+    max_scenes: usize,
+    max_name_len: usize,
+    hint: &str,
+    host: &mut dyn SceneTabHost,
+    extra: impl FnOnce(&mut egui::Ui),
+) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            flow_blocks_choice(ui, view);
+            ui.separator();
+            extra(ui);
+        });
+        ui.add_space(6.0);
+        scene_tabs_bar(ui, view.id_salt, tabs, active, max_scenes, max_name_len, hint, host);
+        ui.add_space(6.0);
+    });
+}
+
 /// "Blocks: Active Only · All" together with `extra` (`Split A/B`, `+ Add Block`, ...) on a
 /// relaxed toolbar row, then the muted uppercase `title` vertically centered between that row and
 /// the Signal Flow tiles below.
@@ -1999,6 +2413,83 @@ mod card_width_tests {
             (above - below).abs() <= 1.5,
             "SIGNAL FLOW label must be vertically centered: above={above:.2}, below={below:.2} (controls_bottom={controls_bottom:.2}, label={label_rect:?}, tiles_top={tiles_top:.2})"
         );
+    }
+
+    #[test]
+    fn scene_tabs_bar_emits_select_and_add_and_hides_plus_at_max() {
+        struct Rec(Vec<SceneTabEvent>);
+        impl SceneTabHost for Rec {
+            fn event(&mut self, ev: SceneTabEvent) {
+                self.0.push(ev);
+            }
+        }
+        let mk = |n: usize| -> Vec<SceneTab> {
+            (0..n)
+                .map(|i| SceneTab {
+                    name: format!("Scene {}", i + 1),
+                    raw_name: String::new(),
+                    unsaved: i == 1,
+                    badges: Vec::new(),
+                    hover: String::new(),
+                })
+                .collect()
+        };
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 200.0))),
+            ..Default::default()
+        };
+        let tabs2 = mk(2);
+        let mut rec = Rec(Vec::new());
+        let out = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                scene_tabs_bar(ui, "sc_test", &tabs2, 0, 4, 11, "Click to edit", &mut rec);
+            });
+        });
+        let find_center = |shapes: &[egui::epaint::ClippedShape], needle: &str| {
+            shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(s.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        let plus_pos = find_center(&out.shapes, "+").expect("+ button rendered when count < max");
+        let s2_pos = find_center(&out.shapes, "Scene 2").expect("Scene 2 rendered");
+
+        // Click Scene 2 -> Select(1)
+        let click = |pos: egui::Pos2| -> Vec<SceneTabEvent> {
+            let mut evs = Rec(Vec::new());
+            for pressed in [true, false] {
+                let mut r = raw.clone();
+                r.events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ];
+                let _ = ctx.run(r, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        scene_tabs_bar(ui, "sc_test", &tabs2, 0, 4, 11, "Click to edit", &mut evs);
+                    });
+                });
+            }
+            evs.0
+        };
+        assert_eq!(click(s2_pos), vec![SceneTabEvent::Select(1)]);
+        assert_eq!(click(plus_pos), vec![SceneTabEvent::Add { copy_from: None }]);
+
+        // At max_scenes (4), '+' button must NOT be rendered.
+        let tabs4 = mk(4);
+        let out4 = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                scene_tabs_bar(ui, "sc_test", &tabs4, 0, 4, 11, "", &mut rec);
+            });
+        });
+        assert!(find_center(&out4.shapes, "+").is_none(), "+ must hide at max_scenes");
     }
 
     #[test]

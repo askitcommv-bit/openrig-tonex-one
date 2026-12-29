@@ -156,6 +156,9 @@ impl TonexManager {
             let _ = dev.request_fx_state();
             let _ = dev.ping();
             let _ = dev.request_slot_state(slot);
+            if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW) {
+                let _ = dev.get_scenes_meta(Some(slot));
+            }
         }
     }
 

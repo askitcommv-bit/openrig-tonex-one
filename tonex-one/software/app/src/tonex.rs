@@ -43,6 +43,7 @@ mod recording_pedal;
 mod restore_backup;
 #[cfg(test)]
 mod same_preset;
+mod scenes;
 mod swap_slots;
 mod type_mem;
 pub mod hw_check;
@@ -427,6 +428,9 @@ pub struct TonexPreset {
     /// Firmware v1.6 per-preset extras (`#95`, `#84`, `#90`, `#93`, `#64`, `#77`, looper position).
     #[serde(default, skip_serializing_if = "TonexV16PresetExtras::is_default")]
     pub v16_extras: TonexV16PresetExtras,
+    /// Per-preset gapless Scenes / Snapshots (1..=4 scenes, FW v1.4.40+).
+    #[serde(default, skip_serializing_if = "pod_midi::tonex_scenes::TonexSceneBank::is_single_unnamed")]
+    pub scenes: pod_midi::tonex_scenes::TonexSceneBank,
 }
 
 /// A question asked before loading a cab IR or switching Cab 2 on when a long (2048-sample) IR is
@@ -585,6 +589,7 @@ impl Default for TonexPreset {
             fx: default_fx_blocks(),
             type_mem: Vec::new(),
             v16_extras: TonexV16PresetExtras::default(),
+            scenes: pod_midi::tonex_scenes::TonexSceneBank::default(),
         }
     }
 }
@@ -770,6 +775,7 @@ struct AutoPushCaps {
     v144_fw: bool,
     ext_ctrl_fw: bool,
     pedal_fs_fw: bool,
+    scenes_fw: bool,
     ac200_ir_fw: bool,
     dyneq_fw: bool,
     dyneq_block_fw: bool,
@@ -1112,6 +1118,12 @@ impl AutoPushJob {
                         record_err(slot, &mut slot_ok, &mut first_error, format!("pedal fs: {e}"));
                     }
                 }
+                if caps.scenes_fw {
+                    let bank = scenes::normalized_preset_scenes(&p);
+                    if let Err(e) = scenes::send_bank_to_device(&mut dev, Some(slot), &bank) {
+                        record_err(slot, &mut slot_ok, &mut first_error, format!("scenes: {e}"));
+                    }
+                }
                 if let Err(e) = dev.set_slot_draft(slot, false) {
                     record_err(slot, &mut slot_ok, &mut first_error, format!("slot draft: {e}"));
                 }
@@ -1430,6 +1442,7 @@ fn snapshot_into_preset(p: &mut TonexPreset, snap: &SavedSnapshot) {
     p.fx = snap.fx;
     p.type_mem = snap.type_mem.clone();
     p.v16_extras = snap.v16_extras;
+    p.scenes = snap.scenes.clone();
 }
 
 fn patch_snapshot(cur: &SavedSnapshot, from: &SavedSnapshot, to: &SavedSnapshot) -> SavedSnapshot {
@@ -1441,7 +1454,7 @@ fn patch_snapshot(cur: &SavedSnapshot, from: &SavedSnapshot, to: &SavedSnapshot)
             }
         )*};
     }
-    take!(gain, bass, mid, treble, volume, color_idx, route_mode, chain_order, block_lane, split, eq_ext, fx_tone, mtap, dyneq, nam_cal, eq_cut_ext, tempo, knobs, knob_mode, type_mem, v16_extras);
+    take!(gain, bass, mid, treble, volume, color_idx, route_mode, chain_order, block_lane, split, eq_ext, fx_tone, mtap, dyneq, nam_cal, eq_cut_ext, tempo, knobs, knob_mode, type_mem, v16_extras, scenes);
     for u in 0..2 {
         if from.nam[u].path != to.nam[u].path {
             out.nam[u] = to.nam[u].clone();
@@ -1630,6 +1643,8 @@ struct SavedSnapshot {
     type_mem: Vec<TypeMemRecord>,
     /// Firmware v1.6 per-preset extras.
     v16_extras: TonexV16PresetExtras,
+    /// Per-preset gapless Scenes / Snapshots (1..=4 scenes, FW v1.4.40+).
+    scenes: pod_midi::tonex_scenes::TonexSceneBank,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1941,6 +1956,16 @@ pub enum TonexIntent {
     SetExtCtrlKnob { target: Option<TonexKnobTarget> },
     /// Set full-size TONEX Pedal per-preset Stomp Mode FS A/B/C assignments (`0x6B 0x0D`, FW v1.4.39+).
     SetPedalFs(pod_midi::tonex::TonexPedalFsCfg),
+    /// Select per-preset gapless Scene `0..=3` (FW v1.4.40+).
+    SelectScene(u8),
+    /// Cycle to next (`forward: true`) or previous (`forward: false`) scene in the active preset.
+    StepScene { forward: bool },
+    /// Add a new scene (up to 4) duplicating `copy_from` (or the active scene if `None`) and activate it.
+    AddScene { copy_from: Option<u8> },
+    /// Delete scene `idx` (when count > 1) and activate a neighbor if it was active.
+    DeleteScene(u8),
+    /// Rename scene `idx` (11-char ASCII max; empty falls back to `"Scene N"`).
+    RenameScene { idx: u8, name: String },
     /// Which knob map the active preset uses.
     SetKnobMode(KnobMode),
     /// Answer to the pending [`IrPrompt`].
@@ -2162,6 +2187,7 @@ struct PulledSlotData {
     v16_extras: Option<TonexV16PresetExtras>,
     ext_ctrl: Option<Option<TonexKnobTarget>>,
     pedal_fs: Option<pod_midi::tonex::TonexPedalFsCfg>,
+    scenes: Option<pod_midi::tonex_scenes::TonexSceneBank>,
     assets_meta: Option<[tonex::SlotAssetMeta; 4]>,
     downloaded: Vec<(AssetPullItem, Vec<u8>)>,
 }
@@ -2242,6 +2268,7 @@ impl PedalPullJob {
         pull_v16: bool,
         pull_ext_ctrl: bool,
         pull_pedal_fs: bool,
+        pull_scenes: bool,
         ctx: egui::Context,
     ) -> Self {
         use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -2257,7 +2284,7 @@ impl PedalPullJob {
                 completed_bg.fetch_add(1, Ordering::Relaxed);
                 ctx.request_repaint();
             };
-            let data = run_pedal_pull(&mut dev, start_slot, end_slot, pull_assets, pull_v16, pull_ext_ctrl, pull_pedal_fs, &cancel_bg, &on_slot_done);
+            let data = run_pedal_pull(&mut dev, start_slot, end_slot, pull_assets, pull_v16, pull_ext_ctrl, pull_pedal_fs, pull_scenes, &cancel_bg, &on_slot_done);
             let _ = done_tx.send((dev, data));
             ctx.request_repaint();
         });
@@ -2400,6 +2427,7 @@ fn run_pedal_pull(
     pull_v16: bool,
     pull_ext_ctrl: bool,
     pull_pedal_fs: bool,
+    pull_scenes: bool,
     cancel: &std::sync::atomic::AtomicBool,
     on_slot_done: &dyn Fn(),
 ) -> PulledBankData {
@@ -2603,12 +2631,24 @@ fn run_pedal_pull(
             }
         }
 
+        let mut pulled_scenes: Option<pod_midi::tonex_scenes::TonexSceneBank> = None;
+        if stored.is_some() && pull_scenes && !cancelled() {
+            match scenes::pull_slot_scenes(dev, slot, &mut out.passthrough, &cancelled) {
+                Ok(sb) => pulled_scenes = sb,
+                Err(f) => {
+                    out.failure = Some(f);
+                    return out;
+                }
+            }
+        }
+
         out.slots.push(PulledSlotData {
             slot,
             stored,
             v16_extras,
             ext_ctrl,
             pedal_fs,
+            scenes: pulled_scenes,
             assets_meta,
             downloaded,
         });
@@ -2834,6 +2874,10 @@ pub struct TonexManager {
     pub eq_cut_ext: TonexEqCutExt,
     /// Firmware v1.6 per-preset extras (`#95`, `#84`, `#90`, `#93`, `#64`, `#77`, looper position).
     pub v16_extras: TonexV16PresetExtras,
+    /// Active preset's per-preset gapless Scenes / Snapshots (1..=4 scenes, FW v1.4.40+).
+    pub scenes: pod_midi::tonex_scenes::TonexSceneBank,
+    /// Reassembly buffer for incoming 2-part 272-byte scene snapshots (`0x53 0x0E 0x05`).
+    scene_rx_parts: scenes::SceneRxParts,
     /// Firmware v1.6 global footswitch mode rotation config.
     pub fs_mode_cfg: TonexFsModeCfg,
     /// Firmware v1.6 global footswitch hold action config.
@@ -3280,6 +3324,8 @@ impl TonexManager {
             nam_cal: TonexNamCalCfg::default(),
             eq_cut_ext: TonexEqCutExt::default(),
             v16_extras: TonexV16PresetExtras::default(),
+            scenes: pod_midi::tonex_scenes::TonexSceneBank::default(),
+            scene_rx_parts: Default::default(),
             fs_mode_cfg: TonexFsModeCfg::default(),
             fs_hold_cfg: TonexFsHoldCfg::default(),
             fs_opts_cfg: TonexFsOptsCfg::default(),
@@ -3641,6 +3687,7 @@ impl TonexManager {
                 .setlist_drafts
                 .remove(&idx)
                 .unwrap_or_else(|| vec![None; MAX_NUM_SLOTS]);
+            self.scene_rx_parts.clear();
         }
         self.active_setlist = idx;
         let target_len = self
@@ -3762,10 +3809,27 @@ impl TonexManager {
             fx: self.fx,
             type_mem: self.types.live.clone(),
             v16_extras: self.v16_extras,
+            scenes: self.normalized_live_scenes(),
         }
     }
 
     fn snapshots_equal(&self, a: &SavedSnapshot, b: &SavedSnapshot) -> bool {
+        let aligned_b;
+        let b = if a.scenes.count_clamped() > 1
+            && b.scenes.count_clamped() == a.scenes.count_clamped()
+            && a.scenes.active_clamped() != b.scenes.active_clamped()
+        {
+            if let Some(sc) = b.scenes.scenes.get(a.scenes.active_clamped()) {
+                let mut tmp = b.clone();
+                scenes::apply_snap_to_saved(&mut tmp, sc);
+                aligned_b = tmp;
+                &aligned_b
+            } else {
+                b
+            }
+        } else {
+            b
+        };
         a.gain == b.gain
             && a.bass == b.bass
             && a.mid == b.mid
@@ -3789,6 +3853,7 @@ impl TonexManager {
             && a.nam_cal == b.nam_cal
             && a.eq_cut_ext.semantically_eq(&b.eq_cut_ext)
             && v16_extras_same_sound(&a.v16_extras, &b.v16_extras, &a.fx, &b.fx)
+            && scenes::banks_same_sound(&a.scenes, &b.scenes, self.vol_follow_knob)
             && a.tempo == b.tempo
             && a.knobs == b.knobs
             && a.knob_mode == b.knob_mode
@@ -3905,11 +3970,28 @@ impl TonexManager {
 
     /// What differs from the saved preset, or `None` when nothing does (or the saved copy isn't known).
     pub fn unsaved_changes(&self) -> Option<UnsavedChanges> {
-        let base = self.baseline.as_ref().filter(|b| b.slot == self.active_slot)?;
+        let raw_base = self.baseline.as_ref().filter(|b| b.slot == self.active_slot)?;
         let cur = self.live_snapshot();
-        if self.snapshots_equal(base, &cur) {
+        if self.snapshots_equal(raw_base, &cur) {
             return None;
         }
+        // Diff the active scene's settings against the SAME scene in the saved preset when present,
+        // so switching to an unmodified saved Scene 2..4 never paints unrelated sliders red.
+        let mut aligned_base;
+        let base: &SavedSnapshot = {
+            let act = cur.scenes.active_clamped();
+            if act != raw_base.scenes.active_clamped() {
+                if let Some(saved_sc) = raw_base.scenes.scenes.get(act) {
+                    aligned_base = raw_base.clone();
+                    scenes::apply_snap_to_saved(&mut aligned_base, saved_sc);
+                    &aligned_base
+                } else {
+                    raw_base
+                }
+            } else {
+                raw_base
+            }
+        };
         let mut c = UnsavedChanges::default();
         let pos = |order: &[u8; FX_NUM_BLOCKS], b: usize| order.iter().position(|&x| x as usize == b);
         for b in 0..FX_NUM_BLOCKS {
@@ -4053,7 +4135,7 @@ impl TonexManager {
         } else {
             p.knobs
         };
-        SavedSnapshot {
+        let mut snap = SavedSnapshot {
             slot,
             gain: sp.fx.blocks[FX_NAM1].p[0],
             bass: sp.fx.blocks[FX_EQ].p[0],
@@ -4097,13 +4179,24 @@ impl TonexManager {
                 .get(slot as usize)
                 .and_then(Option::as_ref)
                 .map_or_else(|| p.type_mem.clone(), |s| s.type_mem.clone()),
-            // Preserve already-received v1.6 extras / pedal_fs across a later 0x63 SlotState reply.
+            // Preserve already-received v1.6 extras / pedal_fs / scenes across a later 0x63 SlotState reply.
             v16_extras: self
                 .pedal_stored
                 .get(slot as usize)
                 .and_then(Option::as_ref)
                 .map_or(p.v16_extras, |s| s.v16_extras),
+            scenes: self
+                .pedal_stored
+                .get(slot as usize)
+                .and_then(Option::as_ref)
+                .map_or_else(|| scenes::normalized_preset_scenes(p), |s| s.scenes.clone()),
+        };
+        if snap.scenes.active_clamped() > 0 {
+            if let Some(active_sc) = snap.scenes.scenes.get(snap.scenes.active_clamped()).cloned() {
+                scenes::apply_snap_to_saved(&mut snap, &active_sc);
+            }
         }
+        snap
     }
 
     /// The preset in slot `slot` as last saved (the app's copy, which the pedal is synced to).
@@ -4247,6 +4340,7 @@ fn snapshot_of(p: &TonexPreset, slot: u8) -> SavedSnapshot {
         fx: p.fx,
         type_mem: p.type_mem.clone(),
         v16_extras: p.v16_extras,
+        scenes: scenes::normalized_preset_scenes(p),
     }
 }
 
@@ -4316,6 +4410,9 @@ impl TonexManager {
             if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::PEDAL_FS_FW) {
                 let _ = dev.set_pedal_fs(Some(slot), &snap.v16_extras.pedal_fs);
             }
+            if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW) {
+                let _ = scenes::send_bank_to_device(dev, Some(slot), &snap.scenes);
+            }
             let _ = dev.set_slot_draft(slot, false);
         }
         self.put_slot_type_mem(slot, &snap.type_mem);
@@ -4353,6 +4450,7 @@ impl TonexManager {
         self.nam_cal = snap.nam_cal;
         self.eq_cut_ext = snap.eq_cut_ext.clone();
         self.v16_extras = snap.v16_extras;
+        self.scenes = snap.scenes.clone();
         self.tempo = snap.tempo;
         self.knobs = snap.knobs;
         self.knob_mode = snap.knob_mode;
@@ -4464,6 +4562,7 @@ impl TonexManager {
                 let _ = dev.set_pedal_fs(None, &snap.v16_extras.pedal_fs);
             }
         }
+        self.send_live_scenes_if_needed(snap);
         // Last: a Time / Rate the chain sent frees that block on the pedal, the divisions put it back.
         if self.pedal_fw().tempo() {
             if hw.is_none_or(|h| h.tempo.map(|t| t.cfg) != Some(snap.tempo)) {
@@ -5143,6 +5242,35 @@ impl TonexManager {
                     self.v16_extras.pedal_fs = clean;
                 }
             }
+            TonexEvent::V16ScenesMeta { target, count, active, names } => {
+                if other {
+                    return;
+                }
+                let save_sup = target
+                    .map(|s| save_suppressed_for(self, s))
+                    .unwrap_or_else(|| save_suppressed_for(self, active_slot));
+                let idx = target.map(|s| self.clamp_slot(s) as usize).unwrap_or(active_idx);
+                let draft = has_draft(self, idx);
+                self.on_scenes_meta(target, count, active, names, was_dirty, save_sup, draft, suppress);
+            }
+            TonexEvent::V16SceneSelected { active, count } => {
+                if other || suppress {
+                    return;
+                }
+                self.on_scene_selected(active, count);
+            }
+            TonexEvent::V16ScenePart { target, scene, part, count, active, data } => {
+                if other {
+                    return;
+                }
+                let save_sup = target
+                    .map(|s| save_suppressed_for(self, s))
+                    .unwrap_or_else(|| save_suppressed_for(self, active_slot));
+                let idx = target.map(|s| self.clamp_slot(s) as usize).unwrap_or(active_idx);
+                let draft = has_draft(self, idx);
+                self.on_scene_part(target, scene, part, count, active, data, was_dirty, save_sup, draft);
+            }
+            TonexEvent::V16SceneSetAck { .. } => {}
             _ => {}
         }
     }
@@ -5204,6 +5332,7 @@ impl TonexManager {
             v144_fw: self.connected_fw_from((1, 4, 4)),
             ext_ctrl_fw: self.has_ext_ctrl_fw(),
             pedal_fs_fw: self.has_pedal_fs_fw(),
+            scenes_fw: self.has_scenes_fw(),
             ac200_ir_fw: self.pedal_fw().ac200_ir(),
             dyneq_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_FW),
             dyneq_block_fw: self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::DYNEQ_BLOCK_FW),
@@ -6395,6 +6524,18 @@ impl TonexManager {
                 TonexEvent::V16PedalFs { target, cfg } => {
                     self.apply_v16_event(TonexEvent::V16PedalFs { target, cfg });
                 }
+                TonexEvent::V16ScenesMeta { target, count, active, names } => {
+                    self.apply_v16_event(TonexEvent::V16ScenesMeta { target, count, active, names });
+                }
+                TonexEvent::V16SceneSelected { active, count } => {
+                    self.apply_v16_event(TonexEvent::V16SceneSelected { active, count });
+                }
+                TonexEvent::V16ScenePart { target, scene, part, count, active, data } => {
+                    self.apply_v16_event(TonexEvent::V16ScenePart { target, scene, part, count, active, data });
+                }
+                TonexEvent::V16SceneSetAck { target, scene, part, ok } => {
+                    self.apply_v16_event(TonexEvent::V16SceneSetAck { target, scene, part, ok });
+                }
                 TonexEvent::V16Ac200Slot { ac_slot, present, name } => {
                     if let Some(dst) = self.ac200_slots.get_mut(ac_slot as usize) {
                         *dst = present.then_some(if name.is_empty() {
@@ -6499,6 +6640,9 @@ impl TonexManager {
                         }
                         if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::PEDAL_FS_FW) {
                             let _ = dev.get_pedal_fs(Some(s));
+                        }
+                        if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW) {
+                            let _ = dev.get_scenes_meta(Some(s));
                         }
                     }
                 }
@@ -6780,6 +6924,12 @@ impl TonexManager {
                     let _ = dev.get_pedal_fs(Some(active_s));
                     let _ = dev.get_pedal_fs(None);
                 }
+                if self.synced_after_connect
+                    && next_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW)
+                {
+                    let active_s = t.active_slot.min((MAX_NUM_SLOTS - 1) as u8);
+                    let _ = dev.get_scenes_meta(Some(active_s));
+                }
                 if tonex::PedalFw(next_ver).ac200_ir() {
                     for s in 0..tonex::CAB_AC200_SLOTS as u8 {
                         let _ = dev.get_ac200_slot(s);
@@ -6832,6 +6982,9 @@ impl TonexManager {
                 let _ = dev.request_slot_state(new_slot);
                 if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::PEDAL_FS_FW) {
                     let _ = dev.get_pedal_fs(Some(new_slot));
+                }
+                if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW) {
+                    let _ = dev.get_scenes_meta(Some(new_slot));
                 }
             }
         }
@@ -6894,6 +7047,9 @@ impl TonexManager {
                 let _ = dev.request_slot_state(new_slot);
                 if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::PEDAL_FS_FW) {
                     let _ = dev.get_pedal_fs(Some(new_slot));
+                }
+                if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW) {
+                    let _ = dev.get_scenes_meta(Some(new_slot));
                 }
             }
             // A replaced setlist isn't looked for: its new presets could match the old ones the
@@ -7023,6 +7179,7 @@ impl TonexManager {
                     self.color_idx = s.color_idx;
                     self.volume = s.volume;
                     self.route_mode = s.route_mode;
+                    self.scenes = s.scenes.clone();
                 }
                 self.baseline = Some(s);
                 self.stash_active_if_dirty(); // the draft, measured against the true saved copy
@@ -7188,7 +7345,7 @@ impl TonexManager {
             return;
         };
         self.pedal_pull = Some(PedalPullState { dest, pulled_presets: 0, pulled_captures: 0, pulled_irs: 0 });
-        self.pedal_pull_job = Some(PedalPullJob::start(dev, start, end, self.supports_asset_readback(), self.hw_supports_v16(), self.has_ext_ctrl_fw(), self.has_pedal_fs_fw(), self.ctx.clone()));
+        self.pedal_pull_job = Some(PedalPullJob::start(dev, start, end, self.supports_asset_readback(), self.hw_supports_v16(), self.has_ext_ctrl_fw(), self.has_pedal_fs_fw(), self.has_scenes_fw(), self.ctx.clone()));
         self.status = Some(status);
     }
 
@@ -7269,6 +7426,7 @@ impl TonexManager {
             snap.cab_ir_name = [String::new(), String::new()];
             snap.nam = Default::default();
             snap.v16_extras = TonexV16PresetExtras::default();
+            snap.scenes = pod_midi::tonex_scenes::TonexSceneBank::default();
             if let Some(sl) = self.setlists.get_mut(target) {
                 if let Some(p) = sl.slots.get_mut(idx) {
                     *p = TonexPreset::default();
@@ -7375,6 +7533,38 @@ impl TonexManager {
                     }
                     if target == self.active_setlist && slot == self.active_slot {
                         self.v16_extras.pedal_fs = clean;
+                    }
+                }
+                if let Some(sb) = slot_data.scenes {
+                    let act = sb.active_clamped();
+                    let active_snap = sb.scenes.get(act).cloned();
+                    if let Some(p) = self
+                        .setlists
+                        .get_mut(target)
+                        .and_then(|sl| sl.slots.get_mut(idx))
+                    {
+                        p.scenes = sb.clone();
+                        if let Some(ref sc) = active_snap {
+                            if act > 0 {
+                                scenes::apply_snap_to_preset(p, sc);
+                            }
+                        }
+                    }
+                    if let Some(snap) = self.pedal_stored.get_mut(idx).and_then(|s| s.as_mut()) {
+                        snap.scenes = sb.clone();
+                        if let Some(ref sc) = active_snap {
+                            if act > 0 {
+                                scenes::apply_snap_to_saved(snap, sc);
+                            }
+                        }
+                    }
+                    if target == self.active_setlist && slot == self.active_slot {
+                        self.scenes = sb;
+                        if let Some(ref sc) = active_snap {
+                            if act > 0 {
+                                self.apply_scene_snap_to_live(sc);
+                            }
+                        }
                     }
                 }
                 if let Some(ext_ctrl) = slot_data.ext_ctrl {
@@ -7843,12 +8033,28 @@ impl TonexManager {
             None => self.tempo = preset_tempo,
         }
         if entering_slot || self.baseline.as_ref().is_none_or(|b| b.slot != slot) {
-            let (mode, knobs, color_idx, volume, route_mode, v16_extras) =
+            let (mode, knobs, color_idx, volume, route_mode, v16_extras, slot_scenes) =
                 if let Some(stored) = self.pedal_stored[slot as usize].as_ref() {
-                    (stored.knob_mode, stored.knobs, stored.color_idx, stored.volume, stored.route_mode, stored.v16_extras)
+                    (
+                        stored.knob_mode,
+                        stored.knobs,
+                        stored.color_idx,
+                        stored.volume,
+                        stored.route_mode,
+                        stored.v16_extras,
+                        stored.scenes.clone(),
+                    )
                 } else {
                     let p = &self.presets()[slot as usize];
-                    (p.knob_mode(), p.knobs, p.color_idx, p.volume, p.route_mode, p.v16_extras)
+                    (
+                        p.knob_mode(),
+                        p.knobs,
+                        p.color_idx,
+                        p.volume,
+                        p.route_mode,
+                        p.v16_extras,
+                        scenes::normalized_preset_scenes(p),
+                    )
                 };
             self.knob_mode = mode;
             self.knobs = knobs;
@@ -7856,6 +8062,7 @@ impl TonexManager {
             self.volume = volume;
             self.route_mode = route_mode;
             self.v16_extras = v16_extras;
+            self.scenes = slot_scenes;
         }
         if self.knob_mode == KnobMode::Custom {
             if let Some(raw) = st.knobs {
@@ -8083,6 +8290,7 @@ impl TonexManager {
             autosave: self.autosave.is_some_and(|a| a.enabled),
             knob_lock: self.pedal_lock.is_on(),
             out_phase_inv: self.v16_extras.out_phase_inv(),
+            active_scene: self.active_scene() as u8,
             fx_models: std::array::from_fn(|i| self.fx[i].model),
         }
     }
@@ -8322,6 +8530,12 @@ impl TonexManager {
                     let value = if self.v16_extras.out_phase_inv() { 0 } else { 127 };
                     self.apply(TonexIntent::SetCc { cc: tonex_out::PARAM_OUT_PHASE, value });
                 }
+            }
+            TonexAction::SelectScene(idx) => {
+                self.apply(TonexIntent::SelectScene(idx));
+            }
+            TonexAction::StepScene { forward } => {
+                self.apply(TonexIntent::StepScene { forward });
             }
             // Which slot is previous / next depends on the footswitch mode, as Stage view steps:
             // the app turns it into a `SelectSlot` (`app.rs` `run_control_action`).
@@ -8800,6 +9014,10 @@ impl TonexManager {
             if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::PEDAL_FS_FW) {
                 let _ = dev.set_pedal_fs(Some(slot), &p.v16_extras.pedal_fs);
             }
+            if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW) {
+                let bank = scenes::normalized_preset_scenes(&p);
+                let _ = scenes::send_bank_to_device(dev, Some(slot), &bank);
+            }
             let _ = dev.set_slot_draft(slot, false); // the saved preset
 
         }
@@ -9198,6 +9416,10 @@ impl TonexManager {
             TonexIntent::SetV16FsModeCfg(_) | TonexIntent::SetV16FsHoldCfg(_) | TonexIntent::SetV16FsOptsCfg(_) | TonexIntent::SetDspAudioMode(_) | TonexIntent::BeatOne => UndoKind::Keep,
             TonexIntent::SetKnob { .. } | TonexIntent::SetExtCtrlKnob { .. } | TonexIntent::SetKnobMode(_) => record("Knob assignment".into(), None),
             TonexIntent::SetPedalFs(_) => record("Stomp switches".into(), Some("pedalfs".into())),
+            TonexIntent::SelectScene(_) | TonexIntent::StepScene { .. } => record("Switch scene".into(), None),
+            TonexIntent::AddScene { .. } => record("Add scene".into(), None),
+            TonexIntent::DeleteScene(_) => record("Delete scene".into(), None),
+            TonexIntent::RenameScene { .. } => record("Rename scene".into(), None),
             TonexIntent::TapTempo | TonexIntent::SetBpm(_) | TonexIntent::SetTempoSync { .. } => {
                 record("Tempo".into(), Some("tempo".into()))
             }
@@ -9696,6 +9918,9 @@ impl TonexManager {
                             if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::PEDAL_FS_FW) {
                                 let _ = dev.get_pedal_fs(Some(slot));
                             }
+                            if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW) {
+                                let _ = dev.get_scenes_meta(Some(slot));
+                            }
                             self.active_slot = slot;
                             self.baseline = None;
                             self.draft_replayed_slot = None;
@@ -9708,11 +9933,15 @@ impl TonexManager {
                     // Slot exists in the PC Setlist (or was duplicated) but isn't in RAM yet:
                     // push it silently and then activate it cleanly!
                     if self.push_preset_to_hw(slot, true) {
+                        let has_sc = self.has_scenes_fw();
                         if let Some(dev) = self.device.as_mut() {
                             let _ = dev.select_slot(slot);
                             let _ = dev.request_fx_state();
                             let _ = dev.ping();
                             let _ = dev.request_slot_state(slot);
+                            if has_sc {
+                                let _ = dev.get_scenes_meta(Some(slot));
+                            }
                         }
                         self.active_slot = slot;
                         self.baseline = None;
@@ -9935,6 +10164,9 @@ impl TonexManager {
                         }
                         if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::PEDAL_FS_FW) {
                             let _ = dev.set_pedal_fs(None, &snap.v16_extras.pedal_fs);
+                        }
+                        if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW) {
+                            let _ = scenes::send_bank_to_device(dev, None, &snap.scenes);
                         }
                         let _ = dev.save_slot_params(slot);
                         sent_flash_save = true;
@@ -10246,11 +10478,17 @@ impl TonexManager {
                         self.write_snapshot_to_slot(slot, &base);
                         self.status = Some(format!("Reset unsaved changes on slot {}", slot + 1));
                     }
-                } else if let Some(dev) = self.device.as_mut() {
-                    let _ = dev.select_slot(slot);
-                    let _ = dev.ping();
-                    let _ = dev.request_fx_state();
-                    let _ = dev.request_slot_state(slot);
+                } else if self.device.is_some() {
+                    let has_sc = self.has_scenes_fw();
+                    if let Some(dev) = self.device.as_mut() {
+                        let _ = dev.select_slot(slot);
+                        let _ = dev.ping();
+                        let _ = dev.request_fx_state();
+                        let _ = dev.request_slot_state(slot);
+                        if has_sc {
+                            let _ = dev.get_scenes_meta(Some(slot));
+                        }
+                    }
                     self.arm_cpu_warn_suppress(1500);
                     self.baseline = None;
                     self.status = Some(format!("Reloaded slot {} from {pedal}", slot + 1));
@@ -10722,6 +10960,21 @@ impl TonexManager {
                         }
                     }
                 }
+            }
+            TonexIntent::SelectScene(idx) => {
+                self.select_scene_action(idx);
+            }
+            TonexIntent::StepScene { forward } => {
+                self.step_scene_action(forward);
+            }
+            TonexIntent::AddScene { copy_from } => {
+                self.add_scene_action(copy_from);
+            }
+            TonexIntent::DeleteScene(idx) => {
+                self.delete_scene_action(idx);
+            }
+            TonexIntent::RenameScene { idx, name } => {
+                self.rename_scene_action(idx, &name);
             }
             TonexIntent::SetEqExt { block, cfg } => {
                 self.set_eq_ext_local(block, cfg);
@@ -13666,6 +13919,7 @@ impl TonexManager {
         // pedal always fall back cleanly to their actual saved presets.
         self.reset_type_mem_link();
         self.device = None;
+        self.scene_rx_parts.clear();
         self.spectrum_asked = None;
         self.spectrum_of = None;
         self.clear_fw_status();
@@ -16355,6 +16609,7 @@ mod undo_tests {
                     v16_extras: None,
                     ext_ctrl: None,
                     pedal_fs: None,
+                    scenes: None,
                     assets_meta: None,
                     downloaded: Vec::new(),
                 })
@@ -16786,7 +17041,7 @@ mod undo_tests {
         let mut backend = FakePedal { answer_below, unplug_after, sink: Default::default() };
         let mut dev = TonexMidi::connect_via(&mut backend, std::sync::Arc::new(|| {}), "test").expect("fake pedal");
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        run_pedal_pull(&mut dev, 0, NUM_SLOTS as u8, false, false, false, false, &cancel, &|| {})
+        run_pedal_pull(&mut dev, 0, NUM_SLOTS as u8, false, false, false, false, false, &cancel, &|| {})
     }
 
     #[test]
@@ -16891,7 +17146,7 @@ mod undo_tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut backend = EmptyChunkPedal { chunk_requests: Arc::clone(&chunk_requests), cancel: Arc::clone(&cancel), sink: Default::default() };
         let mut dev = TonexMidi::connect_via(&mut backend, Arc::new(|| {}), "test").expect("fake pedal");
-        let data = run_pedal_pull(&mut dev, 0, 1, true, false, false, false, &cancel, &|| {});
+        let data = run_pedal_pull(&mut dev, 0, 1, true, false, false, false, false, &cancel, &|| {});
 
         assert!(!cancel.load(Ordering::Relaxed), "the pull ended by itself");
         assert_eq!(chunk_requests.load(Ordering::Relaxed), 4, "one request and three retries");

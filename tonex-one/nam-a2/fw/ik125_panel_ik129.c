@@ -281,7 +281,8 @@ COLD_TEXT static void ik125_set_word_rgb(uint8_t led_l, uint8_t led_r, uint8_t r
     ik125_set_led_blink_cold(led_r, r, g, b, 0u, 0u);
 }
 
-COLD_TEXT static void ik125_handle_event(const ik125_event_t *ev) {
+/* Kept in OCRAM on ik129 alongside ik125_panel_poll_cold to keep Cold staging headroom clean. */
+static void ik125_handle_event(const ik125_event_t *ev) {
     switch (ev->type) {
     case IK125_EV_READY:
         if (ev->u8_val == 0u) {
@@ -334,7 +335,8 @@ COLD_TEXT static void ik125_handle_event(const ik125_event_t *ev) {
     }
 }
 
-COLD_TEXT static void ik125_panel_poll_cold(void) {
+/* Kept in OCRAM on ik129 (where OCRAM has ~1.8 KB free) to keep Cold staging headroom well above 2 KB. */
+static void ik125_panel_poll_cold(void) {
     while (g_rx_rd != g_rx_wr) {
         uint8_t b = g_rx_ring[g_rx_rd & IK125_RX_RING_MASK];
         g_rx_rd++;
@@ -423,7 +425,7 @@ COLD_TEXT static void set_overlay(const char *s, uint16_t ticks) {
     g_overlay_ticks = ticks;
 }
 
-COLD_TEXT static void fmt_knob_0_10(const char *lbl4, float pos, uint16_t ticks) {
+static void fmt_knob_0_10(const char *lbl4, float pos, uint16_t ticks) {
     if (pos < 0.0f) pos = 0.0f;
     if (pos > 1.0f) pos = 1.0f;
     int x10 = (int)(pos * 100.0f + 0.5f);
@@ -487,12 +489,13 @@ COLD_TEXT static void ik125_block_param_prefix3(const dsp_state_t *st, uint8_t b
     out3[3] = '\0';
 }
 
-COLD_RODATA static const char k_ik125_ext_lbl[33][5] = {
+COLD_RODATA static const char k_ik125_ext_lbl[34][5] = {
     "MVOL", "IN  ", "HP  ", "BLND", "XOVR", "LVLA", "LVLB", "PANA", "PANB",
     "LCUT", "HCUT",
     "C1M1", "C1D1", "C1M2", "C1D2", "C1BL", "C1RM",
     "C2M1", "C2D1", "C2M2", "C2D2", "C2BL", "C2RM",
-    "EQ01", "EQ02", "EQ03", "EQ04", "EQ05", "EQ06", "EQ07", "EQ08", "EQ09", "EQ10"
+    "EQ01", "EQ02", "EQ03", "EQ04", "EQ05", "EQ06", "EQ07", "EQ08", "EQ09", "EQ10",
+    "SCNE"
 };
 
 COLD_TEXT static int ik125_knob_label(const dsp_state_t *st, uint8_t ui_knob, char lbl4[5]) {
@@ -514,7 +517,7 @@ COLD_TEXT static int ik125_knob_label(const dsp_state_t *st, uint8_t ui_knob, ch
     knob_target_t t = knob_map_get(&st->knobs, st->alt_layer ? 1u : 0u, ui_knob);
     if (t.block == KNOB_BLK_EXT && t.pidx < KNOB_EXT_COUNT) {
         memcpy(lbl4, k_ik125_ext_lbl[t.pidx], 5u);
-        return (t.pidx == 1u) ? 1 : 0;
+        return (t.pidx == 1u) ? 1 : ((t.pidx == 33u) ? 2 : 0);
     }
     if (t.block < FX_NUM_BLOCKS && t.pidx < 4u) {
         char pfx[4];
@@ -532,11 +535,11 @@ COLD_TEXT static int ik125_knob_label(const dsp_state_t *st, uint8_t ui_knob, ch
     return 0;
 }
 
-COLD_TEXT static int ik125_ext_ctrl_label(const dsp_state_t *st, char lbl4[5]) {
+static int ik125_ext_ctrl_label(const dsp_state_t *st, char lbl4[5]) {
     knob_target_t t = dsp_ext_ctrl_target(st);
     if (t.block == KNOB_BLK_EXT && t.pidx < KNOB_EXT_COUNT) {
         memcpy(lbl4, k_ik125_ext_lbl[t.pidx], 5u);
-        return (t.pidx == 1u) ? 1 : 0;
+        return (t.pidx == 1u) ? 1 : ((t.pidx == 33u) ? 2 : 0);
     }
     if (t.block < FX_NUM_BLOCKS && t.pidx < 4u) {
         char pfx[4];
@@ -552,7 +555,7 @@ COLD_TEXT static int ik125_ext_ctrl_label(const dsp_state_t *st, char lbl4[5]) {
     return 0;
 }
 
-COLD_TEXT static void fmt_trim_db(uint8_t cc, uint16_t ticks) {
+static void fmt_trim_db(uint8_t cc, uint16_t ticks) {
     char sign = '+';
     int db10 = knob_trim_cc_to_db10(cc, &sign);
     char buf[9];
@@ -573,6 +576,18 @@ COLD_TEXT static void fmt_trim_db(uint8_t cc, uint16_t ticks) {
     }
     buf[8] = '\0';
     set_overlay(buf, ticks);
+}
+
+static void fmt_knob_display(int fmt_k, const char *lbl4, const dsp_state_t *st, float pos, uint8_t v) {
+    if (fmt_k == 2) {
+        char sb[9] = "SCENE 1 ";
+        sb[6] = (char)('1' + (st->active_scene & 3u));
+        set_overlay(sb, 150u);
+    } else if (fmt_k == 1) {
+        fmt_trim_db(v, 150u);
+    } else {
+        fmt_knob_0_10(lbl4, pos, 150u);
+    }
 }
 
 COLD_TEXT static void fmt_block_state(const dsp_state_t *st, uint8_t blk, uint16_t ticks) {
@@ -850,6 +865,32 @@ static void ik125_stomp_fs_press(dsp_state_t *st, uint8_t idx) {
         set_overlay(ok ? " SAVED  " : "SAVE ERR", 120u);
         break;
     }
+    case PEDAL_FS_SCENE:
+        if (arg < st->scene_count && g_host.select_scene_and_notify && g_host.select_scene_and_notify(arg)) {
+            char sb[9] = { 'S', 'C', 'E', 'N', 'E', ' ', (char)('1' + arg), ' ', '\0' };
+            set_overlay(sb, 120u);
+        }
+        break;
+    case PEDAL_FS_NEXT_SCENE:
+        if (st->scene_count > 1u && g_host.select_scene_and_notify) {
+            uint8_t next = (uint8_t)((st->active_scene + 1u) % st->scene_count);
+            g_stomp_flash[idx] = 15u;
+            if (g_host.select_scene_and_notify(next)) {
+                char sb[9] = { 'S', 'C', 'E', 'N', 'E', ' ', (char)('1' + next), ' ', '\0' };
+                set_overlay(sb, 120u);
+            }
+        }
+        break;
+    case PEDAL_FS_PREV_SCENE:
+        if (st->scene_count > 1u && g_host.select_scene_and_notify) {
+            uint8_t prev = (uint8_t)((st->active_scene + st->scene_count - 1u) % st->scene_count);
+            g_stomp_flash[idx] = 15u;
+            if (g_host.select_scene_and_notify(prev)) {
+                char sb[9] = { 'S', 'C', 'E', 'N', 'E', ' ', (char)('1' + prev), ' ', '\0' };
+                set_overlay(sb, 120u);
+            }
+        }
+        break;
     default:
         break;
     }
@@ -968,6 +1009,17 @@ static void update_leds_and_display(dsp_state_t *st, uint32_t tick_count, int sk
                 case PEDAL_FS_SAVE:
                     if (g_stomp_flash[i] > 0u) { r = 0u; g = 255u; b = 80u; }
                     else                       { r = 4u; g = 18u;  b = 6u; }
+                    break;
+                case PEDAL_FS_SCENE:
+                    if (arg < st->scene_count) {
+                        if (st->active_scene == arg) { r = 0u; g = 230u; b = 255u; }
+                        else                         { r = 0u; g = 16u;  b = 20u; }
+                    }
+                    break;
+                case PEDAL_FS_NEXT_SCENE:
+                case PEDAL_FS_PREV_SCENE:
+                    if (g_stomp_flash[i] > 0u) { r = 0u; g = 230u; b = 255u; }
+                    else if (st->scene_count > 1u) { r = 0u; g = 16u; b = 20u; }
                     break;
                 default:
                     break;
@@ -1151,11 +1203,10 @@ static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, uint32_t t
             g_host.ext_ctrl_moved(st, exp_pos);
             if (g_panel.ready) {
                 char lbl4[5];
-                int is_trim = ik125_ext_ctrl_label(st, lbl4);
+                int fmt_k = ik125_ext_ctrl_label(st, lbl4);
                 uint8_t ev = (uint8_t)(exp_pos * 127.0f + 0.5f);
                 if (ev > 127u) ev = 127u;
-                if (is_trim) fmt_trim_db(ev, 150u);
-                else fmt_knob_0_10(lbl4, exp_pos, 150u);
+                fmt_knob_display(fmt_k, lbl4, st, exp_pos, ev);
             }
         }
     }
@@ -1242,7 +1293,7 @@ static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, uint32_t t
                 if (pk == KNOB_PICKUP_TURN_UP || pk == KNOB_PICKUP_TURN_DOWN) {
                     char buf[9];
                     int turn_up = (pk == KNOB_PICKUP_TURN_UP);
-                    if (is_trim) {
+                    if (is_trim == 1) {
                         uint8_t tcc = (uint8_t)(knob_pickup_clamp01(target) * 127.0f + 0.5f);
                         if (tcc > 127u) tcc = 127u;
                         fmt_trim_pickup_db_text(buf, tcc, turn_up);
@@ -1298,8 +1349,7 @@ static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, uint32_t t
                     g_host.knob_turned(st, ui_knob, pos, fresh);
                     float after = g_host.knob_current_pos ? g_host.knob_current_pos(st, ui_knob) : pos;
                     knob_pickup_commit(&g_pickup[k], after);
-                    if (is_trim) fmt_trim_db(v, 150u);
-                    else fmt_knob_0_10(lbl4, pos, 150u);
+                    fmt_knob_display(is_trim, lbl4, st, pos, v);
                 }
             }
         }

@@ -11,6 +11,7 @@
 #include "env_trig.h"
 #include "fx.h"
 #include "pedal_fs.h"
+#include "scenes.h"
 
 /* Disjoint QSPI v2 flash layout (never touches or erases legacy 0x00100000..0x0014FFFF).
  *   0x00200000..0x00200FFF: 4 KB header A (preset_store_v2_hdr_t, magic "OPS2", ping-pong)
@@ -142,7 +143,13 @@ typedef struct {
     uint8_t        ext_ctrl_magic;                          \
     uint8_t        ext_ctrl_packed;                         \
     uint8_t        pedal_fs_magic;                          \
-    pedal_fs_cfg_t pedal_fs
+    pedal_fs_cfg_t pedal_fs;                                \
+    uint8_t        scene_magic;                             \
+    uint8_t        scene_count;                             \
+    uint8_t        active_scene;                            \
+    uint8_t        scene_pad;                               \
+    char           scene_name0[SCENE_NAME_LEN + 1u];        \
+    scene_snap_t   scenes[SCENE_EXTRA_COUNT]
 
 typedef struct {
     PRESET_V2_FIELDS;

@@ -54,7 +54,10 @@ enum {
     MM_ACT_BEAT_ONE         = 27, /* v1.4.7 (#141): reset exact beat clock to Beat One */
     MM_ACT_SET_FX_EXTRA     = 28, /* arg0 = block, arg1 = a setting besides its type's four knobs (MM_EX_*;
                                    * continuous CC!, v1.4.15, #158) */
-    MM_ACT_TOGGLE_OUT_PHASE = 29  /* v1.4.37: flip OUTPUT block 180 deg phase invert on/off */
+    MM_ACT_TOGGLE_OUT_PHASE = 29, /* v1.4.37: flip OUTPUT block 180 deg phase invert on/off */
+    MM_ACT_SELECT_SCENE     = 30, /* v1.4.40: arg0 = scene 0..3 (selects gapless scene in active preset) */
+    MM_ACT_NEXT_SCENE       = 31, /* v1.4.40: cycle to next scene in active preset */
+    MM_ACT_PREV_SCENE       = 32  /* v1.4.40: cycle to previous scene in active preset */
 };
 /* MM_ACT_SET_FX_EXTRA's settings. type_table.h says which types have which, and what 0..127 makes of them. */
 enum {

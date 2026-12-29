@@ -20,9 +20,10 @@ pub mod unsaved;
 
 pub use dialogs::{notes_dialog, Answer, ConfirmDialog, DuplicateDialog, DuplicateTo, SlotChoice, SlotDialog, SlotSearch};
 pub use flow::{
-    flow_blocks_choice, flow_header, flow_title_bar, flow_title_row, level_meter, paint_inline_vu,
-    show_signal_flow, show_signal_flow_with, small_arrow, touch_drag_active, DraggedRigBlock,
-    FlowDensity, FlowHost, FlowMetrics,
+    flow_blocks_choice, flow_header, flow_title_bar, flow_title_bar_with_scenes, flow_title_row,
+    level_meter, paint_inline_vu, scene_tabs_bar, show_signal_flow, show_signal_flow_with,
+    small_arrow, touch_drag_active, DraggedRigBlock, FlowDensity, FlowHost, FlowMetrics, SceneTab,
+    SceneTabEvent, SceneTabHost,
 };
 pub use inspector::{
     card_frame, card_header, card_header_unsaved, clicked_inside, inline_label, inspector_view_bar,

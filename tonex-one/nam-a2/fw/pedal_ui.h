@@ -33,6 +33,7 @@ typedef struct {
     int  (*save_current_slot)(void);          /* Save active preset to flash (TONEX Pedal Stomp Mode) */
     int  (*toggle_kill_dry)(dsp_state_t *st); /* Toggle effective Delay Kill Dry + notify */
     int  (*kill_dry_is_on)(const dsp_state_t *st);
+    int  (*select_scene_and_notify)(uint8_t idx); /* v1.4.40: switch scene + notify editor */
 } pedal_ui_host_t;
 
 void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_ctrl);

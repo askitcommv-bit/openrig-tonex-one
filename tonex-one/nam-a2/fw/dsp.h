@@ -78,7 +78,7 @@ typedef struct {
 #define KNOB_LAYERS       2u    /* 0 = Main, 1 = ALT */
 #define KNOB_BUILTIN      0x7Fu /* target.block: the knob's built-in job */
 #define KNOB_BLK_EXT      14u   /* virtual block for non-FX parameters (Input/Output/Split/Cab Mics/EQ) */
-#define KNOB_EXT_COUNT    33u   /* pidx 0..32 under KNOB_BLK_EXT */
+#define KNOB_EXT_COUNT    34u   /* pidx 0..33 under KNOB_BLK_EXT (33 = Scene 1..4) */
 #define KNOB_MAP_MAGIC      0x4Bu /* 'K' */
 #define KNOB_EXT_CTRL_MAGIC 0x45u /* 'E': ext_ctrl_packed valid (v1.4.32, #183) */
 #define KNOB_MAIN_MAGIC   0x4Du /* 'M': main_packed[0..1] valid (v1.3.10+) */
@@ -149,6 +149,8 @@ typedef struct {
     uint8_t div[FX_NUM_BLOCKS];
     uint8_t rsv;
 } tempo_cfg_t; /* 16 B */
+
+#include "scenes.h"
 
 typedef struct {
     float      gain;
@@ -231,6 +233,8 @@ typedef struct {
     uint8_t    fs_trigger_mode; /* 0 = Release (default), 1 = Press (keep chords), 2 = Press (instant) */
     uint8_t    fs_active_action;/* TONEX Pedal active switch: 0 = Bypass, 1 = No Bypass, 2 = Reload */
     uint8_t    ext_cycle_bank;  /* ToneX One Cycle scope: 0 = Custom List, 1 = Current Bank (all 15), 2..14 = First N in bank */
+    uint8_t    scene_count;     /* Active preset's scene count (1..SCENE_MAX_COUNT, FW v1.4.40) */
+    uint8_t    active_scene;    /* Active scene index (0..scene_count-1, FW v1.4.40) */
 } dsp_state_t;
 
 /* v1.6 Usability #1: sanitize footswitch mode mask (always >= 1 bit set in bits 0..4). */
@@ -484,6 +488,17 @@ COLD_TEXT void dsp_get_ext_ctrl(int slot_or_live, uint8_t out[2]);
 COLD_TEXT void dsp_pedal_fs_cfg(const dsp_state_t *st, pedal_fs_cfg_t *out);
 COLD_TEXT void dsp_set_pedal_fs(int slot_or_live, const pedal_fs_cfg_t *cfg);
 COLD_TEXT void dsp_get_pedal_fs(int slot_or_live, pedal_fs_cfg_t *out);
+/* Per-preset Scenes (FW v1.4.40): up to 4 gapless scenes sharing NAM/IR captures. */
+COLD_TEXT int  dsp_select_scene(uint8_t idx);
+COLD_TEXT int  dsp_add_scene_duplicate(uint8_t src_idx);
+COLD_TEXT int  dsp_delete_scene(uint8_t idx);
+COLD_TEXT int  dsp_rename_scene(int slot_or_live, uint8_t idx, const char *name, size_t len);
+COLD_TEXT void dsp_get_scenes_meta(int slot_or_live, uint8_t *count_out, uint8_t *active_out,
+                                   char names_out[SCENE_MAX_COUNT][SCENE_NAME_LEN + 1u]);
+COLD_TEXT int  dsp_get_scene_snap(int slot_or_live, uint8_t idx, scene_snap_t *out,
+                                  uint8_t *count_out, uint8_t *active_out);
+COLD_TEXT int  dsp_set_scene_snap(int slot_or_live, uint8_t idx, const scene_snap_t *snap,
+                                  uint8_t scene_count, uint8_t active_scene);
 COLD_TEXT void dsp_get_env_trig(int slot_or_live, env_trig_cfg_t *out);
 COLD_TEXT void dsp_set_looper_pos(int slot_or_live, uint8_t pos);
 COLD_TEXT uint8_t dsp_get_looper_pos(int slot_or_live);

@@ -887,7 +887,8 @@ COLD_TEXT static void send_fx_state(const dsp_state_t *st, uint8_t opcode, int s
     for (uint8_t blk = 0u; blk < FX_NUM_BLOCKS; blk++) {
         if (!dsp_block_is_multiband_eq(st, blk)) continue;
         eq_ext_cfg_t eqc;
-        dsp_get_eq_ext(scalars ? (int)st->active_slot : -1, (int)blk, &eqc);
+        if (scalars && blk == FX_EQ && st->active_scene > 0u) eqc = st->eq_ext;
+        else dsp_get_eq_ext(scalars ? (int)st->active_slot : -1, (int)blk, &eqc);
         out[k++] = blk;
         eq_to_wire(&eqc, &out[k]);
         k += (int)EQ_WIRE_LEN;
@@ -926,6 +927,8 @@ static int fx_param_is_mix(uint8_t blk, uint8_t pidx) {
 /* Physical knob moved to `pos` (0..1) on the current layer (0=Bass, 1=Mid, 2=Treble, 3=Main):
  * drives the setting the active preset assigned to it, or the knob's built-in job (`fresh` = this
  * turn of the knob just started). */
+COLD_TEXT static int select_scene_and_notify(uint8_t idx);
+
 COLD_TEXT static void apply_ext_knob(dsp_state_t *st, uint8_t pidx, uint8_t v, float pos) {
     switch (pidx) {
     case 0u: /* Master Volume */
@@ -980,7 +983,12 @@ COLD_TEXT static void apply_ext_knob(dsp_state_t *st, uint8_t pidx, uint8_t v, f
         break;
     }
     default:
-        if (pidx >= 23u && pidx < 33u) {
+        if (pidx == 33u) {
+            uint8_t sc = scene_from_knob_cc_hyst(v, st->scene_count, st->active_scene);
+            if (sc != st->active_scene) {
+                select_scene_and_notify(sc);
+            }
+        } else if (pidx >= 23u && pidx < 33u) {
             uint8_t bi = (uint8_t)(pidx - 23u);
             eq_ext_cfg_t cfg;
             dsp_get_eq_ext(-1, FX_EQ, &cfg);
@@ -1031,6 +1039,9 @@ COLD_TEXT static float knob_current_pos(const dsp_state_t *st, uint8_t knob) {
             }
         }
         default:
+            if (t.pidx == 33u) {
+                return scene_to_knob_pos(st->active_scene, st->scene_count);
+            }
             if (t.pidx >= 23u && t.pidx < 33u) {
                 eq_ext_cfg_t cfg;
                 dsp_get_eq_ext(-1, FX_EQ, &cfg);
@@ -2657,7 +2668,7 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
     h.active_slot = dsp_state()->active_slot;
     h.features    = (uint16_t)(PROTO_FEAT_TUNER | PROTO_FEAT_METERS | PROTO_FEAT_NAMES | PROTO_FEAT_BLOCKS |
                                PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT |
-                               PROTO_FEAT_OUT_PHASE_INV | PROTO_FEAT_PEDAL_FS |
+                               PROTO_FEAT_OUT_PHASE_INV | PROTO_FEAT_PEDAL_FS | PROTO_FEAT_SCENES |
                                (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
     h.installed   = g_booted_from_flash;
     uint8_t msg[PROTO_HELLO_REPLY_LEN];
@@ -3196,6 +3207,174 @@ COLD_TEXT static int apply_runtime_audio_mode(uint8_t mode, uint8_t want_save, u
 #endif
 }
 
+COLD_TEXT static int select_scene_and_notify(uint8_t idx) {
+    if (!dsp_select_scene(idx)) return 0;
+    dsp_state_t *st = dsp_state();
+    uint8_t r[9] = {
+        0xF0u, 0x7Du, 0x4Eu, 0x32u, SYSEX_V16_REP, 0x0Eu, 0x01u,
+        st->active_scene & 0x7Fu, scene_count_sanitize(st->scene_count) & 0x7Fu
+    };
+    uint8_t msg[10];
+    memcpy(msg, r, 9u);
+    msg[9] = 0xF7u;
+    usb_midi_send_sysex(msg, 10);
+    send_fx_state_reply();
+    send_v16_fx_out_vol_live();
+    return 1;
+}
+
+static uint8_t g_scene_rx_half[SCENE_PART_RAW];
+static int16_t g_scene_rx_slot = 0;
+static uint8_t g_scene_rx_idx  = 0u;
+static uint8_t g_scene_rx_have0 = 0u;
+
+COLD_TEXT static int scene_sysex_hdr(uint8_t *r, uint8_t op) {
+    COLD_RODATA static const uint8_t k_hdr[6] = { 0xF0u, 0x7Du, 0x4Eu, 0x32u, SYSEX_V16_REP, 0x0Eu };
+    memcpy(r, k_hdr, 6u);
+    r[6] = op;
+    return 7;
+}
+
+COLD_TEXT static void send_v16_scene_selected(const dsp_state_t *st) {
+    uint8_t r[10];
+    int n = scene_sysex_hdr(r, 0x01u);
+    r[n++] = st->active_scene & 0x7Fu;
+    r[n++] = scene_count_sanitize(st->scene_count) & 0x7Fu;
+    r[n++] = 0xF7u;
+    usb_midi_send_sysex(r, n);
+}
+
+COLD_TEXT static void send_v16_scenes_meta(int slot_arg) {
+    uint8_t cnt = 1u, act = 0u;
+    char names[SCENE_MAX_COUNT][SCENE_NAME_LEN + 1u];
+    dsp_get_scenes_meta(slot_arg, &cnt, &act, names);
+    uint8_t r[64];
+    int n = scene_sysex_hdr(r, 0x00u);
+    int slot_lo = (slot_arg < 0) ? 0x7F : (slot_arg & 0x7F);
+    r[n++] = (uint8_t)slot_lo;
+    r[n++] = cnt & 0x7Fu;
+    r[n++] = act & 0x7Fu;
+    for (uint8_t i = 0u; i < SCENE_MAX_COUNT; i++) {
+        memcpy(&r[n], names[i], SCENE_NAME_LEN);
+        n += (int)SCENE_NAME_LEN;
+    }
+    sysex_append_slot_hi(r, &n, slot_arg);
+    r[n++] = 0xF7u;
+    usb_midi_send_sysex(r, n);
+}
+
+COLD_TEXT static void handle_v16_scenes(const uint8_t *p, int plen) {
+    if (plen < 3) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+    uint8_t op = p[1] & 0x7Fu;
+    /* Public/controller ops: 0 (META_GET), 1 (SELECT_LIVE), 5 (GET_SCENE_PART).
+     * Editor-only ops: 2 (ADD_DUPLICATE), 3 (DELETE_SCENE), 4 (RENAME_SCENE), 6 (SET_SCENE_PART). */
+    if ((op == 2u || op == 3u || op == 4u || op == 6u) && g_proto.role != PROTO_ROLE_EDITOR) {
+        proto_send_error(SYSEX_V16_CMD, PROTO_ERR_ROLE);
+        return;
+    }
+    if (op == 1u) {
+        uint8_t idx = p[2] & 0x7Fu;
+        if (g_proto.role != PROTO_ROLE_EDITOR) {
+            select_scene_and_notify(idx);
+            return;
+        }
+        (void)dsp_select_scene(idx);
+        send_v16_scene_selected(dsp_state());
+        return;
+    }
+    if (op == 2u) {
+        (void)dsp_add_scene_duplicate(p[2] & 0x7Fu);
+        send_v16_scenes_meta(-1);
+        return;
+    }
+    if (op == 3u) {
+        (void)dsp_delete_scene(p[2] & 0x7Fu);
+        send_v16_scenes_meta(-1);
+        send_fx_state_reply();
+        return;
+    }
+
+    int raw_slot = (int)(p[2] & 0x7Fu);
+    int slot_arg = (g_ext_slot_override >= 0) ? g_ext_slot_override
+                 : ((raw_slot == 0x7F) ? -1 : raw_slot);
+    if (slot_arg >= DSP_NUM_SLOTS) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_UNKNOWN); return; }
+
+    if (op == 0u) {
+        send_v16_scenes_meta(slot_arg);
+        return;
+    }
+    if (op == 4u) {
+        if (plen < (int)(4u + SCENE_NAME_LEN)) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+        (void)dsp_rename_scene(slot_arg, p[3] & 0x7Fu, (const char *)&p[4], SCENE_NAME_LEN);
+        send_v16_scenes_meta(slot_arg);
+        return;
+    }
+    if (op == 5u) {
+        if (plen < 5) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+        uint8_t idx = p[3] & 0x7Fu;
+        uint8_t part = p[4] & 1u;
+        scene_snap_t snap;
+        uint8_t cnt = 1u, act = 0u;
+        int ok = dsp_get_scene_snap(slot_arg, idx, &snap, &cnt, &act);
+        if (!ok) {
+            memset(&snap, 0, sizeof(snap));
+            cnt = 1u; act = 0u;
+        }
+        uint8_t r[184];
+        int n = scene_sysex_hdr(r, 0x05u);
+        int slot_lo = (slot_arg < 0) ? 0x7F : (slot_arg & 0x7F);
+        r[n++] = (uint8_t)slot_lo;
+        r[n++] = idx & 0x7Fu;
+        r[n++] = part;
+        r[n++] = cnt & 0x7Fu;
+        r[n++] = act & 0x7Fu;
+        const uint8_t *raw = ((const uint8_t *)&snap) + (part ? SCENE_PART_RAW : 0u);
+        n += (int)scene_pack_7bit(raw, SCENE_PART_RAW, &r[n]);
+        sysex_append_slot_hi(r, &n, slot_arg);
+        r[n++] = 0xF7u;
+        usb_midi_send_sysex(r, n);
+        return;
+    }
+    if (op == 6u) {
+        if (plen < (int)(7u + SCENE_PART_WIRE)) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+        uint8_t idx  = p[3] & 0x7Fu;
+        uint8_t part = p[4] & 1u;
+        uint8_t cnt  = p[5] & 0x7Fu;
+        uint8_t act  = p[6] & 0x7Fu;
+        int ok = 0;
+        if (idx < SCENE_MAX_COUNT) {
+            if (part == 0u) {
+                if (scene_unpack_7bit(&p[7], SCENE_PART_WIRE, g_scene_rx_half, SCENE_PART_RAW)) {
+                    g_scene_rx_slot  = (int16_t)slot_arg;
+                    g_scene_rx_idx   = idx;
+                    g_scene_rx_have0 = 1u;
+                    ok = 1;
+                }
+            } else if (g_scene_rx_have0 && g_scene_rx_slot == (int16_t)slot_arg && g_scene_rx_idx == idx) {
+                scene_snap_t snap;
+                uint8_t *dst = (uint8_t *)&snap;
+                memcpy(dst, g_scene_rx_half, SCENE_PART_RAW);
+                if (scene_unpack_7bit(&p[7], SCENE_PART_WIRE, dst + SCENE_PART_RAW, SCENE_PART_RAW)) {
+                    ok = dsp_set_scene_snap(slot_arg, idx, &snap, cnt, act);
+                }
+                g_scene_rx_have0 = 0u;
+            }
+        }
+        uint8_t r[14];
+        int n = scene_sysex_hdr(r, 0x06u);
+        int slot_lo = (slot_arg < 0) ? 0x7F : (slot_arg & 0x7F);
+        r[n++] = (uint8_t)slot_lo;
+        r[n++] = idx & 0x7Fu;
+        r[n++] = part;
+        r[n++] = ok ? 1u : 0u;
+        sysex_append_slot_hi(r, &n, slot_arg);
+        r[n++] = 0xF7u;
+        usb_midi_send_sysex(r, n);
+        return;
+    }
+    proto_send_error(SYSEX_V16_CMD, PROTO_ERR_UNKNOWN);
+}
+
 /* v1.6 Multiplexed SysEx Channel (0x6B -> reply 0x53). Runs from SDRAM (COLD_TEXT). */
 COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
     if (plen < 2) {
@@ -3203,6 +3382,10 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
         return;
     }
     uint8_t sub = p[0] & 0x7Fu;
+    if (sub == 0x0Eu) {
+        handle_v16_scenes(p, plen);
+        return;
+    }
     dsp_state_t *st = dsp_state();
     uint8_t r[128];
     int n = 0;
@@ -5747,6 +5930,23 @@ COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, i
         type_switch_notify(r);
         return;
     }
+    case MM_ACT_SELECT_SCENE:
+        if (e->arg0 < st->scene_count && select_scene_and_notify(e->arg0)) {
+            pedal_ui_flash_led(LED_ALT, 8u);
+        }
+        return;
+    case MM_ACT_NEXT_SCENE:
+        if (st->scene_count > 1u) {
+            uint8_t next = (uint8_t)((st->active_scene + 1u) % st->scene_count);
+            if (select_scene_and_notify(next)) pedal_ui_flash_led(LED_ALT, 8u);
+        }
+        return;
+    case MM_ACT_PREV_SCENE:
+        if (st->scene_count > 1u) {
+            uint8_t prev = (uint8_t)((st->active_scene + st->scene_count - 1u) % st->scene_count);
+            if (select_scene_and_notify(prev)) pedal_ui_flash_led(LED_ALT, 8u);
+        }
+        return;
     default:
         return;
     }
@@ -5938,6 +6138,7 @@ COLD_TEXT static int mapping_state(const midi_map_entry_t *e) {
     case MM_ACT_TOGGLE_KNOB_LOCK: return st->pedal_lock != 0u;
     case MM_ACT_TOGGLE_OUT_PHASE: return (st->preset_flags & PRESET_V2_FLAG_PHASE_INV) != 0u;
     case MM_ACT_SET_BLOCK_TYPE: return cold_code_ready() ? pt_plays_type(MM_ARG1_BLOCK(e->arg1), e->arg0) : -1;
+    case MM_ACT_SELECT_SCENE:  return (st->active_scene == e->arg0) ? 1 : 0;
     default:                   return -1;
     }
 }
@@ -6208,6 +6409,7 @@ void fw_main(void) {
         .save_current_slot            = save_current_slot_on_pedal,
         .toggle_kill_dry              = toggle_kill_dry_on_pedal,
         .kill_dry_is_on               = kill_dry_effective,
+        .select_scene_and_notify      = select_scene_and_notify,
     };
 #ifdef TONEX_PEDAL_IK129
     (void)init_ctrl;

@@ -113,6 +113,7 @@ SOURCES = [
     ("spectrum.c", os.path.join(SCRIPT_DIR, "spectrum.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # EQ graph spectrum (ITCM via the cold blob)
     ("dsp.c",     os.path.join(SCRIPT_DIR, "dsp.c"),     ["-Os", "-ffast-math"]),
     ("ptype.c",   os.path.join(SCRIPT_DIR, "ptype.c"),   ["-Os", "-mlong-calls", "-fno-tree-switch-conversion"]),  # per-type settings (v1.3.55), all SDRAM
+    ("scenes.c",  os.path.join(SCRIPT_DIR, "scenes.c"),  ["-Os", "-mlong-calls"]),  # per-preset gapless scenes (v1.4.40), all SDRAM
     ("preset_store.c", os.path.join(SCRIPT_DIR, "preset_store.c"), ["-Os", "-mlong-calls"]),  # 150-slot v2 SDRAM/QSPI store (v1.4.0), all SDRAM
     ("dyneq_store.c", os.path.join(SCRIPT_DIR, "dyneq_store.c"), ["-Os", "-mlong-calls"]),  # Dynamic EQ setting per block (v1.3.73), all SDRAM
     ("eq_store.c",    os.path.join(SCRIPT_DIR, "eq_store.c"),    ["-Os", "-mlong-calls"]),  # Multiband EQ setting per block (v1.3.77), all SDRAM

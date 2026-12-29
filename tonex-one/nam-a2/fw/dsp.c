@@ -230,6 +230,14 @@ enum {
 #endif
 
 static uint8_t  g_nam1_eng       __attribute__((section(".dtcm"))) = 0u;
+static scene_bank_t *g_live_scenes = NULL;
+#ifndef __arm__
+static scene_bank_t  g_live_scenes_host;
+#endif
+COLD_TEXT static void scene_load_slot_to_live(int slot);
+COLD_TEXT static void scene_apply_slot_view(int slot, dsp_state_t *out);
+COLD_TEXT static void scene_save_live_to_slot(int slot);
+COLD_TEXT static int  scene_live_differs_from_slot(int slot);
 static uint8_t  g_nam2_eng       __attribute__((section(".dtcm"))) = 1u;
 static uint8_t  g_eng_valid[2]   __attribute__((section(".dtcm")));
 static uint8_t  g_eng_cap[2]     __attribute__((section(".dtcm")));
@@ -2527,7 +2535,13 @@ int dsp_select_slot(int slot) {
         g_dsp.nam1_ready = (id1 != CAP_ID_NONE) ? (uint8_t)load_nam_unit_sync(0u, s->nam1_cap_idx, id1) : 0u;
         g_dsp.nam2_ready = (id2 != CAP_ID_NONE) ? (uint8_t)load_nam_unit_sync(1u, s->nam2_cap_idx, id2) : 0u;
     } else {
-        nam_switch_plan_apply(s, s->fx, 1);
+        const fx_block_t *plan_fx = s->fx;
+        if (cold_code_ready() && g_ps_slots[slot].scene_magic == SCENE_MAGIC) {
+            uint8_t scnt = scene_count_sanitize(g_ps_slots[slot].scene_count);
+            uint8_t sact = scene_idx_sanitize(g_ps_slots[slot].active_scene, scnt);
+            if (sact != 0u) plan_fx = g_ps_slots[slot].scenes[sact - 1u].fx;
+        }
+        nam_switch_plan_apply(s, plan_fx, 1);
     }
 
     g_dsp.active_slot = (uint8_t)slot;
@@ -2642,14 +2656,22 @@ int dsp_select_slot(int slot) {
         g_ps_slots[slot].eq_ext = g_dsp.eq_ext;
     }
     if (cold_code_ready()) eqs_slot_load(slot, &g_dsp.eq_ext); /* each block's own (v1.3.77, #92) */
+    uint16_t prev_en_mask = 0u;
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
-        uint8_t prev_en = g_dsp.fx[i].enabled;
+        if (g_dsp.fx[i].enabled) prev_en_mask |= (uint16_t)(1u << i);
         g_dsp.chain_order[i] = s->chain_order[i];
         g_dsp.block_lane[i]  = s->block_lane[i];
         g_dsp.fx[i]          = s->fx[i];
-        /* Persistent Stomp Lock (#7): keep live ON/OFF state across preset switches when locked */
-        if (g_hw_clock_seen && (g_dsp.stomp_lock_mask & (uint16_t)(1u << i)) != 0u) {
-            g_dsp.fx[i].enabled = prev_en;
+    }
+    if (cold_code_ready() && g_live_scenes) {
+        scene_load_slot_to_live(slot);
+    }
+    /* Persistent Stomp Lock (#7): keep live ON/OFF state across preset switches when locked */
+    if (g_hw_clock_seen && g_dsp.stomp_lock_mask != 0u) {
+        for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+            if ((g_dsp.stomp_lock_mask & (uint16_t)(1u << i)) != 0u) {
+                g_dsp.fx[i].enabled = (prev_en_mask & (uint16_t)(1u << i)) ? 1u : 0u;
+            }
         }
     }
     if (unsaved_edits(&g_unsaved_cal, slot)) { /* its IR can be cleared, and not saved */
@@ -2658,6 +2680,9 @@ int dsp_select_slot(int slot) {
     }
     (void)dsp_tempo_apply(); /* synced blocks come in on the beat, not at their stored time */
     if (!g_hw_clock_seen) {
+        fx_set_rev_ext(g_dsp.rev_ext);
+        fx_set_preset_flags(g_dsp.preset_flags);
+        if (cold_code_ready()) dsp_apply_fx_ext_p();
         cab_ir_set_mic_cfg(0, &g_dsp.cab_mic[0]);
         cab_ir_set_mic_cfg(1, &g_dsp.cab_mic[1]);
         if (cold_code_ready()) dsp_apply_eq_ext();
@@ -2669,6 +2694,7 @@ int dsp_select_slot(int slot) {
         dsp_apply_eq_cut_ext(&g_dsp.eq_cut_ext);
         apply_slot_irs_to_engines(s->cab1_ir_idx, s->cab2_ir_idx, g_dsp.fx);
     } else {
+        fx_set_rev_ext(g_dsp.rev_ext); /* one byte: safe mid-crossfade */
         g_sw_pending_cab1_ir = s->cab1_ir_idx;
         g_sw_pending_cab2_ir = s->cab2_ir_idx;
         g_sw_reload_irs      = 1u;
@@ -2728,6 +2754,9 @@ void dsp_save_params_to_slot(int slot) {
         s->chain_order[i] = g_dsp.chain_order[i];
         s->block_lane[i]  = g_dsp.block_lane[i];
         s->fx[i]          = g_dsp.fx[i];
+    }
+    if (cold_code_ready() && g_live_scenes) {
+        scene_save_live_to_slot(slot);
     }
     if (cold_code_ready()) preset_store_mark_slot_dirty(slot);
 }
@@ -2794,6 +2823,7 @@ int dsp_slot_view(int slot, dsp_state_t *out) {
         out->block_lane[i]  = s->block_lane[i];
         out->fx[i]          = s->fx[i];
     }
+    if (cold_code_ready()) scene_apply_slot_view(slot, out);
     return 1;
 }
 
@@ -2814,6 +2844,12 @@ int dsp_clear_slot(int slot) {
     g_ps_slots[slot].ext_ctrl_packed = KNOB_PACK_BUILTIN;
     g_ps_slots[slot].pedal_fs_magic = PEDAL_FS_MAGIC;
     pedal_fs_default(&g_ps_slots[slot].pedal_fs);
+    g_ps_slots[slot].scene_magic = 0u;
+    g_ps_slots[slot].scene_count = 1u;
+    g_ps_slots[slot].active_scene = 0u;
+    g_ps_slots[slot].scene_pad = 0u;
+    memset(g_ps_slots[slot].scene_name0, 0, sizeof(g_ps_slots[slot].scene_name0));
+    memset(g_ps_slots[slot].scenes, 0, sizeof(g_ps_slots[slot].scenes));
     eq_cut_default(&g_ps_slots[slot].eq_cut);
     fx_tone_default(&g_ps_slots[slot].fx_tone);
     mtap_cfg_default(&g_ps_slots[slot].mtap);
@@ -2893,6 +2929,12 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     g_ps_slots[dst_slot].ext_ctrl_packed = g_ps_slots[src_slot].ext_ctrl_packed;
     g_ps_slots[dst_slot].pedal_fs_magic = g_ps_slots[src_slot].pedal_fs_magic;
     g_ps_slots[dst_slot].pedal_fs = g_ps_slots[src_slot].pedal_fs;
+    g_ps_slots[dst_slot].scene_magic = g_ps_slots[src_slot].scene_magic;
+    g_ps_slots[dst_slot].scene_count = g_ps_slots[src_slot].scene_count;
+    g_ps_slots[dst_slot].active_scene = g_ps_slots[src_slot].active_scene;
+    g_ps_slots[dst_slot].scene_pad = 0u;
+    memcpy(g_ps_slots[dst_slot].scene_name0, g_ps_slots[src_slot].scene_name0, sizeof(g_ps_slots[dst_slot].scene_name0));
+    memcpy(g_ps_slots[dst_slot].scenes, g_ps_slots[src_slot].scenes, sizeof(g_ps_slots[dst_slot].scenes));
     g_ps_slots[dst_slot].eq_cut = g_ps_slots[src_slot].eq_cut;
     g_ps_slots[dst_slot].fx_tone = g_ps_slots[src_slot].fx_tone;
     g_ps_slots[dst_slot].mtap = g_ps_slots[src_slot].mtap;
@@ -3107,23 +3149,28 @@ int dsp_live_differs_from_slot(int slot) {
     if (!g_ps_slots || slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
     const preset_slot_t *s = &g_ps_slots[slot].base;
     if (s->valid != SLOT_VALID_MAGIC) return 0;
-    if (bytes_differ(&g_dsp.gain, &s->gain, sizeof(float)) || bytes_differ(&g_dsp.bass, &s->bass, sizeof(float)) ||
-        bytes_differ(&g_dsp.mid, &s->mid, sizeof(float)) || bytes_differ(&g_dsp.treble, &s->treble, sizeof(float)))
-        return 1;
-    if (!g_dsp.vol_follow_knob && bytes_differ(&g_dsp.volume, &s->volume, sizeof(float))) return 1;
+    int non_zero_scene = (cold_code_ready() && g_live_scenes && g_live_scenes->active != 0u);
     if (g_dsp.color_idx != s->color_idx || g_dsp.route_mode != s->route_mode) return 1;
-    if (bytes_differ(g_dsp.chain_order, s->chain_order, sizeof(s->chain_order)) ||
-        bytes_differ(g_dsp.block_lane, s->block_lane, sizeof(s->block_lane)) ||
-        bytes_differ(&g_dsp.split, &s->split, sizeof(s->split)) ||
-        bytes_differ(g_dsp.cab_mic, s->cab_mic, sizeof(s->cab_mic)))
-        return 1;
-    tempo_cfg_t t;
-    tempo_slot_read(slot, &t);
-    if (bytes_differ(&g_dsp.tempo, &t, sizeof(t))) return 1;
-    for (int i = 0; i < FX_NUM_BLOCKS; i++) {
-        fx_block_t b = g_dsp.fx[i];
-        if (t.div[i] != TEMPO_FREE) b.p[0] = s->fx[i].p[0]; /* follows the tempo: not an edit (v1.3.52) */
-        if (bytes_differ(&b, &s->fx[i], sizeof(b))) return 1;
+    if (!non_zero_scene) {
+        if (f_to_u7(g_dsp.gain) != f_to_u7(s->gain) ||
+            f_to_u7(g_dsp.bass) != f_to_u7(s->bass) ||
+            f_to_u7(g_dsp.mid) != f_to_u7(s->mid) ||
+            f_to_u7(g_dsp.treble) != f_to_u7(s->treble))
+            return 1;
+        if (!g_dsp.vol_follow_knob && f_to_u7(g_dsp.volume) != f_to_u7(s->volume)) return 1;
+        if (bytes_differ(g_dsp.chain_order, s->chain_order, sizeof(s->chain_order)) ||
+            bytes_differ(g_dsp.block_lane, s->block_lane, sizeof(s->block_lane)) ||
+            bytes_differ(&g_dsp.split, &s->split, sizeof(s->split)) ||
+            bytes_differ(g_dsp.cab_mic, s->cab_mic, sizeof(s->cab_mic)))
+            return 1;
+        tempo_cfg_t t;
+        tempo_slot_read(slot, &t);
+        if (bytes_differ(&g_dsp.tempo, &t, sizeof(t))) return 1;
+        for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+            fx_block_t b = g_dsp.fx[i];
+            if (t.div[i] != TEMPO_FREE) b.p[0] = s->fx[i].p[0]; /* follows the tempo: not an edit (v1.3.52) */
+            if (bytes_differ(&b, &s->fx[i], sizeof(b))) return 1;
+        }
     }
     knob_map_t k;
     if (g_ps_slots[slot].knobs.magic == KNOB_MAP_MAGIC) knob_map_validate(&k, &g_ps_slots[slot].knobs);
@@ -3156,17 +3203,20 @@ int dsp_live_differs_from_slot(int slot) {
            live_ext.block != slot_ext.block ||
            live_ext.pidx != slot_ext.pidx ||
            !pedal_fs_equal(&live_pfs, &slot_pfs) ||
-           bytes_differ(&g_dsp.eq_ext, &eq, sizeof(eq_ext_cfg_t)) ||
-           (cold_code_ready() && eqs_live_differs(slot, &eq)) ||
-           bytes_differ(&g_dsp.eq_cut, &g_ps_slots[slot].eq_cut, sizeof(eq_cut_cfg_t)) ||
-           bytes_differ(&g_dsp.fx_tone, &g_ps_slots[slot].fx_tone, sizeof(fx_tone_cfg_t)) ||
+           (cold_code_ready() && g_live_scenes && scene_live_differs_from_slot(slot)) ||
+           (!non_zero_scene && (
+               bytes_differ(&g_dsp.eq_ext, &eq, sizeof(eq_ext_cfg_t)) ||
+               bytes_differ(&g_dsp.eq_cut, &g_ps_slots[slot].eq_cut, sizeof(eq_cut_cfg_t)) ||
+               bytes_differ(&g_dsp.fx_tone, &g_ps_slots[slot].fx_tone, sizeof(fx_tone_cfg_t)) ||
+               rev_ext_valid(g_dsp.rev_ext) != rev_ext_valid(g_ps_slots[slot].rev_ext) ||
+               (cold_code_ready() && eqs_live_differs(slot, &eq))
+           )) ||
            bytes_differ(&g_dsp.mtap, &g_ps_slots[slot].mtap, sizeof(mtap_cfg_t)) ||
            bytes_differ(&g_dsp.dyneq, &dq, sizeof(dyneq_cfg_t)) ||
            (cold_code_ready() && dqs_live_differs(slot, &dq)) ||
            bytes_differ(&g_dsp.nam_cal, &nc, sizeof(nam_cal_cfg_t)) ||
            bytes_differ(&g_dsp.eq_cut_ext, &ec, sizeof(eq_cut_ext_t)) ||
-           bytes_differ(&g_dsp.env_trig, &g_ps_slots[slot].env_trig, sizeof(env_trig_cfg_t)) ||
-           rev_ext_valid(g_dsp.rev_ext) != rev_ext_valid(g_ps_slots[slot].rev_ext);
+           bytes_differ(&g_dsp.env_trig, &g_ps_slots[slot].env_trig, sizeof(env_trig_cfg_t));
 }
 
 static void eq_cut_default(eq_cut_cfg_t *c) {
@@ -3593,7 +3643,7 @@ COLD_TEXT void dsp_set_fs_mode_cfg(uint8_t mask, const uint8_t order[5]) {
 }
 
 COLD_TEXT void dsp_set_stomp_hold_cfg(uint8_t action, uint8_t arg) {
-    g_dsp.stomp_hold_action = (action <= 7u) ? action : 0u;
+    g_dsp.stomp_hold_action = (action <= 8u) ? action : 0u;
     g_dsp.stomp_hold_arg = arg & 0x7Fu;
 }
 
@@ -3897,6 +3947,434 @@ COLD_TEXT void dsp_get_pedal_fs(int slot_or_live, pedal_fs_cfg_t *out) {
     } else {
         dsp_pedal_fs_cfg(&g_dsp, out);
     }
+}
+
+/* ---- Per-preset gapless Scenes (1..4 scenes, stored inside preset_v2_t, live copy in SDRAM) ---- */
+
+COLD_TEXT static void scene_capture(int slot_or_live, scene_snap_t *out) {
+    if (!out) return;
+    char keep_name[SCENE_NAME_LEN + 1u];
+    int is_slot = (g_ps_slots && slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS);
+    if (!is_slot) memcpy(keep_name, out->name, sizeof(keep_name));
+    memset(out, 0, sizeof(*out));
+    if (!is_slot) {
+        memcpy(out->name, keep_name, sizeof(keep_name));
+    } else if (g_ps_slots[slot_or_live].scene_magic == SCENE_MAGIC) {
+        scene_name_sanitize(out->name, g_ps_slots[slot_or_live].scene_name0, SCENE_NAME_LEN);
+    }
+    tempo_cfg_t tmp;
+    dsp_get_eq_ext(is_slot ? slot_or_live : -1, FX_EQ, &out->eq_ext);
+    const fx_block_t    *fx;
+    const uint8_t       *ov, *ord, *lanes;
+    const uint8_t      (*ep)[4];
+    const tempo_cfg_t   *tp;
+    const cab_mic_cfg_t *cm;
+    const split_cfg_t   *sp;
+    const fx_tone_cfg_t *ft;
+    const eq_cut_cfg_t  *ec;
+    float kn[5];
+    if (is_slot) {
+        const preset_v2_t *ps = &g_ps_slots[slot_or_live];
+        const preset_slot_t *s = &ps->base;
+        tempo_slot_read(slot_or_live, &tmp);
+        fx = s->fx; ov = ps->fx_out_vol; ep = ps->fx_ext_p;
+        ord = s->chain_order; lanes = s->block_lane; tp = &tmp;
+        cm = s->cab_mic; sp = &s->split; ft = &ps->fx_tone; ec = &ps->eq_cut;
+        out->rev_ext = ps->rev_ext;
+        scene_snap_set_flags(out, ps->flags);
+        kn[0] = s->gain; kn[1] = s->bass; kn[2] = s->mid; kn[3] = s->treble; kn[4] = s->volume;
+    } else {
+        fx = g_dsp.fx; ov = g_dsp.fx_out_vol; ep = g_dsp.fx_ext_p;
+        ord = g_dsp.chain_order; lanes = g_dsp.block_lane; tp = &g_dsp.tempo;
+        cm = g_dsp.cab_mic; sp = &g_dsp.split; ft = &g_dsp.fx_tone; ec = &g_dsp.eq_cut;
+        out->rev_ext = g_dsp.rev_ext;
+        scene_snap_set_flags(out, g_dsp.preset_flags);
+        kn[0] = g_dsp.gain; kn[1] = g_dsp.bass; kn[2] = g_dsp.mid; kn[3] = g_dsp.treble; kn[4] = g_dsp.volume;
+    }
+    memcpy(out->fx, fx, sizeof(out->fx));
+    memcpy(out->fx_out_vol, ov, sizeof(out->fx_out_vol));
+    memcpy(out->fx_ext_p, ep, sizeof(out->fx_ext_p));
+    scene_pack_order(out->order_packed, ord);
+    scene_pack_lanes(out->lane_packed, lanes);
+    scene_pack_tempo(out->tempo_packed, tp);
+    memcpy(out->cab_mic, cm, sizeof(out->cab_mic));
+    out->split     = *sp;
+    out->fx_tone   = *ft;
+    out->eq_cut    = *ec;
+    out->gain_cc   = f_to_u7(kn[0]);
+    out->bass_cc   = f_to_u7(kn[1]);
+    out->mid_cc    = f_to_u7(kn[2]);
+    out->treble_cc = f_to_u7(kn[3]);
+    out->volume_cc = f_to_u7(kn[4]);
+    scene_snap_sanitize(out);
+}
+
+#define scene_capture_live(out)            scene_capture(-1, (out))
+#define scene_snap_from_slot_base(sl, out) scene_capture((sl), (out))
+
+COLD_TEXT static void scene_unpack_to_dsp(dsp_state_t *dst, const scene_snap_t *s, int keep_vol_knob) {
+    const float inv127 = 1.0f / 127.0f;
+    dst->gain   = (float)s->gain_cc * inv127;
+    dst->bass   = (float)s->bass_cc * inv127;
+    dst->mid    = (float)s->mid_cc * inv127;
+    dst->treble = (float)s->treble_cc * inv127;
+    if (!keep_vol_knob) dst->volume = (float)s->volume_cc * inv127;
+    dst->split = s->split;
+    memcpy(dst->cab_mic, s->cab_mic, sizeof(s->cab_mic));
+    scene_unpack_order(dst->chain_order, s->order_packed);
+    scene_unpack_lanes(dst->block_lane, s->lane_packed);
+    memcpy(dst->fx, s->fx, sizeof(s->fx));
+    memcpy(dst->fx_out_vol, s->fx_out_vol, sizeof(s->fx_out_vol));
+    memcpy(dst->fx_ext_p, s->fx_ext_p, sizeof(s->fx_ext_p));
+    dst->eq_cut       = s->eq_cut;
+    dst->fx_tone      = s->fx_tone;
+    dst->rev_ext      = rev_ext_valid(s->rev_ext);
+    dst->preset_flags = scene_snap_flags(s);
+    if ((s->eq_ext.flags & EQ_FLAG_VALID) != 0u) dst->eq_ext = s->eq_ext;
+    else fx_eq_ext_default(&dst->eq_ext);
+    scene_unpack_tempo(&dst->tempo, s->tempo_packed);
+}
+
+COLD_TEXT static void scene_snap_write_slot_base(int slot, const scene_snap_t *s) {
+    if (!g_ps_slots || !s || slot < 0 || slot >= DSP_NUM_SLOTS) return;
+    preset_v2_t *ps = &g_ps_slots[slot];
+    preset_slot_t *b = &ps->base;
+    const float inv127 = 1.0f / 127.0f;
+    b->gain   = (float)s->gain_cc * inv127;
+    b->bass   = (float)s->bass_cc * inv127;
+    b->mid    = (float)s->mid_cc * inv127;
+    b->treble = (float)s->treble_cc * inv127;
+    b->volume = (float)s->volume_cc * inv127;
+    b->split  = s->split;
+    memcpy(b->cab_mic, s->cab_mic, sizeof(s->cab_mic));
+    scene_unpack_order(b->chain_order, s->order_packed);
+    scene_unpack_lanes(b->block_lane, s->lane_packed);
+    memcpy(b->fx, s->fx, sizeof(s->fx));
+    memcpy(ps->fx_out_vol, s->fx_out_vol, sizeof(s->fx_out_vol));
+    memcpy(ps->fx_ext_p, s->fx_ext_p, sizeof(s->fx_ext_p));
+    ps->eq_cut  = s->eq_cut;
+    ps->fx_tone = s->fx_tone;
+    ps->rev_ext = rev_ext_valid(s->rev_ext);
+    ps->flags   = scene_snap_flags(s);
+    if ((s->eq_ext.flags & EQ_FLAG_VALID) != 0u) ps->eq_ext = s->eq_ext;
+    else fx_eq_ext_default(&ps->eq_ext);
+    scene_unpack_tempo(&ps->tempo, s->tempo_packed);
+    if (eqs_ready()) eqs_slot_set(slot, fx_slot_index(FX_EQ), &ps->eq_ext);
+    scene_name_sanitize(ps->scene_name0, s->name, SCENE_NAME_LEN);
+}
+
+COLD_TEXT static void scene_slot_meta(const preset_v2_t *ps, uint8_t *cnt_out, uint8_t *act_out) {
+    uint8_t cnt = (ps->scene_magic == SCENE_MAGIC) ? scene_count_sanitize(ps->scene_count) : 1u;
+    uint8_t act = (ps->scene_magic == SCENE_MAGIC) ? scene_idx_sanitize(ps->active_scene, cnt) : 0u;
+    if (cnt_out) *cnt_out = cnt;
+    if (act_out) *act_out = act;
+}
+
+COLD_TEXT static void scene_apply_slot_view(int slot, dsp_state_t *out) {
+    const preset_v2_t *ps = &g_ps_slots[slot];
+    uint8_t cnt, act;
+    scene_slot_meta(ps, &cnt, &act);
+    out->scene_count = cnt;
+    out->active_scene = act;
+    if (act == 0u) return;
+    scene_unpack_to_dsp(out, &ps->scenes[act - 1u], 0);
+    out->cab1_ir_long = cab1_long_code_for_fx(ps->base.cab1_ir_idx, out->fx[FX_CAB1].model);
+}
+
+COLD_TEXT static void scene_apply_live(const scene_snap_t *in, int commit_hw_now) {
+    if (!in) return;
+    uint8_t prev_m[FX_NUM_BLOCKS];
+    for (int i = 0; i < FX_NUM_BLOCKS; i++) prev_m[i] = g_dsp.fx[i].model;
+    cab_mic_cfg_t prev_mic[2];
+    memcpy(prev_mic, g_dsp.cab_mic, sizeof(prev_mic));
+    scene_unpack_to_dsp(&g_dsp, in, g_dsp.vol_follow_knob);
+    if (commit_hw_now) {
+        if (eqs_ready()) eqs_live_set(fx_slot_index(FX_EQ), &g_dsp.eq_ext);
+        else fx_set_eq_ext(&g_dsp.eq_ext);
+    } else if (eqs_ready()) {
+        eqs_live_stage(fx_slot_index(FX_EQ), &g_dsp.eq_ext);
+    }
+    (void)dsp_tempo_apply();
+    dsp_sync_legacy_knobs_to_fx();
+    if (!commit_hw_now) return;
+    g_aud_preset_flags = g_dsp.preset_flags;
+    fx_set_preset_flags(g_dsp.preset_flags);
+    fx_set_eq_cut(g_dsp.eq_cut.lo_cc, g_dsp.eq_cut.hi_cc);
+    fx_set_tone_cfg(&g_dsp.fx_tone);
+    fx_set_rev_ext(g_dsp.rev_ext);
+    dsp_apply_fx_ext_p();
+    for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+        uint8_t nm = g_dsp.fx[i].model;
+        if (prev_m[i] == nm) continue;
+        uint8_t pc = fx_effective_cat((uint8_t)i, prev_m[i]);
+        uint8_t nc = fx_effective_cat((uint8_t)i, nm);
+        if (pc != nc) {
+            int sidx = fx_slot_index((uint8_t)i);
+            if (sidx >= 0) fx_reset_slot_state(sidx);
+        } else if (nc == FXCAT_REVERB && g_time_inst[i] != TIME_INST_NONE) {
+            fx_reverb_request_clear((int)g_time_inst[i]);
+        }
+    }
+    for (int u = 0; u < (int)CAB_NUM_UNITS; u++) {
+        uint8_t cblk = (u == 0) ? FX_CAB1 : FX_CAB2;
+        int model_changed = (prev_m[cblk] != g_dsp.fx[cblk].model);
+        int mic_changed   = bytes_differ(&prev_mic[u], &g_dsp.cab_mic[u], sizeof(cab_mic_cfg_t));
+        if (g_ps_slots && (model_changed || (mic_changed && g_dsp.fx[cblk].model != CAB_MODEL_CUSTOM))) {
+            cab_changed(u);
+        } else if (mic_changed) {
+            cab_mic_cfg_t target_mic = g_dsp.cab_mic[u];
+            g_dsp.cab_mic[u] = prev_mic[u];
+            dsp_set_cab_mic(u, &target_mic);
+        }
+    }
+}
+
+COLD_TEXT static void scene_load_slot_to_live(int slot) {
+    if (!g_live_scenes || !g_ps_slots || slot < 0 || slot >= DSP_NUM_SLOTS) return;
+    memset(g_live_scenes, 0, sizeof(*g_live_scenes));
+    const preset_v2_t *ps = &g_ps_slots[slot];
+    scene_snap_from_slot_base(slot, &g_live_scenes->snap[0]);
+    scene_slot_meta(ps, &g_live_scenes->count, &g_live_scenes->active);
+    if (ps->scene_magic == SCENE_MAGIC) {
+        for (uint8_t i = 0u; i < SCENE_EXTRA_COUNT; i++) {
+            g_live_scenes->snap[i + 1u] = ps->scenes[i];
+            scene_snap_sanitize(&g_live_scenes->snap[i + 1u]);
+        }
+    }
+    g_dsp.scene_count = g_live_scenes->count;
+    g_dsp.active_scene = g_live_scenes->active;
+    if (g_live_scenes->active != 0u) {
+        scene_apply_live(&g_live_scenes->snap[g_live_scenes->active], 0);
+    }
+}
+
+COLD_TEXT static void scene_save_live_to_slot(int slot) {
+    if (!g_live_scenes || !g_ps_slots || slot < 0 || slot >= DSP_NUM_SLOTS) return;
+    uint8_t cnt = scene_count_sanitize(g_live_scenes->count);
+    uint8_t act = scene_idx_sanitize(g_live_scenes->active, cnt);
+    scene_capture_live(&g_live_scenes->snap[act]);
+    if (act != 0u) {
+        scene_snap_write_slot_base(slot, &g_live_scenes->snap[0]);
+    } else {
+        scene_name_sanitize(g_ps_slots[slot].scene_name0, g_live_scenes->snap[0].name, SCENE_NAME_LEN);
+    }
+    g_ps_slots[slot].scene_magic = SCENE_MAGIC;
+    g_ps_slots[slot].scene_count = cnt;
+    g_ps_slots[slot].active_scene = act;
+    g_ps_slots[slot].scene_pad = 0u;
+    for (uint8_t i = 0u; i < SCENE_EXTRA_COUNT; i++) {
+        g_ps_slots[slot].scenes[i] = g_live_scenes->snap[i + 1u];
+        scene_snap_sanitize(&g_ps_slots[slot].scenes[i]);
+    }
+}
+
+COLD_TEXT static int scene_snap_differs(const scene_snap_t *live, const scene_snap_t *saved) {
+    scene_snap_t a = *live;
+    scene_snap_t b = *saved;
+    scene_snap_sanitize(&b);
+    if (g_dsp.vol_follow_knob) a.volume_cc = b.volume_cc;
+    tempo_cfg_t tt;
+    scene_unpack_tempo(&tt, b.tempo_packed);
+    for (int i = 0; i < FX_NUM_BLOCKS; i++) {
+        if (tt.div[i] != TEMPO_FREE) a.fx[i].p[0] = b.fx[i].p[0];
+    }
+    return bytes_differ(&a, &b, sizeof(scene_snap_t));
+}
+
+COLD_TEXT static int scene_live_differs_from_slot(int slot) {
+    if (!g_live_scenes || !g_ps_slots || slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
+    const preset_v2_t *ps = &g_ps_slots[slot];
+    uint8_t slot_cnt;
+    scene_slot_meta(ps, &slot_cnt, NULL);
+    uint8_t live_cnt = scene_count_sanitize(g_live_scenes->count);
+    uint8_t live_act = scene_idx_sanitize(g_live_scenes->active, live_cnt);
+    if (live_cnt != slot_cnt) return 1;
+    char slot_n0[SCENE_NAME_LEN + 1u];
+    memset(slot_n0, 0, sizeof(slot_n0));
+    if (ps->scene_magic == SCENE_MAGIC) scene_name_sanitize(slot_n0, ps->scene_name0, SCENE_NAME_LEN);
+    char live_n0[SCENE_NAME_LEN + 1u];
+    scene_name_sanitize(live_n0, g_live_scenes->snap[0].name, SCENE_NAME_LEN);
+    if (bytes_differ(live_n0, slot_n0, sizeof(slot_n0))) return 1;
+    scene_capture_live(&g_live_scenes->snap[live_act]);
+    if (live_act != 0u) {
+        scene_snap_t base0;
+        scene_snap_from_slot_base(slot, &base0);
+        if (scene_snap_differs(&g_live_scenes->snap[0], &base0)) return 1;
+    }
+    for (uint8_t i = 1u; i < live_cnt; i++) {
+        if (scene_snap_differs(&g_live_scenes->snap[i], &ps->scenes[i - 1u])) return 1;
+    }
+    return 0;
+}
+
+COLD_TEXT int dsp_select_scene(uint8_t idx) {
+    if (!g_live_scenes) return 0;
+    uint8_t cnt = scene_count_sanitize(g_live_scenes->count);
+    if (idx >= cnt) return 0;
+    uint8_t prev = scene_idx_sanitize(g_live_scenes->active, cnt);
+    if (idx == prev) return 1;
+    scene_capture_live(&g_live_scenes->snap[prev]);
+    g_live_scenes->active = idx;
+    g_dsp.scene_count = cnt;
+    g_dsp.active_scene = idx;
+    scene_apply_live(&g_live_scenes->snap[idx], 1);
+    return 1;
+}
+
+COLD_TEXT int dsp_add_scene_duplicate(uint8_t src_idx) {
+    if (!g_live_scenes) return 0;
+    uint8_t cnt = scene_count_sanitize(g_live_scenes->count);
+    if (cnt >= SCENE_MAX_COUNT) return 0;
+    uint8_t act = scene_idx_sanitize(g_live_scenes->active, cnt);
+    scene_capture_live(&g_live_scenes->snap[act]);
+    uint8_t src = (src_idx < cnt) ? src_idx : act;
+    g_live_scenes->snap[cnt] = g_live_scenes->snap[src];
+    memset(g_live_scenes->snap[cnt].name, 0, sizeof(g_live_scenes->snap[cnt].name));
+    g_live_scenes->count = (uint8_t)(cnt + 1u);
+    g_live_scenes->active = cnt;
+    g_dsp.scene_count = g_live_scenes->count;
+    g_dsp.active_scene = cnt;
+    if (src != act) scene_apply_live(&g_live_scenes->snap[cnt], 1);
+    return 1;
+}
+
+COLD_TEXT int dsp_delete_scene(uint8_t idx) {
+    if (!g_live_scenes) return 0;
+    uint8_t cnt = scene_count_sanitize(g_live_scenes->count);
+    if (cnt <= 1u || idx >= cnt) return 0;
+    uint8_t act = scene_idx_sanitize(g_live_scenes->active, cnt);
+    scene_capture_live(&g_live_scenes->snap[act]);
+    for (uint8_t i = idx; i + 1u < cnt; i++) {
+        g_live_scenes->snap[i] = g_live_scenes->snap[i + 1u];
+    }
+    memset(&g_live_scenes->snap[cnt - 1u], 0, sizeof(scene_snap_t));
+    cnt--;
+    g_live_scenes->count = cnt;
+    int need_apply = 0;
+    if (act == idx) {
+        if (act >= cnt) act = (uint8_t)(cnt - 1u);
+        need_apply = 1;
+    } else if (act > idx) {
+        act--;
+    }
+    g_live_scenes->active = act;
+    g_dsp.scene_count = cnt;
+    g_dsp.active_scene = act;
+    if (need_apply) scene_apply_live(&g_live_scenes->snap[act], 1);
+    return 1;
+}
+
+COLD_TEXT int dsp_rename_scene(int slot_or_live, uint8_t idx, const char *name, size_t len) {
+    if (idx >= SCENE_MAX_COUNT) return 0;
+    char clean[SCENE_NAME_LEN + 1u];
+    scene_name_sanitize(clean, name, len);
+    if (g_ps_slots && slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
+        preset_v2_t *ps = &g_ps_slots[slot_or_live];
+        if (ps->scene_magic != SCENE_MAGIC) {
+            ps->scene_magic = SCENE_MAGIC;
+            ps->scene_count = 1u;
+            ps->active_scene = 0u;
+        }
+        if (idx >= scene_count_sanitize(ps->scene_count)) return 0;
+        if (idx == 0u) memcpy(ps->scene_name0, clean, sizeof(clean));
+        else memcpy(ps->scenes[idx - 1u].name, clean, sizeof(clean));
+        preset_store_mark_slot_dirty(slot_or_live);
+        if ((uint8_t)slot_or_live == g_dsp.active_slot && g_live_scenes && idx < g_live_scenes->count) {
+            memcpy(g_live_scenes->snap[idx].name, clean, sizeof(clean));
+        }
+        return 1;
+    }
+    if (!g_live_scenes || idx >= scene_count_sanitize(g_live_scenes->count)) return 0;
+    memcpy(g_live_scenes->snap[idx].name, clean, sizeof(clean));
+    return 1;
+}
+
+COLD_TEXT void dsp_get_scenes_meta(int slot_or_live, uint8_t *count_out, uint8_t *active_out,
+                                   char names_out[SCENE_MAX_COUNT][SCENE_NAME_LEN + 1u]) {
+    uint8_t cnt = 1u, act = 0u;
+    if (names_out) memset(names_out, 0, SCENE_MAX_COUNT * (SCENE_NAME_LEN + 1u));
+    if (g_ps_slots && slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
+        const preset_v2_t *ps = &g_ps_slots[slot_or_live];
+        scene_slot_meta(ps, &cnt, &act);
+        if (ps->scene_magic == SCENE_MAGIC && names_out) {
+            scene_name_sanitize(names_out[0], ps->scene_name0, SCENE_NAME_LEN);
+            for (uint8_t i = 1u; i < cnt; i++) {
+                scene_name_sanitize(names_out[i], ps->scenes[i - 1u].name, SCENE_NAME_LEN);
+            }
+        }
+    } else if (g_live_scenes) {
+        cnt = scene_count_sanitize(g_live_scenes->count);
+        act = scene_idx_sanitize(g_live_scenes->active, cnt);
+        if (names_out) {
+            for (uint8_t i = 0u; i < cnt; i++) {
+                scene_name_sanitize(names_out[i], g_live_scenes->snap[i].name, SCENE_NAME_LEN);
+            }
+        }
+    }
+    if (count_out) *count_out = cnt;
+    if (active_out) *active_out = act;
+}
+
+COLD_TEXT int dsp_get_scene_snap(int slot_or_live, uint8_t idx, scene_snap_t *out,
+                                 uint8_t *count_out, uint8_t *active_out) {
+    if (!out || idx >= SCENE_MAX_COUNT) return 0;
+    uint8_t cnt = 1u, act = 0u;
+    if (g_ps_slots && slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
+        const preset_v2_t *ps = &g_ps_slots[slot_or_live];
+        scene_slot_meta(ps, &cnt, &act);
+        if (count_out) *count_out = cnt;
+        if (active_out) *active_out = act;
+        if (idx >= cnt) return 0;
+        if (idx == 0u) {
+            scene_snap_from_slot_base(slot_or_live, out);
+        } else {
+            *out = ps->scenes[idx - 1u];
+            scene_snap_sanitize(out);
+        }
+        return 1;
+    }
+    if (!g_live_scenes) return 0;
+    cnt = scene_count_sanitize(g_live_scenes->count);
+    act = scene_idx_sanitize(g_live_scenes->active, cnt);
+    if (count_out) *count_out = cnt;
+    if (active_out) *active_out = act;
+    if (idx >= cnt) return 0;
+    scene_capture_live(&g_live_scenes->snap[act]);
+    *out = g_live_scenes->snap[idx];
+    return 1;
+}
+
+COLD_TEXT int dsp_set_scene_snap(int slot_or_live, uint8_t idx, const scene_snap_t *snap,
+                                 uint8_t scene_count, uint8_t active_scene) {
+    if (!snap || idx >= SCENE_MAX_COUNT) return 0;
+    uint8_t cnt = scene_count_sanitize(scene_count);
+    if (idx >= cnt) cnt = (uint8_t)(idx + 1u);
+    uint8_t act = scene_idx_sanitize(active_scene, cnt);
+    scene_snap_t clean = *snap;
+    scene_snap_sanitize(&clean);
+    int update_live = 1;
+    if (g_ps_slots && slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
+        preset_v2_t *ps = &g_ps_slots[slot_or_live];
+        ps->scene_magic = SCENE_MAGIC;
+        ps->scene_count = cnt;
+        ps->active_scene = act;
+        ps->scene_pad = 0u;
+        if (idx == 0u) scene_snap_write_slot_base(slot_or_live, &clean);
+        else ps->scenes[idx - 1u] = clean;
+        preset_store_mark_slot_dirty(slot_or_live);
+        update_live = ((uint8_t)slot_or_live == g_dsp.active_slot);
+    } else if (!g_live_scenes) {
+        return 0;
+    }
+    if (update_live && g_live_scenes) {
+        g_live_scenes->count = cnt;
+        g_live_scenes->active = act;
+        g_live_scenes->snap[idx] = clean;
+        g_dsp.scene_count = cnt;
+        g_dsp.active_scene = act;
+        if (idx == act) scene_apply_live(&clean, 1);
+    }
+    return 1;
 }
 
 /* Pedal Bass / Mid / Treble on a multi-band EQ (v1.3.7): the 3-band parametric's knob sets its band's
@@ -4361,6 +4839,12 @@ void dsp_init(void) {
             g_ps_slots[i].ext_ctrl_packed = KNOB_PACK_BUILTIN;
             g_ps_slots[i].pedal_fs_magic = PEDAL_FS_MAGIC;
             pedal_fs_default(&g_ps_slots[i].pedal_fs);
+            g_ps_slots[i].scene_magic = 0u;
+            g_ps_slots[i].scene_count = 1u;
+            g_ps_slots[i].active_scene = 0u;
+            g_ps_slots[i].scene_pad = 0u;
+            memset(g_ps_slots[i].scene_name0, 0, sizeof(g_ps_slots[i].scene_name0));
+            memset(g_ps_slots[i].scenes, 0, sizeof(g_ps_slots[i].scenes));
             eq_cut_default(&g_ps_slots[i].eq_cut);
             fx_tone_default(&g_ps_slots[i].fx_tone);
             mtap_cfg_default(&g_ps_slots[i].mtap);
@@ -4420,6 +4904,18 @@ void dsp_init(void) {
     g_dsp.ext_ctrl_packed = KNOB_PACK_BUILTIN;
     g_dsp.pedal_fs_magic = PEDAL_FS_MAGIC;
     pedal_fs_default(&g_dsp.pedal_fs);
+    g_dsp.scene_count = 1u;
+    g_dsp.active_scene = 0u;
+#ifdef __arm__
+    if (!g_live_scenes && sdram_ok()) g_live_scenes = (scene_bank_t *)sdram_alloc(sizeof(scene_bank_t));
+#else
+    g_live_scenes = &g_live_scenes_host;
+#endif
+    if (g_live_scenes) {
+        memset(g_live_scenes, 0, sizeof(*g_live_scenes));
+        g_live_scenes->count = 1u;
+        g_live_scenes->active = 0u;
+    }
     if (CAP_POOL) {
         for (int i = 0; i < DSP_CAP_POOL_SIZE; i++) CAP_POOL[i].valid = 0;
     }

@@ -62,7 +62,9 @@ static void test_wire_roundtrip(void) {
 
     /* All valid actions 0..PEDAL_FS_ACT_MAX round-trip cleanly */
     for (uint8_t a = 0u; a <= PEDAL_FS_ACT_MAX; a++) {
-        pedal_fs_cfg_t t = { { a, a, a }, { FX_NAM1, FX_MOD2, FX_REVERB } };
+        pedal_fs_cfg_t t = (a == PEDAL_FS_SCENE)
+            ? (pedal_fs_cfg_t){ { a, a, a }, { 0u, 1u, 3u } }
+            : (pedal_fs_cfg_t){ { a, a, a }, { FX_NAM1, FX_MOD2, FX_REVERB } };
         uint8_t w[PEDAL_FS_WIRE_LEN];
         pedal_fs_cfg_t out;
         pedal_fs_to_wire(&t, w);
@@ -70,6 +72,8 @@ static void test_wire_roundtrip(void) {
         CHECK(out.act[0] == a && out.act[1] == a && out.act[2] == a);
         if (a == PEDAL_FS_TOGGLE_BLOCK) {
             CHECK(out.arg[0] == FX_NAM1 && out.arg[1] == FX_MOD2 && out.arg[2] == FX_REVERB);
+        } else if (a == PEDAL_FS_SCENE) {
+            CHECK(out.arg[0] == 0u && out.arg[1] == 1u && out.arg[2] == 3u);
         } else {
             CHECK(out.arg[0] == 0u && out.arg[1] == 0u && out.arg[2] == 0u);
         }

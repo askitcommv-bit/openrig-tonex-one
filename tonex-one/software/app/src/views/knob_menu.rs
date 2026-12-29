@@ -555,15 +555,27 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
                                     });
                                 }
                                 ui.separator();
-                                ui.menu_button("Extended (Output · Split · Mics · EQ)", |ui| {
+                                ui.menu_button("Extended (Scene · Output · Split · Mics · EQ)", |ui| {
                                     let ext_h = (ui.ctx().screen_rect().height() * 0.55).clamp(200.0, 440.0);
+                                    let scenes_ok = !tonex.is_connected() || tonex.has_scenes_fw();
                                     egui::ScrollArea::vertical().max_height(ext_h).show(ui, |ui| {
                                         for pidx in 0..KNOB_EXT_COUNT {
                                             let tgt = TonexKnobTarget {
                                                 block: KNOB_BLK_EXT,
                                                 pidx,
                                             };
-                                            if ui
+                                            if pidx == pod_midi::tonex::KNOB_EXT_SCENE && !scenes_ok {
+                                                ui.add_enabled(
+                                                    false,
+                                                    egui::SelectableLabel::new(
+                                                        cur_target == Some(tgt),
+                                                        format!("{} (FW v1.4.40+)", knob_ext_label(pidx)),
+                                                    ),
+                                                )
+                                                .on_disabled_hover_text(
+                                                    "Requires OpenRig firmware v1.4.40+ on the pedal.",
+                                                );
+                                            } else if ui
                                                 .selectable_label(cur_target == Some(tgt), knob_ext_label(pidx))
                                                 .clicked()
                                             {
@@ -646,12 +658,24 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
                                 });
                             }
                             ui.separator();
-                            ui.menu_button("Extended (Output · Split · Mics · EQ)", |ui| {
+                            ui.menu_button("Extended (Scene · Output · Split · Mics · EQ)", |ui| {
                                 let ext_h = (ui.ctx().screen_rect().height() * 0.55).clamp(200.0, 440.0);
+                                let scenes_ok = !tonex.is_connected() || tonex.has_scenes_fw();
                                 egui::ScrollArea::vertical().max_height(ext_h).show(ui, |ui| {
                                     for pidx in 0..KNOB_EXT_COUNT {
                                         let tgt = TonexKnobTarget { block: KNOB_BLK_EXT, pidx };
-                                        if ui
+                                        if pidx == pod_midi::tonex::KNOB_EXT_SCENE && !scenes_ok {
+                                            ui.add_enabled(
+                                                false,
+                                                egui::SelectableLabel::new(
+                                                    cur_target == Some(tgt),
+                                                    format!("{} (FW v1.4.40+)", knob_ext_label(pidx)),
+                                                ),
+                                            )
+                                            .on_disabled_hover_text(
+                                                "Requires OpenRig firmware v1.4.40+ on the pedal.",
+                                            );
+                                        } else if ui
                                             .selectable_label(cur_target == Some(tgt), knob_ext_label(pidx))
                                             .clicked()
                                         {

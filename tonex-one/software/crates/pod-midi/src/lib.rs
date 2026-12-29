@@ -17,6 +17,7 @@ pub mod tonex_proto;
 pub mod tonex_cpu;
 pub mod tonex_comp;
 pub mod tonex_extras;
+pub mod tonex_scenes;
 
 /// Call once from the UI (main) thread before any MIDI port is opened elsewhere.
 ///

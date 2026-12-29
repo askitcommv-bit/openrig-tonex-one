@@ -163,6 +163,12 @@ pub enum Target {
     TonexKnobLock,
     /// Per-preset OUTPUT block 180 deg phase invert on/off (anti-feedback, Firmware v1.4.37+).
     TonexOutPhase,
+    /// Select per-preset Scene 0..=3 (UI "Scene 1..4", Firmware v1.4.40+, pedal MIDI map action 30).
+    TonexScene { scene: u8 },
+    /// Advance to the next scene in the active preset, wrapping around (Firmware v1.4.40+, action 31).
+    TonexNextScene,
+    /// Step back to the previous scene in the active preset, wrapping around (Firmware v1.4.40+, action 32).
+    TonexPrevScene,
     /// Switch `block` to the type `model` (its model byte), with that type's own settings in the
     /// preset; on/off stays as it was (firmware v1.3.55+, pedal MIDI map action 25).
     TonexSetBlockType { block: usize, model: u8 },
@@ -253,6 +259,9 @@ impl Target {
                 | Target::TonexAutosave
                 | Target::TonexKnobLock
                 | Target::TonexOutPhase
+                | Target::TonexScene { .. }
+                | Target::TonexNextScene
+                | Target::TonexPrevScene
                 | Target::TonexSetBlockType { .. }
                 | Target::TonexPreviousPreset
                 | Target::TonexNextPreset
@@ -356,6 +365,9 @@ impl Target {
             Target::TonexAutosave => "ToneX auto-save on/off".into(),
             Target::TonexKnobLock => "ToneX knob lock on/off".into(),
             Target::TonexOutPhase => "ToneX output phase 180° on/off".into(),
+            Target::TonexScene { scene } => format!("ToneX Scene {}", scene + 1),
+            Target::TonexNextScene => "ToneX next scene".into(),
+            Target::TonexPrevScene => "ToneX previous scene".into(),
             Target::TonexSetBlockType { block, model } => {
                 format!("ToneX {} slot → {}", block_name(*block), crate::tonex_models::type_name(*block, *model))
             }
