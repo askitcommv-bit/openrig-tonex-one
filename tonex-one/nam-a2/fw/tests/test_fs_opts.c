@@ -168,12 +168,15 @@ static void test_sanitizers_and_decisions(void) {
     CHECK(fs_ik129_chords_enabled(FS_TRIG_RELEASE, 0u) == 1);
     CHECK(fs_ik129_chords_enabled(FS_TRIG_PRESS_CHORD, 0u) == 1);
     CHECK(fs_ik129_chords_enabled(FS_TRIG_PRESS_INSTANT, 0u) == 0);
+    CHECK(fs_ik129_chords_enabled(FS_TRIG_RELEASE, 1u) == 0);       /* Stomp mode: no bank chords */
+    CHECK(fs_ik129_chords_enabled(FS_TRIG_PRESS_CHORD, 1u) == 0);
     CHECK(fs_ik129_chords_enabled(FS_TRIG_PRESS_INSTANT, 3u) == 1); /* Looper keeps B+C STOP ALL */
 
     CHECK(fs_ik129_holds_enabled(FS_TRIG_RELEASE, 0u) == 1);
     CHECK(fs_ik129_holds_enabled(FS_TRIG_PRESS_CHORD, 0u) == 0);
     CHECK(fs_ik129_holds_enabled(FS_TRIG_PRESS_INSTANT, 0u) == 0);
-    CHECK(fs_ik129_holds_enabled(FS_TRIG_PRESS_INSTANT, 3u) == 1); /* Looper keeps 1s clear */
+    CHECK(fs_ik129_holds_enabled(FS_TRIG_RELEASE, 1u) == 0);        /* Stomp mode: no 1.2s holds (Freeze safe) */
+    CHECK(fs_ik129_holds_enabled(FS_TRIG_PRESS_INSTANT, 3u) == 1);  /* Looper keeps 1s clear */
 }
 
 static void test_ik129_press_instant(void) {
@@ -203,8 +206,12 @@ static void test_ik129_press_instant(void) {
     CHECK(fs_ik129_press_step(&p, 4u, 0u, 0u, FS_TRIG_PRESS_INSTANT, 0u, 1, 0, 0, &cons) == 2);
     CHECK(cons == 4u);
 
-    /* Looper mode leaves press_step inert */
+    /* Looper and Stomp modes leave press_step inert */
     CHECK(fs_ik129_press_step(&p, 1u, 0u, 0u, FS_TRIG_PRESS_INSTANT, 3u, 0, 0, 0, &cons) == -1);
+    CHECK(cons == 0u);
+    CHECK(fs_ik129_press_step(&p, 1u, 0u, 0u, FS_TRIG_PRESS_INSTANT, 1u, 0, 0, 0, &cons) == -1);
+    CHECK(cons == 0u);
+    CHECK(fs_ik129_press_step(&p, 1u, 0u, 0u, FS_TRIG_PRESS_CHORD, 1u, 0, 0, 0, &cons) == -1);
     CHECK(cons == 0u);
 }
 

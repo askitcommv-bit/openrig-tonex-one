@@ -80,6 +80,7 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_FEAT_SLOTS_150 0x40u
 #define PROTO_FEAT_BEAT          0x80u  /* v1.4.7 (#141): exact beat clock & Beat One (0x4F 04) */
 #define PROTO_FEAT_OUT_PHASE_INV 0x100u /* v1.4.38 (#191): per-preset 180-deg output phase invert */
+#define PROTO_FEAT_PEDAL_FS      0x200u /* v1.4.39: TONEX Pedal per-preset Stomp Mode FS A/B/C (0x6B 0x0D) */
 
 /* ERROR codes. */
 #define PROTO_ERR_UNKNOWN 1u /* unknown command */

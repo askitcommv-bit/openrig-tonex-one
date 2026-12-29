@@ -2657,7 +2657,8 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
     h.active_slot = dsp_state()->active_slot;
     h.features    = (uint16_t)(PROTO_FEAT_TUNER | PROTO_FEAT_METERS | PROTO_FEAT_NAMES | PROTO_FEAT_BLOCKS |
                                PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT |
-                               PROTO_FEAT_OUT_PHASE_INV | (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
+                               PROTO_FEAT_OUT_PHASE_INV | PROTO_FEAT_PEDAL_FS |
+                               (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
     h.installed   = g_booted_from_flash;
     uint8_t msg[PROTO_HELLO_REPLY_LEN];
     usb_midi_send_sysex(msg, proto_hello_reply_msg(msg, &h));
@@ -2710,6 +2711,33 @@ COLD_TEXT static void set_kill_dry_global(dsp_state_t *st, int on) {
             }
         }
     }
+}
+
+COLD_TEXT static int toggle_kill_dry_on_pedal(dsp_state_t *st) {
+    int next = !kill_dry_effective(st);
+    set_kill_dry_global(st, next);
+    autosave_note_edit(st->active_slot);
+    send_fx_state_reply();
+    send_param_report(PARAM_KILL_DRY, next ? 127u : 0u);
+    return next;
+}
+
+COLD_TEXT static int save_current_slot_on_pedal(void) {
+    dsp_state_t *st = dsp_state();
+    if (!g_booted_from_flash || flash_owner_is_busy(&g_flash_owner)) return 0;
+    dsp_save_params_to_slot((int)st->active_slot);
+    uint32_t prev_draft[DSP_SLOT_MASK_WORDS];
+    uint32_t prev_as[DSP_SLOT_MASK_WORDS];
+    memcpy(prev_draft, g_draft_bits, sizeof(prev_draft));
+    autosave_saved_bits(prev_as);
+    draft_clr((int)st->active_slot);
+    autosave_note_saved_on_pedal(st->active_slot);
+    if (!persist_save_to_flash()) {
+        memcpy(g_draft_bits, prev_draft, sizeof(g_draft_bits));
+        autosave_set_saved_bits(prev_as);
+        return 0;
+    }
+    return 1;
 }
 
 COLD_TEXT static void proto_send_params(void) {
@@ -3565,6 +3593,19 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
         dsp_get_ext_ctrl(slot_arg, ec);
         r[n++] = ec[0] & 0x7Fu;
         r[n++] = ec[1] & 0x7Fu;
+    } else if (sub == 0x0Du) {
+        /* pedal_fs (v1.4.39): <0x0D> <op> <slot_lo7> [<actA> <argA> <actB> <argB> <actC> <argC>] */
+        if (op == 1u) {
+            if (plen < (int)(3u + PEDAL_FS_WIRE_LEN)) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+            pedal_fs_cfg_t pfs;
+            pedal_fs_from_wire(&pfs, &p[3]);
+            dsp_set_pedal_fs(slot_arg, &pfs);
+        }
+        pedal_fs_cfg_t pfs;
+        uint8_t wire[PEDAL_FS_WIRE_LEN];
+        dsp_get_pedal_fs(slot_arg, &pfs);
+        pedal_fs_to_wire(&pfs, wire);
+        for (uint32_t k = 0u; k < PEDAL_FS_WIRE_LEN; k++) r[n++] = wire[k] & 0x7Fu;
     } else {
         proto_send_error(SYSEX_V16_CMD, PROTO_ERR_UNKNOWN);
         return;
@@ -6164,6 +6205,9 @@ void fw_main(void) {
         .tap_tempo                    = tempo_tap_now,
         .reload_slot_and_notify       = reload_slot_and_notify,
         .ext_ctrl_moved               = ext_ctrl_moved,
+        .save_current_slot            = save_current_slot_on_pedal,
+        .toggle_kill_dry              = toggle_kill_dry_on_pedal,
+        .kill_dry_is_on               = kill_dry_effective,
     };
 #ifdef TONEX_PEDAL_IK129
     (void)init_ctrl;

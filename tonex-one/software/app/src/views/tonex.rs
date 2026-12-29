@@ -2315,16 +2315,25 @@ pub fn show_workspace(
                 }
 
                 ui.separator();
-                let mode_summary = match tonex.stomp_mode {
-                    0 => format!("Footswitch: A/B ({:02}↔{:02})", tonex.ab_slot_a + 1, tonex.ab_slot_b + 1),
-                    1 => "Footswitch: Stomp Bypass".into(),
-                    2 => match tonex.fs_opts_cfg.bank_cycle_limit() {
-                        None => format!("Footswitch: Cycle ({})", tonex.ext_count),
-                        Some(n) if n < crate::tonex::BANK_SIZE => format!("Footswitch: Cycle (first {n} of this bank)"),
-                        Some(_) => "Footswitch: Cycle (this bank)".into(),
-                    },
-                    3 => "Footswitch: Looper".into(),
-                    _ => "Footswitch: Pedalboard".into(),
+                let is_pedal = tonex.pedal_banks();
+                let mode_summary = if is_pedal {
+                    match tonex.stomp_mode {
+                        1 => "Footswitch: Stomp (A/B/C)".into(),
+                        3 => "Footswitch: Looper".into(),
+                        _ => "Footswitch: Preset (A/B/C)".into(),
+                    }
+                } else {
+                    match tonex.stomp_mode {
+                        0 => format!("Footswitch: A/B ({:02}↔{:02})", tonex.ab_slot_a + 1, tonex.ab_slot_b + 1),
+                        1 => "Footswitch: Stomp Bypass".into(),
+                        2 => match tonex.fs_opts_cfg.bank_cycle_limit() {
+                            None => format!("Footswitch: Cycle ({})", tonex.ext_count),
+                            Some(n) if n < crate::tonex::BANK_SIZE => format!("Footswitch: Cycle (first {n} of this bank)"),
+                            Some(_) => "Footswitch: Cycle (this bank)".into(),
+                        },
+                        3 => "Footswitch: Looper".into(),
+                        _ => "Footswitch: Pedalboard".into(),
+                    }
                 };
                 let arrow = if tonex.show_hardware_drawer { "▴" } else { "▾" };
                 let hw_btn = openrig_core::widgets::choice_chip(
@@ -2372,6 +2381,70 @@ pub fn show_workspace(
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(4.0);
+                let is_pedal = tonex.pedal_banks();
+                if is_pedal {
+                    ui.label(
+                        RichText::new("On the pedal: hold the MODEL encoder for 0.8 s to cycle Preset -> Stomp -> Looper. In Stomp mode, FS A / B / C act as per-preset stompboxes while presets switch via MIDI or the PRESET encoder.")
+                            .size(11.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        openrig_core::widgets::choice_label(ui, "Footswitch:");
+                        let mut mode = match tonex.stomp_mode {
+                            1 => 1u8,
+                            3 => 3u8,
+                            _ => 0u8,
+                        };
+                        let m_prev = mode;
+                        let pr_r = chip_value(ui, &mut mode, 0, "Preset (A/B/C)", theme::CYAN)
+                            .on_hover_text("FS A / B / C recall bank presets; A+B / B+C step banks · right-click: Map Key");
+                        midi_menu::attach(&pr_r, Target::TonexStompMode { mode: 0 }, midi, out);
+                        let stomp_ok = tonex.supports_pedal_fs();
+                        ui.add_enabled_ui(stomp_ok, |ui| {
+                            let st_r = chip_value(ui, &mut mode, 1, "Stomp (A/B/C)", theme::CYAN)
+                                .on_hover_text("FS A / B / C act as freely assignable per-preset stompboxes (recall presets via MIDI or PRESET encoder) · right-click: Map Key")
+                                .on_disabled_hover_text("Needs pedal firmware v1.4.39 or newer (Firmware window).");
+                            midi_menu::attach(&st_r, Target::TonexStompMode { mode: 1 }, midi, out);
+                        });
+                        if tonex.fw_ver.is_none_or(|v| v >= (1, 3, 20)) {
+                            let lp_r = chip_value(ui, &mut mode, 3, "Looper", theme::CYAN)
+                                .on_hover_text("FS A / B / C control loops 1-3; B+C stops all; hold 1 s clears · right-click: Map Key");
+                            midi_menu::attach(&lp_r, Target::TonexStompMode { mode: 3 }, midi, out);
+                        }
+                        if mode != m_prev {
+                            let cc_val = match mode { 0 => 0, 1 => 45, 3 => 100, _ => 0 };
+                            out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_STOMP_MODE, value: cc_val }));
+                        }
+                        ui.separator();
+                        openrig_core::widgets::choice_label(ui, "Hold FS B (1.2s):");
+                        let mut fsb_hold = if tonex.stomp_hold_action == 1 { 1u8 } else { 0u8 };
+                        let fsb_prev = fsb_hold;
+                        chip_value(ui, &mut fsb_hold, 0, "Tuner", theme::CYAN)
+                            .on_hover_text("In Preset mode (Release trigger): hold FS B 1.2 s -> Chromatic Tuner (FS A = Bypass, FS C = Tuner)");
+                        chip_value(ui, &mut fsb_hold, 1, "Bypass", theme::CYAN)
+                            .on_hover_text("In Preset mode (Release trigger): hold FS B 1.2 s -> Toggle Bypass");
+                        if fsb_hold != fsb_prev {
+                            out.push(Intent::Tonex(TonexIntent::SetCc {
+                                cc: CC_STOMP_HOLD_ACT,
+                                value: if fsb_hold == 1 { 127 } else { 0 },
+                            }));
+                        }
+                        ui.separator();
+                        let mut mute_tuner = tonex.tuner_mute;
+                        if ui
+                            .checkbox(&mut mute_tuner, RichText::new("Mute in Tuner").size(11.5).color(theme::MUTED))
+                            .on_hover_text("Mute output while tuning")
+                            .changed()
+                        {
+                            out.push(Intent::Tonex(TonexIntent::SetCc { cc: CC_TUNER_MUTE, value: if mute_tuner { 127 } else { 0 } }));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    show_pedal_stomp_fs_editor(ui, tonex, out);
+                    ui.add_space(6.0);
+                    footswitch_options(ui, tonex, out);
+                } else {
                 for line in [
                     "On the pedal: hold ALT and tap the stomp switch to change the footswitch mode. The white light shows the mode, like the dots below.",
                     "With a controller plugged into the pedal, holding ALT also binds the controller button you press to the current preset.",
@@ -2502,6 +2575,7 @@ pub fn show_workspace(
                 }
                 ui.add_space(6.0);
                 show_v16_footswitch_controls(ui, tonex, out);
+                }
             }
 
             if pedal_rows && tonex.show_knob_drawer {
@@ -3174,6 +3248,139 @@ fn autosave_unavailable_hover(tonex: &TonexManager) -> String {
          writes to the pedal's memory, so the pedal can't save presets by itself.\n{ways}\n\
          Right-click: Map Key / MIDI (the mapping works once OpenRig runs from the pedal's memory)"
     )
+}
+
+fn pedal_fs_slot_label(tonex: &TonexManager, slot: pod_midi::tonex::TonexPedalFsSlot) -> String {
+    use pod_midi::tonex::*;
+    let s = slot.sanitized();
+    match s.act {
+        PEDAL_FS_NONE => "None (Off)".into(),
+        PEDAL_FS_TOGGLE_BLOCK => {
+            let blk = s.arg as usize;
+            if blk < FX_NUM_BLOCKS {
+                let name = match blk {
+                    FX_NAM1 => "Amp 1 (NAM 1)".to_string(),
+                    FX_NAM2 => "Amp 2 (NAM 2)".to_string(),
+                    FX_CAB1 => "Cab 1".to_string(),
+                    FX_CAB2 => "Cab 2".to_string(),
+                    _ => {
+                        let eff = fx_effective_block(blk, tonex.fx[blk].model);
+                        let base = block_category_title(eff);
+                        if eff == blk {
+                            base.to_string()
+                        } else {
+                            format!("{base} (Slot {})", blk + 1)
+                        }
+                    }
+                };
+                format!("Toggle {name}")
+            } else {
+                "None (Off)".into()
+            }
+        }
+        PEDAL_FS_BYPASS => "Bypass".into(),
+        PEDAL_FS_TUNER => "Tuner".into(),
+        PEDAL_FS_TRAILS => "Trails".into(),
+        PEDAL_FS_TAP_TEMPO => "Tap Tempo".into(),
+        PEDAL_FS_FREEZE => "Freeze (Hold)".into(),
+        PEDAL_FS_SPLIT => "Parallel Split".into(),
+        PEDAL_FS_KILL_DRY => "Delay Kill Dry".into(),
+        PEDAL_FS_OUT_PHASE => "Output Phase Invert".into(),
+        PEDAL_FS_PREV_PRESET => "Previous Preset".into(),
+        PEDAL_FS_NEXT_PRESET => "Next Preset".into(),
+        PEDAL_FS_SAVE => "Save Preset".into(),
+        _ => "None (Off)".into(),
+    }
+}
+
+fn show_pedal_stomp_fs_editor(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    use pod_midi::tonex::*;
+    let supported = tonex.supports_pedal_fs();
+    let tip = "Needs pedal firmware v1.4.39 or newer (Firmware window).";
+    let mut cfg = tonex.v16_extras.pedal_fs.sanitized();
+    let prev = cfg;
+    let saved = unsaved::saved_pedal_fs(ui.ctx(), &cfg);
+
+    ui.add_enabled_ui(supported, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let lbl_text = if saved.is_some() {
+                RichText::new("Stomp switches (this preset):").size(11.5).strong().color(theme::ERR)
+            } else {
+                RichText::new("Stomp switches (this preset):").size(11.5).color(theme::MUTED)
+            };
+            let lbl = ui.label(lbl_text);
+            if let Some(sv) = saved {
+                lbl.on_hover_text(format!(
+                    "Saved: A = {}, B = {}, C = {}",
+                    pedal_fs_slot_label(tonex, sv.switches[0]),
+                    pedal_fs_slot_label(tonex, sv.switches[1]),
+                    pedal_fs_slot_label(tonex, sv.switches[2]),
+                ));
+            }
+            const FS_NAMES: [&str; PEDAL_FS_COUNT] = ["FS A", "FS B", "FS C"];
+            const UTILITY_ACTS: [u8; 11] = [
+                PEDAL_FS_BYPASS,
+                PEDAL_FS_TUNER,
+                PEDAL_FS_TRAILS,
+                PEDAL_FS_TAP_TEMPO,
+                PEDAL_FS_FREEZE,
+                PEDAL_FS_SPLIT,
+                PEDAL_FS_KILL_DRY,
+                PEDAL_FS_OUT_PHASE,
+                PEDAL_FS_PREV_PRESET,
+                PEDAL_FS_NEXT_PRESET,
+                PEDAL_FS_SAVE,
+            ];
+            for idx in 0..PEDAL_FS_COUNT {
+                let sw_dirty = saved.is_some_and(|sv| sv.switches[idx] != cfg.switches[idx]);
+                let sw_lbl = RichText::new(format!("{}:", FS_NAMES[idx]))
+                    .size(11.5)
+                    .strong()
+                    .color(if sw_dirty { theme::ERR } else { theme::CYAN });
+                ui.label(sw_lbl);
+                let cur_text = pedal_fs_slot_label(tonex, cfg.switches[idx]);
+                let combo = egui::ComboBox::from_id_salt(("tonex_pedal_fs", idx))
+                    .selected_text(cur_text)
+                    .fit_width(ui, 150.0)
+                    .show_ui(ui, |ui| {
+                        let none_slot = TonexPedalFsSlot::simple(PEDAL_FS_NONE);
+                        ui.selectable_value(&mut cfg.switches[idx], none_slot, "None (Off)");
+                        ui.separator();
+                        for &blk_u8 in &tonex.chain_order {
+                            let blk = blk_u8 as usize;
+                            if blk < FX_NUM_BLOCKS {
+                                let cand = TonexPedalFsSlot::toggle_block(blk_u8);
+                                let text = pedal_fs_slot_label(tonex, cand);
+                                ui.selectable_value(&mut cfg.switches[idx], cand, text);
+                            }
+                        }
+                        ui.separator();
+                        for &act in &UTILITY_ACTS {
+                            let cand = TonexPedalFsSlot::simple(act);
+                            let text = pedal_fs_slot_label(tonex, cand);
+                            ui.selectable_value(&mut cfg.switches[idx], cand, text);
+                        }
+                    });
+                if !supported {
+                    combo.response.on_disabled_hover_text(tip);
+                } else if let Some(sv) = saved.filter(|sv| sv.switches[idx] != cfg.switches[idx]) {
+                    combo.response.on_hover_text(format!("Saved: {}", pedal_fs_slot_label(tonex, sv.switches[idx])));
+                }
+            }
+            let def = TonexPedalFsCfg::default();
+            if ui
+                .add_enabled(cfg != def, egui::Button::new(RichText::new("Reset defaults").size(11.0)))
+                .on_hover_text("Restore FS A = Drive, FS B = Delay, FS C = Reverb")
+                .clicked()
+            {
+                cfg = def;
+            }
+        });
+    });
+
+    if cfg != prev {
+        out.push(Intent::Tonex(TonexIntent::SetPedalFs(cfg)));
+    }
 }
 
 fn show_v16_footswitch_controls(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {

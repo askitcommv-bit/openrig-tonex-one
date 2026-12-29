@@ -10,6 +10,7 @@
 #include "dyneq.h"
 #include "env_trig.h"
 #include "fx.h"
+#include "pedal_fs.h"
 
 /* Disjoint QSPI v2 flash layout (never touches or erases legacy 0x00100000..0x0014FFFF).
  *   0x00200000..0x00200FFF: 4 KB header A (preset_store_v2_hdr_t, magic "OPS2", ping-pong)
@@ -139,7 +140,9 @@ typedef struct {
     uint8_t        fx_ext_p[FX_NUM_BLOCKS][4];             \
     env_trig_cfg_t env_trig;                                \
     uint8_t        ext_ctrl_magic;                          \
-    uint8_t        ext_ctrl_packed
+    uint8_t        ext_ctrl_packed;                         \
+    uint8_t        pedal_fs_magic;                          \
+    pedal_fs_cfg_t pedal_fs
 
 typedef struct {
     PRESET_V2_FIELDS;

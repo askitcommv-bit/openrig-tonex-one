@@ -30,6 +30,9 @@ typedef struct {
     void (*tap_tempo)(void);         /* v1.6 Usability #2: hold action 4 (Tap Tempo) */
     void (*reload_slot_and_notify)(int slot); /* Discard live edits & reload saved slot */
     void (*ext_ctrl_moved)(dsp_state_t *st, float pos); /* Full-size TONEX Pedal EXT CONTROL (#183) */
+    int  (*save_current_slot)(void);          /* Save active preset to flash (TONEX Pedal Stomp Mode) */
+    int  (*toggle_kill_dry)(dsp_state_t *st); /* Toggle effective Delay Kill Dry + notify */
+    int  (*kill_dry_is_on)(const dsp_state_t *st);
 } pedal_ui_host_t;
 
 void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_ctrl);

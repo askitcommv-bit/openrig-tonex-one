@@ -113,6 +113,15 @@ pub fn saved_env_trig(
     (saved != *live).then_some(saved)
 }
 
+/// Saved TONEX Pedal per-preset Stomp Mode FS A/B/C config, when it differs from `live`.
+pub fn saved_pedal_fs(
+    ctx: &egui::Context,
+    live: &pod_midi::tonex::TonexPedalFsCfg,
+) -> Option<pod_midi::tonex::TonexPedalFsCfg> {
+    let saved = current(ctx)?.v16_extras?.pedal_fs.sanitized();
+    (saved != live.sanitized()).then_some(saved)
+}
+
 /// Saved effective Delay Kill Dry state for block `blk`, when it differs from `live`.
 pub fn saved_delay_kill_dry(
     ctx: &egui::Context,

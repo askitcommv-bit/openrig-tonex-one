@@ -2629,6 +2629,12 @@ int dsp_select_slot(int slot) {
         g_dsp.ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
         g_dsp.ext_ctrl_packed = KNOB_PACK_BUILTIN;
     }
+    g_dsp.pedal_fs_magic = PEDAL_FS_MAGIC;
+    if (g_ps_slots[slot].pedal_fs_magic == PEDAL_FS_MAGIC) {
+        pedal_fs_sanitize(&g_dsp.pedal_fs, &g_ps_slots[slot].pedal_fs);
+    } else {
+        pedal_fs_default(&g_dsp.pedal_fs);
+    }
     if ((g_ps_slots[slot].eq_ext.flags & EQ_FLAG_VALID) != 0u) {
         g_dsp.eq_ext = g_ps_slots[slot].eq_ext;
     } else {
@@ -2698,6 +2704,9 @@ void dsp_save_params_to_slot(int slot) {
     g_ps_slots[slot].knobs = g_dsp.knobs;
     g_ps_slots[slot].ext_ctrl_magic = g_dsp.ext_ctrl_magic;
     g_ps_slots[slot].ext_ctrl_packed = g_dsp.ext_ctrl_packed;
+    g_ps_slots[slot].pedal_fs_magic = PEDAL_FS_MAGIC;
+    pedal_fs_sanitize(&g_ps_slots[slot].pedal_fs,
+                      g_dsp.pedal_fs_magic == PEDAL_FS_MAGIC ? &g_dsp.pedal_fs : NULL);
     g_ps_slots[slot].eq_cut = g_dsp.eq_cut;
     g_ps_slots[slot].fx_tone = g_dsp.fx_tone;
     g_ps_slots[slot].mtap = g_dsp.mtap;
@@ -2774,6 +2783,12 @@ int dsp_slot_view(int slot, dsp_state_t *out) {
         out->ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
         out->ext_ctrl_packed = KNOB_PACK_BUILTIN;
     }
+    out->pedal_fs_magic = PEDAL_FS_MAGIC;
+    if (g_ps_slots[slot].pedal_fs_magic == PEDAL_FS_MAGIC) {
+        pedal_fs_sanitize(&out->pedal_fs, &g_ps_slots[slot].pedal_fs);
+    } else {
+        pedal_fs_default(&out->pedal_fs);
+    }
     for (int i = 0; i < FX_NUM_BLOCKS; i++) {
         out->chain_order[i] = s->chain_order[i];
         out->block_lane[i]  = s->block_lane[i];
@@ -2797,6 +2812,8 @@ int dsp_clear_slot(int slot) {
     knob_map_default(&g_ps_slots[slot].knobs);
     g_ps_slots[slot].ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
     g_ps_slots[slot].ext_ctrl_packed = KNOB_PACK_BUILTIN;
+    g_ps_slots[slot].pedal_fs_magic = PEDAL_FS_MAGIC;
+    pedal_fs_default(&g_ps_slots[slot].pedal_fs);
     eq_cut_default(&g_ps_slots[slot].eq_cut);
     fx_tone_default(&g_ps_slots[slot].fx_tone);
     mtap_cfg_default(&g_ps_slots[slot].mtap);
@@ -2874,6 +2891,8 @@ int dsp_clone_slot(int src_slot, int dst_slot) {
     g_ps_slots[dst_slot].knobs = g_ps_slots[src_slot].knobs;
     g_ps_slots[dst_slot].ext_ctrl_magic = g_ps_slots[src_slot].ext_ctrl_magic;
     g_ps_slots[dst_slot].ext_ctrl_packed = g_ps_slots[src_slot].ext_ctrl_packed;
+    g_ps_slots[dst_slot].pedal_fs_magic = g_ps_slots[src_slot].pedal_fs_magic;
+    g_ps_slots[dst_slot].pedal_fs = g_ps_slots[src_slot].pedal_fs;
     g_ps_slots[dst_slot].eq_cut = g_ps_slots[src_slot].eq_cut;
     g_ps_slots[dst_slot].fx_tone = g_ps_slots[src_slot].fx_tone;
     g_ps_slots[dst_slot].mtap = g_ps_slots[src_slot].mtap;
@@ -3126,9 +3145,17 @@ int dsp_live_differs_from_slot(int slot) {
     if (g_ps_slots[slot].ext_ctrl_magic == KNOB_EXT_CTRL_MAGIC) {
         slot_ext = knob_unpack_target(g_ps_slots[slot].ext_ctrl_packed);
     }
+    pedal_fs_cfg_t live_pfs, slot_pfs;
+    dsp_pedal_fs_cfg(&g_dsp, &live_pfs);
+    if (g_ps_slots[slot].pedal_fs_magic == PEDAL_FS_MAGIC) {
+        pedal_fs_sanitize(&slot_pfs, &g_ps_slots[slot].pedal_fs);
+    } else {
+        pedal_fs_default(&slot_pfs);
+    }
     return bytes_differ(&g_dsp.knobs, &k, sizeof(k)) ||
            live_ext.block != slot_ext.block ||
            live_ext.pidx != slot_ext.pidx ||
+           !pedal_fs_equal(&live_pfs, &slot_pfs) ||
            bytes_differ(&g_dsp.eq_ext, &eq, sizeof(eq_ext_cfg_t)) ||
            (cold_code_ready() && eqs_live_differs(slot, &eq)) ||
            bytes_differ(&g_dsp.eq_cut, &g_ps_slots[slot].eq_cut, sizeof(eq_cut_cfg_t)) ||
@@ -3833,6 +3860,45 @@ COLD_TEXT void dsp_get_ext_ctrl(int slot_or_live, uint8_t out[2]) {
     out[1] = ok ? t.pidx : 0u;
 }
 
+COLD_TEXT void dsp_pedal_fs_cfg(const dsp_state_t *st, pedal_fs_cfg_t *out) {
+    if (!out) return;
+    if (!st || st->pedal_fs_magic != PEDAL_FS_MAGIC) {
+        pedal_fs_default(out);
+        return;
+    }
+    pedal_fs_sanitize(out, &st->pedal_fs);
+}
+
+COLD_TEXT void dsp_set_pedal_fs(int slot_or_live, const pedal_fs_cfg_t *cfg) {
+    pedal_fs_cfg_t clean;
+    pedal_fs_sanitize(&clean, cfg);
+    if (g_ps_slots && slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
+        g_ps_slots[slot_or_live].pedal_fs_magic = PEDAL_FS_MAGIC;
+        g_ps_slots[slot_or_live].pedal_fs = clean;
+        preset_store_mark_slot_dirty(slot_or_live);
+        if ((uint8_t)slot_or_live == g_dsp.active_slot) {
+            g_dsp.pedal_fs_magic = PEDAL_FS_MAGIC;
+            g_dsp.pedal_fs = clean;
+        }
+    } else {
+        g_dsp.pedal_fs_magic = PEDAL_FS_MAGIC;
+        g_dsp.pedal_fs = clean;
+    }
+}
+
+COLD_TEXT void dsp_get_pedal_fs(int slot_or_live, pedal_fs_cfg_t *out) {
+    if (!out) return;
+    if (g_ps_slots && slot_or_live >= 0 && slot_or_live < DSP_NUM_SLOTS) {
+        if (g_ps_slots[slot_or_live].pedal_fs_magic == PEDAL_FS_MAGIC) {
+            pedal_fs_sanitize(out, &g_ps_slots[slot_or_live].pedal_fs);
+        } else {
+            pedal_fs_default(out);
+        }
+    } else {
+        dsp_pedal_fs_cfg(&g_dsp, out);
+    }
+}
+
 /* Pedal Bass / Mid / Treble on a multi-band EQ (v1.3.7): the 3-band parametric's knob sets its band's
  * gain (fully left -12 dB, noon 0 dB, fully right +12 dB); on the 10-band graphic / parametric each knob
  * moves its group of bands (lowest 3, middle 4, highest 3 by frequency) together from where they were
@@ -4293,6 +4359,8 @@ void dsp_init(void) {
             knob_map_default(&g_ps_slots[i].knobs);
             g_ps_slots[i].ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
             g_ps_slots[i].ext_ctrl_packed = KNOB_PACK_BUILTIN;
+            g_ps_slots[i].pedal_fs_magic = PEDAL_FS_MAGIC;
+            pedal_fs_default(&g_ps_slots[i].pedal_fs);
             eq_cut_default(&g_ps_slots[i].eq_cut);
             fx_tone_default(&g_ps_slots[i].fx_tone);
             mtap_cfg_default(&g_ps_slots[i].mtap);
@@ -4350,6 +4418,8 @@ void dsp_init(void) {
     knob_map_default(&g_dsp.knobs);
     g_dsp.ext_ctrl_magic = KNOB_EXT_CTRL_MAGIC;
     g_dsp.ext_ctrl_packed = KNOB_PACK_BUILTIN;
+    g_dsp.pedal_fs_magic = PEDAL_FS_MAGIC;
+    pedal_fs_default(&g_dsp.pedal_fs);
     if (CAP_POOL) {
         for (int i = 0; i < DSP_CAP_POOL_SIZE; i++) CAP_POOL[i].valid = 0;
     }

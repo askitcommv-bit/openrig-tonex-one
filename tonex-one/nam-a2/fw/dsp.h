@@ -6,6 +6,7 @@
 #include "dsp_block.h"
 #include "cold.h"
 #include "fx.h"
+#include "pedal_fs.h"
 #include "dyneq.h"
 #include "amp_sim.h"
 #include "cab_ir.h"
@@ -198,6 +199,8 @@ typedef struct {
     knob_map_t    knobs;            /* active preset's knob assignments */
     uint8_t       ext_ctrl_magic;   /* KNOB_EXT_CTRL_MAGIC when ext_ctrl_packed is valid (#183) */
     uint8_t       ext_ctrl_packed;  /* packed knob_target_t (KNOB_PACK_BUILTIN = Master Volume) */
+    uint8_t       pedal_fs_magic;   /* PEDAL_FS_MAGIC when pedal_fs is valid (v1.4.39) */
+    pedal_fs_cfg_t pedal_fs;        /* full-size TONEX Pedal Stomp Mode FS A/B/C assignments */
     eq_cut_cfg_t  eq_cut;           /* active preset's EQ Low Cut / High Cut */
     fx_tone_cfg_t fx_tone;          /* active preset's Delay/Reverb cuts + Kill Dry + Gate Sidechain */
     mtap_cfg_t    mtap;             /* active preset's 4-Tap per-tap settings (v1.3.46) */
@@ -478,6 +481,9 @@ COLD_TEXT void dsp_set_env_trig(int slot_or_live, const env_trig_cfg_t *cfg);
 knob_target_t dsp_ext_ctrl_target(const dsp_state_t *st);
 COLD_TEXT void dsp_set_ext_ctrl_target(int slot_or_live, knob_target_t t);
 COLD_TEXT void dsp_get_ext_ctrl(int slot_or_live, uint8_t out[2]);
+COLD_TEXT void dsp_pedal_fs_cfg(const dsp_state_t *st, pedal_fs_cfg_t *out);
+COLD_TEXT void dsp_set_pedal_fs(int slot_or_live, const pedal_fs_cfg_t *cfg);
+COLD_TEXT void dsp_get_pedal_fs(int slot_or_live, pedal_fs_cfg_t *out);
 COLD_TEXT void dsp_get_env_trig(int slot_or_live, env_trig_cfg_t *out);
 COLD_TEXT void dsp_set_looper_pos(int slot_or_live, uint8_t pos);
 COLD_TEXT uint8_t dsp_get_looper_pos(int slot_or_live);

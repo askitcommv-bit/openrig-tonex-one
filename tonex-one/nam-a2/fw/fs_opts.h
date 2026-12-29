@@ -63,12 +63,16 @@ static inline void fs_ik129_pend_reset(fs_ik129_pend_t *p) {
     p->ticks = 0u;
 }
 
-/* Looper mode always keeps B+C (STOP ALL) and 1s clear-loop holds regardless of trigger mode. */
+/* Looper mode always keeps B+C (STOP ALL) and 1s clear-loop holds regardless of trigger mode.
+ * Stomp mode (stomp_mode == 1) disables bank chords and holds so stomping A+B toggles both
+ * assigned blocks immediately with 0 ms latency and holding Freeze never trips Tuner/Bypass. */
 static inline int fs_ik129_chords_enabled(uint8_t trigger_mode, uint8_t stomp_mode) {
+    if (stomp_mode == 1u) return 0;
     return (stomp_mode == 3u) || (trigger_mode != FS_TRIG_PRESS_INSTANT);
 }
 
 static inline int fs_ik129_holds_enabled(uint8_t trigger_mode, uint8_t stomp_mode) {
+    if (stomp_mode == 1u) return 0;
     return (stomp_mode == 3u) || (trigger_mode == FS_TRIG_RELEASE);
 }
 
@@ -102,7 +106,7 @@ static inline int fs_ik129_press_step(fs_ik129_pend_t *pend,
     prev_mask &= 0x07u;
     consumed_mask &= 0x07u;
 
-    if (stomp_mode == 3u || trigger_mode == FS_TRIG_RELEASE) {
+    if (stomp_mode == 1u || stomp_mode == 3u || trigger_mode == FS_TRIG_RELEASE) {
         fs_ik129_pend_reset(pend);
         return -1;
     }
