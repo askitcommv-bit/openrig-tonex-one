@@ -1707,7 +1707,7 @@ static inline uint32_t block_sound(uint8_t b, uint8_t cat, uint8_t nam_tag, cons
         const int long1 = (cab1_long_code_for_fx(ir[0], g_dsp.fx[FX_CAB1].model) != 0u);
         return u ? snd_mix(h, (uint32_t)long1) : h;
     }
-    h = snd_mix(h, g_dsp.preset_flags);
+    h = snd_mix(h, (uint32_t)(g_dsp.preset_flags & ~PRESET_V2_FLAG_PHASE_INV));
     h = snd_bytes(h, g_dsp.fx_ext_p[b], 4u);
     switch (cat) {
     case FXCAT_GATE:

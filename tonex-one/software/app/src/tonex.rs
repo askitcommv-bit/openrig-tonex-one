@@ -6330,6 +6330,9 @@ impl TonexManager {
                             slot + 1
                         ));
                         if slot == self.active_slot {
+                            if ac_slot.is_some() && self.live_cab1_ac200_slot == ac_slot {
+                                self.live_cab1_ac200_slot = None;
+                            }
                             if let Some(dev) = self.device.as_mut() {
                                 let _ = dev.request_fx_state();
                             }

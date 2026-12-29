@@ -624,6 +624,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PROTO_FEAT_CHAIN", tonex_proto::FEATURE_CHAIN),
         ("PROTO_FEAT_SLOTS_150", tonex_proto::FEATURE_SLOTS_150),
         ("PROTO_FEAT_BEAT", tonex_proto::FEATURE_BEAT),
+        ("PROTO_FEAT_OUT_PHASE_INV", tonex_proto::FEATURE_OUT_PHASE_INV),
     ];
     let c_feats: BTreeSet<&str> = env
         .keys()

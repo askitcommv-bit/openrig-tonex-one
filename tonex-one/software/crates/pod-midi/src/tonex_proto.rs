@@ -64,6 +64,7 @@ pub const FEATURE_BLOCKS: u16 = 1 << 4;
 pub const FEATURE_CHAIN: u16 = 1 << 5;
 pub const FEATURE_SLOTS_150: u16 = 1 << 6;
 pub const FEATURE_BEAT: u16 = 1 << 7;
+pub const FEATURE_OUT_PHASE_INV: u16 = 1 << 8;
 
 /// Maximum entries returned in one `PRESETS_PAGE` (`0x0F`) reply.
 pub const PRESETS_PAGE_MAX: usize = 16;

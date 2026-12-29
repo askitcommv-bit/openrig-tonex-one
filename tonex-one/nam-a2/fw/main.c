@@ -2656,7 +2656,8 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
     h.fw_patch    = FW_VERSION_PATCH;
     h.active_slot = dsp_state()->active_slot;
     h.features    = (uint16_t)(PROTO_FEAT_TUNER | PROTO_FEAT_METERS | PROTO_FEAT_NAMES | PROTO_FEAT_BLOCKS |
-                               PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT | (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
+                               PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT |
+                               PROTO_FEAT_OUT_PHASE_INV | (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
     h.installed   = g_booted_from_flash;
     uint8_t msg[PROTO_HELLO_REPLY_LEN];
     usb_midi_send_sysex(msg, proto_hello_reply_msg(msg, &h));

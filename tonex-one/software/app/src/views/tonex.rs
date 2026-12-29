@@ -4967,8 +4967,19 @@ fn output_inspector_card(
                         let phase_supported = tonex.pedal_fw().out_phase();
                         ui.add_enabled_ui(phase_supported, |ui| {
                             let inv = tonex.v16_extras.out_phase_inv();
+                            let saved_phase = unsaved::saved_out_phase_inv(ui.ctx(), inv);
                             adaptive::row(ui, |ui| {
-                                left_label(ui, 128.0, RichText::new("Output Phase").size(12.0));
+                                let mut lbl = RichText::new("Output Phase").size(12.0);
+                                if saved_phase.is_some() {
+                                    lbl = lbl.color(rig::unsaved::UNSAVED);
+                                }
+                                let lbl_r = left_label(ui, 128.0, lbl);
+                                if let Some(was_inv) = saved_phase {
+                                    lbl_r.on_hover_text(format!(
+                                        "Saved: {}",
+                                        if was_inv { "Invert 180°" } else { "Normal (0°)" }
+                                    ));
+                                }
                                 let norm_r = openrig_core::widgets::choice_chip(ui, !inv, "Normal (0°)", theme::CYAN)
                                     .on_hover_text("Normal output polarity (0 deg, per-preset)");
                                 let inv_r = openrig_core::widgets::choice_chip(ui, inv, "Invert 180°", theme::WARN)

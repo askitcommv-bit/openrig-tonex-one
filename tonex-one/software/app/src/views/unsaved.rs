@@ -98,6 +98,12 @@ pub fn saved_own(ctx: &egui::Context, tonex: &TonexManager, blk: usize, idx: u8)
     changed.into_iter().find(|(e, _)| e.idx == idx).map(|(_, saved)| saved)
 }
 
+/// Saved per-preset Output Phase Invert state, when it differs from `live`.
+pub fn saved_out_phase_inv(ctx: &egui::Context, live: bool) -> Option<bool> {
+    let saved = current(ctx)?.v16_extras?.out_phase_inv();
+    (saved != live).then_some(saved)
+}
+
 /// Saved v1.4.4 Envelope / Level Trigger config, when it differs from `live`.
 pub fn saved_env_trig(
     ctx: &egui::Context,
@@ -247,6 +253,11 @@ pub fn node_changes(ctx: &egui::Context, tonex: &TonexManager, node: NodeId) -> 
             }
             if c.route_mode.is_some() {
                 out.push("Routing".to_string());
+            }
+            if let Some(saved) = &c.v16_extras {
+                if saved.out_phase_inv() != tonex.v16_extras.out_phase_inv() {
+                    out.push("Output phase".to_string());
+                }
             }
         }
         NodeId::Split => {
