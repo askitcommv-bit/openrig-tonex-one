@@ -258,6 +258,26 @@ pub struct MidiLight {
     pub off: u8,
 }
 
+/// Live telemetry of incoming MIDI controller messages for the Controllers panel monitor.
+/// Shows every incoming button press/release, slider/knob CC, Program Change, or MMC command even
+/// when unmapped, so the user can immediately verify whether the controller is sending MIDI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MidiInputActivity {
+    /// Controller name that sent the last message (shown when multiple controllers are connected).
+    pub source: Option<String>,
+    /// Human-readable summary of the last received message, e.g. `"CC 48 = 92 (ch 1)"` or
+    /// `"Note 36 = 127 (ch 1)"`. `None` while connected and listening with no messages yet.
+    pub last_message: Option<String>,
+    /// Optional 0..=127 value (CC value or note velocity) rendered as a compact live level bar.
+    pub value: Option<u8>,
+    /// Mapped action label if the last message's control is mapped, or `None` if unmapped.
+    pub mapped_to: Option<String>,
+    /// Controls currently held down (e.g. `["Note 36 (ch 1)"]`), cleared on release/disconnect.
+    pub held: Vec<String>,
+    /// `true` during the brief flash window right after a message arrives.
+    pub flash: bool,
+}
+
 /// Live extras for the MIDI rows of [`mapping_pills_with_lights`].
 #[derive(Debug, Clone, Default)]
 pub struct MidiRows {
@@ -270,6 +290,8 @@ pub struct MidiRows {
     pub pressed: Option<usize>,
     /// The control just pressed when it isn't mapped, e.g. "pad 60 (ch 1)".
     pub pressed_unmapped: Option<String>,
+    /// Always-visible live MIDI input monitor (buttons, sliders, held state, mapped or unmapped).
+    pub activity: Option<MidiInputActivity>,
     /// Light values for mappings without their own, shown above the list when `Some`. Edited in place.
     pub default_light: Option<MidiLight>,
     /// Set when the user asks every mapping to go back to the default light.
@@ -654,7 +676,9 @@ pub(crate) fn midi_body(
                 x.apply_default_to_all |= apply;
             }
         }
-        if let Some(name) = extra.as_ref().and_then(|x| x.pressed_unmapped.as_ref()) {
+        if let Some(act) = extra.as_ref().and_then(|x| x.activity.as_ref()) {
+            show_midi_activity_strip(ui, act);
+        } else if let Some(name) = extra.as_ref().and_then(|x| x.pressed_unmapped.as_ref()) {
             ui.label(
                 RichText::new(format!("Just pressed: {name} · not mapped"))
                     .size(11.5)
@@ -720,6 +744,107 @@ pub(crate) fn midi_body(
         *picked = Some(PillAction::ReconnectMidi);
     }
     close
+}
+
+/// Compact live MIDI input monitor strip inside the Controllers -> MIDI section.
+fn show_midi_activity_strip(ui: &mut egui::Ui, act: &MidiInputActivity) {
+    let active = act.flash || !act.held.is_empty();
+    let dot_col = if active {
+        theme::OK
+    } else if act.last_message.is_some() {
+        theme::CYAN.gamma_multiply(0.8)
+    } else {
+        theme::MUTED.gamma_multiply(0.45)
+    };
+    let border_col = if active {
+        theme::OK.gamma_multiply(0.75)
+    } else {
+        theme::LINE
+    };
+    let resp = egui::Frame::NONE
+        .fill(theme::CARD)
+        .stroke(egui::Stroke::new(1.0_f32, border_col))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_col);
+                match act.last_message.as_deref() {
+                    None => {
+                        ui.label(
+                            RichText::new("Live input: listening... (press a button or move a slider)")
+                                .size(11.5)
+                                .color(theme::MUTED),
+                        );
+                    }
+                    Some(msg) => {
+                        ui.label(RichText::new("Last input:").size(11.0).color(theme::MUTED));
+                        ui.label(
+                            RichText::new(msg)
+                                .size(11.5)
+                                .strong()
+                                .color(if active { theme::OK } else { theme::TEXT }),
+                        );
+                        if let Some(val) = act.value {
+                            let (bar_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(48.0, 14.0), egui::Sense::hover());
+                            let track = egui::Rect::from_center_size(
+                                bar_rect.center(),
+                                egui::vec2(48.0, 7.0),
+                            );
+                            ui.painter().rect_filled(track, 3.0, theme::PANEL);
+                            let frac = (val.min(127) as f32) / 127.0;
+                            if frac > 0.0 {
+                                let fill_w = (track.width() * frac).max(3.0);
+                                let fill = egui::Rect::from_min_size(
+                                    track.min,
+                                    egui::vec2(fill_w, track.height()),
+                                );
+                                let fill_col = if active { theme::OK } else { theme::CYAN };
+                                ui.painter().rect_filled(fill, 3.0, fill_col);
+                            }
+                        }
+                        match act.mapped_to.as_deref() {
+                            Some(target) => {
+                                ui.label(
+                                    RichText::new(format!("· {target}"))
+                                        .size(11.0)
+                                        .color(theme::CYAN),
+                                );
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new("· unmapped")
+                                        .size(11.0)
+                                        .color(theme::WARN),
+                                );
+                            }
+                        }
+                        if let Some(src) = act.source.as_deref() {
+                            ui.label(RichText::new(format!("({src})")).size(10.5).color(theme::MUTED));
+                        }
+                    }
+                }
+            });
+            if !act.held.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(RichText::new("Held:").size(10.5).strong().color(theme::OK));
+                    ui.label(
+                        RichText::new(act.held.join(", "))
+                            .size(11.0)
+                            .color(theme::OK),
+                    );
+                });
+            }
+        })
+        .response;
+    resp.on_hover_text(
+        "Shows every MIDI message received from your controller, even unmapped buttons and sliders. If nothing appears here when you press controls, click 'Look for a controller again' or replug the controller.",
+    );
+    ui.add_space(2.0);
 }
 
 /// What the Keys pill's list holds: how to map a key, the key mappings and "Clear all".

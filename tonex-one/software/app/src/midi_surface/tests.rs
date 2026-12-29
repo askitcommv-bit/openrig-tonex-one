@@ -246,3 +246,70 @@ fn preferred_wired_port_persists_unignores_and_switches_from_interface() {
     assert_eq!(reloaded.preferred_wired.as_deref(), Some("Launchkey Mini MK3"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn live_activity_tracks_unmapped_cc_sliders_and_held_notes_and_clears_on_detach() {
+    let dir = temp_dir("openrig_live_activity");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = MidiSurface::open_in(&dir);
+    let apc = device("usb:apc", "APC MINI");
+    s.attach(apc.clone(), false, true);
+    let t0 = Instant::now();
+
+    assert!(s.any_connected());
+    assert!(s.last_activity().is_none());
+    assert!(s.held_controls().is_empty());
+
+    // Unmapped CC slider sweep is recorded with exact value.
+    let cc = pod_midi::Message::Cc { channel: 0, cc: 48, value: 92 };
+    assert!(s.handle_from("usb:apc", cc, t0).is_empty());
+    let act = s.last_activity().expect("unmapped CC recorded");
+    assert_eq!(act.message, cc);
+    assert_eq!(act.source_name, "APC MINI");
+
+    // Unmapped Note On marks control as held; Note Off (velocity 0) clears held and updates last_activity.
+    let note_on = pod_midi::Message::Note { channel: 0, note: 36, velocity: 127 };
+    let note_off = pod_midi::Message::Note { channel: 0, note: 36, velocity: 0 };
+    s.handle_from("usb:apc", note_on, t0);
+    assert_eq!(s.held_controls(), vec![Control::Note { channel: 0, note: 36 }]);
+    s.handle_from("usb:apc", note_off, t0);
+    assert!(s.held_controls().is_empty());
+    assert_eq!(s.last_activity().unwrap().message, note_off);
+
+    // Detaching clears held notes and last activity when no controllers remain.
+    s.handle_from("usb:apc", note_on, t0);
+    assert_eq!(s.held_controls().len(), 1);
+    s.detach(&apc);
+    assert!(s.held_controls().is_empty());
+    assert!(s.last_activity().is_none());
+
+    // Partial detach / claimed pedal port clears only the removed controller's held notes & stale activity.
+    let bt = device("ble:pedal", "BT Controller");
+    s.attach(apc.clone(), false, true);
+    s.attach(bt.clone(), true, true);
+    s.handle_from("ble:pedal", note_on, t0);
+    assert_eq!(s.held_controls().len(), 1);
+    assert!(s.last_activity().is_some());
+    s.set_claimed_pedal_port(Some("ble:pedal".into()));
+    assert!(s.held_controls().is_empty(), "claimed pedal port must clear held notes");
+    assert!(s.last_activity().is_none(), "claimed pedal port must clear its own stale activity");
+    assert!(s.any_connected(), "wired controller remains connected");
+
+    // Replacing wired controller or re-attaching same key clears prior held notes and stale activity.
+    s.handle_from("usb:apc", note_on, t0);
+    assert_eq!(s.held_controls().len(), 1);
+    let other_wired = device("usb:fcb", "FCB1010");
+    s.attach(other_wired.clone(), false, true);
+    assert!(s.held_controls().is_empty(), "replacing wired controller clears previous held notes");
+    assert!(s.last_activity().is_none(), "replacing wired controller clears previous activity");
+    assert!(s.router_for_key("usb:apc").is_none(), "replaced key has no router");
+    assert!(s.router_for_key("usb:fcb").is_some());
+
+    s.handle_from("usb:fcb", note_on, t0);
+    assert!(s.last_activity().is_some());
+    s.attach(other_wired, false, true);
+    assert!(s.held_controls().is_empty(), "same-key re-attach clears held notes");
+    assert!(s.last_activity().is_none(), "same-key re-attach clears stale activity");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -423,4 +423,59 @@ mod tests {
         );
         r
     }
+
+    #[test]
+    fn live_midi_activity_monitor_renders_listening_and_unmapped_cc_and_held_notes() {
+        use crate::mapping::{MidiInputActivity, MidiRows};
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let s = MappingSummary {
+            keys: vec![],
+            midi_device: Some("APC MINI".into()),
+            midi: vec![],
+            midi_files: true,
+            midi_displays: false,
+        };
+        let render = |act: MidiInputActivity| -> Vec<String> {
+            let mut open = true;
+            let mut extra = MidiRows {
+                activity: Some(act),
+                ..Default::default()
+            };
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let out = ctx.run(egui::RawInput::default(), |ctx| {
+                    show_controllers_panel(ctx, &mut open, &s, None, Some(&mut extra), None, None, None, None);
+                });
+                texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|c| match &c.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            texts
+        };
+        let idle = render(MidiInputActivity::default());
+        assert!(
+            idle.iter().any(|t| t.contains("listening...")),
+            "idle monitor shows listening state: {idle:?}"
+        );
+        let active = render(MidiInputActivity {
+            source: Some("APC MINI".into()),
+            last_message: Some("CC 48 = 92 (ch 1)".into()),
+            value: Some(92),
+            mapped_to: None,
+            held: vec!["Note 36 (ch 1)".into()],
+            flash: true,
+        });
+        for want in ["CC 48 = 92 (ch 1)", "unmapped", "Held:", "Note 36 (ch 1)"] {
+            assert!(
+                active.iter().any(|t| t.contains(want)),
+                "{want:?} missing from {active:?}"
+            );
+        }
+    }
 }

@@ -729,6 +729,16 @@ impl RigModule for TonexOneRig {
                 Some(c) => views::controllers_menu::section(ui, c, ble_pedal_port, &mut from_section),
                 None => false,
             };
+            let activity = self
+                .midi
+                .as_ref()
+                .filter(|_| self.ui.demo_midi.is_none())
+                .and_then(|m| {
+                    if let Some(due) = m.activity_flash_due() {
+                        ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
+                    }
+                    views::midi_menu::live_activity(ctx, m)
+                });
             views::midi_menu::panel(
                 ctx,
                 &mut self.ui.chrome.controllers_open,
@@ -736,6 +746,7 @@ impl RigModule for TonexOneRig {
                 midi_for_bar.map(|(name, _, _)| name),
                 midi_for_bar.and_then(|(_, r, _)| r),
                 midi_for_bar.and_then(|(_, _, p)| p),
+                activity,
                 pedal,
                 menu.is_some().then_some(&mut draw_section as &mut dyn FnMut(&mut egui::Ui) -> bool),
                 &mut out,

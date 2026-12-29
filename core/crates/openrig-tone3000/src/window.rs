@@ -110,11 +110,23 @@ pub struct BrowserUi {
     hop: i32,
     /// Which pane Up / Down move in (Search, Favorites, Download history).
     pane: Pane,
+    /// The file focused in the right pane (`Model::id`), kept across frames so the focus box stays
+    /// clearly visible and Right/Left/Up/Down move predictably.
+    selected_file: Option<u64>,
+    /// User pressed Right from Results -> Files; lands on the first usable file (or already-loaded
+    /// file) as soon as the selected tone's files are open.
+    pending_enter_files: bool,
+    /// User pressed Enter while focused in the right pane's file list.
+    activate_focused_file: bool,
     /// A tone the keys (or a click) asked to open while the worker was busy, and whether the
     /// request has gone: it goes once the worker is free.
     want_open: Option<(u64, bool)>,
-    /// Scroll to the row the keys moved to.
+    /// Scroll to the row the keys moved to (Local tab).
     scroll_to_loading: bool,
+    /// Scroll to the selected tone card in Results.
+    scroll_to_tone: bool,
+    /// Scroll to the focused file card in Files.
+    scroll_to_file: bool,
     /// Android: the file whose bin was tapped once (a second tap deletes it; there's no bin).
     confirm_remove: Option<PathBuf>,
     key: String,
@@ -148,8 +160,13 @@ impl Default for BrowserUi {
             step: 0,
             hop: 0,
             pane: Pane::Results,
+            selected_file: None,
+            pending_enter_files: false,
+            activate_focused_file: false,
             want_open: None,
             scroll_to_loading: false,
+            scroll_to_tone: false,
+            scroll_to_file: false,
             confirm_remove: None,
             key: String::new(),
             selected: None,
@@ -187,6 +204,9 @@ impl BrowserUi {
         self.query.clear();
         self.tab = Tab::Search;
         self.detail = false;
+        self.pane = Pane::Results;
+        self.pending_enter_files = false;
+        self.activate_focused_file = false;
         Search { creator: Some(creator.clone()), ..self.search() }
     }
 
@@ -197,6 +217,9 @@ impl BrowserUi {
     /// Back (Android, Escape): from a tone to the list on a phone. Returns whether it did
     /// anything; if not, the caller closes the window.
     pub fn back(&mut self) -> bool {
+        self.pending_enter_files = false;
+        self.activate_focused_file = false;
+        self.pane = Pane::Results;
         std::mem::take(&mut self.detail)
     }
 
@@ -220,27 +243,34 @@ impl BrowserUi {
     /// mapped there doesn't fire too. Not while typing in the search box (the caret moves); the
     /// local filter gives Up / Down away.
     pub fn take_keys(&mut self, ctx: &egui::Context) {
-        if !self.open || ctx.memory(|m| m.top_modal_layer().is_some()) {
+        if !self.open
+            || ctx.memory(|m| m.top_modal_layer().is_some() || m.any_popup_open())
+            || openrig_core::menu_guard::context_menu_open(ctx)
+        {
             return;
         }
         let local = self.tab == Tab::Local;
         if ctx.wants_keyboard_input() && !local {
             return;
         }
+        let in_files = !local && self.pane == Pane::Files && ctx.memory(|m| m.focused().is_none());
         ctx.input_mut(|i| {
             let (mut step, mut hop) = (0, 0);
+            let mut activate = false;
             i.events.retain(|e| match e {
                 egui::Event::Key { key, pressed, modifiers, .. } if modifiers.is_none() => {
-                    let (s, h) = match key {
-                        egui::Key::ArrowUp => (-1, 0),
-                        egui::Key::ArrowDown => (1, 0),
-                        egui::Key::ArrowLeft if !local => (0, -1),
-                        egui::Key::ArrowRight if !local => (0, 1),
+                    let (s, h, act) = match key {
+                        egui::Key::ArrowUp => (-1, 0, false),
+                        egui::Key::ArrowDown => (1, 0, false),
+                        egui::Key::ArrowLeft if !local => (0, -1, false),
+                        egui::Key::ArrowRight if !local => (0, 1, false),
+                        egui::Key::Enter if in_files => (0, 0, true),
                         _ => return true,
                     };
                     if *pressed {
                         step += s;
                         hop += h;
+                        activate |= act;
                     }
                     false
                 }
@@ -248,11 +278,16 @@ impl BrowserUi {
             });
             self.step += step;
             self.hop += hop;
+            self.activate_focused_file |= activate;
         });
     }
 
     /// Opens a tone in the right pane (once the worker is free, if it's busy).
     fn open_tone(&mut self, b: &Browser, id: u64) {
+        if self.selected != Some(id) {
+            self.selected_file = None;
+            self.pending_enter_files = false;
+        }
         self.selected = Some(id);
         self.detail = true;
         self.want_open = (b.opened.as_ref().map(|(t, _)| t.id) != Some(id)).then_some((id, false));
@@ -354,7 +389,11 @@ fn header(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &TargetSpe
             if b.signed_in && ui.small_button("Sign out").on_hover_text("Forget the TONE3000 sign-in on this device").clicked() {
                 out.push(Action::Request(Request::SignOut));
                 st.selected = None;
+                st.selected_file = None;
                 st.detail = false;
+                st.pane = Pane::Results;
+                st.pending_enter_files = false;
+                st.activate_focused_file = false;
             }
         });
     });
@@ -378,6 +417,9 @@ fn tabs(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut Vec<Action
             {
                 st.tab = tab;
                 st.detail = false;
+                st.pane = Pane::Results;
+                st.pending_enter_files = false;
+                st.activate_focused_file = false;
                 if matches!(tab, Tab::Favorites | Tab::Downloads) && b.signed_in && b.listing(tab).is_none() && b.busy.is_none() {
                     out.push(Action::Request(Request::List(tab)));
                 }
@@ -419,13 +461,35 @@ fn two_panes(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Target
     if st.tab == Tab::Search {
         search_controls(ui, b, st, out);
     }
-    match st.hop.signum() {
-        -1 => st.pane = Pane::Results,
-        1 if st.selected.is_some() => st.pane = Pane::Files,
+    match std::mem::take(&mut st.hop).signum() {
+        -1 => {
+            st.pane = Pane::Results;
+            st.pending_enter_files = false;
+            st.activate_focused_file = false;
+            st.scroll_to_tone = true;
+        }
+        1 => {
+            if st.selected.is_none() {
+                if let Some(first) = b.listing(st.tab).and_then(|l| l.tones.first()) {
+                    st.open_tone(b, first.id);
+                    st.scroll_to_tone = true;
+                }
+            }
+            if st.selected.is_some() {
+                st.pending_enter_files = true;
+                // If the selected tone is already open with at least one usable file, flip the
+                // active pane before SidePanel::left renders so Results dims on the very same frame.
+                if let Some((tone, models)) = b.opened.as_ref().filter(|(t, _)| st.selected == Some(t.id)) {
+                    let has_usable = models.iter().any(|m| file_state(b, st, tone, m).1.is_none());
+                    if has_usable {
+                        st.pane = Pane::Files;
+                    }
+                }
+            }
+        }
         _ => {}
     }
-    st.hop = 0;
-    if st.pane == Pane::Results {
+    if st.pane == Pane::Results && !st.pending_enter_files {
         step_tone(b, st);
     }
     let w = ui.available_width();
@@ -450,17 +514,33 @@ fn phone_body(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Targe
     } else if !b.signed_in {
         sign_in(ui, b, target, out);
     } else {
-        // One pane at a time: Right opens the tone, Left goes back to the list.
-        match st.hop.signum() {
-            -1 => st.detail = false,
-            1 if st.selected.is_some() => st.detail = true,
+        // One pane at a time: Right opens the tone and focuses its first file, Left goes back to the list.
+        match std::mem::take(&mut st.hop).signum() {
+            -1 => {
+                st.detail = false;
+                st.pending_enter_files = false;
+                st.activate_focused_file = false;
+                st.scroll_to_tone = true;
+            }
+            1 => {
+                if st.selected.is_none() {
+                    if let Some(first) = b.listing(st.tab).and_then(|l| l.tones.first()) {
+                        st.open_tone(b, first.id);
+                    }
+                }
+                if st.selected.is_some() {
+                    st.detail = true;
+                    st.pending_enter_files = true;
+                }
+            }
             _ => {}
         }
-        st.hop = 0;
         st.pane = if st.detail && st.selected.is_some() { Pane::Files } else { Pane::Results };
         if st.pane == Pane::Files {
             if ui.button("‹ Back to the list").clicked() {
-                st.detail = false;
+                st.back();
+                st.scroll_to_tone = true;
+                return;
             }
             tone_pane(ui, b, st, target, out);
         } else {
@@ -520,11 +600,16 @@ fn search_controls(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut
             .add_enabled(idle && !st.query.trim().is_empty(), egui::Button::new("Load top match"))
             .on_hover_text("Shift+Enter: loads the first result's suggested file straight away (the middle of a gain ladder)");
         if idle && (top.clicked() || (field.submitted && shift && !st.query.trim().is_empty())) {
+            field.response.surrender_focus();
             out.push(Action::Request(Request::TopMatch { search: typed(st), into: st.into }));
             st.tab = Tab::Search;
         } else if idle && (search.clicked() || (field.submitted && !shift)) {
+            field.response.surrender_focus();
             out.push(Action::Request(Request::Search(typed(st))));
             st.detail = false;
+            st.pane = Pane::Results;
+            st.pending_enter_files = false;
+            st.activate_focused_file = false;
         }
     });
     if let Some(c) = creator {
@@ -628,12 +713,13 @@ fn step_tone(b: &Browser, st: &mut BrowserUi) {
     };
     if Some(next) != cur {
         st.open_tone(b, l.tones[next].id);
-        st.scroll_to_loading = true;
+        st.scroll_to_tone = true;
     }
 }
 
 fn results(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &TargetSpec, out: &mut Vec<Action>) {
     let Some(l) = b.listing(st.tab) else {
+        st.scroll_to_tone = false;
         empty_results(ui, b, st, out);
         return;
     };
@@ -665,17 +751,21 @@ fn results(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &TargetSp
         let here = b.local_of(tone.id);
         let held = here.iter().any(|f| target.holds(f));
         let selected = st.selected == Some(tone.id);
-        let (rect, open) = tone_row(ui, tone, selected, !here.is_empty(), held);
-        if selected && st.scroll_to_loading && st.pane == Pane::Results {
+        let active_pane = st.pane == Pane::Results;
+        let (rect, open) = tone_row(ui, tone, selected, active_pane, !here.is_empty(), held);
+        if selected && st.scroll_to_tone {
             ui.scroll_to_rect(rect, None);
-            st.scroll_to_loading = false;
+            st.scroll_to_tone = false;
         }
         if open {
             st.pane = Pane::Results;
+            st.pending_enter_files = false;
+            st.activate_focused_file = false;
             st.open_tone(b, tone.id);
         }
         ui.add_space(3.0);
     }
+    st.scroll_to_tone = false;
     if l.has_more() {
         ui.add_space(4.0);
         let label = format!("Show more ({} of {})", l.tones.len(), count(l.total));
@@ -737,20 +827,22 @@ fn empty_results(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, out: &mut V
 /// One result: a card that opens the tone (title, gear, creator, licence, popularity, whether
 /// it's on this computer, and "Loaded" when the bar's slot plays one of its files). Returns its
 /// rect and whether it was clicked.
-fn tone_row(ui: &mut egui::Ui, tone: &Tone, selected: bool, here: bool, held: bool) -> (egui::Rect, bool) {
+fn tone_row(ui: &mut egui::Ui, tone: &Tone, selected: bool, active_pane: bool, here: bool, held: bool) -> (egui::Rect, bool) {
     let h = if here { 62.0 } else { 46.0 };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(120.0), h), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
-        let fill = if selected {
+        let fill = if selected && active_pane {
             theme::CARD_HOVER
-        } else if resp.hovered() {
+        } else if selected || resp.hovered() {
             theme::CARD
         } else {
             theme::PANEL
         };
-        let stroke = if selected {
-            Stroke::new(1.5_f32, theme::CYAN)
+        let stroke = if selected && active_pane {
+            Stroke::new(2.0_f32, theme::CYAN)
+        } else if selected {
+            Stroke::new(1.5_f32, theme::CYAN.gamma_multiply(0.35))
         } else if held {
             Stroke::new(1.5_f32, theme::OK)
         } else {
@@ -786,6 +878,10 @@ fn tone_pane(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Target
     let Some((tone, models)) = shown else {
         if st.pane == Pane::Files {
             st.step = 0;
+            st.activate_focused_file = false;
+        }
+        if st.selected.is_none() || (b.busy.is_none() && st.want_open.is_none()) {
+            st.pending_enter_files = false;
         }
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
@@ -845,13 +941,59 @@ fn tone_pane(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Target
     let suggested = pick::best(tone, models, format, st.a2 && format == Format::Nam).map(|m| m.id);
     let mut files: Vec<&Model> = models.iter().collect();
     files.sort_by_key(|m| pick_order(tone, models, format, st.a2, m));
+    let usable: Vec<&Model> = files.iter().copied().filter(|m| file_state(b, st, tone, m).1.is_none()).collect();
+    if st.selected_file.is_some_and(|id| !usable.iter().any(|m| m.id == id)) {
+        st.selected_file = None;
+    }
+    let pane_before = st.pane;
+    if st.pending_enter_files {
+        st.pending_enter_files = false;
+        if usable.is_empty() {
+            st.pane = Pane::Results;
+            st.step = 0;
+        } else {
+            st.pane = Pane::Files;
+            if st.step == 0 {
+                let loading = st.loading.as_ref().map(|(p, _)| p.as_path());
+                let cur = st
+                    .selected_file
+                    .and_then(|id| usable.iter().position(|m| m.id == id))
+                    .or_else(|| usable.iter().position(|m| b.local_model(m.id).is_some_and(|l| Some(l.path.as_path()) == loading)))
+                    .or_else(|| usable.iter().position(|m| b.local_model(m.id).is_some_and(|l| target.holds(l))));
+                let idx = cur.unwrap_or(0);
+                let chosen = usable[idx];
+                st.selected_file = Some(chosen.id);
+                st.scroll_to_file = true;
+                if cur.is_none() && b.busy.is_none() {
+                    activate_file(b, st, chosen, out);
+                }
+            }
+        }
+    }
     if st.pane == Pane::Files {
-        step_file(b, st, target, tone, &files, out);
+        if st.step != 0 {
+            step_file(b, st, target, tone, &files, out);
+        } else if st.selected_file.is_none() {
+            let loading = st.loading.as_ref().map(|(p, _)| p.as_path());
+            st.selected_file = usable
+                .iter()
+                .find(|m| b.local_model(m.id).is_some_and(|l| Some(l.path.as_path()) == loading))
+                .or_else(|| usable.iter().find(|m| b.local_model(m.id).is_some_and(|l| target.holds(l))))
+                .or_else(|| usable.first())
+                .map(|m| m.id);
+        }
+        if std::mem::take(&mut st.activate_focused_file) {
+            if let Some(m) = st.selected_file.and_then(|id| usable.iter().copied().find(|m| m.id == id)) {
+                activate_file(b, st, m, out);
+            }
+        }
+    } else {
+        st.activate_focused_file = false;
     }
     ui.horizontal(|ui| {
         let keys = st.pane == Pane::Files;
         ui.label(RichText::new(format!("Files · {}", files.len())).strong().color(if keys { theme::CYAN } else { theme::TEXT }))
-            .on_hover_text("Up / Down: load the file above or below · Left: the results");
+            .on_hover_text("Up / Down: load the file above or below · Left: back to results");
         ui.label(RichText::new(format!("Click one to load it into {}", target.place_label(st.into, kind_for(format)))).size(11.5).color(theme::MUTED));
     });
     ui.add_space(2.0);
@@ -860,6 +1002,10 @@ fn tone_pane(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &Target
     }
     for m in files {
         file_row(ui, b, st, target, tone, m, suggested == Some(m.id), out);
+    }
+    st.scroll_to_file = false;
+    if st.pane != pane_before {
+        ui.ctx().request_repaint();
     }
 }
 
@@ -901,6 +1047,7 @@ fn file_state(b: &Browser, st: &BrowserUi, tone: &Tone, m: &Model) -> (FileKind,
 /// Loads a file of the open tone: at once when it's here, else downloads it first.
 fn activate_file(b: &Browser, st: &mut BrowserUi, m: &Model, out: &mut Vec<Action>) {
     st.pane = Pane::Files;
+    st.selected_file = Some(m.id);
     match b.local_model(m.id) {
         Some(l) => load_local(l, st, out),
         None if b.busy.is_none() => out.push(Action::Request(Request::Download { model: Box::new(m.clone()), into: st.into })),
@@ -920,7 +1067,11 @@ fn step_file(b: &Browser, st: &mut BrowserUi, target: &TargetSpec, tone: &Tone, 
     let loading = st.loading.as_ref().map(|(p, _)| p.as_path());
     let at = |m: &Model| b.local_model(m.id).is_some_and(|l| Some(l.path.as_path()) == loading);
     let held = |m: &Model| b.local_model(m.id).is_some_and(|l| target.holds(l));
-    let cur = usable.iter().position(|m| at(m)).or_else(|| usable.iter().position(|m| held(m)));
+    let cur = st
+        .selected_file
+        .and_then(|id| usable.iter().position(|m| m.id == id))
+        .or_else(|| usable.iter().position(|m| at(m)))
+        .or_else(|| usable.iter().position(|m| held(m)));
     let next = match cur {
         Some(i) => (i as i32 + step).clamp(0, last as i32) as usize,
         None if step > 0 => 0,
@@ -928,31 +1079,32 @@ fn step_file(b: &Browser, st: &mut BrowserUi, target: &TargetSpec, tone: &Tone, 
     };
     if Some(next) != cur {
         activate_file(b, st, usable[next], out);
-        st.scroll_to_loading = true;
+        st.scroll_to_file = true;
     }
 }
 
 /// One file of the open tone: click to load it (downloading it first if it isn't here). The
-/// one the bar's slot holds has a green border; one downloading or on its way to the device
-/// spins.
+/// focused row in the Files pane has a cyan border; the one the bar's slot holds has a green
+/// border; one downloading or on its way to the device spins.
 #[allow(clippy::too_many_arguments)]
 fn file_row(ui: &mut egui::Ui, b: &Browser, st: &mut BrowserUi, target: &TargetSpec, tone: &Tone, m: &Model, suggested: bool, out: &mut Vec<Action>) {
     let local = b.local_model(m.id);
     let (kind, why) = file_state(b, st, tone, m);
     let usable = why.is_none();
     let holds = local.is_some_and(|l| target.holds(l));
+    let focused = st.pane == Pane::Files && st.selected_file == Some(m.id);
     let busy_here = b.downloading == Some(m.id) || local.is_some_and(|l| st.loading.as_ref().is_some_and(|(p, _)| *p == l.path));
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(160.0), 44.0), if usable { Sense::click() } else { Sense::hover() });
-    if busy_here && st.scroll_to_loading {
+    if focused && st.scroll_to_file {
         ui.scroll_to_rect(rect, None);
-        st.scroll_to_loading = false;
+        st.scroll_to_file = false;
     }
     if ui.is_rect_visible(rect) {
-        let fill = if resp.hovered() && usable { theme::CARD_HOVER } else { theme::PANEL };
-        let stroke = if busy_here {
+        let fill = if focused || (resp.hovered() && usable) { theme::CARD_HOVER } else { theme::PANEL };
+        let stroke = if focused || busy_here {
             Stroke::new(2.0_f32, theme::CYAN)
         } else if holds {
-            Stroke::new(2.0_f32, theme::OK)
+            Stroke::new(1.5_f32, theme::OK)
         } else {
             Stroke::new(1.0_f32, theme::LINE)
         };
@@ -1630,6 +1782,60 @@ mod tests {
         st.step = 1;
         let out = frame(&ctx, size, &b, &mut st, &slots, None);
         assert!(out.iter().any(|a| matches!(a, Action::Load(l) if l.credit.model_id == 420)), "Right, Down: the file loads: {out:?}");
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn right_jumps_straight_to_first_file_and_left_returns_focus_box_to_results() {
+        let (mut b, data) = browser("right_focus");
+        let a2 = serde_json::json!(2);
+        let tone = b.search.as_ref().unwrap().tones[0].clone();
+        b.opened = Some((
+            tone,
+            vec![
+                Model { id: 420, name: "Clean.nam".into(), architecture_version: a2.clone(), ..Model::default() },
+                Model { id: 421, name: "Crunch.nam".into(), architecture_version: a2, ..Model::default() },
+            ],
+        ));
+        let ctx = egui::Context::default();
+        let slots = vec!["Preset".to_string(); 16];
+        let size = egui::vec2(1280.0, 800.0);
+        let mut st = BrowserUi { open: true, ..BrowserUi::default() };
+        st.selected = Some(42);
+        st.seen_open = Some(42);
+
+        // Press Right alone: enters Files pane, focuses first usable NAM profile (420), and loads it.
+        st.hop = 1;
+        let out = frame(&ctx, size, &b, &mut st, &slots, None);
+        assert_eq!(st.pane, Pane::Files);
+        assert_eq!(st.selected_file, Some(420), "Right lands directly on the first usable file");
+        assert!(
+            out.iter().any(|a| matches!(a, Action::Load(l) if l.credit.model_id == 420)),
+            "Right loads the first usable file immediately: {out:?}"
+        );
+
+        // Press Down: moves focus box to second file (421) and requests download/load.
+        st.step = 1;
+        let out = frame(&ctx, size, &b, &mut st, &slots, None);
+        assert_eq!(st.selected_file, Some(421));
+        assert!(
+            out.iter().any(|a| matches!(a, Action::Request(Request::Download { model, .. }) if model.id == 421)),
+            "Down moves to and activates the next file: {out:?}"
+        );
+
+        // Press Left: focus box returns cleanly to Results pane.
+        st.hop = -1;
+        let out = frame(&ctx, size, &b, &mut st, &slots, None);
+        assert_eq!(st.pane, Pane::Results);
+        assert!(out.is_empty(), "Left does not trigger a spurious load: {out:?}");
+
+        // Press Right again on the same tone: restores focus on 421 without re-downloading.
+        st.hop = 1;
+        let out = frame(&ctx, size, &b, &mut st, &slots, None);
+        assert_eq!(st.pane, Pane::Files);
+        assert_eq!(st.selected_file, Some(421));
+        assert!(out.is_empty(), "returning Right to already-selected file does not double-load: {out:?}");
+
         let _ = std::fs::remove_dir_all(data);
     }
 

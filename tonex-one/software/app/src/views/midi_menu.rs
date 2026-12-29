@@ -5,7 +5,7 @@ use crate::intent::Intent;
 use crate::theme;
 use eframe::egui::{self, RichText};
 use openrig_core::mapping::{
-    attach_mapping_menu, device_memory_full_prompt, shared_control_prompt, SharedControlChoice, SharedControlPrompt, manual_midi_dialog, DeviceMidiMemory, MidiMenuSection, ManualMidi, ManualMidiDialog,
+    attach_mapping_menu, device_memory_full_prompt, shared_control_prompt, SharedControlChoice, SharedControlPrompt, manual_midi_dialog, DeviceMidiMemory, MidiInputActivity, MidiMenuSection, ManualMidi, ManualMidiDialog,
     ManualMidiNotes, ManualMidiOutcome, MappingAction, MappingInfo, MappingRow, MappingSummary, MidiKind, MidiLight, MidiRole, MidiRows, PillAction,
     QuickMap, QuickMaps,
 };
@@ -429,12 +429,83 @@ pub fn status<'a>(ctx: &egui::Context, device: Option<&'a str>, midi: Midi) -> o
     }
 }
 
+/// Human-readable description and optional 0..=127 level bar value for one incoming MIDI message.
+pub fn format_live_message(msg: pod_midi::Message) -> (String, Option<u8>) {
+    match msg {
+        pod_midi::Message::Cc { channel, cc, value } => (format!("CC {cc} = {value} (ch {})", channel + 1), Some(value)),
+        pod_midi::Message::Note { channel, note, velocity } if velocity > 0 => {
+            (format!("Note {note} = {velocity} (ch {})", channel + 1), Some(velocity))
+        }
+        pod_midi::Message::Note { channel, note, .. } => (format!("Note {note} released (ch {})", channel + 1), Some(0)),
+        pod_midi::Message::Pc { channel, program } => (format!("PC {program} (ch {})", channel + 1), None),
+        pod_midi::Message::Mmc { cmd } => (openrig_midi::mmc::label(cmd), None),
+    }
+}
+
+/// Builds the live MIDI activity snapshot for the Controllers panel from `surface`.
+pub fn live_activity(ctx: &egui::Context, surface: &crate::midi_surface::MidiSurface) -> Option<MidiInputActivity> {
+    if !surface.any_connected() && surface.last_activity().is_none() {
+        return None;
+    }
+    let held = surface.held_controls().into_iter().map(describe).collect();
+    let Some(act) = surface.last_activity() else {
+        return Some(MidiInputActivity { held, ..Default::default() });
+    };
+    let (last_message, value) = format_live_message(act.message);
+    let ctrl = act.message.control();
+    let labels: Vec<String> = surface
+        .router_for_key(&act.source_key)
+        .map(|router| {
+            router
+                .map()
+                .mappings_for(ctrl)
+                .filter(|m| m.target.is_tonex())
+                .map(|m| target_display_name(ctx, &m.target))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mapped_to = (!labels.is_empty()).then(|| labels.join(", "));
+    Some(MidiInputActivity {
+        source: surface.has_multiple_controllers().then(|| act.source_name.clone()),
+        last_message: Some(last_message),
+        value,
+        mapped_to,
+        held,
+        flash: act.at.elapsed() < crate::midi_surface::ACTIVITY_FLASH,
+    })
+}
+
+fn target_display_name(ctx: &egui::Context, target: &Target) -> String {
+    match target {
+        Target::TonexFxParam { block, pidx } => {
+            if let Some(sname) = super::knob_menu::setting_name(ctx, *block, *pidx) {
+                let base = target.label();
+                let prefix = base.split(" · ").next().unwrap_or(&base);
+                format!("{prefix} · {sname}")
+            } else {
+                target.label()
+            }
+        }
+        Target::TonexFxExtra { block, idx } => {
+            let own = super::knob_menu::block_model(ctx, *block)
+                .and_then(|model| pod_midi::tonex_extras::of_block(*block, model, *idx));
+            let base = target.label();
+            match own {
+                Some(e) => format!("{} · {}", base.split(" · ").next().unwrap_or(&base), e.name),
+                None => base,
+            }
+        }
+        _ => target.label(),
+    }
+}
+
 /// Core's Controllers panel while `open`, with this app's lists: the MIDI controller with its
 /// mappings ("k/64 on pedal" while `pedal` is connected), Bluetooth (`bt`) and the keyboard keys.
 /// Only ToneX One mappings are listed: the controller's file may also hold OpenRig for POD HD Pro
 /// mappings, which stay in it untouched. `pressed` = the control just pressed on the controller,
-/// highlighted in the list. `pedal`: the map shown is the pedal's (its memory applies);
-/// `section`: the app's own part of the MIDI list ([`super::controllers_menu`]).
+/// highlighted in the list. `activity` = live MIDI input monitor state. `pedal`: the map shown is
+/// the pedal's (its memory applies); `section`: the app's own part of the MIDI list
+/// ([`super::controllers_menu`]).
 #[allow(clippy::too_many_arguments)]
 pub fn panel(
     ctx: &egui::Context,
@@ -443,6 +514,7 @@ pub fn panel(
     device: Option<&str>,
     midi: Midi,
     pressed: Option<Control>,
+    activity: Option<MidiInputActivity>,
     pedal: bool,
     section: Option<MidiMenuSection>,
     out: &mut Vec<Intent>,
@@ -464,31 +536,7 @@ pub fn panel(
     let mine: Vec<&pod_midi::map::Mapping> = midi.map(|r| r.map().mappings.iter().filter(|m| m.target.is_tonex()).collect()).unwrap_or_default();
     let midi_rows: Vec<(MappingRow, Target)> = mine
         .iter()
-        .map(|m| {
-            let action = match &m.target {
-                Target::TonexFxParam { block, pidx } => {
-                    if let Some(sname) = super::knob_menu::setting_name(ctx, *block, *pidx) {
-                        let base = m.target.label();
-                        let prefix = base.split(" · ").next().unwrap_or(&base);
-                        format!("{prefix} · {sname}")
-                    } else {
-                        m.target.label()
-                    }
-                }
-                Target::TonexFxExtra { block, idx } => {
-                    // the type's own settings are named by the type the block plays now
-                    let own = super::knob_menu::block_model(ctx, *block)
-                        .and_then(|model| pod_midi::tonex_extras::of_block(*block, model, *idx));
-                    let base = m.target.label();
-                    match own {
-                        Some(e) => format!("{} · {}", base.split(" · ").next().unwrap_or(&base), e.name),
-                        None => base,
-                    }
-                }
-                _ => m.target.label(),
-            };
-            (MappingRow { trigger: short(m.control), action }, m.target.clone())
-        })
+        .map(|m| (MappingRow { trigger: short(m.control), action: target_display_name(ctx, &m.target) }, m.target.clone()))
         .collect();
     let connected = controller_connected(ctx);
     let summary = MappingSummary {
@@ -517,7 +565,7 @@ pub fn panel(
         let l = mp.default_light.unwrap_or(Light { on: lit, off: 0 });
         MidiLight { on: l.on, off: l.off }
     });
-    let pressed_row = pressed.and_then(|c| mine.iter().position(|m| m.control == c));
+    let pressed_row = pressed.and_then(|c| mine.iter().position(|m| m.control.overlaps(c)));
     // Tap / hold per row, where it means something (a button, not a knob, program change or by-value).
     let presses: Vec<Option<openrig_core::Press>> = mine
         .iter()
@@ -528,6 +576,7 @@ pub fn panel(
         hint: light_hint(device.unwrap_or("")),
         pressed: pressed_row,
         pressed_unmapped: pressed.filter(|_| pressed_row.is_none()).map(describe),
+        activity,
         default_light: default_shown,
         apply_default_to_all: false,
         presses: presses.clone(),

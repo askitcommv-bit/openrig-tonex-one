@@ -26,13 +26,25 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Called after anything is queued for the UI (wake the UI so it drains the events).
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// The longest dropping a [`MidiService`] waits for its worker.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// Wall-clock jump beyond `poll_interval` that indicates the host resumed from sleep/hibernate,
+/// where WinMM / OS MIDI handles can remain listed yet stop delivering input callbacks.
+const SLEEP_JUMP_MARGIN: Duration = Duration::from_secs(10);
+
+fn is_ble_bridge_key(key: &str) -> bool {
+    key.starts_with("ble:")
+}
+
+fn is_sleep_resume_jump(wall_elapsed: Duration, poll_interval: Duration) -> bool {
+    wall_elapsed > poll_interval.saturating_add(SLEEP_JUMP_MARGIN)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MidiConfig {
@@ -149,6 +161,7 @@ impl MidiService {
                     waker,
                     open: Vec::new(),
                     failed: HashSet::new(),
+                    reopened_on_send_fail: HashSet::new(),
                     last_ports: None,
                 };
                 worker.run(cmd_rx);
@@ -284,6 +297,11 @@ struct Open {
     output: Option<Box<dyn OutputPort>>,
 }
 
+/// How long we wait for a detached WinMM/OS close thread before immediately reopening on
+/// sleep-resume, send-failure recovery, or explicit reconnect (prevents `MMSYSERR_ALLOCATED`
+/// races on Windows while still never blocking indefinitely on a wedged driver).
+const REOPEN_CLOSE_WAIT: Duration = Duration::from_millis(200);
+
 /// Closes `open` on its own thread (see the module docs).
 fn close_detached(open: Open) {
     let Open { input, output, .. } = open;
@@ -293,14 +311,45 @@ fn close_detached(open: Open) {
     });
 }
 
+/// Closes `open` on a detached thread and waits up to `timeout` for the OS handle release to
+/// finish before returning, so an immediate reopen does not race exclusive WinMM handles.
+fn close_detached_wait(open: Open, timeout: Duration) {
+    let Open { input, output, .. } = open;
+    let (tx, rx) = channel();
+    if std::thread::Builder::new()
+        .name("openrig-midi-close".into())
+        .spawn(move || {
+            drop(output);
+            drop(input);
+            let _ = tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = rx.recv_timeout(timeout);
+    }
+}
+
+/// Drops a single output port on a detached close thread so a broken driver never stalls the worker.
+fn close_output_detached(output: Box<dyn OutputPort>) {
+    let _ = std::thread::Builder::new().name("openrig-midi-close".into()).spawn(move || {
+        drop(output);
+    });
+}
+
+fn device_identity(id: &DeviceId) -> (Arc<str>, Arc<str>) {
+    (id.key_arc(), id.name().into())
+}
+
 struct Worker<B> {
     backend: B,
     config: MidiConfig,
     events: Sender<MidiEvent>,
     waker: Waker,
     open: Vec<Open>,
-    /// Keys that failed to open, not retried until they go away or a rescan.
-    failed: HashSet<Arc<str>>,
+    /// `(key, name)` pairs that failed to open, not retried until they go away or a rescan.
+    failed: HashSet<(Arc<str>, Arc<str>)>,
+    /// `(key, name)` pairs already reopened once after a failed output send (prevents loops).
+    reopened_on_send_fail: HashSet<(Arc<str>, Arc<str>)>,
     last_ports: Option<Vec<DeviceId>>,
 }
 
@@ -312,25 +361,53 @@ impl<B: Backend> Worker<B> {
                 self.scan();
                 next_scan = Instant::now() + self.config.poll_interval;
             }
-            match commands.recv_timeout(next_scan.saturating_duration_since(Instant::now())) {
+            let wait = next_scan.saturating_duration_since(Instant::now());
+            let wall_before_wait = SystemTime::now();
+            let recv = commands.recv_timeout(wait);
+            if matches!(recv, Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected)) {
+                break;
+            }
+            if let Ok(wall_elapsed) = SystemTime::now().duration_since(wall_before_wait) {
+                if is_sleep_resume_jump(wall_elapsed, wait) {
+                    let (keep, stale): (Vec<Open>, Vec<Open>) = std::mem::take(&mut self.open)
+                        .into_iter()
+                        .partition(|o| is_ble_bridge_key(o.id.key()));
+                    self.open = keep;
+                    for o in stale {
+                        self.emit(MidiEvent::Disconnected { device: o.id.clone() });
+                        close_detached_wait(o, REOPEN_CLOSE_WAIT);
+                    }
+                    self.failed.clear();
+                    self.reopened_on_send_fail.clear();
+                    next_scan = Instant::now();
+                }
+            }
+            match recv {
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(Command::Send { key, messages }) => self.send(&key, &messages),
+                Ok(Command::Send { key, messages }) => {
+                    if self.send(&key, &messages) {
+                        next_scan = Instant::now();
+                    }
+                }
                 Ok(Command::PortsChanged) => next_scan = Instant::now(),
                 Ok(Command::Rescan) => {
                     self.failed.clear();
+                    self.reopened_on_send_fail.clear();
                     next_scan = Instant::now();
                 }
                 Ok(Command::Reconnect) => {
                     for o in std::mem::take(&mut self.open) {
                         self.emit(MidiEvent::Disconnected { device: o.id.clone() });
-                        close_detached(o);
+                        close_detached_wait(o, REOPEN_CLOSE_WAIT);
                     }
                     self.failed.clear();
+                    self.reopened_on_send_fail.clear();
                     next_scan = Instant::now();
                 }
                 Ok(Command::SetFilter(filter)) => {
                     self.config.filter = filter;
                     self.failed.clear();
+                    self.reopened_on_send_fail.clear();
                     next_scan = Instant::now();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -358,19 +435,30 @@ impl<B: Backend> Worker<B> {
             self.emit(MidiEvent::Ports(ports.clone()));
         }
 
-        let present = |key: &str| ports.iter().any(|p| p.key() == key);
-        let (keep, gone): (Vec<Open>, Vec<Open>) =
-            std::mem::take(&mut self.open).into_iter().partition(|o| present(o.id.key()) && self.allowed(&o.id));
+        let present_id = |k: &str, name: &str| ports.iter().any(|p| p.key() == k && p.name() == name);
+        let (keep, gone): (Vec<Open>, Vec<Open>) = std::mem::take(&mut self.open)
+            .into_iter()
+            .partition(|o| present_id(o.id.key(), o.id.name()) && self.allowed(&o.id));
         self.open = keep;
         for o in gone {
+            let key_reused = ports.iter().any(|p| p.key() == o.id.key());
             self.emit(MidiEvent::Disconnected { device: o.id.clone() });
-            close_detached(o);
+            if key_reused {
+                close_detached_wait(o, REOPEN_CLOSE_WAIT);
+            } else {
+                close_detached(o);
+            }
         }
-        self.failed.retain(|k| present(k));
+        self.failed.retain(|(k, n)| present_id(k, n));
+        self.reopened_on_send_fail.retain(|(k, n)| present_id(k, n));
 
         let wanted: Vec<DeviceId> = ports
             .iter()
-            .filter(|p| self.allowed(p) && !self.failed.contains(p.key()) && !self.open.iter().any(|o| o.id.key() == p.key()))
+            .filter(|p| {
+                self.allowed(p)
+                    && !self.failed.contains(&device_identity(p))
+                    && !self.open.iter().any(|o| o.id.key() == p.key())
+            })
             .cloned()
             .collect();
         if wanted.is_empty() {
@@ -405,19 +493,41 @@ impl<B: Backend> Worker<B> {
                 self.open.push(Open { id, input: Some(input), output });
             }
             Err(error) => {
-                self.failed.insert(id.key_arc());
+                self.failed.insert(device_identity(&id));
                 self.emit(MidiEvent::OpenFailed { device: id, error });
             }
         }
     }
 
-    fn send(&mut self, key: &str, messages: &[Vec<u8>]) {
-        let Some(out) = self.open.iter_mut().find(|o| o.id.key() == key).and_then(|o| o.output.as_mut()) else { return };
-        for m in messages {
-            if !out.send(m) {
-                break;
+    /// Sends `messages` to `key`. Returns `true` when a stale OS handle was detached and should
+    /// be rescanned immediately.
+    fn send(&mut self, key: &str, messages: &[Vec<u8>]) -> bool {
+        let Some(pos) = self.open.iter().position(|o| o.id.key() == key) else {
+            return false;
+        };
+        let mut failed = false;
+        if let Some(out) = self.open[pos].output.as_mut() {
+            for m in messages {
+                if !out.send(m) {
+                    failed = true;
+                    break;
+                }
             }
         }
+        if !failed || is_ble_bridge_key(key) {
+            return false;
+        }
+        let ident = device_identity(&self.open[pos].id);
+        if self.reopened_on_send_fail.insert(ident) {
+            let stale = self.open.remove(pos);
+            self.emit(MidiEvent::Disconnected { device: stale.id.clone() });
+            close_detached_wait(stale, REOPEN_CLOSE_WAIT);
+            return true;
+        }
+        if let Some(dead_out) = self.open[pos].output.take() {
+            close_output_detached(dead_out);
+        }
+        false
     }
 }
 
@@ -434,6 +544,7 @@ mod tests {
         sinks: HashMap<String, InputSink>,
         sent: Vec<(String, Vec<u8>)>,
         refuse: HashSet<String>,
+        fail_send: HashSet<String>,
         open_attempts: usize,
         open_delay: Duration,
         close_delay: Duration,
@@ -455,7 +566,11 @@ mod tests {
 
     impl OutputPort for FakeOutput {
         fn send(&mut self, bytes: &[u8]) -> bool {
-            self.0.lock().unwrap().sent.push((self.1.clone(), bytes.to_vec()));
+            let mut s = self.0.lock().unwrap();
+            if s.fail_send.contains(&self.1) {
+                return false;
+            }
+            s.sent.push((self.1.clone(), bytes.to_vec()));
             true
         }
     }
@@ -791,5 +906,98 @@ mod tests {
         let t = Instant::now();
         drop(svc);
         assert!(t.elapsed() < Duration::from_millis(100), "an idle worker stops at once");
+    }
+
+    #[test]
+    fn sleep_jump_and_renamed_port_key_reopen_cleanly() {
+        assert!(!is_sleep_resume_jump(Duration::from_secs(1), Duration::from_secs(1)));
+        assert!(!is_sleep_resume_jump(Duration::from_secs(11), Duration::from_secs(1)));
+        assert!(is_sleep_resume_jump(Duration::from_secs(12), Duration::from_secs(1)));
+
+        let state: Shared = Default::default();
+        state.lock().unwrap().inputs = vec![port("24:0", "Old Controller")];
+        let (mut svc, _) = start(&state);
+        wait_for(&mut svc, "initial connect", |e| {
+            matches!(e, MidiEvent::Connected { device, .. } if device.name() == "Old Controller")
+        });
+        // Same OS key now belongs to a different device name: old handle must close and new open.
+        state.lock().unwrap().inputs = vec![port("24:0", "New Controller")];
+        wait_for(&mut svc, "disconnect old", |e| {
+            matches!(e, MidiEvent::Disconnected { device } if device.name() == "Old Controller")
+        });
+        wait_for(&mut svc, "connect new", |e| {
+            matches!(e, MidiEvent::Connected { device, .. } if device.name() == "New Controller")
+        });
+    }
+
+    #[test]
+    fn failed_output_send_reopens_once_without_looping() {
+        let state: Shared = Default::default();
+        {
+            let mut s = state.lock().unwrap();
+            s.inputs = vec![port("u0", "APC MINI")];
+            s.outputs = vec![port("u0-out", "APC MINI")];
+            s.fail_send.insert("u0-out".into());
+        }
+        let (mut svc, _) = start(&state);
+        let MidiEvent::Connected { device, output } =
+            wait_for(&mut svc, "initial connect", |e| matches!(e, MidiEvent::Connected { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(output);
+
+        // First failed send detaches and reopens the controller once.
+        svc.send(&device, &[0x90, 56, 1]);
+        wait_for(&mut svc, "disconnect on send fail", |e| matches!(e, MidiEvent::Disconnected { .. }));
+        wait_for(&mut svc, "reopen after send fail", |e| matches!(e, MidiEvent::Connected { .. }));
+        assert_eq!(state.lock().unwrap().open_attempts, 2);
+
+        // A second failed send on the reopened handle drops only the output and does not loop.
+        svc.send(&device, &[0x90, 56, 1]);
+        let rest = drain_for(&mut svc, Duration::from_millis(80));
+        assert!(
+            !rest.iter().any(|e| matches!(e, MidiEvent::Disconnected { .. })),
+            "must not enter reconnect loop on persistent output failure: {rest:?}"
+        );
+        assert_eq!(state.lock().unwrap().open_attempts, 2);
+    }
+
+    #[test]
+    fn ble_bridge_transient_send_failure_keeps_output_alive() {
+        let state: Shared = Default::default();
+        {
+            let mut s = state.lock().unwrap();
+            s.inputs = vec![port("ble:choc", "M-VAVE Chocolate")];
+            s.outputs = vec![port("ble:choc", "M-VAVE Chocolate")];
+            s.fail_send.insert("ble:choc".into());
+        }
+        let (mut svc, _) = start(&state);
+        let MidiEvent::Connected { device, output } =
+            wait_for(&mut svc, "ble connect", |e| matches!(e, MidiEvent::Connected { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(output);
+
+        // Transient GATT failure must neither disconnect nor destroy the output port.
+        svc.send(&device, &[0x90, 56, 1]);
+        let rest = drain_for(&mut svc, Duration::from_millis(60));
+        assert!(
+            !rest.iter().any(|e| matches!(e, MidiEvent::Disconnected { .. })),
+            "BLE bridge must not disconnect on transient send failure: {rest:?}"
+        );
+
+        // Subsequent send succeeds once the transient failure clears.
+        state.lock().unwrap().fail_send.remove("ble:choc");
+        svc.send(&device, &[0x90, 56, 2]);
+        let end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < end {
+            if state.lock().unwrap().sent.iter().any(|(k, b)| k == "ble:choc" && b == &[0x90, 56, 2]) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("BLE bridge output was dropped after a transient send failure");
     }
 }
