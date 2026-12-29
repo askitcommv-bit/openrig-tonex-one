@@ -190,6 +190,84 @@ int main(void) {
     }
     assert(e.connected == 1u);
 
+    /* 13. External Single Footswitch (Momentary NO, TS mono plug with Ring shorted ~560). */
+    ext_sw_t sw;
+    ext_sw_init(&sw);
+    uint8_t pm = 0u, rm = 0u;
+    /* Plug-in settle (150 ms): resting open Tip=4091, Ring=560 must NEVER false-fire. */
+    for (int i = 0; i < 20; i++) {
+        ext_sw_step(&sw, EXT_JACK_SW1_NO, 1, 4091u, 560u, 1u, &pm, &rm);
+        assert(pm == 0u && rm == 0u);
+    }
+    /* Single 10 ms bounce glitch must be rejected. */
+    ext_sw_step(&sw, EXT_JACK_SW1_NO, 1, 562u, 554u, 1u, &pm, &rm);
+    assert(pm == 0u && rm == 0u);
+    ext_sw_step(&sw, EXT_JACK_SW1_NO, 1, 4091u, 560u, 1u, &pm, &rm);
+    assert(pm == 0u && rm == 0u);
+    /* Sustained press (20 ms) fires Tip (bit 0) once; holding does not re-fire; release fires rm. */
+    ext_sw_step(&sw, EXT_JACK_SW1_NO, 1, 562u, 554u, 1u, &pm, &rm);
+    assert(pm == 0u);
+    ext_sw_step(&sw, EXT_JACK_SW1_NO, 1, 562u, 554u, 1u, &pm, &rm);
+    assert(pm == 1u && rm == 0u);
+    ext_sw_step(&sw, EXT_JACK_SW1_NO, 1, 562u, 554u, 1u, &pm, &rm);
+    assert(pm == 0u && rm == 0u);
+    ext_sw_step(&sw, EXT_JACK_SW1_NO, 1, 4091u, 560u, 1u, &pm, &rm);
+    assert(rm == 0u);
+    ext_sw_step(&sw, EXT_JACK_SW1_NO, 1, 4091u, 560u, 1u, &pm, &rm);
+    assert(pm == 0u && rm == 1u);
+
+    /* 14. External Single Footswitch (Momentary NC, resting closed Tip=562 -> opens to 4091). */
+    for (int i = 0; i < 20; i++) {
+        ext_sw_step(&sw, EXT_JACK_SW1_NC, 1, 562u, 554u, 1u, &pm, &rm);
+        assert(pm == 0u && rm == 0u);
+    }
+    ext_sw_step(&sw, EXT_JACK_SW1_NC, 1, 4091u, 560u, 1u, &pm, &rm);
+    ext_sw_step(&sw, EXT_JACK_SW1_NC, 1, 4091u, 560u, 1u, &pm, &rm);
+    assert(pm == 1u && rm == 0u);
+    /* Unplugging while held must emit release mask so Freeze never sticks! */
+    ext_sw_step(&sw, EXT_JACK_SW1_NC, 0, 4091u, 560u, 1u, &pm, &rm);
+    assert(pm == 0u && rm == 1u);
+
+    /* 15. External Single Latching Footswitch: every debounced edge triggers press bit 0. */
+    for (int i = 0; i < 20; i++) {
+        ext_sw_step(&sw, EXT_JACK_SW1_LATCH, 1, 4091u, 560u, 1u, &pm, &rm);
+        assert(pm == 0u && rm == 0u);
+    }
+    ext_sw_step(&sw, EXT_JACK_SW1_LATCH, 1, 562u, 554u, 1u, &pm, &rm);
+    ext_sw_step(&sw, EXT_JACK_SW1_LATCH, 1, 562u, 554u, 1u, &pm, &rm);
+    assert(pm == 1u && rm == 0u);
+    ext_sw_step(&sw, EXT_JACK_SW1_LATCH, 1, 4091u, 560u, 1u, &pm, &rm);
+    ext_sw_step(&sw, EXT_JACK_SW1_LATCH, 1, 4091u, 560u, 1u, &pm, &rm);
+    assert(pm == 1u && rm == 0u);
+    /* Leaving latching mode (unplug or switching mode) emits release mask so latched Freeze clears! */
+    ext_sw_step(&sw, EXT_JACK_SW1_LATCH, 0, 4091u, 560u, 1u, &pm, &rm);
+    assert(pm == 0u && rm == 1u);
+    for (int i = 0; i < 10; i++) {
+        ext_sw_step(&sw, EXT_JACK_SW2_LATCH, 1, 4091u, 4092u, 2u, &pm, &rm);
+    }
+    ext_sw_step(&sw, EXT_JACK_SW2_NO, 1, 4091u, 4092u, 2u, &pm, &rm);
+    assert(pm == 0u && rm == 3u);
+
+    /* 16. External Dual TRS Footswitch (Ampero exact ADC measurements, dt=2 -> 50 Hz pair poll). */
+    for (int i = 0; i < 10; i++) {
+        ext_sw_step(&sw, EXT_JACK_SW2_NO, 1, 4091u, 4092u, 2u, &pm, &rm);
+        assert(pm == 0u && rm == 0u);
+    }
+    /* Left (Tip=571, Ring=4091) requires 2 consecutive samples (40 ms) to fire bit 0;
+     * Right (Tip=571, Ring=555) requires 2 consecutive samples to fire bit 1 independently. */
+    ext_sw_step(&sw, EXT_JACK_SW2_NO, 1, 571u, 4091u, 2u, &pm, &rm);
+    assert(pm == 0u && rm == 0u);
+    ext_sw_step(&sw, EXT_JACK_SW2_NO, 1, 571u, 4091u, 2u, &pm, &rm);
+    assert(pm == 1u && rm == 0u);
+    ext_sw_step(&sw, EXT_JACK_SW2_NO, 1, 571u, 555u, 2u, &pm, &rm);
+    assert(pm == 0u && rm == 0u);
+    ext_sw_step(&sw, EXT_JACK_SW2_NO, 1, 571u, 555u, 2u, &pm, &rm);
+    assert(pm == 2u && rm == 0u);
+    ext_sw_step(&sw, EXT_JACK_SW2_NO, 1, 4091u, 4092u, 2u, &pm, &rm);
+    assert(pm == 0u && rm == 0u);
+    ext_sw_step(&sw, EXT_JACK_SW2_NO, 1, 4091u, 4092u, 2u, &pm, &rm);
+    assert(pm == 0u && rm == 3u);
+
     printf("test_exp_pedal: PASS\n");
     return 0;
 }

@@ -94,17 +94,17 @@ SOURCES = [
     ("pedal_ui.c", os.path.join(SCRIPT_DIR, "pedal_ui.c"), ["-Os"]),
     ("controller_proto.c", os.path.join(SCRIPT_DIR, "controller_proto.c"), ["-Os", "-fno-tree-switch-conversion"]),  # all SDRAM: no switch tables in OCRAM .rodata
     ("fx.c",      os.path.join(SCRIPT_DIR, "fx.c"),      ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # half-float delay / reverb storage
-    ("fx_v16.c",  os.path.join(SCRIPT_DIR, "fx_v16.c"),  ["-O2", "-ffast-math"]),  # M3 extended FX engines (all SDRAM .coldtext)
+    ("fx_v16.c",  os.path.join(SCRIPT_DIR, "fx_v16.c"),  ["-Os", "-fno-tree-switch-conversion", "-ffast-math"]),  # M3 extended FX engines (all SDRAM .coldtext; -Os cuts SDRAM I-cache misses & frees Cold staging)
     ("fx_plate.c", os.path.join(SCRIPT_DIR, "fx_plate.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # Studio Plate / Cloud tank (ITCM via the cold blob)
     ("fx_spring.c", os.path.join(SCRIPT_DIR, "fx_spring.c"), ["-Os", "-ffast-math"]),  # Clean-room MIT Spring Reverb tank (ITCM via the cold blob)
-    ("fx_ringmod.c", os.path.join(SCRIPT_DIR, "fx_ringmod.c"), ["-O2", "-mlong-calls", "-ffast-math"]),  # ring modulator (PR #159), all SDRAM .text.cold
+    ("fx_ringmod.c", os.path.join(SCRIPT_DIR, "fx_ringmod.c"), ["-Os", "-mlong-calls", "-fno-tree-switch-conversion", "-ffast-math"]),  # ring modulator (PR #159), all SDRAM .text.cold
     ("fx_twin.c", os.path.join(SCRIPT_DIR, "fx_twin.c"), ["-Os", "-ffast-math", "-mfp16-format=ieee"]),  # Twin Echo (ITCM via the cold blob)
     ("comp.c",    os.path.join(SCRIPT_DIR, "comp.c"),    ["-O2", "-ffast-math"]),  # -O3 unrolls it to 4.5 KB for no gain
     ("amp_sim.c", os.path.join(SCRIPT_DIR, "amp_sim.c"), ["-O3", "-ffast-math"]),
-    ("acoustic.c", os.path.join(SCRIPT_DIR, "acoustic.c"), ["-O2", "-ffast-math"]),
+    ("acoustic.c", os.path.join(SCRIPT_DIR, "acoustic.c"), ["-Os", "-fno-tree-switch-conversion", "-ffast-math"]),
     ("freeze.c", os.path.join(SCRIPT_DIR, "freeze.c"), ["-O3", "-ffast-math"]),
     ("looper.c", os.path.join(SCRIPT_DIR, "looper.c"), ["-O3", "-ffast-math"]),
-    ("feedback.c", os.path.join(SCRIPT_DIR, "feedback.c"), ["-O2", "-ffast-math"]),
+    ("feedback.c", os.path.join(SCRIPT_DIR, "feedback.c"), ["-Os", "-fno-tree-switch-conversion", "-ffast-math"]),
     ("env_trig.c", os.path.join(SCRIPT_DIR, "env_trig.c"), ["-Os", "-mlong-calls", "-ffast-math"]),
     ("dyneq.c",   os.path.join(SCRIPT_DIR, "dyneq.c"),   ["-O2", "-ffast-math"]),
     ("cab_ir.c",  os.path.join(SCRIPT_DIR, "cab_ir.c"),  ["-O3", "-ffast-math"]),

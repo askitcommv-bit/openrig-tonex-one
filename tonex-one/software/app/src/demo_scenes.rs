@@ -1002,6 +1002,7 @@ fn footswitch_options_pedal(tonex: &mut TonexManager) {
         trigger_mode: pod_midi::tonex::FS_TRIG_PRESS_CHORD,
         active_action: pod_midi::tonex::FS_ACTIVE_NO_BYPASS,
         ext_cycle_bank: pod_midi::tonex::FS_CYCLE_CUSTOM,
+        ext_ctrl_mode: pod_midi::tonex::EXT_JACK_EXP_PEDAL,
     };
 }
 
@@ -1021,6 +1022,7 @@ fn footswitch_options_bank(tonex: &mut TonexManager) {
         trigger_mode: pod_midi::tonex::FS_TRIG_PRESS_INSTANT,
         active_action: pod_midi::tonex::FS_ACTIVE_BYPASS,
         ext_cycle_bank: pod_midi::tonex::FS_CYCLE_CURRENT_BANK,
+        ext_ctrl_mode: pod_midi::tonex::EXT_JACK_EXP_PEDAL,
     };
 }
 

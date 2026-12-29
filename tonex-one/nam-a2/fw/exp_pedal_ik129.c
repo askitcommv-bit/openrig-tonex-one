@@ -20,11 +20,15 @@
 #define EXP_ADC_CH_TIP  6u  /* GPIO_AD_B1_01 */
 
 static exp_pedal_t g_exp;
+static ext_sw_t    g_ext_sw;
 static uint8_t     g_inited;
 static uint8_t     g_prev_plug;
+static uint8_t     g_prev_mode;
 static uint8_t     g_pol;
 static uint8_t     g_probe_phase; /* 1..6 non-blocking dual-polarity probe (60 ms/cycle) */
 static uint8_t     g_conn_phase;  /* 0=kick sup, 1=wait sup, 2..4=wait wip */
+static uint8_t     g_sw_phase;    /* 0=kick tip, 1=wait tip, 2=wait ring */
+static uint16_t    g_sw_tip_raw;
 static uint16_t    g_ring_sup_a;
 static uint16_t    g_tip_wip_a;
 static uint16_t    g_tip_sup_b;
@@ -35,6 +39,9 @@ COLD_TEXT static void exp_apply_polarity(uint8_t pol) {
     if (pol == EXP_POL_TIP_SUP) {
         IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_00 = 0x0000u; /* Ring = Hi-Z wiper */
         IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_01 = 0xF000u; /* Tip  = 22 kOhm pull-up supply */
+    } else if (pol == 2u) {
+        IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_00 = 0xF000u; /* Ring = 22 kOhm pull-up (switch) */
+        IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_01 = 0xF000u; /* Tip  = 22 kOhm pull-up (switch) */
     } else {
         IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_00 = 0xF000u; /* Ring = 22 kOhm pull-up supply */
         IOMUXC_SW_PAD_CTL_PAD_GPIO_AD_B1_01 = 0x0000u; /* Tip  = Hi-Z wiper */
@@ -54,7 +61,7 @@ COLD_TEXT static void exp_start_probe(void) {
     g_probe_phase = 1u;
 }
 
-COLD_TEXT void exp_pedal_hw_init(void) {
+void exp_pedal_hw_init(void) {
     if (g_inited || !codec_board_confirmed()) return;
 
     /* Plug detect on GPIO_B1_11 (GPIO2_IO27): input, leave external bias intact. */
@@ -75,10 +82,14 @@ COLD_TEXT void exp_pedal_hw_init(void) {
     for (int t = 0; t < 100000 && (IMXRT_ADC1.GC & (1u << 7)); t++) {}
 
     exp_pedal_init(&g_exp);
+    ext_sw_init(&g_ext_sw);
     g_prev_plug   = 0u;
+    g_prev_mode   = EXT_JACK_EXP_PEDAL;
     g_pol         = EXP_POL_RING_SUP;
     g_probe_phase = 0u;
     g_conn_phase  = 0u;
+    g_sw_phase    = 0u;
+    g_sw_tip_raw  = 4095u;
     g_ring_sup_a  = 0u;
     g_tip_wip_a   = 0u;
     g_tip_sup_b   = 0u;
@@ -87,14 +98,68 @@ COLD_TEXT void exp_pedal_hw_init(void) {
     g_inited      = 1u;
 }
 
-COLD_TEXT int exp_pedal_hw_poll(float *pos_out) {
+COLD_TEXT int exp_pedal_hw_poll_ex(uint8_t mode, float *pos_out, uint8_t *sw_press, uint8_t *sw_rel) {
+    if (sw_press) *sw_press = 0u;
+    if (sw_rel)   *sw_rel   = 0u;
     if (!g_inited) {
         if (!codec_board_confirmed()) return 0;
         exp_pedal_hw_init();
         return 0;
     }
 
+    mode = fs_ext_jack_mode_sanitize(mode);
     int plug = ((GPIO2_PSR & (1u << 27)) != 0u) ? 1 : 0;
+
+    if (mode != g_prev_mode) {
+        g_prev_mode = mode;
+        g_probe_phase = 0u;
+        g_conn_phase  = 0u;
+        g_sw_phase    = 0u;
+        exp_pedal_reset_conn(&g_exp);
+        if (mode == EXT_JACK_EXP_PEDAL) {
+            ext_sw_step(&g_ext_sw, EXT_JACK_EXP_PEDAL, 0, 4095u, 4095u, 1u, sw_press, sw_rel);
+            exp_apply_polarity(EXP_POL_RING_SUP);
+            g_prev_plug = 0u;
+            return 0;
+        } else {
+            exp_apply_polarity(2u); /* Both Tip & Ring pulled up 22 kOhm */
+            ext_sw_step(&g_ext_sw, mode, 0, 4095u, 4095u, 1u, sw_press, sw_rel);
+            return 0;
+        }
+    }
+
+    if (mode != EXT_JACK_EXP_PEDAL) {
+        if (!plug) {
+            g_sw_phase = 0u;
+            ext_sw_step(&g_ext_sw, mode, 0, 4095u, 4095u, 1u, sw_press, sw_rel);
+            return 0;
+        }
+        int dual = (mode >= EXT_JACK_SW2_NO);
+        if (g_sw_phase == 0u) {
+            exp_apply_polarity(2u);
+            IMXRT_ADC1.HC0 = EXP_ADC_CH_TIP;
+            g_sw_phase = 1u;
+            return 0;
+        }
+        if ((IMXRT_ADC1.HS & 1u) == 0u) return 0;
+        uint16_t raw = (uint16_t)(IMXRT_ADC1.R0 & 0xFFFu);
+        if (!dual) {
+            IMXRT_ADC1.HC0 = EXP_ADC_CH_TIP;
+            ext_sw_step(&g_ext_sw, mode, 1, raw, 4095u, 1u, sw_press, sw_rel);
+            return 0;
+        }
+        if (g_sw_phase == 1u) {
+            g_sw_tip_raw = raw;
+            IMXRT_ADC1.HC0 = EXP_ADC_CH_RING;
+            g_sw_phase = 2u;
+            return 0;
+        }
+        IMXRT_ADC1.HC0 = EXP_ADC_CH_TIP;
+        g_sw_phase = 1u;
+        ext_sw_step(&g_ext_sw, mode, 1, g_sw_tip_raw, raw, 2u, sw_press, sw_rel);
+        return 0;
+    }
+
     if (!plug) {
         g_prev_plug   = 0u;
         g_probe_phase = 0u;

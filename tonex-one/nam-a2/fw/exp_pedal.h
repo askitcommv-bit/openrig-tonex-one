@@ -22,6 +22,12 @@
 #define TONEX_EXP_PEDAL_H
 
 #include <stdint.h>
+#ifdef __arm__
+#include "cold.h"
+#define EXP_FN COLD_TEXT static
+#else
+#define EXP_FN static inline
+#endif
 
 #define EXP_POL_RING_SUP        0u
 #define EXP_POL_TIP_SUP         1u
@@ -84,7 +90,7 @@ static inline void exp_pedal_init(exp_pedal_t *e) {
 
 /* Chooses the better polarity from a pair of 22 kOhm pull-up probe readings.
  * Returns 1 if at least one orientation looks like a real TRS pot (not a TS plug or switch). */
-static inline int exp_pedal_probe_pick(
+EXP_FN int exp_pedal_probe_pick(
     uint16_t ring_sup_a,
     uint16_t tip_wip_a,
     uint16_t tip_sup_b,
@@ -122,7 +128,7 @@ static inline int exp_pedal_probe_pick(
     return 1;
 }
 
-static inline float exp_pedal_norm(exp_pedal_t *e) {
+EXP_FN float exp_pedal_norm(exp_pedal_t *e) {
     if (!(e->ring_f > 1.0f)) return 0.0f;
     float ratio = e->tip_f / e->ring_f;
     if (ratio < 0.0f) ratio = 0.0f;
@@ -141,7 +147,7 @@ static inline float exp_pedal_norm(exp_pedal_t *e) {
  * with explicit polarity tracking and wrong-polarity toe-tie recovery.
  * Returns 1 and writes *pos_out (0.0 .. 1.0) only when a connected pedal moves beyond deadband.
  * Never emits on plug-in, boot, or unplug. */
-static inline int exp_pedal_step_pol(
+EXP_FN int exp_pedal_step_pol(
     exp_pedal_t *e,
     int plug_high,
     uint8_t pol,
@@ -237,6 +243,136 @@ static inline int exp_pedal_step(
     float *pos_out
 ) {
     return exp_pedal_step_pol(e, plug_high, EXP_POL_RING_SUP, tip_adc, ring_adc, dt_ticks, pos_out);
+}
+
+/* ---- External Single / Dual Footswitch state machine on EXT CONTROL jack (FW v1.4.41) ----
+ * Both Tip and Ring use the RT1061 22 kOhm pull-up (0xF000):
+ *   Open contact   -> ~4091 (> EXT_SW_HI_TH = 2600)
+ *   Closed contact -> ~551-577 (< EXT_SW_LO_TH = 1400) due to ~3.4 kOhm PCB series resistor.
+ * On plug-in or mode change, waits EXT_SW_SETTLE_TICKS (150 ms at 100 Hz) to learn the resting
+ * contact state so plugging in, booting, or switching modes never false-triggers. */
+#include "fs_opts.h"
+
+#define EXT_SW_LO_TH          1400u
+#define EXT_SW_HI_TH          2600u
+#define EXT_SW_SETTLE_TICKS   15u  /* 150 ms at 100 Hz before edges arm */
+#define EXT_SW_DEBOUNCE_TICKS 2u   /* 20 ms debounced contact change */
+
+typedef struct {
+    uint8_t mode;
+    uint8_t armed;
+    uint8_t settle_ticks;
+    uint8_t closed;     /* bit 0 = Tip (Ext FS 1), bit 1 = Ring (Ext FS 2) */
+    uint8_t pressed;    /* logical momentary pressed mask (for Freeze release on unplug/mode change) */
+    uint8_t cand_state; /* pending debounced closed mask */
+    uint8_t cand_ticks[2];
+} ext_sw_t;
+
+static inline void ext_sw_init(ext_sw_t *s) {
+    if (!s) return;
+    s->mode          = EXT_JACK_EXP_PEDAL;
+    s->armed         = 0u;
+    s->settle_ticks  = 0u;
+    s->closed        = 0u;
+    s->pressed       = 0u;
+    s->cand_state    = 0u;
+    s->cand_ticks[0] = 0u;
+    s->cand_ticks[1] = 0u;
+}
+
+/* Advances the external footswitch state machine by dt_ticks (at 100 Hz: 1 for Single, 2 for Dual).
+ * Writes bitmask of newly pressed switches (bit 0 = Tip / Ext FS 1, bit 1 = Ring / Ext FS 2) to
+ * *press_mask and newly released momentary switches to *rel_mask. */
+EXP_FN void ext_sw_step(
+    ext_sw_t *s,
+    uint8_t mode,
+    int plug_high,
+    uint16_t tip_adc,
+    uint16_t ring_adc,
+    uint8_t dt_ticks,
+    uint8_t *press_mask,
+    uint8_t *rel_mask
+) {
+    if (press_mask) *press_mask = 0u;
+    if (rel_mask)   *rel_mask   = 0u;
+    if (!s || dt_ticks == 0u) return;
+
+    mode = fs_ext_jack_mode_sanitize(mode);
+    uint8_t leave_rel = s->pressed;
+    if (s->mode == EXT_JACK_SW1_LATCH) leave_rel |= 1u;
+    else if (s->mode == EXT_JACK_SW2_LATCH) leave_rel |= 3u;
+    if (!plug_high || mode == EXT_JACK_EXP_PEDAL) {
+        if (leave_rel && rel_mask) *rel_mask = leave_rel;
+        ext_sw_init(s);
+        s->mode = mode;
+        return;
+    }
+
+    if (s->mode != mode) {
+        if (leave_rel && rel_mask) *rel_mask = leave_rel;
+        ext_sw_init(s);
+        s->mode = mode;
+    }
+
+    uint8_t n_ch = (mode >= EXT_JACK_SW2_NO) ? 2u : 1u;
+    uint8_t is_nc = (mode == EXT_JACK_SW1_NC || mode == EXT_JACK_SW2_NC) ? 1u : 0u;
+    uint8_t is_latch = (mode == EXT_JACK_SW1_LATCH || mode == EXT_JACK_SW2_LATCH) ? 1u : 0u;
+    uint16_t adcs[2] = { tip_adc, ring_adc };
+
+    uint8_t raw_closed = s->closed;
+    for (uint8_t ch = 0u; ch < n_ch; ch++) {
+        uint8_t bit = (uint8_t)(1u << ch);
+        if (adcs[ch] < EXT_SW_LO_TH) raw_closed |= bit;
+        else if (adcs[ch] > EXT_SW_HI_TH) raw_closed &= (uint8_t)~bit;
+    }
+
+    if (!s->armed) {
+        s->closed = raw_closed;
+        s->cand_state = raw_closed;
+        s->cand_ticks[0] = 0u;
+        s->cand_ticks[1] = 0u;
+        uint32_t next_s = (uint32_t)s->settle_ticks + (uint32_t)dt_ticks;
+        s->settle_ticks = (next_s >= 255u) ? 255u : (uint8_t)next_s;
+        if (s->settle_ticks >= EXT_SW_SETTLE_TICKS) {
+            s->armed = 1u;
+            /* Never fire on plug-in; record resting logical state cleanly. */
+            s->pressed = 0u;
+        }
+        return;
+    }
+
+    for (uint8_t ch = 0u; ch < n_ch; ch++) {
+        uint8_t bit = (uint8_t)(1u << ch);
+        uint8_t cur_c = (uint8_t)(s->closed & bit);
+        uint8_t new_c = (uint8_t)(raw_closed & bit);
+        if (new_c == cur_c) {
+            s->cand_state = (uint8_t)((s->cand_state & (uint8_t)~bit) | cur_c);
+            s->cand_ticks[ch] = 0u;
+            continue;
+        }
+        if ((uint8_t)(s->cand_state & bit) != new_c) {
+            s->cand_state = (uint8_t)((s->cand_state & (uint8_t)~bit) | new_c);
+            s->cand_ticks[ch] = 1u;
+        } else if (s->cand_ticks[ch] < 255u) {
+            s->cand_ticks[ch]++;
+        }
+        if (s->cand_ticks[ch] >= EXT_SW_DEBOUNCE_TICKS) {
+            s->closed = (uint8_t)((s->closed & (uint8_t)~bit) | new_c);
+            s->cand_ticks[ch] = 0u;
+            if (is_latch) {
+                if (press_mask) *press_mask |= bit;
+            } else {
+                uint8_t now_pressed = is_nc ? (new_c == 0u) : (new_c != 0u);
+                if (now_pressed) {
+                    s->pressed |= bit;
+                    if (press_mask) *press_mask |= bit;
+                } else {
+                    s->pressed &= (uint8_t)~bit;
+                    if (rel_mask) *rel_mask |= bit;
+                }
+            }
+        }
+    }
 }
 
 #endif /* TONEX_EXP_PEDAL_H */

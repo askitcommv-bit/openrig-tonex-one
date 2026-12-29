@@ -1135,6 +1135,12 @@ impl PedalFw {
         self.0.is_none_or(|v| v >= crate::tonex_scenes::SCENES_FW)
     }
 
+    /// Has atomic Preset+Scene jump, Startup Scene setter, and onboard `MM_ACT_SELECT_SLOT_SCENE`
+    /// ([`crate::tonex_scenes::SCENES_SLOT_JUMP_FW`]).
+    pub fn scenes_slot_jump(self) -> bool {
+        self.0.is_none_or(|v| v >= crate::tonex_scenes::SCENES_SLOT_JUMP_FW)
+    }
+
     /// Has the 6 x 200 ms (9600-sample) Acoustic IR slot bank ([`AC200_IR_FW`]).
     pub fn ac200_ir(self) -> bool {
         self.0.is_none_or(|v| v >= AC200_IR_FW)
@@ -2899,6 +2905,11 @@ pub const V16_SUB_PEDAL_FS: u8 = 0x0D;
 
 pub const PEDAL_FS_COUNT: usize = 3;
 pub const PEDAL_FS_WIRE_LEN: usize = PEDAL_FS_COUNT * 2;
+pub const EXT_FS_COUNT: usize = 2;
+pub const EXT_FS_WIRE_LEN: usize = EXT_FS_COUNT * 2;
+pub const PEDAL_FS_WIRE_V2: usize = PEDAL_FS_WIRE_LEN + EXT_FS_WIRE_LEN;
+/// First firmware with EXT CONTROL Single/Dual external footswitch mode & per-preset Ext FS 1/2.
+pub const EXT_FS_FW: (u8, u8, u8) = (1, 4, 41);
 pub const PEDAL_FS_NONE: u8 = 0;
 pub const PEDAL_FS_TOGGLE_BLOCK: u8 = 1;
 pub const PEDAL_FS_BYPASS: u8 = 2;
@@ -2918,7 +2929,7 @@ pub const PEDAL_FS_PREV_SCENE: u8 = 15;
 pub const PEDAL_FS_ACT_MAX: u8 = 15;
 
 /// One footswitch assignment for full-size TONEX Pedal Stomp Mode (FS A / B / C).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TonexPedalFsSlot {
     pub act: u8,
     #[serde(default)]
@@ -2958,10 +2969,13 @@ impl TonexPedalFsSlot {
     }
 }
 
-/// Per-preset TONEX Pedal Stomp Mode assignments for FS A / B / C (`0x6B 0x0D`, FW v1.4.39+).
+/// Per-preset TONEX Pedal Stomp Mode assignments for FS A / B / C (`0x6B 0x0D`, FW v1.4.39+)
+/// and EXT CONTROL external footswitches Ext FS 1 (Tip) / Ext FS 2 (Ring) (FW v1.4.41+).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TonexPedalFsCfg {
     pub switches: [TonexPedalFsSlot; PEDAL_FS_COUNT],
+    #[serde(default)]
+    pub ext_switches: [TonexPedalFsSlot; EXT_FS_COUNT],
 }
 
 impl Default for TonexPedalFsCfg {
@@ -2971,6 +2985,10 @@ impl Default for TonexPedalFsCfg {
                 TonexPedalFsSlot::toggle_block(FX_DRIVE as u8),
                 TonexPedalFsSlot::toggle_block(FX_DELAY as u8),
                 TonexPedalFsSlot::toggle_block(FX_REVERB as u8),
+            ],
+            ext_switches: [
+                TonexPedalFsSlot::simple(PEDAL_FS_NONE),
+                TonexPedalFsSlot::simple(PEDAL_FS_NONE),
             ],
         }
     }
@@ -2983,6 +3001,10 @@ impl TonexPedalFsCfg {
                 self.switches[0].sanitized(),
                 self.switches[1].sanitized(),
                 self.switches[2].sanitized(),
+            ],
+            ext_switches: [
+                self.ext_switches[0].sanitized(),
+                self.ext_switches[1].sanitized(),
             ],
         }
     }
@@ -2997,16 +3019,43 @@ impl TonexPedalFsCfg {
             s.switches[2].arg & 0x7F,
         ]
     }
+    pub fn to_wire_v2(&self) -> [u8; PEDAL_FS_WIRE_V2] {
+        let s = self.sanitized();
+        [
+            s.switches[0].act & 0x7F,
+            s.switches[0].arg & 0x7F,
+            s.switches[1].act & 0x7F,
+            s.switches[1].arg & 0x7F,
+            s.switches[2].act & 0x7F,
+            s.switches[2].arg & 0x7F,
+            s.ext_switches[0].act & 0x7F,
+            s.ext_switches[0].arg & 0x7F,
+            s.ext_switches[1].act & 0x7F,
+            s.ext_switches[1].arg & 0x7F,
+        ]
+    }
     pub fn from_wire(bytes: &[u8]) -> Self {
         if bytes.len() < PEDAL_FS_WIRE_LEN {
             return Self::default();
         }
+        let ext_switches = if bytes.len() >= PEDAL_FS_WIRE_V2 {
+            [
+                TonexPedalFsSlot { act: bytes[6], arg: bytes[7] },
+                TonexPedalFsSlot { act: bytes[8], arg: bytes[9] },
+            ]
+        } else {
+            [
+                TonexPedalFsSlot::simple(PEDAL_FS_NONE),
+                TonexPedalFsSlot::simple(PEDAL_FS_NONE),
+            ]
+        };
         Self {
             switches: [
                 TonexPedalFsSlot { act: bytes[0], arg: bytes[1] },
                 TonexPedalFsSlot { act: bytes[2], arg: bytes[3] },
                 TonexPedalFsSlot { act: bytes[4], arg: bytes[5] },
             ],
+            ext_switches,
         }
         .sanitized()
     }
@@ -3307,12 +3356,24 @@ pub struct TonexFsHoldCfg {
     pub arg0: u8,
 }
 
+pub const EXT_JACK_EXP_PEDAL: u8 = 0;
+pub const EXT_JACK_SW1_NO: u8 = 1;
+pub const EXT_JACK_SW1_NC: u8 = 2;
+pub const EXT_JACK_SW1_LATCH: u8 = 3;
+pub const EXT_JACK_SW2_NO: u8 = 4;
+pub const EXT_JACK_SW2_NC: u8 = 5;
+pub const EXT_JACK_SW2_LATCH: u8 = 6;
+pub const EXT_JACK_MODE_MAX: u8 = 6;
+
 /// Global footswitch ergonomics options (`0x6B 0x09` / `0x53 0x09`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TonexFsOptsCfg {
     pub trigger_mode: u8,
     pub active_action: u8,
     pub ext_cycle_bank: u8,
+    /// Full-size TONEX Pedal `EXT CONTROL` jack hardware mode (`EXT_JACK_*`, FW v1.4.41+).
+    #[serde(default)]
+    pub ext_ctrl_mode: u8,
 }
 
 impl TonexFsOptsCfg {
@@ -3325,6 +3386,16 @@ impl TonexFsOptsCfg {
                 FS_CYCLE_BANK_MIN..=14 => self.ext_cycle_bank,
                 _ => FS_CYCLE_CUSTOM,
             },
+            ext_ctrl_mode: if self.ext_ctrl_mode <= EXT_JACK_MODE_MAX { self.ext_ctrl_mode } else { EXT_JACK_EXP_PEDAL },
+        }
+    }
+
+    /// Number of active external footswitches on the `EXT CONTROL` jack (0 = Expression Pedal, 1 = Single, 2 = Dual).
+    pub fn ext_switch_count(self) -> usize {
+        match self.sanitized().ext_ctrl_mode {
+            EXT_JACK_EXP_PEDAL => 0,
+            EXT_JACK_SW1_NO..=EXT_JACK_SW1_LATCH => 1,
+            _ => 2,
         }
     }
 
@@ -4675,6 +4746,7 @@ impl TonexMidi {
             clean.trigger_mode,
             clean.active_action,
             clean.ext_cycle_bank,
+            clean.ext_ctrl_mode,
             0xF7,
         ]
     }
@@ -4712,7 +4784,7 @@ impl TonexMidi {
         Self::v16_slot_msg(slot, V16_SUB_PEDAL_FS, Some(0), &[])
     }
     pub fn v16_set_pedal_fs_msg(slot: Option<u8>, cfg: &TonexPedalFsCfg) -> Vec<u8> {
-        Self::v16_slot_msg(slot, V16_SUB_PEDAL_FS, Some(1), &cfg.to_wire())
+        Self::v16_slot_msg(slot, V16_SUB_PEDAL_FS, Some(1), &cfg.to_wire_v2())
     }
 
     pub fn get_v16_preset_flags(&mut self, slot: Option<u8>) -> Result<()> {
@@ -4789,6 +4861,16 @@ impl TonexMidi {
     }
     pub fn select_scene(&mut self, scene_idx: u8) -> Result<()> {
         self.output.send(&crate::tonex_scenes::v16_scene_select_msg(scene_idx)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn select_slot_scene(&mut self, slot: u8, scene_idx: u8) -> Result<()> {
+        self.output
+            .send(&crate::tonex_scenes::v16_scene_select_slot_msg(slot, scene_idx))
+            .map_err(|e| anyhow!("{e}"))
+    }
+    pub fn set_startup_scene(&mut self, slot: u8, scene_idx: u8) -> Result<()> {
+        self.output
+            .send(&crate::tonex_scenes::v16_scene_set_startup_msg(slot, scene_idx))
+            .map_err(|e| anyhow!("{e}"))
     }
     pub fn add_scene(&mut self, src_idx: u8) -> Result<()> {
         self.output.send(&crate::tonex_scenes::v16_scene_add_msg(src_idx)).map_err(|e| anyhow!("{e}"))
@@ -7002,6 +7084,7 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                                 trigger_mode: p[1] & 0x7F,
                                 active_action: p[2] & 0x7F,
                                 ext_cycle_bank: p[3] & 0x7F,
+                                ext_ctrl_mode: p.get(4).copied().unwrap_or(0) & 0x7F,
                             }
                             .sanitized(),
                         ));
@@ -7013,8 +7096,10 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                         return Some(TonexEvent::V16ExtCtrl { target, ext_ctrl });
                     }
                     V16_SUB_PEDAL_FS if p.len() >= 2 + PEDAL_FS_WIRE_LEN => {
-                        let target = decode_target(p[1], p.get(2 + PEDAL_FS_WIRE_LEN).copied());
-                        let cfg = TonexPedalFsCfg::from_wire(&p[2..2 + PEDAL_FS_WIRE_LEN]);
+                        let has_ext = p.len() >= 2 + PEDAL_FS_WIRE_V2;
+                        let wire_end = 2 + if has_ext { PEDAL_FS_WIRE_V2 } else { PEDAL_FS_WIRE_LEN };
+                        let target = decode_target(p[1], p.get(wire_end).copied());
+                        let cfg = TonexPedalFsCfg::from_wire(&p[2..wire_end]);
                         return Some(TonexEvent::V16PedalFs { target, cfg });
                     }
                     crate::tonex_scenes::V16_SUB_SCENES => {
@@ -7389,7 +7474,11 @@ pub const PEDAL_ACT_SELECT_SCENE: u8 = 30;
 pub const PEDAL_ACT_NEXT_SCENE: u8 = 31;
 /// Cycle to previous per-preset Scene (Firmware v1.4.40+, `MM_ACT_PREV_SCENE`).
 pub const PEDAL_ACT_PREV_SCENE: u8 = 32;
+/// Jump directly to preset `slot` on `scene` (Firmware v1.4.41+, `MM_ACT_SELECT_SLOT_SCENE`).
+/// `arg0 = slot lo7`, `arg1 bit 0 = slot hi1`, `arg1 bits 3..4 = scene 0..3`.
+pub const PEDAL_ACT_SELECT_SLOT_SCENE: u8 = 33;
 pub const PEDAL_MAP_BLOCK_SHIFT: u8 = 3;
+pub const PEDAL_MAP_SCENE_SHIFT: u8 = 3;
 
 /// The arg1 the pedal stores for `m`: its entry's own arg1 plus "by value" and tap / hold.
 pub fn pedal_map_arg1(m: &crate::map::Mapping, base: u8) -> u8 {
@@ -7439,6 +7528,11 @@ pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
         Target::TonexKnobLock => Some((PEDAL_ACT_KNOB_LOCK, 0, 0)),
         Target::TonexOutPhase => Some((PEDAL_ACT_OUT_PHASE, 0, 0)),
         Target::TonexScene { scene } => Some((PEDAL_ACT_SELECT_SCENE, (*scene).min(3), 0)),
+        Target::TonexSlotScene { slot, scene } => Some((
+            PEDAL_ACT_SELECT_SLOT_SCENE,
+            slot & 0x7F,
+            ((slot >> 7) & 0x01) | ((*scene).min(3) << PEDAL_MAP_SCENE_SHIFT),
+        )),
         Target::TonexNextScene => Some((PEDAL_ACT_NEXT_SCENE, 0, 0)),
         Target::TonexPrevScene => Some((PEDAL_ACT_PREV_SCENE, 0, 0)),
         Target::TonexLoopTone { index, band } => Some((21, (*index).min(ALL_LOOPS), (*band).min(2))),
@@ -7503,6 +7597,10 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         PEDAL_ACT_KNOB_LOCK => Target::TonexKnobLock,
         PEDAL_ACT_OUT_PHASE => Target::TonexOutPhase,
         PEDAL_ACT_SELECT_SCENE => Target::TonexScene { scene: e.arg0.min(3) },
+        PEDAL_ACT_SELECT_SLOT_SCENE => Target::TonexSlotScene {
+            slot: (e.arg0 & 0x7F) | ((e.arg1 & 0x01) << 7),
+            scene: ((e.arg1 >> PEDAL_MAP_SCENE_SHIFT) & 0x03).min(3),
+        },
         PEDAL_ACT_NEXT_SCENE => Target::TonexNextScene,
         PEDAL_ACT_PREV_SCENE => Target::TonexPrevScene,
         21 => Target::TonexLoopTone { index: e.arg0.min(ALL_LOOPS), band: e.arg1.min(2) },
@@ -7594,6 +7692,7 @@ pub fn target_is_on(target: &crate::map::Target, s: &TonexLedState) -> Option<bo
         Target::TonexKnobLock => s.knob_lock,
         Target::TonexOutPhase => s.out_phase_inv,
         Target::TonexScene { scene } => *scene == s.active_scene,
+        Target::TonexSlotScene { slot, scene } => *slot == s.active_slot && *scene == s.active_scene,
         Target::TonexSetBlockType { block, model } => type_key(*block, *s.fx_models.get(*block)?) == type_key(*block, *model),
         _ => return None,
     })
@@ -7650,6 +7749,7 @@ pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
                     | crate::map::Target::TonexNextScene
                     | crate::map::Target::TonexPrevScene
             ))
+        && (fw.scenes_slot_jump() || !matches!(m.target, crate::map::Target::TonexSlotScene { .. }))
         && (fw.fx_extra_map() || !matches!(m.target, crate::map::Target::TonexFxExtra { .. }))
         && !pedal_reserved(m.control, fw)
         && !(fw.legacy_cc() && !m.press.is_any())
@@ -11065,26 +11165,31 @@ mod master_volume_tests {
             trigger_mode: FS_TRIG_PRESS_CHORD,
             active_action: FS_ACTIVE_RELOAD,
             ext_cycle_bank: FS_CYCLE_CURRENT_BANK,
+            ext_ctrl_mode: EXT_JACK_SW1_NO,
         };
         assert_eq!(
             TonexMidi::v16_set_fs_opts_cfg_msg(&opts_cfg),
-            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 1, 1, 2, 1, 0xF7]
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 1, 1, 2, 1, 1, 0xF7]
         );
-        let opts_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 1, 2, 1, 0xF7];
+        let opts_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 1, 2, 1, 1, 0xF7];
         assert_eq!(parse_incoming(&opts_rx), Some(TonexEvent::V16FsOptsCfg(opts_cfg)));
         assert_eq!(opts_cfg.bank_cycle_limit(), Some(15));
+        assert_eq!(opts_cfg.ext_switch_count(), 1);
         let opts_range = TonexFsOptsCfg {
             trigger_mode: FS_TRIG_PRESS_INSTANT,
             active_action: FS_ACTIVE_BYPASS,
             ext_cycle_bank: 4,
+            ext_ctrl_mode: EXT_JACK_EXP_PEDAL,
         };
         assert_eq!(
             TonexMidi::v16_set_fs_opts_cfg_msg(&opts_range),
-            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 1, 2, 0, 4, 0xF7]
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_FS_OPTS, 1, 2, 0, 4, 0, 0xF7]
         );
+        // Legacy 3-byte reply without ext_ctrl_mode defaults cleanly to Expression Pedal (0).
         let opts_range_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 2, 0, 4, 0xF7];
         assert_eq!(parse_incoming(&opts_range_rx), Some(TonexEvent::V16FsOptsCfg(opts_range)));
         assert_eq!(opts_range.bank_cycle_limit(), Some(4));
+        assert_eq!(opts_range.ext_switch_count(), 0);
         let opts_15_rx = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_FS_OPTS, 0, 0, 15, 0xF7];
         assert_eq!(
             parse_incoming(&opts_15_rx),
@@ -11184,12 +11289,16 @@ mod master_volume_tests {
         let legacy: TonexKnobMap = serde_json::from_str(r#"{"layers":[[null,null,null,null],[null,null,null,null]]}"#).unwrap();
         assert_eq!(legacy.ext_ctrl, None);
 
-        // TONEX Pedal Stomp Mode FS A/B/C (0x6B 0x0D)
+        // TONEX Pedal Stomp Mode FS A/B/C + Ext FS 1/2 (0x6B 0x0D)
         let pfs = TonexPedalFsCfg {
             switches: [
                 TonexPedalFsSlot::toggle_block(FX_NAM2 as u8),
                 TonexPedalFsSlot::simple(PEDAL_FS_TAP_TEMPO),
                 TonexPedalFsSlot::simple(PEDAL_FS_FREEZE),
+            ],
+            ext_switches: [
+                TonexPedalFsSlot::select_scene(3),
+                TonexPedalFsSlot::simple(PEDAL_FS_NONE),
             ],
         };
         assert_eq!(
@@ -11198,19 +11307,33 @@ mod master_volume_tests {
         );
         assert_eq!(
             TonexMidi::v16_set_pedal_fs_msg(Some(4), &pfs),
-            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_PEDAL_FS, 1, 4, 1, FX_NAM2 as u8, 5, 0, 6, 0, 0xF7]
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_PEDAL_FS, 1, 4, 1, FX_NAM2 as u8, 5, 0, 6, 0, 13, 3, 0, 0, 0xF7]
         );
         assert_eq!(
             TonexMidi::v16_set_pedal_fs_msg(Some(149), &pfs),
-            vec![0xF0, 0x7D, 0x4E, 0x32, 0x6A, 21, 1, SYSEX_V16_CMD, V16_SUB_PEDAL_FS, 1, 21, 1, FX_NAM2 as u8, 5, 0, 6, 0, 0xF7]
+            vec![0xF0, 0x7D, 0x4E, 0x32, 0x6A, 21, 1, SYSEX_V16_CMD, V16_SUB_PEDAL_FS, 1, 21, 1, FX_NAM2 as u8, 5, 0, 6, 0, 13, 3, 0, 0, 0xF7]
         );
+        // v1.4.41+ 10-byte replies (live + extended slot 149)
         assert_eq!(
-            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_PEDAL_FS, 0x7F, 1, FX_NAM2 as u8, 5, 0, 6, 0, 0xF7]),
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_PEDAL_FS, 0x7F, 1, FX_NAM2 as u8, 5, 0, 6, 0, 13, 3, 0, 0, 0xF7]),
             Some(TonexEvent::V16PedalFs { target: None, cfg: pfs })
         );
         assert_eq!(
-            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_PEDAL_FS, 21, 1, FX_NAM2 as u8, 5, 0, 6, 0, 1, 0xF7]),
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_PEDAL_FS, 21, 1, FX_NAM2 as u8, 5, 0, 6, 0, 13, 3, 0, 0, 1, 0xF7]),
             Some(TonexEvent::V16PedalFs { target: Some(149), cfg: pfs })
+        );
+        // Legacy v1.4.39-1.4.40 6-byte replies still parse cleanly with ext_switches = NONE
+        let pfs_legacy = TonexPedalFsCfg {
+            switches: pfs.switches,
+            ext_switches: [TonexPedalFsSlot::simple(PEDAL_FS_NONE); EXT_FS_COUNT],
+        };
+        assert_eq!(
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_PEDAL_FS, 0x7F, 1, FX_NAM2 as u8, 5, 0, 6, 0, 0xF7]),
+            Some(TonexEvent::V16PedalFs { target: None, cfg: pfs_legacy })
+        );
+        assert_eq!(
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_PEDAL_FS, 21, 1, FX_NAM2 as u8, 5, 0, 6, 0, 1, 0xF7]),
+            Some(TonexEvent::V16PedalFs { target: Some(149), cfg: pfs_legacy })
         );
         // OOB action/block gets sanitized to NONE
         assert_eq!(
@@ -11223,6 +11346,7 @@ mod master_volume_tests {
                         TonexPedalFsSlot::simple(PEDAL_FS_NONE),
                         TonexPedalFsSlot::simple(PEDAL_FS_SAVE),
                     ],
+                    ext_switches: [TonexPedalFsSlot::simple(PEDAL_FS_NONE); EXT_FS_COUNT],
                 },
             })
         );

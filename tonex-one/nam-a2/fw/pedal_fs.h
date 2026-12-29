@@ -22,6 +22,10 @@
 #define PEDAL_FS_COUNT    3u
 #define PEDAL_FS_MAGIC    0x5Fu
 #define PEDAL_FS_WIRE_LEN (PEDAL_FS_COUNT * 2u) /* 6 bytes: actA argA actB argB actC argC */
+#define EXT_FS_COUNT      2u                    /* Ext FS 1 (Tip), Ext FS 2 (Ring) on EXT CONTROL */
+#define EXT_FS_MAGIC      0x5Eu
+#define EXT_FS_WIRE_LEN   (EXT_FS_COUNT * 2u)   /* 4 bytes: actE1 argE1 actE2 argE2 */
+#define PEDAL_FS_WIRE_V2  (PEDAL_FS_WIRE_LEN + EXT_FS_WIRE_LEN) /* 10 bytes total */
 
 enum {
     PEDAL_FS_NONE         = 0u,
@@ -47,6 +51,19 @@ typedef struct {
     uint8_t act[PEDAL_FS_COUNT];
     uint8_t arg[PEDAL_FS_COUNT];
 } pedal_fs_cfg_t;
+
+typedef struct {
+    uint8_t act[EXT_FS_COUNT];
+    uint8_t arg[EXT_FS_COUNT];
+} ext_fs_cfg_t;
+
+static inline void ext_fs_default(ext_fs_cfg_t *c) {
+    if (!c) return;
+    for (uint8_t i = 0u; i < EXT_FS_COUNT; i++) {
+        c->act[i] = PEDAL_FS_NONE;
+        c->arg[i] = 0u;
+    }
+}
 
 static inline void pedal_fs_default(pedal_fs_cfg_t *c) {
     if (!c) return;
@@ -120,6 +137,43 @@ static inline void pedal_fs_from_wire(pedal_fs_cfg_t *c, const uint8_t in[PEDAL_
         raw.arg[i] = in[i * 2u + 1u];
     }
     pedal_fs_sanitize(c, &raw);
+}
+
+static inline void ext_fs_sanitize(ext_fs_cfg_t *dst, const ext_fs_cfg_t *src) {
+    if (!dst) return;
+    if (!src) { ext_fs_default(dst); return; }
+    for (uint8_t i = 0u; i < EXT_FS_COUNT; i++) {
+        uint8_t a = src->act[i];
+        uint8_t g = src->arg[i];
+        pedal_fs_sanitize_one(&a, &g);
+        dst->act[i] = a;
+        dst->arg[i] = g;
+    }
+}
+
+static inline int ext_fs_equal(const ext_fs_cfg_t *a, const ext_fs_cfg_t *b) {
+    for (uint8_t i = 0u; i < EXT_FS_COUNT; i++) {
+        if (a->act[i] != b->act[i] || a->arg[i] != b->arg[i]) return 0;
+    }
+    return 1;
+}
+
+static inline void ext_fs_to_wire(const ext_fs_cfg_t *c, uint8_t out[EXT_FS_WIRE_LEN]) {
+    ext_fs_cfg_t s;
+    ext_fs_sanitize(&s, c);
+    for (uint8_t i = 0u; i < EXT_FS_COUNT; i++) {
+        out[i * 2u]      = s.act[i] & 0x7Fu;
+        out[i * 2u + 1u] = s.arg[i] & 0x7Fu;
+    }
+}
+
+static inline void ext_fs_from_wire(ext_fs_cfg_t *c, const uint8_t in[EXT_FS_WIRE_LEN]) {
+    ext_fs_cfg_t raw;
+    for (uint8_t i = 0u; i < EXT_FS_COUNT; i++) {
+        raw.act[i] = in[i * 2u];
+        raw.arg[i] = in[i * 2u + 1u];
+    }
+    ext_fs_sanitize(c, &raw);
 }
 
 /* Cycle TONEX Pedal footswitch mode via MODEL encoder hold:

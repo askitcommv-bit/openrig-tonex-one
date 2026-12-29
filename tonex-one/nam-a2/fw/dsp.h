@@ -203,6 +203,8 @@ typedef struct {
     uint8_t       ext_ctrl_packed;  /* packed knob_target_t (KNOB_PACK_BUILTIN = Master Volume) */
     uint8_t       pedal_fs_magic;   /* PEDAL_FS_MAGIC when pedal_fs is valid (v1.4.39) */
     pedal_fs_cfg_t pedal_fs;        /* full-size TONEX Pedal Stomp Mode FS A/B/C assignments */
+    uint8_t       ext_fs_magic;     /* EXT_FS_MAGIC when ext_fs is valid (v1.4.41) */
+    ext_fs_cfg_t  ext_fs;           /* full-size TONEX Pedal EXT CONTROL Ext FS 1/2 assignments */
     eq_cut_cfg_t  eq_cut;           /* active preset's EQ Low Cut / High Cut */
     fx_tone_cfg_t fx_tone;          /* active preset's Delay/Reverb cuts + Kill Dry + Gate Sidechain */
     mtap_cfg_t    mtap;             /* active preset's 4-Tap per-tap settings (v1.3.46) */
@@ -233,6 +235,7 @@ typedef struct {
     uint8_t    fs_trigger_mode; /* 0 = Release (default), 1 = Press (keep chords), 2 = Press (instant) */
     uint8_t    fs_active_action;/* TONEX Pedal active switch: 0 = Bypass, 1 = No Bypass, 2 = Reload */
     uint8_t    ext_cycle_bank;  /* ToneX One Cycle scope: 0 = Custom List, 1 = Current Bank (all 15), 2..14 = First N in bank */
+    uint8_t    ext_ctrl_mode;   /* TONEX Pedal EXT CONTROL jack mode (EXT_JACK_*, fs_opts.h; v1.4.41) */
     uint8_t    scene_count;     /* Active preset's scene count (1..SCENE_MAX_COUNT, FW v1.4.40) */
     uint8_t    active_scene;    /* Active scene index (0..scene_count-1, FW v1.4.40) */
 } dsp_state_t;
@@ -488,8 +491,17 @@ COLD_TEXT void dsp_get_ext_ctrl(int slot_or_live, uint8_t out[2]);
 COLD_TEXT void dsp_pedal_fs_cfg(const dsp_state_t *st, pedal_fs_cfg_t *out);
 COLD_TEXT void dsp_set_pedal_fs(int slot_or_live, const pedal_fs_cfg_t *cfg);
 COLD_TEXT void dsp_get_pedal_fs(int slot_or_live, pedal_fs_cfg_t *out);
-/* Per-preset Scenes (FW v1.4.40): up to 4 gapless scenes sharing NAM/IR captures. */
+COLD_TEXT void dsp_ext_fs_cfg(const dsp_state_t *st, ext_fs_cfg_t *out);
+COLD_TEXT void dsp_set_ext_fs(int slot_or_live, const ext_fs_cfg_t *cfg);
+COLD_TEXT void dsp_get_ext_fs(int slot_or_live, ext_fs_cfg_t *out);
+COLD_TEXT void dsp_set_ext_ctrl_mode(uint8_t mode);
+/* Per-preset Scenes (FW v1.4.40+): up to 4 gapless scenes sharing NAM/IR captures. */
 COLD_TEXT int  dsp_select_scene(uint8_t idx);
+COLD_TEXT int  dsp_select_slot_scene(int slot, uint8_t scene);
+COLD_TEXT int  dsp_set_startup_scene(int slot, uint8_t scene);
+#ifdef TONEX_PEDAL_IK129
+COLD_TEXT const char *dsp_active_scene_name(void);
+#endif
 COLD_TEXT int  dsp_add_scene_duplicate(uint8_t src_idx);
 COLD_TEXT int  dsp_delete_scene(uint8_t idx);
 COLD_TEXT int  dsp_rename_scene(int slot_or_live, uint8_t idx, const char *name, size_t len);

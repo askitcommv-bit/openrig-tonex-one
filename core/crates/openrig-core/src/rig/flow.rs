@@ -469,6 +469,8 @@ pub struct SceneTab {
     pub raw_name: String,
     /// True when this scene differs from the saved preset.
     pub unsaved: bool,
+    /// True when this scene is the preset's saved Startup Scene (shows subtle cyan dot when `tabs.len() > 1`).
+    pub is_startup: bool,
     /// Compact assignment badges shown on the tab (e.g. `"1"`, `"CC 4"`, `"FS A"`).
     pub badges: Vec<String>,
     /// Tooltip shown on hover.
@@ -517,9 +519,24 @@ pub fn scene_tabs_bar(
     hint: &str,
     host: &mut dyn SceneTabHost,
 ) {
+    scene_tabs_bar_inset(ui, id_salt, tabs, active, max_scenes, max_name_len, hint, BUS_PAD, host);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scene_tabs_bar_inset(
+    ui: &mut egui::Ui,
+    id_salt: &'static str,
+    tabs: &[SceneTab],
+    active: usize,
+    max_scenes: usize,
+    max_name_len: usize,
+    hint: &str,
+    left_inset: f32,
+    host: &mut dyn SceneTabHost,
+) {
     let ctx = ui.ctx().clone();
     let touch = crate::layout::get(&ctx).touch;
-    let tab_h = if touch { 32.0 } else { 24.0 };
+    let tab_h = if touch { 34.0 } else { 28.0 };
     let mut rename: Option<SceneRenameState> = ctx.data(|d| d.get_temp(scene_rename_id()));
     let mut rename_dirty = false;
     if let Some(st) = &rename {
@@ -530,12 +547,17 @@ pub fn scene_tabs_bar(
     }
 
     let rail_col = theme::LINE;
+    let inactive_fill = Color32::from_rgb(0x15, 0x18, 0x1e);
+    let badge_col = Color32::from_rgba_unmultiplied(245, 195, 92, 215);
     let row_start_x = ui.cursor().left();
     let full_w = ui.available_width();
     let mut active_rect: Option<egui::Rect> = None;
 
     let row_resp = ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        if left_inset > 0.0 {
+            ui.add_space(left_inset);
+        }
         for (idx, tab) in tabs.iter().enumerate() {
             let is_active = idx == active;
             let is_renaming = rename
@@ -548,7 +570,7 @@ pub fn scene_tabs_bar(
                 let out = egui::TextEdit::singleline(&mut st.buf)
                     .id(edit_id)
                     .char_limit(max_name_len)
-                    .desired_width(112.0)
+                    .desired_width(116.0)
                     .hint_text(format!("Scene {}", idx + 1))
                     .show(ui);
                 let resp = out.response;
@@ -586,9 +608,9 @@ pub fn scene_tabs_bar(
                 tab.badges.join(" · ")
             };
 
-            let font_num = egui::FontId::proportional(10.5);
-            let font_name = egui::FontId::proportional(if is_active { 12.0 } else { 11.5 });
-            let font_badge = egui::FontId::proportional(9.5);
+            let font_num = egui::FontId::proportional(11.0);
+            let font_name = egui::FontId::proportional(if is_active { 12.5 } else { 12.0 });
+            let font_badge = egui::FontId::proportional(10.0);
             let name_galley = ui.fonts(|f| {
                 f.layout_no_wrap(
                     name_text.to_string(),
@@ -603,15 +625,18 @@ pub fn scene_tabs_bar(
                 )
             });
             let badge_galley = (!badge_str.is_empty()).then(|| {
-                ui.fonts(|f| f.layout_no_wrap(badge_str.clone(), font_badge.clone(), theme::WARN))
+                ui.fonts(|f| f.layout_no_wrap(badge_str.clone(), font_badge.clone(), badge_col))
             });
 
-            let pad_x = 10.0;
-            let num_pill_w = 16.0;
+            let pad_x = 12.0;
+            let num_pill_w = 18.0;
+            let pill_gap = 8.0;
+            let show_startup = tab.is_startup && tabs.len() > 1;
+            let dot_w = if show_startup { 11.0 } else { 0.0 };
             let star_w = if tab.unsaved { 10.0 } else { 0.0 };
-            let badge_w = badge_galley.as_ref().map_or(0.0, |g| g.size().x + 8.0);
-            let tab_w = (pad_x * 2.0 + num_pill_w + 6.0 + name_galley.size().x + star_w + badge_w)
-                .max(if touch { 92.0 } else { 82.0 });
+            let badge_w = badge_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+            let tab_w = (pad_x * 2.0 + num_pill_w + pill_gap + name_galley.size().x + dot_w + star_w + badge_w)
+                .max(if touch { 96.0 } else { 88.0 });
 
             let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::click());
             let hovered = resp.hovered();
@@ -628,17 +653,17 @@ pub fn scene_tabs_bar(
             } else if hovered {
                 theme::CARD_HOVER
             } else {
-                theme::CARD
+                inactive_fill
             };
             painter.rect_filled(rect, rounding, fill);
 
             // Subtle side/top outline; active tab opens cleanly downward into the Signal Flow.
             let stroke = if is_active {
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(80, 195, 220, 130))
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(80, 195, 220, 110))
             } else if hovered {
-                Stroke::new(1.0_f32, theme::LINE)
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26))
             } else {
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22))
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14))
             };
             painter.rect_stroke(rect, rounding, stroke, egui::StrokeKind::Inside);
 
@@ -646,10 +671,10 @@ pub fn scene_tabs_bar(
                 active_rect = Some(rect);
                 // Crisp 2 px cyan top accent bar on active tab.
                 let bar = egui::Rect::from_min_max(
-                    pos2(rect.left() + 4.0, rect.top()),
-                    pos2(rect.right() - 4.0, rect.top() + 2.5),
+                    pos2(rect.left() + 3.0, rect.top()),
+                    pos2(rect.right() - 3.0, rect.top() + 2.0),
                 );
-                painter.rect_filled(bar, CornerRadius::same(2), theme::CYAN);
+                painter.rect_filled(bar, CornerRadius::same(1), theme::CYAN);
                 // Erase bottom border on active tab so it connects into the flow area below.
                 painter.line_segment(
                     [
@@ -658,17 +683,26 @@ pub fn scene_tabs_bar(
                     ],
                     Stroke::new(2.0_f32, fill),
                 );
+            } else {
+                // Keep bottom edge clear of competing double stroke above the continuous 1 px rail.
+                painter.line_segment(
+                    [
+                        pos2(rect.left() + 1.0, rect.bottom() - 0.5),
+                        pos2(rect.right() - 1.0, rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(1.0_f32, fill),
+                );
             }
 
             // Number pill (`1`..`4`)
             let pill_rect = egui::Rect::from_center_size(
                 pos2(rect.left() + pad_x + num_pill_w * 0.5, rect.center().y),
-                vec2(num_pill_w, 16.0),
+                vec2(num_pill_w, 18.0),
             );
             let pill_fill = if is_active {
-                Color32::from_rgba_unmultiplied(64, 196, 224, 42)
+                Color32::from_rgba_unmultiplied(64, 196, 224, 44)
             } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                Color32::from_rgba_unmultiplied(255, 255, 255, 12)
             };
             painter.rect_filled(pill_rect, CornerRadius::same(4), pill_fill);
             painter.text(
@@ -680,7 +714,7 @@ pub fn scene_tabs_bar(
             );
 
             // Scene name
-            let name_x = pill_rect.right() + 6.0;
+            let name_x = pill_rect.right() + pill_gap;
             let name_y = rect.center().y - name_galley.size().y * 0.5;
             let name_col = if tab.unsaved {
                 super::unsaved::UNSAVED
@@ -693,6 +727,14 @@ pub fn scene_tabs_bar(
             painter.galley(pos2(name_x, name_y), name_galley, name_col);
 
             let mut cur_x = name_x + name_w;
+            if show_startup {
+                painter.circle_filled(
+                    pos2(cur_x + 7.5, rect.center().y),
+                    2.5,
+                    theme::CYAN.gamma_multiply(0.9),
+                );
+                cur_x += dot_w;
+            }
             if tab.unsaved {
                 painter.text(
                     pos2(cur_x + 3.0, rect.center().y),
@@ -705,7 +747,7 @@ pub fn scene_tabs_bar(
             }
             if let Some(bg) = badge_galley {
                 let by = rect.center().y - bg.size().y * 0.5;
-                painter.galley(pos2(cur_x + 6.0, by), bg, theme::WARN);
+                painter.galley(pos2(cur_x + 10.0, by), bg, badge_col);
             }
 
             if resp.double_clicked() {
@@ -730,7 +772,7 @@ pub fn scene_tabs_bar(
             let can_dup = tabs.len() < max_scenes;
             let can_del = tabs.len() > 1;
             resp.context_menu(|ui| {
-                ui.set_min_width(190.0);
+                ui.set_min_width(210.0);
                 if ui.button("Rename Scene...").clicked() {
                     rename = Some(SceneRenameState {
                         salt: id_salt,
@@ -762,8 +804,9 @@ pub fn scene_tabs_bar(
             });
         }
 
-        // `+` tab button to add a new scene duplicating the current scene.
+        // `+` tab button to add a new scene duplicating the current scene (6 px gap after last tab).
         if tabs.len() < max_scenes {
+            ui.add_space(2.0);
             let add_w = if touch { 36.0 } else { 30.0 };
             let (rect, resp) = ui.allocate_exact_size(vec2(add_w, tab_h), Sense::click());
             let hovered = resp.hovered();
@@ -776,7 +819,7 @@ pub fn scene_tabs_bar(
             let fill = if hovered {
                 theme::CARD_HOVER
             } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+                Color32::from_rgba_unmultiplied(255, 255, 255, 4)
             };
             ui.painter().rect_filled(rect, rounding, fill);
             ui.painter().rect_stroke(
@@ -787,10 +830,17 @@ pub fn scene_tabs_bar(
                     if hovered {
                         theme::CYAN
                     } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
                     },
                 ),
                 egui::StrokeKind::Inside,
+            );
+            ui.painter().line_segment(
+                [
+                    pos2(rect.left() + 1.0, rect.bottom() - 0.5),
+                    pos2(rect.right() - 1.0, rect.bottom() - 0.5),
+                ],
+                Stroke::new(1.0_f32, theme::PANEL),
             );
             ui.painter().text(
                 rect.center(),
@@ -860,6 +910,10 @@ pub fn flow_title_bar_with_scenes(
     host: &mut dyn SceneTabHost,
     extra: impl FnOnce(&mut egui::Ui),
 ) {
+    let left_inset = match view.layout {
+        FlowLayout::Serial => BUS_PAD,
+        FlowLayout::Parallel { .. } => 8.0,
+    };
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
         ui.horizontal_wrapped(|ui| {
@@ -868,9 +922,18 @@ pub fn flow_title_bar_with_scenes(
             ui.separator();
             extra(ui);
         });
-        ui.add_space(6.0);
-        scene_tabs_bar(ui, view.id_salt, tabs, active, max_scenes, max_name_len, hint, host);
-        ui.add_space(6.0);
+        ui.add_space(8.0);
+        scene_tabs_bar_inset(
+            ui,
+            view.id_salt,
+            tabs,
+            active,
+            max_scenes,
+            max_name_len,
+            hint,
+            left_inset,
+            host,
+        );
     });
 }
 
@@ -2429,6 +2492,7 @@ mod card_width_tests {
                     name: format!("Scene {}", i + 1),
                     raw_name: String::new(),
                     unsaved: i == 1,
+                    is_startup: i == 0,
                     badges: Vec::new(),
                     hover: String::new(),
                 })

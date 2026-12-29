@@ -852,6 +852,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("MM_ACT_SELECT_SCENE", tonex::pedal_map_entry(&Target::TonexScene { scene: 0 }).map(|e| e.0)),
         ("MM_ACT_NEXT_SCENE", tonex::pedal_map_entry(&Target::TonexNextScene).map(|e| e.0)),
         ("MM_ACT_PREV_SCENE", tonex::pedal_map_entry(&Target::TonexPrevScene).map(|e| e.0)),
+        ("MM_ACT_SELECT_SLOT_SCENE", tonex::pedal_map_entry(&Target::TonexSlotScene { slot: 0, scene: 0 }).map(|e| e.0)),
     ];
     let c_acts: BTreeSet<&str> = env
         .keys()

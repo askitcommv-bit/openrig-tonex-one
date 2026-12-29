@@ -18,9 +18,13 @@
  */
 
 #include "fx_v16.h"
+#include "dsp_math.h"
+#if defined(__arm__)
+static __attribute__((section(".coldtext"), noinline, optimize("Os"))) float v16_exp2(float p);
+#define db_to_lin_approx(db) v16_exp2((db) * 0.1660964f)
+#endif
 #include "fx_curves.h"
 #include "tempo.h"
-#include "dsp_math.h"
 #include "sdram.h"
 #include <stddef.h>
 

@@ -1535,6 +1535,67 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                 out.push(Intent::Tonex(TonexIntent::OpenDuplicateModal(s_u8)));
                                 ui.close_menu();
                             }
+                            let sc_cnt = tonex.saved_scene_count_of(s_u8);
+                            if sc_cnt > 1 {
+                                let cur_startup = tonex.startup_scene_of(s_u8);
+                                ui.menu_button("Scenes", |ui| {
+                                    ui.label(RichText::new("Load Scene Directly").size(11.0).strong().color(theme::MUTED));
+                                    for sc in 0..sc_cnt {
+                                        let sc_nm = tonex.saved_scene_display_name(s_u8, sc);
+                                        let is_live = tonex.active_slot == s_u8 && tonex.active_scene() == sc;
+                                        let lbl = if sc == cur_startup {
+                                            format!("S{}: {sc_nm}  (Startup)", sc + 1)
+                                        } else {
+                                            format!("S{}: {sc_nm}", sc + 1)
+                                        };
+                                        if ui.selectable_label(is_live, lbl).clicked() {
+                                            out.push(Intent::Tonex(TonexIntent::SelectSlotScene {
+                                                slot: s_u8,
+                                                scene: sc as u8,
+                                            }));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("Set Startup Scene (without switching)")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(theme::MUTED),
+                                    );
+                                    let can_startup = tonex.can_set_startup_scene(s_u8);
+                                    for sc in 0..sc_cnt {
+                                        let sc_nm = tonex.saved_scene_display_name(s_u8, sc);
+                                        let is_start = sc == cur_startup;
+                                        let can_pick = !is_start && can_startup.is_ok();
+                                        let disabled_why = if is_start {
+                                            "Already the Startup Scene for this preset"
+                                        } else {
+                                            can_startup.err().unwrap_or("")
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                can_pick,
+                                                egui::SelectableLabel::new(
+                                                    is_start,
+                                                    format!("Startup -> S{}: {sc_nm}", sc + 1),
+                                                ),
+                                            )
+                                            .on_hover_text(
+                                                "Pre-set which scene loads when you switch to this preset later (does not change live sound)",
+                                            )
+                                            .on_disabled_hover_text(disabled_why)
+                                            .clicked()
+                                        {
+                                            out.push(Intent::Tonex(TonexIntent::SetStartupScene {
+                                                slot: s_u8,
+                                                scene: sc as u8,
+                                            }));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            }
                             let blocked = tonex.swap_blocked();
                             let swap = ui
                                 .add_enabled(blocked.is_none(), egui::Button::new("Swap with…"))
@@ -2652,18 +2713,28 @@ pub fn show_workspace(
     let draw_flow_header = |ui: &mut egui::Ui, out: &mut Vec<Intent>| {
         let count = tonex.scene_count();
         let active = tonex.active_scene();
+        let active_slot = tonex.active_slot;
+        let startup_scene = tonex.startup_scene_of(active_slot);
         let is_pedal = tonex.board == Some(pod_midi::tonex::Board::ToneXPedal);
         let pfs = tonex.v16_extras.pedal_fs.sanitized();
         let tabs: Vec<rig::SceneTab> = (0..count)
             .map(|idx| {
-                let target = Target::TonexScene { scene: idx as u8 };
-                let info = midi_menu::info(ui.ctx(), &target, midi);
+                let target_cur = Target::TonexScene { scene: idx as u8 };
+                let target_jump = Target::TonexSlotScene { slot: active_slot, scene: idx as u8 };
+                let info_cur = midi_menu::info(ui.ctx(), &target_cur, midi);
+                let info_jump = midi_menu::info(ui.ctx(), &target_jump, midi);
                 let mut badges = Vec::new();
-                if let Some(k) = info.key {
-                    badges.push(k);
-                }
-                if let Some(m) = info.midi {
-                    badges.push(m);
+                for info in [&info_cur, &info_jump] {
+                    if let Some(k) = &info.key {
+                        if !badges.contains(k) {
+                            badges.push(k.clone());
+                        }
+                    }
+                    if let Some(m) = &info.midi {
+                        if !badges.contains(m) {
+                            badges.push(m.clone());
+                        }
+                    }
                 }
                 if is_pedal {
                     for (fs_i, lbl) in ["FS A", "FS B", "FS C"].iter().enumerate() {
@@ -2673,16 +2744,35 @@ pub fn show_workspace(
                             badges.push((*lbl).to_string());
                         }
                     }
+                    let ext_cnt = tonex.fs_opts_cfg.ext_switch_count();
+                    for (ext_i, lbl) in ["Ext 1", "Ext 2"].iter().enumerate().take(ext_cnt) {
+                        if pfs.ext_switches[ext_i].act == pod_midi::tonex::PEDAL_FS_SCENE
+                            && pfs.ext_switches[ext_i].arg == idx as u8
+                        {
+                            badges.push((*lbl).to_string());
+                        }
+                    }
                 }
                 let raw_name = tonex.scene_raw_name(idx).to_string();
                 let name = tonex.scene_display_name(idx);
                 let unsaved = tonex.scene_is_unsaved(idx);
-                let hover = if unsaved {
-                    format!("{name} (unsaved) - click to switch gaplessly · double-click to rename · right-click to duplicate/delete/map Key, MIDI, Footswitch, or Knob")
+                let is_startup = idx == startup_scene;
+                let mut tags = Vec::new();
+                if is_startup && count > 1 {
+                    tags.push("Startup Scene");
+                }
+                if unsaved {
+                    tags.push("unsaved");
+                }
+                let tag_str = if tags.is_empty() {
+                    String::new()
                 } else {
-                    format!("{name} - click to switch gaplessly · double-click to rename · right-click to duplicate/delete/map Key, MIDI, Footswitch, or Knob")
+                    format!(" ({})", tags.join(", "))
                 };
-                rig::SceneTab { name, raw_name, unsaved, badges, hover }
+                let hover = format!(
+                    "{name}{tag_str} - click to switch gaplessly · double-click to rename · right-click to set startup, duplicate/delete, or map Key, MIDI, Footswitch, or Knob"
+                );
+                rig::SceneTab { name, raw_name, unsaved, is_startup, badges, hover }
             })
             .collect();
 
@@ -2712,12 +2802,68 @@ pub fn show_workspace(
                 }
             }
             fn tab_menu(&mut self, ui: &mut egui::Ui, idx: usize) {
-                let target = Target::TonexScene { scene: idx as u8 };
-                let info = midi_menu::info(ui.ctx(), &target, self.midi);
-                if let Some(a) = openrig_core::mapping::mapping_menu_items(ui, &info) {
-                    self.events.push(midi_menu::intent(target, a));
+                let slot = self.tonex.active_slot;
+                let count = self.tonex.scene_count();
+                if count > 1 {
+                    let cur_startup = self.tonex.startup_scene_of(slot);
+                    let saved_cnt = self.tonex.saved_scene_count_of(slot);
+                    let is_startup = idx == cur_startup;
+                    let can_startup = self.tonex.can_set_startup_scene(slot);
+                    let can_set = !is_startup && idx < saved_cnt && can_startup.is_ok();
+                    let disabled_why = if is_startup {
+                        "This scene is already the Startup Scene for this preset"
+                    } else if idx >= saved_cnt {
+                        "Save this preset first before setting this new scene as its Startup Scene"
+                    } else {
+                        can_startup.err().unwrap_or("")
+                    };
+                    ui.separator();
+                    let btn = ui
+                        .add_enabled(
+                            can_set,
+                            egui::Button::new(if is_startup {
+                                "Startup Scene (active)"
+                            } else {
+                                "Set as Startup Scene"
+                            }),
+                        )
+                        .on_hover_text("Load this scene automatically whenever this preset is selected")
+                        .on_disabled_hover_text(disabled_why);
+                    if btn.clicked() {
+                        self.events.push(Intent::Tonex(TonexIntent::SetStartupScene {
+                            slot,
+                            scene: idx as u8,
+                        }));
+                        ui.close_menu();
+                    }
                 }
-                ui.menu_button("Cycle Scenes (Key / MIDI)", |ui| {
+                ui.separator();
+                ui.menu_button("Map Key / MIDI", |ui| {
+                    ui.set_min_width(230.0);
+                    let target_cur = Target::TonexScene { scene: idx as u8 };
+                    let info_cur = midi_menu::info(ui.ctx(), &target_cur, self.midi);
+                    ui.label(
+                        RichText::new(format!("Scene {} (Current Preset)", idx + 1))
+                            .size(11.0)
+                            .strong()
+                            .color(theme::TEXT),
+                    );
+                    if let Some(a) = openrig_core::mapping::mapping_menu_items(ui, &info_cur) {
+                        self.events.push(midi_menu::intent(target_cur, a));
+                    }
+                    ui.separator();
+                    let target_jump = Target::TonexSlotScene { slot, scene: idx as u8 };
+                    let info_jump = midi_menu::info(ui.ctx(), &target_jump, self.midi);
+                    ui.label(
+                        RichText::new(format!("Slot {:02} · Scene {} (Jump to Preset + Scene)", slot + 1, idx + 1))
+                            .size(11.0)
+                            .strong()
+                            .color(theme::CYAN),
+                    );
+                    if let Some(a) = openrig_core::mapping::mapping_menu_items(ui, &info_jump) {
+                        self.events.push(midi_menu::intent(target_jump, a));
+                    }
+                    ui.separator();
                     let next_info = midi_menu::info(ui.ctx(), &Target::TonexNextScene, self.midi);
                     ui.label(RichText::new("Next Scene").size(11.0).strong().color(theme::MUTED));
                     if let Some(a) = openrig_core::mapping::mapping_menu_items(ui, &next_info) {
@@ -2733,8 +2879,10 @@ pub fn show_workspace(
                 let scenes_hw_ok = !self.tonex.is_connected() || self.tonex.has_scenes_fw();
                 let scenes_hw_tip = "Requires OpenRig firmware v1.4.40+ on the pedal.";
                 if self.is_pedal || self.tonex.supports_pedal_fs() {
+                    let ext_cnt = self.tonex.fs_opts_cfg.ext_switch_count();
+                    let ext_ok = self.tonex.supports_ext_fs();
                     ui.add_enabled_ui(scenes_hw_ok, |ui| {
-                        let mb = ui.menu_button("Assign to Stomp Footswitch", |ui| {
+                        let mb = ui.menu_button("Assign to Pedal Footswitch", |ui| {
                             let mut pfs = self.tonex.v16_extras.pedal_fs.sanitized();
                             let desired = pod_midi::tonex::TonexPedalFsSlot::select_scene(idx as u8);
                             for (fs_i, lbl) in ["FS A", "FS B", "FS C"].iter().enumerate() {
@@ -2744,6 +2892,22 @@ pub fn show_workspace(
                                     self.events.push(Intent::Tonex(TonexIntent::SetPedalFs(pfs)));
                                     ui.close_menu();
                                 }
+                            }
+                            if ext_cnt > 0 {
+                                ui.add_enabled_ui(ext_ok, |ui| {
+                                    for (ext_i, lbl) in ["Ext FS 1 (Tip)", "Ext FS 2 (Ring)"].iter().enumerate().take(ext_cnt) {
+                                        let cur = pfs.ext_switches[ext_i] == desired;
+                                        if ui
+                                            .selectable_label(cur, format!("{lbl} -> Scene {}", idx + 1))
+                                            .on_disabled_hover_text("Requires OpenRig firmware v1.4.41+ on the pedal.")
+                                            .clicked()
+                                        {
+                                            pfs.ext_switches[ext_i] = desired;
+                                            self.events.push(Intent::Tonex(TonexIntent::SetPedalFs(pfs)));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
                             }
                             ui.separator();
                             for (act, act_lbl) in [
@@ -2758,6 +2922,22 @@ pub fn show_workspace(
                                         self.events.push(Intent::Tonex(TonexIntent::SetPedalFs(pfs)));
                                         ui.close_menu();
                                     }
+                                }
+                                if ext_cnt > 0 {
+                                    ui.add_enabled_ui(ext_ok, |ui| {
+                                        for (ext_i, lbl) in ["Ext FS 1 (Tip)", "Ext FS 2 (Ring)"].iter().enumerate().take(ext_cnt) {
+                                            let cur = pfs.ext_switches[ext_i] == desired;
+                                            if ui
+                                                .selectable_label(cur, format!("{lbl} -> {act_lbl}"))
+                                                .on_disabled_hover_text("Requires OpenRig firmware v1.4.41+ on the pedal.")
+                                                .clicked()
+                                            {
+                                                pfs.ext_switches[ext_i] = desired;
+                                                self.events.push(Intent::Tonex(TonexIntent::SetPedalFs(pfs)));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
                                 }
                             }
                         });
@@ -3478,6 +3658,81 @@ fn pedal_fs_slot_label(tonex: &TonexManager, slot: pod_midi::tonex::TonexPedalFs
     }
 }
 
+fn pedal_fs_slot_combo(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    id_salt: impl std::hash::Hash,
+    slot_val: &mut pod_midi::tonex::TonexPedalFsSlot,
+    enabled: bool,
+    disabled_tip: &str,
+    saved_slot: Option<pod_midi::tonex::TonexPedalFsSlot>,
+) {
+    use pod_midi::tonex::*;
+    const UTILITY_ACTS: [u8; 11] = [
+        PEDAL_FS_BYPASS,
+        PEDAL_FS_TUNER,
+        PEDAL_FS_TRAILS,
+        PEDAL_FS_TAP_TEMPO,
+        PEDAL_FS_FREEZE,
+        PEDAL_FS_SPLIT,
+        PEDAL_FS_KILL_DRY,
+        PEDAL_FS_OUT_PHASE,
+        PEDAL_FS_PREV_PRESET,
+        PEDAL_FS_NEXT_PRESET,
+        PEDAL_FS_SAVE,
+    ];
+    let cur_text = pedal_fs_slot_label(tonex, *slot_val);
+    let combo = egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(cur_text)
+        .fit_width(ui, 150.0)
+        .show_ui(ui, |ui| {
+            let none_slot = TonexPedalFsSlot::simple(PEDAL_FS_NONE);
+            ui.selectable_value(slot_val, none_slot, "None (Off)");
+            ui.separator();
+            for &blk_u8 in &tonex.chain_order {
+                let blk = blk_u8 as usize;
+                if blk < FX_NUM_BLOCKS {
+                    let cand = TonexPedalFsSlot::toggle_block(blk_u8);
+                    let text = pedal_fs_slot_label(tonex, cand);
+                    ui.selectable_value(slot_val, cand, text);
+                }
+            }
+            ui.separator();
+            let scenes_ok = !tonex.is_connected() || tonex.has_scenes_fw();
+            ui.add_enabled_ui(scenes_ok, |ui| {
+                for sc in 0..pod_midi::tonex_scenes::SCENE_MAX_COUNT as u8 {
+                    let cand = TonexPedalFsSlot::select_scene(sc);
+                    let text = if scenes_ok {
+                        pedal_fs_slot_label(tonex, cand)
+                    } else {
+                        format!("{} (FW v1.4.40+)", pedal_fs_slot_label(tonex, cand))
+                    };
+                    ui.selectable_value(slot_val, cand, text);
+                }
+                for act in [PEDAL_FS_NEXT_SCENE, PEDAL_FS_PREV_SCENE] {
+                    let cand = TonexPedalFsSlot::simple(act);
+                    let text = if scenes_ok {
+                        pedal_fs_slot_label(tonex, cand)
+                    } else {
+                        format!("{} (FW v1.4.40+)", pedal_fs_slot_label(tonex, cand))
+                    };
+                    ui.selectable_value(slot_val, cand, text);
+                }
+            });
+            ui.separator();
+            for &act in &UTILITY_ACTS {
+                let cand = TonexPedalFsSlot::simple(act);
+                let text = pedal_fs_slot_label(tonex, cand);
+                ui.selectable_value(slot_val, cand, text);
+            }
+        });
+    if !enabled {
+        combo.response.on_disabled_hover_text(disabled_tip);
+    } else if let Some(sv) = saved_slot.filter(|&sv| sv != *slot_val) {
+        combo.response.on_hover_text(format!("Saved: {}", pedal_fs_slot_label(tonex, sv)));
+    }
+}
+
 fn show_pedal_stomp_fs_editor(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
     use pod_midi::tonex::*;
     let supported = tonex.supports_pedal_fs();
@@ -3486,36 +3741,26 @@ fn show_pedal_stomp_fs_editor(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut
     let prev = cfg;
     let saved = unsaved::saved_pedal_fs(ui.ctx(), &cfg);
 
+    let stomp_dirty = saved.is_some_and(|sv| sv.switches != cfg.switches);
     ui.add_enabled_ui(supported, |ui| {
         ui.horizontal_wrapped(|ui| {
-            let lbl_text = if saved.is_some() {
+            let lbl_text = if stomp_dirty {
                 RichText::new("Stomp switches (this preset):").size(11.5).strong().color(theme::ERR)
             } else {
                 RichText::new("Stomp switches (this preset):").size(11.5).color(theme::MUTED)
             };
             let lbl = ui.label(lbl_text);
-            if let Some(sv) = saved {
-                lbl.on_hover_text(format!(
-                    "Saved: A = {}, B = {}, C = {}",
-                    pedal_fs_slot_label(tonex, sv.switches[0]),
-                    pedal_fs_slot_label(tonex, sv.switches[1]),
-                    pedal_fs_slot_label(tonex, sv.switches[2]),
-                ));
+            if stomp_dirty {
+                if let Some(sv) = saved {
+                    lbl.on_hover_text(format!(
+                        "Saved: A = {}, B = {}, C = {}",
+                        pedal_fs_slot_label(tonex, sv.switches[0]),
+                        pedal_fs_slot_label(tonex, sv.switches[1]),
+                        pedal_fs_slot_label(tonex, sv.switches[2]),
+                    ));
+                }
             }
             const FS_NAMES: [&str; PEDAL_FS_COUNT] = ["FS A", "FS B", "FS C"];
-            const UTILITY_ACTS: [u8; 11] = [
-                PEDAL_FS_BYPASS,
-                PEDAL_FS_TUNER,
-                PEDAL_FS_TRAILS,
-                PEDAL_FS_TAP_TEMPO,
-                PEDAL_FS_FREEZE,
-                PEDAL_FS_SPLIT,
-                PEDAL_FS_KILL_DRY,
-                PEDAL_FS_OUT_PHASE,
-                PEDAL_FS_PREV_PRESET,
-                PEDAL_FS_NEXT_PRESET,
-                PEDAL_FS_SAVE,
-            ];
             for idx in 0..PEDAL_FS_COUNT {
                 let sw_dirty = saved.is_some_and(|sv| sv.switches[idx] != cfg.switches[idx]);
                 let sw_lbl = RichText::new(format!("{}:", FS_NAMES[idx]))
@@ -3523,67 +3768,77 @@ fn show_pedal_stomp_fs_editor(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut
                     .strong()
                     .color(if sw_dirty { theme::ERR } else { theme::CYAN });
                 ui.label(sw_lbl);
-                let cur_text = pedal_fs_slot_label(tonex, cfg.switches[idx]);
-                let combo = egui::ComboBox::from_id_salt(("tonex_pedal_fs", idx))
-                    .selected_text(cur_text)
-                    .fit_width(ui, 150.0)
-                    .show_ui(ui, |ui| {
-                        let none_slot = TonexPedalFsSlot::simple(PEDAL_FS_NONE);
-                        ui.selectable_value(&mut cfg.switches[idx], none_slot, "None (Off)");
-                        ui.separator();
-                        for &blk_u8 in &tonex.chain_order {
-                            let blk = blk_u8 as usize;
-                            if blk < FX_NUM_BLOCKS {
-                                let cand = TonexPedalFsSlot::toggle_block(blk_u8);
-                                let text = pedal_fs_slot_label(tonex, cand);
-                                ui.selectable_value(&mut cfg.switches[idx], cand, text);
-                            }
-                        }
-                        ui.separator();
-                        let scenes_ok = !tonex.is_connected() || tonex.has_scenes_fw();
-                        ui.add_enabled_ui(scenes_ok, |ui| {
-                            for sc in 0..pod_midi::tonex_scenes::SCENE_MAX_COUNT as u8 {
-                                let cand = TonexPedalFsSlot::select_scene(sc);
-                                let text = if scenes_ok {
-                                    pedal_fs_slot_label(tonex, cand)
-                                } else {
-                                    format!("{} (FW v1.4.40+)", pedal_fs_slot_label(tonex, cand))
-                                };
-                                ui.selectable_value(&mut cfg.switches[idx], cand, text);
-                            }
-                            for act in [PEDAL_FS_NEXT_SCENE, PEDAL_FS_PREV_SCENE] {
-                                let cand = TonexPedalFsSlot::simple(act);
-                                let text = if scenes_ok {
-                                    pedal_fs_slot_label(tonex, cand)
-                                } else {
-                                    format!("{} (FW v1.4.40+)", pedal_fs_slot_label(tonex, cand))
-                                };
-                                ui.selectable_value(&mut cfg.switches[idx], cand, text);
-                            }
-                        });
-                        ui.separator();
-                        for &act in &UTILITY_ACTS {
-                            let cand = TonexPedalFsSlot::simple(act);
-                            let text = pedal_fs_slot_label(tonex, cand);
-                            ui.selectable_value(&mut cfg.switches[idx], cand, text);
-                        }
-                    });
-                if !supported {
-                    combo.response.on_disabled_hover_text(tip);
-                } else if let Some(sv) = saved.filter(|sv| sv.switches[idx] != cfg.switches[idx]) {
-                    combo.response.on_hover_text(format!("Saved: {}", pedal_fs_slot_label(tonex, sv.switches[idx])));
-                }
+                pedal_fs_slot_combo(
+                    ui,
+                    tonex,
+                    ("tonex_pedal_fs", idx),
+                    &mut cfg.switches[idx],
+                    supported,
+                    tip,
+                    saved.map(|sv| sv.switches[idx]),
+                );
             }
             let def = TonexPedalFsCfg::default();
             if ui
                 .add_enabled(cfg != def, egui::Button::new(RichText::new("Reset defaults").size(11.0)))
-                .on_hover_text("Restore FS A = Drive, FS B = Delay, FS C = Reverb")
+                .on_hover_text("Restore FS A = Drive, FS B = Delay, FS C = Reverb (Ext FS = Off)")
                 .clicked()
             {
                 cfg = def;
             }
         });
     });
+
+    let ext_cnt = tonex.fs_opts_cfg.ext_switch_count();
+    let ext_ok = tonex.supports_ext_fs();
+    let ext_tip = "Needs pedal firmware v1.4.41 or newer (Firmware window).";
+    if ext_cnt > 0 {
+        let ext_dirty = saved.is_some_and(|sv| sv.ext_switches[..ext_cnt] != cfg.ext_switches[..ext_cnt]);
+        ui.add_space(4.0);
+        ui.add_enabled_ui(ext_ok, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                const EXT_NAMES: [&str; EXT_FS_COUNT] = ["Ext FS 1 (Tip)", "Ext FS 2 (Ring)"];
+                let ext_lbl = ui.label(
+                    RichText::new("EXT CONTROL switches (all modes):")
+                        .size(11.5)
+                        .strong()
+                        .color(if ext_dirty { theme::ERR } else { theme::MUTED }),
+                );
+                if ext_dirty {
+                    if let Some(sv) = saved {
+                        let summary = if ext_cnt == 1 {
+                            format!("Saved: Ext 1 = {}", pedal_fs_slot_label(tonex, sv.ext_switches[0]))
+                        } else {
+                            format!(
+                                "Saved: Ext 1 = {}, Ext 2 = {}",
+                                pedal_fs_slot_label(tonex, sv.ext_switches[0]),
+                                pedal_fs_slot_label(tonex, sv.ext_switches[1]),
+                            )
+                        };
+                        ext_lbl.on_hover_text(summary);
+                    }
+                }
+                for idx in 0..ext_cnt {
+                    let sw_dirty = saved.is_some_and(|sv| sv.ext_switches[idx] != cfg.ext_switches[idx]);
+                    ui.label(
+                        RichText::new(format!("{}:", EXT_NAMES[idx]))
+                            .size(11.5)
+                            .strong()
+                            .color(if sw_dirty { theme::ERR } else { theme::CYAN }),
+                    );
+                    pedal_fs_slot_combo(
+                        ui,
+                        tonex,
+                        ("tonex_ext_fs", idx),
+                        &mut cfg.ext_switches[idx],
+                        ext_ok,
+                        ext_tip,
+                        saved.map(|sv| sv.ext_switches[idx]),
+                    );
+                }
+            });
+        });
+    }
 
     if cfg != prev {
         out.push(Intent::Tonex(TonexIntent::SetPedalFs(cfg)));
@@ -3690,7 +3945,10 @@ fn fs_opts_needs(tonex: &TonexManager) -> &'static str {
 /// By AgenticElemental (PR #165).
 fn footswitch_options(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
     use pod_midi::tonex::{
-        Board, FS_ACTIVE_BYPASS, FS_ACTIVE_NO_BYPASS, FS_ACTIVE_RELOAD, FS_TRIG_PRESS_CHORD, FS_TRIG_PRESS_INSTANT, FS_TRIG_RELEASE,
+        Board, EXT_JACK_EXP_PEDAL, EXT_JACK_SW1_LATCH, EXT_JACK_SW1_NC, EXT_JACK_SW1_NO,
+        EXT_JACK_SW2_LATCH, EXT_JACK_SW2_NC, EXT_JACK_SW2_NO, FS_ACTIVE_BYPASS,
+        FS_ACTIVE_NO_BYPASS, FS_ACTIVE_RELOAD, FS_TRIG_PRESS_CHORD, FS_TRIG_PRESS_INSTANT,
+        FS_TRIG_RELEASE,
     };
     let one = tonex.board == Some(Board::ToneXOne);
     let triggers: &[(u8, &str, &str)] = if one {
@@ -3734,6 +3992,43 @@ fn footswitch_options(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Int
         if opts.trigger_mode != FS_TRIG_RELEASE {
             let note = "The hold actions are off while the footswitch reacts on press (the Looper keeps its own).";
             ui.label(RichText::new(note).size(10.5).color(theme::MUTED));
+        }
+        if !one {
+            let ext_ok = tonex.supports_ext_fs();
+            let ext_modes: &[(u8, &str)] = &[
+                (EXT_JACK_EXP_PEDAL, "Expression Pedal (TRS)"),
+                (EXT_JACK_SW1_NO, "Single Footswitch (Momentary NO)"),
+                (EXT_JACK_SW1_NC, "Single Footswitch (Momentary NC)"),
+                (EXT_JACK_SW1_LATCH, "Single Footswitch (Latching)"),
+                (EXT_JACK_SW2_NO, "Dual Footswitch (TRS Momentary NO)"),
+                (EXT_JACK_SW2_NC, "Dual Footswitch (TRS Momentary NC)"),
+                (EXT_JACK_SW2_LATCH, "Dual Footswitch (TRS Latching)"),
+            ];
+            let cur_lbl = ext_modes
+                .iter()
+                .find(|&&(m, _)| m == opts.ext_ctrl_mode)
+                .map_or("Expression Pedal (TRS)", |&(_, l)| l);
+            ui.add_space(4.0);
+            ui.add_enabled_ui(ext_ok, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    openrig_core::widgets::choice_label(ui, "EXT CONTROL jack:");
+                    let cb = egui::ComboBox::from_id_salt("tonex_ext_ctrl_jack_mode")
+                        .selected_text(cur_lbl)
+                        .fit_width(ui, 235.0)
+                        .show_ui(ui, |ui| {
+                            for &(m, l) in ext_modes {
+                                ui.selectable_value(&mut opts.ext_ctrl_mode, m, l);
+                            }
+                        });
+                    if !ext_ok {
+                        cb.response.on_disabled_hover_text("Requires OpenRig firmware v1.4.41+ on the pedal.");
+                    } else {
+                        cb.response.on_hover_text(
+                            "Choose whether the rear EXT CONTROL jack reads an Expression Pedal or an external Single (TS) / Dual (TRS) Footswitch (assignable to Scene 4, blocks, Tap Tempo, etc. in all modes).",
+                        );
+                    }
+                });
+            });
         }
     });
     if opts != before {

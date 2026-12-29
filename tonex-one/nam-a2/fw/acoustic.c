@@ -2,6 +2,11 @@
 #include "dsp_math.h"
 #include "cold.h"
 
+#ifdef __arm__
+COLD_TEXT __attribute__((flatten)) static float ac_exp2(float x) { return fast_exp2(x); }
+#define fast_exp2 ac_exp2
+#endif
+
 #include <stddef.h>
 
 extern void *memset(void *dst, int c, size_t n);
@@ -298,7 +303,7 @@ static inline int16_t ac_to_q15(float x) {
     return (int16_t)(x * 32767.0f);
 }
 
-static inline float ac_read_q15(const int16_t *buf, uint32_t mask, uint32_t wr, float delay) {
+static inline DSP_ALWAYS_INLINE float ac_read_q15(const int16_t *buf, uint32_t mask, uint32_t wr, float delay) {
     int id = (int)delay;
     float fr = delay - (float)id;
     uint32_t p0 = (wr - (uint32_t)id) & mask;
@@ -314,7 +319,7 @@ static inline float ac_sin_lfo(float ph) {
     return 4.0f * x * (1.0f - f_abs(x));
 }
 
-static inline float ac_soft_limit(float x) {
+static inline DSP_ALWAYS_INLINE float ac_soft_limit(float x) {
     float a = f_abs(x);
     if (a <= 0.90f) return x;
     float excess = a - 0.90f;

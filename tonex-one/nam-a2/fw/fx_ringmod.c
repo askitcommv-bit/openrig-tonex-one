@@ -6,6 +6,12 @@
 #include "dsp_math.h"
 #include "tuner.h"
 
+#ifdef __arm__
+COLD_TEXT __attribute__((flatten)) static float rm_exp2(float x) { return fast_exp2(x); }
+#define fast_exp2 rm_exp2
+#define db_to_lin_approx(db) rm_exp2((db) * 0.1660964f)
+#endif
+
 /* The engine always runs at 48 kHz: CODEC_OSR 2x / 4x only oversamples the converters, and the
  * codec decimates to 48 kHz before the chain (codec.c, codec_ik129.c). */
 #define RM_INC_PER_HZ (4294967296.0f / 48000.0f)
@@ -31,7 +37,7 @@ static inline DSP_ALWAYS_INLINE float rm_sine(uint32_t ph) {
 }
 
 /* Rejects denormals, Inf, and NaN even under -ffast-math; clamps extreme levels instead of spiking to 0. */
-static inline float rm_flush(float v) {
+static inline DSP_ALWAYS_INLINE float rm_flush(float v) {
     union { float f; uint32_t u; } bits = { .f = v };
     if ((bits.u & 0x7F800000u) == 0x7F800000u) return 0.0f;
     float a = f_abs(v);

@@ -149,7 +149,9 @@ typedef struct {
     uint8_t        active_scene;                            \
     uint8_t        scene_pad;                               \
     char           scene_name0[SCENE_NAME_LEN + 1u];        \
-    scene_snap_t   scenes[SCENE_EXTRA_COUNT]
+    scene_snap_t   scenes[SCENE_EXTRA_COUNT];               \
+    uint8_t        ext_fs_magic;                            \
+    ext_fs_cfg_t   ext_fs
 
 typedef struct {
     PRESET_V2_FIELDS;

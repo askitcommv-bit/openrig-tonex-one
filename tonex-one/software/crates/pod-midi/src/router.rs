@@ -43,6 +43,8 @@ pub enum TonexAction {
     ToggleOutPhase,
     /// Select per-preset Scene 0..=3 (gapless snapshot).
     SelectScene(u8),
+    /// Jump directly to preset `slot` (0..=149) on `scene` (0..=3) in one press.
+    SelectSlotScene { slot: u8, scene: u8 },
     /// Cycle to next (`forward: true`) or previous (`forward: false`) scene in the active preset.
     StepScene { forward: bool },
     /// Switch a block to a type with its own settings (on/off stays).
@@ -120,6 +122,7 @@ pub fn press_action(target: &Target) -> Option<TonexAction> {
         Target::TonexKnobLock => TonexAction::ToggleKnobLock,
         Target::TonexOutPhase => TonexAction::ToggleOutPhase,
         Target::TonexScene { scene } => TonexAction::SelectScene((*scene).min(3)),
+        Target::TonexSlotScene { slot, scene } => TonexAction::SelectSlotScene { slot: *slot, scene: (*scene).min(3) },
         Target::TonexNextScene => TonexAction::StepScene { forward: true },
         Target::TonexPrevScene => TonexAction::StepScene { forward: false },
         Target::TonexLoopReverse { index } => TonexAction::ToggleLooperReverse(*index),
@@ -554,6 +557,11 @@ mod tests {
             Target::TonexLoopClear { index: 2 },
             Target::TonexAutosave,
             Target::TonexKnobLock,
+            Target::TonexOutPhase,
+            Target::TonexScene { scene: 2 },
+            Target::TonexSlotScene { slot: 3, scene: 2 },
+            Target::TonexNextScene,
+            Target::TonexPrevScene,
             Target::TonexPreviousPreset,
             Target::TonexNextPreset,
             Target::TonexPreviousBank,

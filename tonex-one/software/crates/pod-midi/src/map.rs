@@ -165,6 +165,8 @@ pub enum Target {
     TonexOutPhase,
     /// Select per-preset Scene 0..=3 (UI "Scene 1..4", Firmware v1.4.40+, pedal MIDI map action 30).
     TonexScene { scene: u8 },
+    /// Jump directly to preset `slot` (0..=149) on `scene` (0..=3) in one press (Firmware v1.4.41+, action 33).
+    TonexSlotScene { slot: u8, scene: u8 },
     /// Advance to the next scene in the active preset, wrapping around (Firmware v1.4.40+, action 31).
     TonexNextScene,
     /// Step back to the previous scene in the active preset, wrapping around (Firmware v1.4.40+, action 32).
@@ -260,6 +262,7 @@ impl Target {
                 | Target::TonexKnobLock
                 | Target::TonexOutPhase
                 | Target::TonexScene { .. }
+                | Target::TonexSlotScene { .. }
                 | Target::TonexNextScene
                 | Target::TonexPrevScene
                 | Target::TonexSetBlockType { .. }
@@ -366,6 +369,7 @@ impl Target {
             Target::TonexKnobLock => "ToneX knob lock on/off".into(),
             Target::TonexOutPhase => "ToneX output phase 180° on/off".into(),
             Target::TonexScene { scene } => format!("ToneX Scene {}", scene + 1),
+            Target::TonexSlotScene { slot, scene } => format!("ToneX slot {} · Scene {}", slot + 1, scene + 1),
             Target::TonexNextScene => "ToneX next scene".into(),
             Target::TonexPrevScene => "ToneX previous scene".into(),
             Target::TonexSetBlockType { block, model } => {

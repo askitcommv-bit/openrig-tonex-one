@@ -223,6 +223,47 @@ impl TonexManager {
         self.fw_ver.is_some_and(|v| v.0 != 2 && v >= tonex_scenes::SCENES_FW)
     }
 
+    /// True when the connected pedal runs firmware v1.4.41+ (atomic `SELECT_SLOT_SCENE` + `SET_STARTUP_SCENE`).
+    pub fn has_scenes_slot_jump_fw(&self) -> bool {
+        self.fw_ver.is_some_and(|v| v.0 != 2 && v >= tonex_scenes::SCENES_SLOT_JUMP_FW)
+    }
+
+    /// Returns `Ok(())` if `slot`'s Startup Scene can safely be changed right now without
+    /// clobbering unsaved edits or diverging from older pedal firmware.
+    pub fn can_set_startup_scene(&self, slot: u8) -> Result<(), &'static str> {
+        let slot = self.clamp_slot(slot);
+        if self.is_connected() && !self.is_browsing_other_setlist() && !self.has_scenes_slot_jump_fw() {
+            return Err("Requires OpenRig firmware v1.4.41+ on the pedal.");
+        }
+        let has_unsaved = (slot == self.active_slot && self.is_dirty())
+            || self.unsaved_drafts.get(slot as usize).is_some_and(Option::is_some);
+        if has_unsaved {
+            return Err("Save or discard unsaved changes on this preset first.");
+        }
+        Ok(())
+    }
+
+    /// Saved Startup Scene index (`0..count-1`) for `slot`.
+    pub fn startup_scene_of(&self, slot: u8) -> usize {
+        self.presets()
+            .get(slot as usize)
+            .map_or(0, |p| p.scenes.active_clamped())
+    }
+
+    /// Number of saved scenes (`1..=4`) stored in `slot`.
+    pub fn saved_scene_count_of(&self, slot: u8) -> usize {
+        self.presets()
+            .get(slot as usize)
+            .map_or(1, |p| p.scenes.count_clamped())
+    }
+
+    /// Display name of saved scene `scene_idx` in `slot` (falls back to `"Scene N"`).
+    pub fn saved_scene_display_name(&self, slot: u8, scene_idx: usize) -> String {
+        self.presets()
+            .get(slot as usize)
+            .map_or_else(|| format!("Scene {}", scene_idx + 1), |p| p.scenes.display_name(scene_idx))
+    }
+
     pub fn scene_count(&self) -> usize {
         self.scenes.count_clamped()
     }
@@ -369,6 +410,8 @@ impl TonexManager {
         bank.active = target as u8;
         let next_snap = bank.scenes[target].clone();
         self.scenes = bank;
+        self.pending_jump_scene = None;
+        self.scenes_hydrated_slot = Some(self.active_slot);
         self.apply_scene_snap_to_live(&next_snap);
         if !self.is_browsing_other_setlist() {
             if self.has_scenes_fw() {
@@ -394,6 +437,188 @@ impl TonexManager {
         self.select_scene_action(next as u8);
     }
 
+    /// Atomically jumps to `slot` directly on `scene` (or switches gaplessly if already on `slot`).
+    pub(super) fn select_slot_scene_action(&mut self, slot: u8, scene: u8) {
+        let slot = self.clamp_slot(slot);
+        let scene = scene.min((SCENE_MAX_COUNT - 1) as u8);
+        let loaded_hw = self.slot_is_loaded(slot as usize);
+        if slot == self.active_slot && (loaded_hw || self.device.is_none()) {
+            let want = scene.min(self.scene_count().saturating_sub(1) as u8);
+            self.select_scene_action(want);
+            return;
+        }
+        if !loaded_hw && self.device.is_some() {
+            if let Err(reading) = self.slots_read(&[slot]) {
+                self.status = Some(reading);
+                return;
+            }
+            if let Some(note) = self.empty_slot_note(slot) {
+                self.status = Some(note);
+                return;
+            }
+        }
+        let base = self.preset_snapshot(slot);
+        let draft = self.unsaved_drafts[slot as usize].clone();
+        if self.device.is_none() || self.is_browsing_other_setlist() {
+            self.selected_slot = slot;
+            if slot != self.active_slot {
+                self.stash_active_if_dirty();
+                self.clear_pending_slot_sends();
+                self.pending_save_restore = None;
+            }
+            self.active_slot = slot;
+            self.draft_replayed_slot = None;
+            self.pending_jump_scene = None;
+            self.scenes_hydrated_slot = None;
+            if let Some(mut d) = draft {
+                let want_idx = (scene as usize).min(d.scenes.count_clamped().saturating_sub(1));
+                if want_idx != d.scenes.active_clamped() {
+                    if let Some(sc) = d.scenes.scenes.get(want_idx).cloned() {
+                        d.scenes.active = want_idx as u8;
+                        apply_snap_to_saved(&mut d, &sc);
+                    }
+                }
+                self.unsaved_drafts[slot as usize] = Some(d.clone());
+                self.set_from_snapshot(&d);
+            } else {
+                self.set_from_snapshot(&base);
+            }
+            self.baseline = Some(base);
+            let want = scene.min(self.scene_count().saturating_sub(1) as u8);
+            self.select_scene_action(want);
+            return;
+        }
+        if !loaded_hw && !self.push_preset_to_hw(slot, true) {
+            return;
+        }
+        let target_count = draft
+            .as_ref()
+            .unwrap_or(&base)
+            .scenes
+            .count_clamped();
+        let want_idx = (scene as usize).min(target_count.saturating_sub(1));
+        let has_jump = self.has_scenes_slot_jump_fw();
+        let has_sc = self.has_scenes_fw();
+        let has_ext_ctrl = self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::EXT_CTRL_FW);
+        let has_pedal_fs = self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::PEDAL_FS_FW);
+        if let Some(dev) = self.device.as_mut() {
+            let res = if has_jump {
+                dev.select_slot_scene(slot, want_idx as u8)
+            } else {
+                dev.select_slot(slot).and_then(|()| {
+                    if has_sc {
+                        dev.select_scene(want_idx as u8)
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            if let Err(e) = res {
+                self.error = Some(format!("MIDI error: {e}"));
+                return;
+            }
+            let _ = dev.request_fx_state();
+            let _ = dev.ping();
+            let _ = dev.request_slot_state(slot);
+            if has_ext_ctrl {
+                let _ = dev.get_ext_ctrl(Some(slot));
+            }
+            if has_pedal_fs {
+                let _ = dev.get_pedal_fs(Some(slot));
+            }
+            if has_sc {
+                let _ = dev.get_scenes_meta(Some(slot));
+            }
+        }
+        self.selected_slot = slot;
+        if slot != self.active_slot {
+            self.stash_active_if_dirty();
+            self.clear_pending_slot_sends();
+            self.pending_save_restore = None;
+        }
+        if let Some(mut d) = draft {
+            if want_idx != d.scenes.active_clamped() {
+                if let Some(sc) = d.scenes.scenes.get(want_idx).cloned() {
+                    d.scenes.active = want_idx as u8;
+                    apply_snap_to_saved(&mut d, &sc);
+                }
+            }
+            self.unsaved_drafts[slot as usize] = Some(d.clone());
+            self.set_from_snapshot(&d);
+        } else {
+            self.set_from_snapshot(&base);
+            if want_idx != self.scenes.active_clamped() {
+                if let Some(sc) = self.scenes.scenes.get(want_idx).cloned() {
+                    self.scenes.active = want_idx as u8;
+                    self.apply_scene_snap_to_live(&sc);
+                }
+            }
+        }
+        self.active_slot = slot;
+        self.baseline = None;
+        self.draft_replayed_slot = None;
+        self.scenes_hydrated_slot = None;
+        self.pending_jump_scene = Some((slot, want_idx as u8));
+        if !has_sc && self.device.is_some() {
+            let snap = self.live_snapshot();
+            self.send_snapshot_live_diff(&snap, None);
+        }
+        self.arm_readback_suppression(500);
+        self.arm_cpu_warn_suppress(1500);
+        self.error = None;
+    }
+
+    /// Sets `slot`'s saved Startup Scene to `scene` without switching away from the playing preset/scene.
+    pub(super) fn set_startup_scene_action(&mut self, slot: u8, scene: u8) {
+        let slot = self.clamp_slot(slot);
+        if let Err(why) = self.can_set_startup_scene(slot) {
+            self.status = Some(why.into());
+            return;
+        }
+        let idx = slot as usize;
+        let Some(p_ref) = self.presets().get(idx) else {
+            return;
+        };
+        let mut norm = normalized_preset_scenes(p_ref);
+        let cnt = norm.count_clamped();
+        let target = scene as usize;
+        if target >= cnt || target == norm.active_clamped() {
+            return;
+        }
+        norm.active = target as u8;
+        let target_snap = norm.scenes[target].clone();
+        let sc_label = norm.display_name(target);
+        if let Some(p) = self.presets_mut().get_mut(idx) {
+            p.scenes = norm.clone();
+            apply_snap_to_preset(p, &target_snap);
+        }
+        if let Some(stored) = self.pedal_stored.get_mut(idx).and_then(Option::as_mut) {
+            stored.scenes = norm.clone();
+            apply_snap_to_saved(stored, &target_snap);
+        }
+        if let Some(b) = self.baseline.as_mut().filter(|b| b.slot == slot) {
+            b.scenes = norm;
+            apply_snap_to_saved(b, &target_snap);
+        }
+        self.save_bank();
+        if !self.is_browsing_other_setlist() && self.has_scenes_slot_jump_fw() {
+            if let Some(dev) = self.device.as_mut() {
+                let _ = dev.set_startup_scene(slot, target as u8);
+                let _ = dev.flush_persist();
+            }
+            self.arm_readback_suppression(350);
+            self.v16_save_suppress_until = Some((
+                slot,
+                std::time::Instant::now() + std::time::Duration::from_millis(500),
+            ));
+        }
+        self.status = Some(format!(
+            "Slot {:02} startup scene set to Scene {} ({sc_label})",
+            slot + 1,
+            target + 1
+        ));
+    }
+
     /// Adds a new scene duplicating `copy_from` (defaults to the active scene) and activates it.
     pub(super) fn add_scene_action(&mut self, copy_from: Option<u8>) {
         let mut bank = self.normalized_live_scenes();
@@ -412,6 +637,7 @@ impl TonexManager {
         bank.count = (cnt + 1) as u8;
         bank.active = cnt as u8;
         self.scenes = bank;
+        self.scenes_hydrated_slot = Some(self.active_slot);
         if src != act {
             self.apply_scene_snap_to_live(&copy);
         }
@@ -452,6 +678,7 @@ impl TonexManager {
         };
         let next_snap = bank.scenes[bank.active as usize].clone();
         self.scenes = bank;
+        self.scenes_hydrated_slot = Some(self.active_slot);
         if need_apply {
             self.apply_scene_snap_to_live(&next_snap);
         }
@@ -540,7 +767,18 @@ impl TonexManager {
                 }
             }
             if write_live {
-                apply_meta(&mut self.scenes, &live_fb);
+                let already_hydrated = self.scenes_hydrated_slot == Some(slot);
+                let live_act = if let Some((_, sc)) = self.pending_jump_scene.filter(|&(js, _)| js == slot) {
+                    (sc as usize).min(cnt - 1)
+                } else if already_hydrated {
+                    self.scenes.active_clamped().min(cnt - 1)
+                } else {
+                    act
+                };
+                let live_fb_sel = self.capture_live_scene_snap(&names[live_act]);
+                apply_meta(&mut self.scenes, &live_fb_sel);
+                self.scenes.active = live_act as u8;
+                self.scenes_hydrated_slot = Some(slot);
                 if let Some(b) = self.baseline.as_mut().filter(|b| b.slot == slot) {
                     apply_meta(&mut b.scenes, &live_fb);
                 }
@@ -549,6 +787,7 @@ impl TonexManager {
             want_parts = true;
             let live_fb = self.capture_live_scene_snap(&names[act]);
             apply_meta(&mut self.scenes, &live_fb);
+            self.scenes_hydrated_slot = Some(active_slot);
         }
 
         // Hydrate full 272B snapshots only when the reply can actually be applied.
@@ -566,6 +805,13 @@ impl TonexManager {
     pub(super) fn on_scene_selected(&mut self, active: u8, count: u8) {
         let cnt = (count as usize).clamp(1, SCENE_MAX_COUNT);
         let act = (active as usize).min(cnt - 1);
+        let entering = self.baseline.as_ref().is_none_or(|b| b.slot != self.active_slot);
+        if entering {
+            self.scenes.count = cnt as u8;
+            self.scenes.active = act as u8;
+            self.pending_jump_scene = Some((self.active_slot, act as u8));
+            return;
+        }
         let mut bank = self.normalized_live_scenes();
         let prev = bank.active_clamped();
         bank.count = cnt as u8;
@@ -577,6 +823,10 @@ impl TonexManager {
         }
         let next_snap = bank.scenes[act].clone();
         self.scenes = bank;
+        self.scenes_hydrated_slot = Some(self.active_slot);
+        if self.pending_jump_scene.is_some_and(|(js, _)| js == self.active_slot) {
+            self.pending_jump_scene = Some((self.active_slot, act as u8));
+        }
         if act != prev {
             self.apply_scene_snap_to_live(&next_snap);
         }
@@ -646,14 +896,24 @@ impl TonexManager {
                 }
             }
             if write_live {
+                let already_hydrated = self.scenes_hydrated_slot == Some(slot);
+                let live_act = if let Some((_, sc)) = self.pending_jump_scene.filter(|&(js, _)| js == slot) {
+                    (sc as usize).min(cnt - 1)
+                } else if already_hydrated {
+                    self.scenes.active_clamped().min(cnt - 1)
+                } else {
+                    act
+                };
                 commit(&mut self.scenes, &snap);
+                self.scenes.active = live_act as u8;
+                self.scenes_hydrated_slot = Some(slot);
                 if let Some(b) = self.baseline.as_mut().filter(|b| b.slot == slot) {
                     commit(&mut b.scenes, &snap);
                     if sidx == act {
                         apply_snap_to_saved(b, &snap);
                     }
                 }
-                if sidx == act {
+                if sidx == live_act {
                     self.apply_scene_snap_to_live(&snap);
                 }
             }
@@ -936,6 +1196,129 @@ mod tests {
         assert_eq!(m.scene_count(), 1);
         assert_eq!(m.active_scene(), 0);
         assert!(!m.is_dirty());
+    }
+
+    #[test]
+    fn direct_slot_scene_jump_and_inactive_startup_scene_preselection() {
+        let mut m = mgr();
+        m.fw_ver = Some(tonex_scenes::SCENES_SLOT_JUMP_FW);
+        // Build a 3-scene preset in Slot 1 (inactive while we play Slot 0).
+        m.apply(TonexIntent::SelectSlot(1));
+        m.apply(TonexIntent::AddScene { copy_from: None });
+        m.apply(TonexIntent::RenameScene { idx: 1, name: "Crunch".into() });
+        m.apply(TonexIntent::SetFxEnable { block: FX_DRIVE, enabled: true });
+        m.apply(TonexIntent::AddScene { copy_from: None });
+        m.apply(TonexIntent::RenameScene { idx: 2, name: "Solo".into() });
+        m.apply(TonexIntent::SetFxEnable { block: FX_DELAY, enabled: true });
+        m.apply(TonexIntent::SaveSlot(1));
+        assert_eq!(m.startup_scene_of(1), 0, "saving while on Scene 3 preserves Startup Scene 1");
+        assert_eq!(m.active_scene(), 2, "saving keeps live playback on Scene 3");
+        assert!(!m.is_dirty());
+
+        // Switch back to Slot 0.
+        m.apply(TonexIntent::SelectSlot(0));
+        assert_eq!(m.active_slot, 0);
+
+        // Pre-set Startup Scene of inactive Slot 1 to Scene 2 ("Crunch") without leaving Slot 0!
+        m.apply(TonexIntent::SetStartupScene { slot: 1, scene: 1 });
+        assert_eq!(m.active_slot, 0, "setting startup scene on inactive slot stays on Slot 0");
+        assert_eq!(m.startup_scene_of(1), 1);
+
+        // Normal SelectSlot(1) now lands on Scene 2 ("Crunch")!
+        m.apply(TonexIntent::SelectSlot(1));
+        assert_eq!(m.active_slot, 1);
+        assert_eq!(m.active_scene(), 1);
+        assert_eq!(m.scene_display_name(1), "Crunch");
+
+        // Switch back to Slot 0, then 1-press direct jump to Slot 1 Scene 3 ("Solo") via MIDI action!
+        m.apply(TonexIntent::SelectSlot(0));
+        m.apply_midi_action(pod_midi::router::TonexAction::SelectSlotScene { slot: 1, scene: 2 });
+        assert_eq!(m.active_slot, 1);
+        assert_eq!(m.active_scene(), 2);
+        assert!(m.fx[FX_DELAY].enabled);
+        assert_eq!(m.startup_scene_of(1), 1, "direct jump does not alter configured Startup Scene");
+        assert!(
+            pod_midi::tonex::target_is_on(
+                &pod_midi::map::Target::TonexSlotScene { slot: 1, scene: 2 },
+                &m.led_state()
+            ) == Some(true)
+        );
+        assert!(
+            pod_midi::tonex::target_is_on(
+                &pod_midi::map::Target::TonexSlotScene { slot: 1, scene: 1 },
+                &m.led_state()
+            ) == Some(false)
+        );
+    }
+
+    #[test]
+    fn round1_review_regressions_startup_meta_hw_jump_dirty_guard_and_clamping() {
+        let mut m = mgr();
+        m.fw_ver = Some(tonex_scenes::SCENES_SLOT_JUMP_FW);
+
+        // Build a 3-scene preset in Slot 0 and save it.
+        m.apply(TonexIntent::AddScene { copy_from: None });
+        m.apply(TonexIntent::RenameScene { idx: 1, name: "Crunch".into() });
+        m.apply(TonexIntent::SetFxEnable { block: FX_DRIVE, enabled: true });
+        m.apply(TonexIntent::AddScene { copy_from: None });
+        m.apply(TonexIntent::RenameScene { idx: 2, name: "Solo".into() });
+        m.apply(TonexIntent::SetFxEnable { block: FX_DELAY, enabled: true });
+        m.apply(TonexIntent::SaveSlot(0));
+        assert_eq!(m.active_scene(), 2);
+        assert_eq!(m.startup_scene_of(0), 0);
+        assert!(!m.is_dirty());
+
+        // Finding #2: Slot-targeted V16ScenesMeta(Some(0), active=0) arriving while already
+        // hydrated and playing Scene 2 must NOT yank the live scene back to Startup Scene 0!
+        m.apply_v16_event(TonexEvent::V16ScenesMeta {
+            target: Some(0),
+            count: 3,
+            active: 0,
+            names: [String::new(), "Crunch".into(), "Solo".into(), String::new()],
+        });
+        assert_eq!(m.active_scene(), 2, "slot-targeted startup meta must not yank active live scene");
+        assert!(m.fx[FX_DELAY].enabled, "live Scene 2 FX must stay intact");
+
+        // Finding #6: Changing Startup Scene while preset is dirty must be blocked!
+        m.apply(TonexIntent::SetFxEnable { block: FX_DRIVE, enabled: false });
+        assert!(m.is_dirty());
+        assert!(m.can_set_startup_scene(0).is_err());
+        m.apply(TonexIntent::SetStartupScene { slot: 0, scene: 1 });
+        assert_eq!(m.startup_scene_of(0), 0, "dirty slot must reject startup scene change");
+        m.apply(TonexIntent::RevertSlot(0));
+        assert!(!m.is_dirty());
+        assert!(m.can_set_startup_scene(0).is_ok());
+
+        // Finding #7: Out-of-range scene index clamps to count - 1 (Scene 2), not no-op or Scene 0!
+        m.apply(TonexIntent::SelectScene(0));
+        assert_eq!(m.active_scene(), 0);
+        m.apply(TonexIntent::SelectSlotScene { slot: 0, scene: 3 });
+        assert_eq!(m.active_scene(), 2, "out-of-range same-slot jump must clamp to count - 1");
+
+        // Finding #1: Entering a new slot via hardware (SlotSelected -> suppress armed ->
+        // V16SceneSelected while baseline is None) must capture pending_jump_scene cleanly!
+        m.active_slot = 1;
+        m.baseline = None;
+        m.pending_jump_scene = None;
+        m.scenes_hydrated_slot = None;
+        m.arm_readback_suppression(500);
+        m.apply_v16_event(TonexEvent::V16SceneSelected { active: 2, count: 3 });
+        assert_eq!(m.pending_jump_scene, Some((1, 2)));
+        assert_eq!(m.active_scene(), 2);
+
+        // Finding #5 (offline draft jump): jumping into a slot with an unsaved draft lands on
+        // the requested scene and updates the stashed draft's active scene.
+        m.fw_ver = None;
+        m.apply(TonexIntent::SelectSlot(0));
+        m.apply(TonexIntent::SelectScene(0));
+        m.apply(TonexIntent::SetFxEnable { block: FX_DRIVE, enabled: true });
+        assert!(m.is_dirty());
+        m.apply(TonexIntent::SelectSlot(1));
+        assert!(m.unsaved_drafts[0].is_some());
+        m.apply(TonexIntent::SelectSlotScene { slot: 0, scene: 2 });
+        assert_eq!(m.active_slot, 0);
+        assert_eq!(m.active_scene(), 2);
+        assert_eq!(m.unsaved_drafts[0].as_ref().map(|d| d.scenes.active), Some(2));
     }
 }
 

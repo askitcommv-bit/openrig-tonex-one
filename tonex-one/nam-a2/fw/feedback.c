@@ -4,6 +4,10 @@
 #include "tuner.h"
 #include "freeze.h"
 #include "dsp_math.h"
+#ifdef __arm__
+COLD_TEXT __attribute__((flatten)) static float fb_exp2(float x) { return fast_exp2(x); }
+#define fast_exp2 fb_exp2
+#endif
 #include <stddef.h>
 
 extern void *memset(void *dst, int c, size_t n);

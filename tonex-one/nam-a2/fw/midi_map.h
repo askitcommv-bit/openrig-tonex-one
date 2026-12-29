@@ -57,7 +57,8 @@ enum {
     MM_ACT_TOGGLE_OUT_PHASE = 29, /* v1.4.37: flip OUTPUT block 180 deg phase invert on/off */
     MM_ACT_SELECT_SCENE     = 30, /* v1.4.40: arg0 = scene 0..3 (selects gapless scene in active preset) */
     MM_ACT_NEXT_SCENE       = 31, /* v1.4.40: cycle to next scene in active preset */
-    MM_ACT_PREV_SCENE       = 32  /* v1.4.40: cycle to previous scene in active preset */
+    MM_ACT_PREV_SCENE       = 32, /* v1.4.40: cycle to previous scene in active preset */
+    MM_ACT_SELECT_SLOT_SCENE = 33 /* v1.4.41: arg0 = slot lo7, arg1 bit0 = slot hi1, bits 3..4 = scene 0..3 */
 };
 /* MM_ACT_SET_FX_EXTRA's settings. type_table.h says which types have which, and what 0..127 makes of them. */
 enum {
@@ -230,6 +231,9 @@ enum { MM_PRESS_ANY = 0, MM_PRESS_TAP = 1, MM_PRESS_HOLD = 2 };
 /* MM_ACT_SET_BLOCK_TYPE: the block, above the BY_VALUE and press bits. */
 #define MM_ARG1_BLOCK_SHIFT 3u
 #define MM_ARG1_BLOCK(a1)   ((uint8_t)(((a1) >> MM_ARG1_BLOCK_SHIFT) & 0x0Fu))
+/* MM_ACT_SELECT_SLOT_SCENE: scene 0..3 in bits 3..4 (above slot hi1 bit 0 and press bits 1..2). */
+#define MM_ARG1_SCENE_SHIFT 3u
+#define MM_ARG1_SCENE(a1)   ((uint8_t)(((a1) >> MM_ARG1_SCENE_SHIFT) & 0x03u))
 #define MIDI_HOLD_TICKS 60u /* 10 ms UI ticks: 0.6 s */
 #define MIDI_PRESS_MAX  4u  /* buttons timed at once */
 
@@ -270,7 +274,7 @@ static inline uint8_t midi_map_press_mode(const midi_map_entry_t *e) {
         || e->action == MM_ACT_FREEZE_TRIGGER) {
         return MM_PRESS_ANY;
     }
-    if (e->action != MM_ACT_SELECT_SLOT && (e->arg1 & MM_ARG1_BY_VALUE)) return MM_PRESS_ANY;
+    if (e->action != MM_ACT_SELECT_SLOT && e->action != MM_ACT_SELECT_SLOT_SCENE && (e->arg1 & MM_ARG1_BY_VALUE)) return MM_PRESS_ANY;
     uint8_t p = (uint8_t)((e->arg1 & MM_ARG1_PRESS_MASK) >> MM_ARG1_PRESS_SHIFT);
     return p <= MM_PRESS_HOLD ? p : MM_PRESS_ANY;
 }
@@ -350,6 +354,8 @@ static inline void midi_map_tick(const midi_map_entry_t *map, uint8_t count, mid
 static inline int midi_map_same_function(const midi_map_entry_t *a, const midi_map_entry_t *b) {
     if (a->action != b->action || a->arg0 != b->arg0) return 0;
     if (midi_map_is_continuous(a->action)) return a->arg1 == b->arg1;
+    if (a->action == MM_ACT_SELECT_SLOT) return (a->arg1 & 0x01u) == (b->arg1 & 0x01u);
+    if (a->action == MM_ACT_SELECT_SLOT_SCENE) return (a->arg1 & 0x19u) == (b->arg1 & 0x19u);
     return a->action != MM_ACT_SET_BLOCK_TYPE || MM_ARG1_BLOCK(a->arg1) == MM_ARG1_BLOCK(b->arg1);
 }
 

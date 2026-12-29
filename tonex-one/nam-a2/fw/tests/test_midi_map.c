@@ -550,6 +550,22 @@ static void slot_150_midi_select_and_bank_select(void) {
     midi_map_entry_t hold_hi = { MM_TYPE_CC, 0u, 12u, MM_ACT_SELECT_SLOT, 21u, (uint8_t)((MM_PRESS_HOLD << MM_ARG1_PRESS_SHIFT) | 1u) };
     CHECK(midi_map_slot_arg(&hold_hi) == 149u, "slot arg decodes 149");
     CHECK(midi_map_press_mode(&hold_hi) == MM_PRESS_HOLD, "hold mode preserved for slot 149");
+
+    /* Direct Preset + Scene (v1.4.41): slot 0..149 + scene 0..3 + tap/hold preserved */
+    midi_map_entry_t ss_a = { MM_TYPE_NOTE, 0u, 36u, MM_ACT_SELECT_SLOT_SCENE, 21u,
+                              (uint8_t)(1u | (MM_PRESS_TAP << MM_ARG1_PRESS_SHIFT) | (2u << MM_ARG1_SCENE_SHIFT)) };
+    midi_map_entry_t ss_b = { MM_TYPE_NOTE, 0u, 36u, MM_ACT_SELECT_SLOT_SCENE, 21u,
+                              (uint8_t)(1u | (MM_PRESS_HOLD << MM_ARG1_PRESS_SHIFT) | (3u << MM_ARG1_SCENE_SHIFT)) };
+    midi_map_entry_t ss_c = { MM_TYPE_NOTE, 0u, 36u, MM_ACT_SELECT_SLOT_SCENE, 21u,
+                              (uint8_t)(0u | (2u << MM_ARG1_SCENE_SHIFT)) };
+    CHECK(midi_map_slot_arg(&ss_a) == 149u && MM_ARG1_SCENE(ss_a.arg1) == 2u, "slot+scene decodes 149 scene 2");
+    CHECK(midi_map_press_mode(&ss_a) == MM_PRESS_TAP, "slot+scene preserves tap with slot>=128");
+    CHECK(midi_map_press_mode(&ss_b) == MM_PRESS_HOLD, "slot+scene preserves hold with slot>=128");
+    CHECK(!midi_map_same_function(&ss_a, &ss_b), "same slot different scene are distinct functions");
+    CHECK(!midi_map_same_function(&ss_a, &ss_c), "slot 149 vs slot 21 same scene are distinct functions");
+    midi_map_entry_t ss_a2 = ss_a;
+    ss_a2.arg1 = (uint8_t)(1u | (2u << MM_ARG1_SCENE_SHIFT));
+    CHECK(midi_map_same_function(&ss_a, &ss_a2), "same slot+scene with different press mode is same function");
 }
 
 static void log_skip_select(const midi_map_entry_t *e, uint8_t val, int pressed, uint8_t origin, void *ctx) {

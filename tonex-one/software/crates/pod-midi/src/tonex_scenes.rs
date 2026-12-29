@@ -18,6 +18,9 @@ const TEMPO_DIV_COUNT: usize = 7;
 
 /// First firmware supporting per-preset gapless Scenes (`0x6B 0x0E` / `PROTO_FEAT_SCENES`).
 pub const SCENES_FW: (u8, u8, u8) = (1, 4, 40);
+/// First firmware supporting atomic `SELECT_SLOT_SCENE` (op 7), `SET_STARTUP_SCENE` (op 8),
+/// and onboard MIDI `MM_ACT_SELECT_SLOT_SCENE` (action 33).
+pub const SCENES_SLOT_JUMP_FW: (u8, u8, u8) = (1, 4, 41);
 /// `0x6B` / `0x53` sub-command for Scenes.
 pub const V16_SUB_SCENES: u8 = 0x0E;
 
@@ -43,6 +46,8 @@ pub const SCENE_OP_DELETE: u8 = 3;
 pub const SCENE_OP_RENAME: u8 = 4;
 pub const SCENE_OP_GET_PART: u8 = 5;
 pub const SCENE_OP_SET_PART: u8 = 6;
+pub const SCENE_OP_SELECT_SLOT_SCENE: u8 = 7;
+pub const SCENE_OP_SET_STARTUP_SCENE: u8 = 8;
 
 const HEADER: [u8; 4] = [0xF0, 0x7D, 0x4E, 0x32];
 
@@ -685,6 +690,26 @@ pub fn v16_scene_part_set_msg(
     build_scenes_msg(slot, SCENE_OP_SET_PART, &rest)
 }
 
+/// `0x6B 0x0E 0x07 <slot_lo7> <scene_idx>` (wrapped in `0x6A` for slot >= 127).
+/// Atomically switches to `slot` directly on `scene_idx` (or gaplessly switches scene if already on `slot`).
+pub fn v16_scene_select_slot_msg(slot: u8, scene_idx: u8) -> Vec<u8> {
+    build_scenes_msg(
+        Some(slot),
+        SCENE_OP_SELECT_SLOT_SCENE,
+        &[scene_idx.min((SCENE_MAX_COUNT - 1) as u8)],
+    )
+}
+
+/// `0x6B 0x0E 0x08 <slot_lo7> <scene_idx>` (wrapped in `0x6A` for slot >= 127).
+/// Updates `slot`'s saved Startup Scene without changing live playback or active slot.
+pub fn v16_scene_set_startup_msg(slot: u8, scene_idx: u8) -> Vec<u8> {
+    build_scenes_msg(
+        Some(slot),
+        SCENE_OP_SET_STARTUP_SCENE,
+        &[scene_idx.min((SCENE_MAX_COUNT - 1) as u8)],
+    )
+}
+
 /// Decodes a `SYSEX_V16_REP` (`0x53`) payload starting at `p[0] == V16_SUB_SCENES` (`0x0E`).
 pub fn parse_v16_scenes_reply(p: &[u8]) -> Option<TonexEvent> {
     if p.len() < 3 || p[0] != V16_SUB_SCENES {
@@ -816,6 +841,22 @@ mod tests {
         assert_eq!(
             v16_scene_select_msg(2),
             vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_SCENES, 1, 2, 0xF7]
+        );
+        assert_eq!(
+            v16_scene_select_slot_msg(4, 2),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_SCENES, 7, 4, 2, 0xF7]
+        );
+        assert_eq!(
+            v16_scene_select_slot_msg(149, 3),
+            vec![0xF0, 0x7D, 0x4E, 0x32, 0x6A, 21, 1, SYSEX_V16_CMD, V16_SUB_SCENES, 7, 21, 3, 0xF7]
+        );
+        assert_eq!(
+            v16_scene_set_startup_msg(4, 1),
+            vec![0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_SCENES, 8, 4, 1, 0xF7]
+        );
+        assert_eq!(
+            v16_scene_set_startup_msg(149, 2),
+            vec![0xF0, 0x7D, 0x4E, 0x32, 0x6A, 21, 1, SYSEX_V16_CMD, V16_SUB_SCENES, 8, 21, 2, 0xF7]
         );
 
         // Parse META_GET reply for slot 149 (lo=21, hi=1)
