@@ -255,6 +255,7 @@ typedef struct {
     float         mix_slew;
     float         dry_cut_slew; /* 0.0 = full dry, 1.0 = 100% wet (zero-init BSS safe) */
     float         in_slew;     /* input into the tank, 0..1 */
+    float         trail_out;   /* 10 s trails fadeout: 0.0 = heard, 1.0 = silent (zero-init BSS safe) */
     uint32_t      drain_blocks;
     uint32_t      trails_age;
     uint8_t       clear_req;
@@ -1160,11 +1161,16 @@ static void dly_layout_reset(void) {
     }
 }
 
-static int rev_clear_step(rev_inst_t *R);
+__attribute__((noinline, optimize("Os"))) static void rev_begin_clear(rev_inst_t *R, int need_slow);
+__attribute__((noinline, optimize("Os"))) static int rev_clear_step(rev_inst_t *R);
 
+__attribute__((optimize("Os")))
 int fx_background_step(void) {
     for (int k = 0; k < FX_TIME_INSTANCES; k++) {
-        if (rev_clear_step(&g_rev[k])) return 1;
+        rev_inst_t *R = &g_rev[k];
+        if (R->clear_req && R->drain_blocks == 0u)
+            rev_begin_clear(R, (R->pl.mode != 0u || R->plate_dirty) ? 1 : 0);
+        if (rev_clear_step(R)) return 1;
     }
     return 0;
 }
@@ -3715,14 +3721,15 @@ static inline DSP_ALWAYS_INLINE void dly_line_trails(dly_inst_t *D, const mtap_r
 
         lp_l += lp_c * (tap_l - lp_l);
         lp_r += lp_c * (tap_r - lp_r);
+
+        /* Unity-slope tape/BBD saturation on wet/feedback path only (keeps LPF state unity-gain) */
+        wl = lp_l; wrs = lp_r;
         if (mode == 0u || mode == 3u) {
-            /* Gentle tape/BBD saturation inside feedback loop */
-            lp_l = fast_tanh(lp_l * (1.15f * g_time_lvl_inv)) * (0.90f * g_time_lvl);
-            lp_r = fast_tanh(lp_r * (1.15f * g_time_lvl_inv)) * (0.90f * g_time_lvl);
+            wl  = fast_tanh(wl  * g_time_lvl_inv) * g_time_lvl;
+            wrs = fast_tanh(wrs * g_time_lvl_inv) * g_time_lvl;
         }
 
         /* Optional 12 dB/oct Butterworth Low Cut (HPF) + High Cut (LPF) on wet repeats */
-        wl = lp_l; wrs = lp_r;
         if (dlo.active) {
             wl  = wet_bq_step(&dlo, D->lo_z[0], wl);
             wrs = wet_bq_step(&dlo, D->lo_z[1], wrs);
@@ -3945,7 +3952,14 @@ void fx_reverb_set_ext_p(int inst, uint8_t mod_cc, uint8_t drip_cc) {
 #define REV_CLR_FAST_CHUNK   4096u
 #define REV_CLR_SLOW_CHUNK   2048u
 
+__attribute__((noinline, optimize("Os")))
 static void rev_begin_clear(rev_inst_t *R, int need_slow) {
+    if (R->clearing) {
+        R->clear_req = 0u;
+        if (need_slow && R->plate_dirty && R->plate_mem && R->clr_slow_off >= REV_PLATE_SLOW_BYTES)
+            R->clr_slow_off = 0u;
+        return;
+    }
     rev_tank_t *t = R->t;
     float *pm = R->plate_mem;
     float dry_cut = R->dry_cut_slew;
@@ -3975,6 +3989,7 @@ static void rev_begin_clear(rev_inst_t *R, int need_slow) {
 #endif
 }
 
+__attribute__((noinline, optimize("Os")))
 static int rev_clear_step(rev_inst_t *R) {
     if (!R->clearing) return 0;
     if (R->clr_fast_off < REV_TANK_BYTES && R->t) {
@@ -4026,9 +4041,13 @@ static void rev_finish(rev_inst_t *R, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_M
     const eq_biquad_t rhi = R->hi;
     float wet_pk = 0.0f;
     float dc = R->dry_cut_slew;
-    float wl = 0.0f, wr = 0.0f;
+    float to = R->trail_out;
+    const int fading = (!input_en && R->trails_age >= 9800u * DSP_BLK_PER_MS);
+    const float to_tgt  = fading ? 1.0f : 0.0f;
+    const float to_step = fading ? (1.0f / (200.0f * 48.0f)) : (1.0f / (6.0f * 48.0f));
+    float hyl = 0.0f, hyr = 0.0f;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        wl = wbl[i]; wr = wbr[i];
+        float wl = wbl[i], wr = wbr[i];
         if (rlo.active) {
             wl = wet_bq_step(&rlo, R->lo_z[0], wl);
             wr = wet_bq_step(&rlo, R->lo_z[1], wr);
@@ -4037,18 +4056,35 @@ static void rev_finish(rev_inst_t *R, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_M
             wl = wet_bq_step(&rhi, R->hi_z[0], wl);
             wr = wet_bq_step(&rhi, R->hi_z[1], wr);
         }
+        hyl = wl; hyr = wr;
         float al = f_abs(wl), ar = f_abs(wr);
         if (al > wet_pk) wet_pk = al;
         if (ar > wet_pk) wet_pk = ar;
-        /* Smooth exponential dry cut matching mix_slew: no Mix > 50% staircase, exact 0/1 snap. */
-        dc += 0.008f * (dry_cut_tgt - dc);
-        if (f_abs(dry_cut_tgt - dc) < 1e-5f) dc = dry_cut_tgt;
+        if (to != to_tgt) {
+            if (to < to_tgt) { to += to_step; if (to > to_tgt) to = to_tgt; }
+            else             { to -= to_step; if (to < to_tgt) to = to_tgt; }
+        }
+        if (to > 0.0f) {
+            const float tf = sw_fade_shape(1.0f - to);
+            wl *= tf;
+            wr *= tf;
+        }
+        /* Smooth exponential dry cut when active (Mix > 50% knob turns), and exact 5 ms
+         * FX_ONOFF_STEP ramp down on !input_en so dry_g reaches exact 1.0 by sample 239
+         * in lockstep with spill_play's handoff to spillover_finish_tails() (#195). */
+        if (input_en) {
+            dc += 0.008f * (dry_cut_tgt - dc);
+            if (f_abs(dry_cut_tgt - dc) < 1e-5f) dc = dry_cut_tgt;
+        } else {
+            dc = fx_onoff_step(dc, 0.0f);
+        }
         float dry_g = 1.0f - sw_fade_shape(dc);
         l[i] = l[i] * dry_g + wl;
         r[i] = r[i] * dry_g + wr;
     }
     R->dry_cut_slew = dc;
-    R->hi_y[0] = wl; R->hi_y[1] = wr;
+    R->trail_out = to;
+    R->hi_y[0] = hyl; R->hi_y[1] = hyr;
 
     if (input_en) {
         R->trails_age = 0u;
@@ -4056,9 +4092,15 @@ static void rev_finish(rev_inst_t *R, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_M
         else if (R->drain_blocks > 0u)        R->drain_blocks--;
     } else {
         R->trails_age++;
-        if (R->trails_age > 10000u * DSP_BLK_PER_MS)    R->drain_blocks = 0u;
-        else if (wet_pk > 0.0003f * g_time_lvl) R->drain_blocks = 150u * DSP_BLK_PER_MS;
-        else if (R->drain_blocks > 0u) R->drain_blocks--;
+        if (R->trails_age >= 10000u * DSP_BLK_PER_MS) {
+            R->drain_blocks = 0u;
+            R->clear_req = 1u;
+        } else if (wet_pk > 0.0003f * g_time_lvl) {
+            R->drain_blocks = 150u * DSP_BLK_PER_MS;
+        } else if (R->drain_blocks > 0u) {
+            R->drain_blocks--;
+            if (R->drain_blocks == 0u && to > 0.0f) R->clear_req = 1u;
+        }
     }
 }
 
@@ -4100,7 +4142,7 @@ EXT_ITCM static void rev_plate_block(rev_inst_t *R, float l[DSP_MAX_BLOCK_SIZE],
     rev_finish(R, l, r, wl, wr, in_pk, input_en, dry_cut_tgt);
 }
 
-static inline __attribute__((always_inline)) void rev_clear_dry_step(rev_inst_t *R,
+__attribute__((noinline, optimize("Os"))) static void rev_clear_dry_step(rev_inst_t *R,
                                                                        float l[DSP_MAX_BLOCK_SIZE],
                                                                        float r[DSP_MAX_BLOCK_SIZE],
                                                                        const fx_run_t *b,
@@ -4111,8 +4153,12 @@ static inline __attribute__((always_inline)) void rev_clear_dry_step(rev_inst_t 
     float dc = R->dry_cut_slew;
     if (dc <= 0.0f && dry_cut_tgt <= 0.0f) return;
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-        dc += 0.008f * (dry_cut_tgt - dc);
-        if (f_abs(dry_cut_tgt - dc) < 1e-5f) dc = dry_cut_tgt;
+        if (input_en) {
+            dc += 0.008f * (dry_cut_tgt - dc);
+            if (f_abs(dry_cut_tgt - dc) < 1e-5f) dc = dry_cut_tgt;
+        } else {
+            dc = fx_onoff_step(dc, 0.0f);
+        }
         float dry_g = 1.0f - sw_fade_shape(dc);
         l[i] *= dry_g;
         r[i] *= dry_g;
@@ -4123,7 +4169,7 @@ static inline __attribute__((always_inline)) void rev_clear_dry_step(rev_inst_t 
 __attribute__((section(".itcm"), optimize("Os")))
 void fx_process_reverb_trails(int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int input_en) {
     rev_inst_t *R = &g_rev[inst & (FX_TIME_INSTANCES - 1)];
-    if (R->clear_req) rev_begin_clear(R, (R->pl.mode != 0u) ? 1 : 0);
+    if (R->clear_req) rev_begin_clear(R, (R->pl.mode != 0u || R->plate_dirty) ? 1 : 0);
     if (rev_clear_step(R)) { rev_clear_dry_step(R, l, r, b, input_en); return; }
     if (input_en) {
         const int fresh = R->drain_blocks == 0u && R->in_slew == 0.0f;
@@ -4136,8 +4182,7 @@ void fx_process_reverb_trails(int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP
         if (R->dry_cut_slew <= 0.0f) return;
         float dc = R->dry_cut_slew;
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-            dc += 0.008f * (0.0f - dc);
-            if (dc < 1e-5f) dc = 0.0f;
+            dc = fx_onoff_step(dc, 0.0f);
             float dry_g = 1.0f - sw_fade_shape(dc);
             l[i] *= dry_g;
             r[i] *= dry_g;
@@ -4337,5 +4382,8 @@ COLD_TEXT void fx_on_audio_mode_change(void) {
         g_dly[k].twin.on      = 0u;
         g_rev[k].drain_blocks = 0u;
         g_rev[k].trails_age   = 0u;
+        if (g_rev[k].clear_req || g_rev[k].clearing || g_rev[k].trail_out > 0.0f)
+            g_rev[k].clear_req = 1u;
+        g_rev[k].trail_out    = 0.0f;
     }
 }

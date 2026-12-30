@@ -2,6 +2,17 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.4-rc.1] - 2026-12-30
+
+Test build with bundled firmware **v1.4.42** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Fixed
+- **Split A/B spillover pop & cross-output bleed at <100% Path Level (`#195`):** Delay and Reverb spillover tails now capture and preserve their split lane's stereo merge gain, pan, 180 deg phase invert, envelope blend, and block output volume (`fw/spillover.h`, `fw/dsp.c`) and render orphaned tails onto zeroed temporary buffers in `spillover_finish_tails()`. Also aligned Reverb `!input_en` dry-cut release (`fw/fx.c`) to the exact 5 ms `FX_ONOFF_STEP` handoff window so Mix > 50% / Kill Dry reverbs toggle off with zero step discontinuity across Serial and Split A/B rigs.
+- **Zero-overshoot brickwall C1 soft-knee output limiter (`PR #196` by `@AgenticElemental`):** Replaced the 1-pole output limiter attack in `fw/dsp.c` with `fw/out_lim.h` (strictly linear below `0.85 * ceil`, C1 soft knee, instant sample-0 attack, 4 ms peak hold reloaded within 0.2% of active gain to prevent >=125 Hz sawtooth pumping, exact unity release snap, and `bad_float` reset).
+- **Reverb 10 s trails smooth fadeout & clean tank clearing (`PR #196` by `@AgenticElemental`):** Added a 200 ms smoothstep fadeout (`9800..10000 ms`) with unfaded peak tracking, exact 10 s cap `clear_req` + cooperative background clear promotion (`fx_background_step()`), and preservation of active reverb tanks across 12 <-> 48 sample audio mode switches in both firmware and `openrig-fx`.
+- **Tape & BBD Analog Delay LPF-state saturation fix (`PR #196` by `@AgenticElemental`):** Moved Tape (`mode 0`) and BBD Analog (`mode 3`) saturation off the 48 kHz 1-pole LPF state onto the wet/feedback path in firmware and `openrig-fx`, eliminating the +5.7 dB dark-BBD low-frequency boost and keeping max 96% feedback clean.
+- **Smooth Pade `[3/2]` `fast_tanh` / `v16_tanh` clamp (`PR #196` by `@AgenticElemental`):** Widened the clamp from `+/-2.5` to `+/-2.98` (exact `+/-1.0f` at the endpoint, strictly inside `[-1, 1]`) and moved `v16_tanh` to `V16_HELPER` (`.coldtext`), reclaiming Cold code headroom across all 3 ARM boards.
+
 ## [v1.6.3] - 2026-12-30
 
 Full release with bundled firmware **v1.4.41** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta BLE + USB).

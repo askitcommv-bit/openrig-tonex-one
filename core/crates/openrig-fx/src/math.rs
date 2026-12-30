@@ -22,13 +22,14 @@ pub fn f_abs(x: f32) -> f32 {
     }
 }
 
-/// Pade tanh, exact at 0 and saturating to ±1 beyond ±2.5.
+/// Pade [3/2] tanh: smooth across all x with exact +/-1.0 at +/-2.98 (zero float32 jump,
+/// near-zero slope 1.1e-5, and strictly within [-1, 1] without 1-ULP overshoot above 2.983).
 #[inline(always)]
 pub fn fast_tanh(x: f32) -> f32 {
-    if x > 2.5 {
+    if x > 2.98 {
         return 1.0;
     }
-    if x < -2.5 {
+    if x < -2.98 {
         return -1.0;
     }
     let x2 = x * x;
@@ -194,5 +195,32 @@ mod tests {
     fn fxs_saturates_like_q15() {
         assert_eq!(fxs_ld(fxs_st(5.0)), half::f16::from_f32(0.999).to_f32());
         assert_eq!(f_to_q15(5.0), (0.999f32 * 32760.0) as i16);
+    }
+
+    #[test]
+    fn fast_tanh_is_smooth_and_bounded_at_clamp() {
+        assert_eq!(fast_tanh(0.0), 0.0);
+        assert_eq!(fast_tanh(2.98), 1.0);
+        assert_eq!(fast_tanh(-2.98), -1.0);
+        assert_eq!(fast_tanh(3.0), 1.0);
+        assert_eq!(fast_tanh(-3.0), -1.0);
+        assert_eq!(fast_tanh(4.0), 1.0);
+        assert_eq!(fast_tanh(-4.0), -1.0);
+        // Strictly within [-1.0, 1.0], no jump at +/-2.5 or +/-2.98, and monotone up to float32 ULP.
+        let mut prev = fast_tanh(-3.5);
+        for k in -3500..=3500 {
+            let x = k as f32 * 0.001;
+            let y = fast_tanh(x);
+            assert!((-1.0..=1.0).contains(&y), "fast_tanh({x}) out of [-1, 1]: {y}");
+            assert!(y + 2e-7 >= prev, "non-monotone at {x}: {y} < {prev}");
+            assert!((y - prev) <= 0.0015, "step jump at {x}: {prev} -> {y}");
+            prev = y;
+        }
+        // Derivative approaches 0 smoothly at +/-2.98 and has no kink at +/-2.5.
+        let slope_25_l = (fast_tanh(2.5) - fast_tanh(2.49)) / 0.01;
+        let slope_25_r = (fast_tanh(2.51) - fast_tanh(2.5)) / 0.01;
+        assert!((slope_25_r - slope_25_l).abs() < 0.002, "kink at 2.5: L={slope_25_l} R={slope_25_r}");
+        let slope_clamp = (fast_tanh(2.98) - fast_tanh(2.97)) / 0.01;
+        assert!(slope_clamp >= 0.0 && slope_clamp < 1e-4, "slope near 2.98 = {slope_clamp}");
     }
 }
