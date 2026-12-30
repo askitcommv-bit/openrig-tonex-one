@@ -627,6 +627,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PROTO_FEAT_OUT_PHASE_INV", tonex_proto::FEATURE_OUT_PHASE_INV),
         ("PROTO_FEAT_PEDAL_FS", tonex_proto::FEATURE_PEDAL_FS),
         ("PROTO_FEAT_SCENES", tonex_proto::FEATURE_SCENES),
+        ("PROTO_FEAT_USB_DI", tonex_proto::FEATURE_USB_DI),
     ];
     let c_feats: BTreeSet<&str> = env
         .keys()

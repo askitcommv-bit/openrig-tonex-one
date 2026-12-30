@@ -170,8 +170,8 @@ F0 7D 4E 32 65 <proto_major> <proto_minor> <role> <fw_major> <fw_minor> <fw_patc
 - `fw_*`: the firmware version, for example `1 3 46`.
 - `installed`: `1` running from flash, `0` loaded into RAM for a test (it won't survive power off).
 - `features` (u14 bit field): bit 0 looper, bit 1 tuner stream, bit 2 meters, bit 3 preset names,
-  bit 4 blocks, bit 5 chain topology (`CHAIN_GET`). Check a bit before using its messages; other
-  bits are reserved and read as 0.
+  bit 4 blocks, bit 5 chain topology (`CHAIN_GET`), bit 12 dry DI on UAC2 capture channel 3
+  (TONEX Pedal). Check a bit before using its messages; other bits are reserved and read as 0.
 
 A controller with a newer `proto_minor` than the pedal's uses only what the pedal's minor version
 supports. A different `proto_major` means incompatible: show "update the pedal / controller" and

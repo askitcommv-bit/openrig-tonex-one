@@ -108,6 +108,10 @@ fn write_sample(out: &mut [u8], val: f32, fmt: SampleFormat) {
 /// - Mono devices (`channels == 1`) are duplicated to `[s, s]`.
 /// - Multi-channel interfaces (`channels >= 2`) read channels 0 & 1 (`[ch0, ch1]`).
 pub fn decode_capture_append(raw: &[u8], frames: usize, fmt: StreamFormat, out: &mut Vec<[f32; 2]>) {
+    decode_capture_mapped(raw, frames, fmt, 1, out);
+}
+
+pub(crate) fn decode_capture_mapped(raw: &[u8], frames: usize, fmt: StreamFormat, right: usize, out: &mut Vec<[f32; 2]>) {
     let ch = fmt.channels as usize;
     if ch == 0 || frames == 0 {
         return;
@@ -120,8 +124,9 @@ pub fn decode_capture_append(raw: &[u8], frames: usize, fmt: StreamFormat, out: 
     for f in 0..max_frames {
         let base = f * stride;
         let l = read_sample(&raw[base..base + bps], fmt.sample_format);
-        let r = if ch >= 2 {
-            read_sample(&raw[base + bps..base + 2 * bps], fmt.sample_format)
+        let r = if right < ch {
+            let offset = base + right * bps;
+            read_sample(&raw[offset..offset + bps], fmt.sample_format)
         } else {
             l
         };

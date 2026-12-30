@@ -30,7 +30,7 @@ typedef struct {
     uint8_t     id;           /* BOARD_ID_* */
     uint8_t     ram_only;     /* 1: never installs to flash, never saves (the app greys those out) */
     const char *usb_product;  /* USB product string: what Windows, macOS and DAWs show */
-    const char *usb_serial;   /* USB serial (UAC1); UAC2 appends "-U2" (usb_dev.c) */
+    const char *usb_serial;   /* USB serial prefix (usb_dev.c adds the chip ID and UAC2 suffix) */
 } board_info_t;
 
 const board_info_t *board_info(void);

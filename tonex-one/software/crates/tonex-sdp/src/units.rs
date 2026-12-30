@@ -2,7 +2,8 @@
 //! port is opened, so it is cheap and safe at start-up, before the window picks its pedal.
 //!
 //! Firmware from v1.3.74-pedal.5 puts the chip's unique ID in its USB serial
-//! (`<board serial>-<16 hex chip ID>[-U2]`, fw `usb_dev.c`), the same ID PING reports (bytes
+//! (`<board serial>-<16 hex chip ID>` with an optional `-U2`/`-U3` suffix, fw `usb_dev.c`),
+//! the same ID PING reports (bytes
 //! 26..41). Older OpenRig firmware, IK's firmware and the ROM loader carry none: such a pedal is
 //! listed with `chip_uid: None` and can't be told apart from another one like it.
 //!

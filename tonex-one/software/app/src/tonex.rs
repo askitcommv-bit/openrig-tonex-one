@@ -4726,6 +4726,11 @@ impl TonexManager {
         self.fw_ver.is_none_or(|v| v >= (1, 4, 0))
     }
 
+    /// The pedal's UAC2 capture carries the dry guitar DI on input 3 (TONEX Pedal).
+    pub fn has_usb_di(&self) -> bool {
+        self.pedal_session.has_feature(pod_midi::tonex_proto::FEATURE_USB_DI)
+    }
+
     /// True when connected to OpenRig firmware v1.4.0+, or to a pedal that hasn't said yet what it
     /// runs (gates hardware SysEx sends/jobs).
     pub fn hw_supports_v16(&self) -> bool {
@@ -6162,12 +6167,17 @@ impl TonexManager {
         }
         self.keep_drafts(false);
         self.pump_auto_push();
-        // Handle 30s auto-stop of DI recording -> switch ToneX One into USB Re-Amp & restore Stereo Wet!
+        // Only the opened audio stream knows whether the host exposes input 3.
         if self.di_looper.take_auto_finished_rec() {
             self.finish_di_record_routing(true);
         }
-        let di_mode = self.di_looper.snapshot().mode;
-        if di_mode != crate::di_looper::LooperMode::Idle {
+        let di = self.di_looper.snapshot();
+        if matches!(di.mode, crate::di_looper::LooperMode::Armed | crate::di_looper::LooperMode::Recording) {
+            if let Some(input) = di.input {
+                self.route_di_input(input);
+            }
+        }
+        if di.mode != crate::di_looper::LooperMode::Idle {
             self.ctx.request_repaint_after(Duration::from_millis(33));
         }
 
@@ -6880,6 +6890,7 @@ impl TonexManager {
         self.fw_ver = None;
         self.fw_from_flash = None;
         self.board = None;
+        self.di_looper.set_board(None);
         self.board_build = 0;
         self.board_variant = 0;
         self.chip_uid = None;
@@ -6919,7 +6930,10 @@ impl TonexManager {
         if self.status.as_deref() == Some(connected_status(self.pedal_name()).as_str()) {
             self.status = Some(connected_status(t.board.usb_name()));
         }
-        self.board = Some(t.board);
+        if self.board != Some(t.board) {
+            self.board = Some(t.board);
+            self.di_looper.set_board(self.board);
+        }
         self.last_board = Some(t.board);
         self.board_build = t.board_build;
         self.board_variant = t.board_variant;
@@ -11860,16 +11874,15 @@ impl TonexManager {
                     let has_audio = self.di_looper.stop_record_and_play();
                     self.finish_di_record_routing(has_audio);
                 } else {
-                    // Remember previous route_mode (except internal Test Riff -> restore to Stereo Wet)
-                    self.di_pre_rec_route = Some(self.route_mode);
+                    let was_test_riff = self.test_riff;
                     self.set_test_riff(false);
-                    // Turn off USB Re-Amp during recording so we record live 1/4" guitar cleanly,
-                    // and switch ToneX One to L=Wet / R=Dry so Right USB channel carries pure dry DI!
+                    if was_test_riff {
+                        self.push_route_live();
+                    }
+                    // Capture the live guitar, never the previous loop.
                     if let Some(dev) = self.device.as_mut() {
                         let _ = dev.set_param(CC_USB_REAMP, 0);
                     }
-                    self.route_mode = 1; // L amp / R dry, so the right USB channel carries the dry DI
-                    self.push_route_live();
                     self.di_looper.start_record();
                 }
             }
@@ -11930,10 +11943,8 @@ impl TonexManager {
                 Ok(name) => {
                     self.di_save_name = name.clone();
                     if self.di_looper.start_play() {
-                        {
-                            self.set_test_riff(false);
-                        }
-                        self.set_di_reamp(true);
+                        self.set_test_riff(false);
+                        self.finish_di_record_routing(true);
                     }
                     self.status = Some(format!("Looping DI riff \"{name}\" → {pedal}"));
                 }
@@ -13325,10 +13336,28 @@ impl TonexManager {
         }
     }
 
+    fn route_di_input(&mut self, input: crate::di_looper::DiInput) {
+        if input == crate::di_looper::DiInput::SplitRight {
+            if self.di_pre_rec_route.is_none() {
+                self.di_pre_rec_route = Some(self.route_mode);
+                self.route_mode = 1;
+                self.push_route_live();
+            }
+        } else {
+            self.restore_di_route();
+        }
+        self.di_looper.confirm_input(input);
+    }
+
+    fn restore_di_route(&mut self) {
+        if let Some(restore) = self.di_pre_rec_route.take() {
+            self.route_mode = restore;
+            self.push_route_live();
+        }
+    }
+
     fn finish_di_record_routing(&mut self, start_playing: bool) {
-        let restore = self.di_pre_rec_route.take().unwrap_or(0);
-        self.route_mode = restore;
-        self.push_route_live();
+        self.restore_di_route();
         self.set_di_reamp(start_playing);
     }
 
@@ -14060,6 +14089,7 @@ impl TonexManager {
         self.scene_rx_parts.clear();
         self.pending_jump_scene = None;
         self.scenes_hydrated_slot = None;
+        self.restore_di_route();
         self.spectrum_asked = None;
         self.spectrum_of = None;
         self.clear_fw_status();
@@ -14329,10 +14359,7 @@ impl Drop for TonexManager {
                 let _ = dev.set_param(CC_USB_REAMP, 0);
             }
         }
-        if let Some(restore) = self.di_pre_rec_route.take() {
-            self.route_mode = restore;
-            self.push_route_live();
-        }
+        self.restore_di_route();
         // Last: whatever was saved above is on disk before the app is gone.
         self.bank_writer.flush();
     }
@@ -14654,6 +14681,29 @@ mod preset_data_tests {
         t.gain = 64;
         t.color_idx = 0;
         assert_eq!(infer_pedal_setlist_from_bank(&setlists, &t, &[]), None);
+    }
+
+    #[test]
+    fn di_input_routing_only_overrides_a_stereo_capture() {
+        use crate::di_looper::DiInput;
+        let mut mgr = TonexManager::new(eframe::egui::Context::default());
+        let original = tonex_out::set_own(0, Output::Headphones, true, OutMode::StereoDry);
+        mgr.route_mode = original;
+        mgr.route_di_input(DiInput::DedicatedThird);
+        assert_eq!((mgr.route_mode, mgr.di_pre_rec_route), (original, None));
+        mgr.finish_di_record_routing(false);
+        assert_eq!(mgr.route_mode, original);
+
+        mgr.route_di_input(DiInput::SplitRight);
+        mgr.route_di_input(DiInput::SplitRight);
+        assert_eq!(mgr.out_mode(Output::Usb), OutMode::AmpLeftDryRight);
+        mgr.finish_di_record_routing(true);
+        assert_eq!(mgr.route_mode, original);
+
+        // A re-open can expose input 3 again during the same take.
+        mgr.route_di_input(DiInput::SplitRight);
+        mgr.route_di_input(DiInput::DedicatedThird);
+        assert_eq!((mgr.route_mode, mgr.di_pre_rec_route), (original, None));
     }
 
     #[test]

@@ -569,13 +569,16 @@ static float    g_meter_lim_min_g = 1.0f;
 /* Per-preset OUTPUT block 180 deg phase invert crossfade state (v1.4.37: +1.0 <-> -1.0 over 5 ms). */
 static float    g_out_phase_g     = 1.0f;
 
-/* DSP -> USB Audio IN: 24-bit samples (right-justified in int32), 256 stereo frames (5.3 ms; UAC1
+/* DSP -> USB Audio IN: 24-bit samples (right-justified in int32), 256 frames (5.3 ms; UAC1
  * keeps at most 192, UAC2 about 1 ms). Single producer (the DSP) and single consumer (the UAC1
  * poll or the UAC2 interrupt), hence the volatile indices. */
 #define TX_RING_FRAMES 256u
 #define TX_RING_MASK   (TX_RING_FRAMES - 1u)
 static int32_t  g_ring_l[TX_RING_FRAMES] __attribute__((section(".dtcm")));
 static int32_t  g_ring_r[TX_RING_FRAMES] __attribute__((section(".dtcm")));
+#ifdef TONEX_PEDAL_IK129
+static int32_t  g_ring_di[TX_RING_FRAMES] __attribute__((section(".dtcm")));
+#endif
 static volatile uint32_t g_ring_wr = 0;
 static volatile uint32_t g_ring_rd = 0;
 #define TX_FULL_SCALE 8388352.0f /* 2^23 - 256: the same headroom the 16-bit path had (32760) */
@@ -5839,7 +5842,10 @@ static void merge_paths(const split_cfg_t *sp) {
 
 __attribute__((section(".itcm"), noinline, optimize("O2", "fast-math")))
 static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const float dry_mono[DSP_MAX_BLOCK_SIZE],
-                              float *dac_l, float *dac_r, const float *hold_env) {
+                              const float *guitar_di, float *dac_l, float *dac_r, const float *hold_env) {
+#ifndef TONEX_PEDAL_IK129
+    (void)guitar_di;
+#endif
     uint32_t t0 = board_cycles();
     const uint32_t buffered = codec_tx_buffered();
 
@@ -5972,6 +5978,9 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
                     uint32_t idx = g_ring_wr & TX_RING_MASK;
                     g_ring_l[idx] = 0;
                     g_ring_r[idx] = 0;
+#ifdef TONEX_PEDAL_IK129
+                    g_ring_di[idx] = 0;
+#endif
                     g_ring_wr++;
                 }
             }
@@ -6250,6 +6259,13 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
             uint32_t idx = ring_wr & TX_RING_MASK;
             g_ring_l[idx] = s_l;
             g_ring_r[idx] = s_r;
+#ifdef TONEX_PEDAL_IK129
+            /* Capture the physical guitar, not the trimmed/re-amp/test input feeding the rig. */
+            float di = guitar_di ? guitar_di[i] : 0.0f;
+            di = (di > 1.0f) ? 1.0f : (di < -1.0f) ? -1.0f : di;
+            float hg = hold_env ? hold_env[i] : g_out_hold_gain;
+            g_ring_di[idx] = (int32_t)(di * (TX_FULL_SCALE * w5 * hg));
+#endif
             ring_wr++;
             ring_room--;
         }
@@ -6430,7 +6446,7 @@ void dsp_process_hw_block(const float hw_l[DSP_MAX_BLOCK_SIZE], const float hw_r
         g_in_trim_slew = t2;
     }
 
-    process_48_frames(in_blk, in_blk, out_l, out_r, hold_unity ? NULL : hold_env);
+    process_48_frames(in_blk, in_blk, hw_l, out_l, out_r, hold_unity ? NULL : hold_env);
 
     /* In normal mode (usb_reamp == 0), mix Windows Speakers cleanly in TRUE STEREO directly
      * into the 1/4" stereo headphones post-amp using transparent top-5% limiting (0 dB loss below 0.95)! */
@@ -6493,7 +6509,7 @@ void dsp_on_usb_audio_rx(const int16_t *stereo_in, int num_frames) {
             tmp[i] = 0.5f * (g_usb_rx_l[idx] + g_usb_rx_r[idx]);
             g_usb_rx_rd++;
         }
-        if (!g_dsp.test_riff) process_48_frames(tmp, tmp, NULL, NULL, NULL);
+        if (!g_dsp.test_riff) process_48_frames(tmp, tmp, NULL, NULL, NULL, NULL);
     }
 }
 
@@ -6509,7 +6525,7 @@ void dsp_on_usb_audio_tx(int16_t *stereo_out, int num_frames) {
         float test_in[DSP_MAX_BLOCK_SIZE];
         if (cold_code_ready()) ks_generate_48(test_in);
         else memset(test_in, 0, sizeof(test_in));
-        process_48_frames(test_in, test_in, NULL, NULL, NULL);
+        process_48_frames(test_in, test_in, NULL, NULL, NULL, NULL);
     }
 
     uint32_t avail = g_ring_wr - g_ring_rd;
@@ -6542,20 +6558,23 @@ EXT_ITCM static uint32_t usb2_in_fill(void) {
     return g_ring_wr - g_ring_rd;
 }
 
-EXT_ITCM static void usb2_in_take(int32_t *lr, int frames) {
+EXT_ITCM __attribute__((optimize("Os"))) static void usb2_in_take(int32_t *samples, int frames) {
     uint32_t rd = g_ring_rd;
     uint32_t avail = g_ring_wr - rd;
     for (int i = 0; i < frames; i++) {
         if (avail > 0u) {
             uint32_t idx = rd & TX_RING_MASK;
-            lr[i * 2]     = (int32_t)((uint32_t)g_ring_l[idx] << 8);
-            lr[i * 2 + 1] = (int32_t)((uint32_t)g_ring_r[idx] << 8);
+            samples[0] = (int32_t)((uint32_t)g_ring_l[idx] << 8);
+            samples[1] = (int32_t)((uint32_t)g_ring_r[idx] << 8);
+#ifdef TONEX_PEDAL_IK129
+            samples[2] = (int32_t)((uint32_t)g_ring_di[idx] << 8);
+#endif
             rd++;
             avail--;
         } else {
-            lr[i * 2] = 0;
-            lr[i * 2 + 1] = 0;
+            for (uint32_t ch = 0u; ch < USB_UAC2_IN_CHANNELS; ch++) samples[ch] = 0;
         }
+        samples += USB_UAC2_IN_CHANNELS;
     }
     g_ring_rd = rd;
 }
