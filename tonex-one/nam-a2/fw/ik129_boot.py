@@ -189,7 +189,10 @@ def boot_ik129(bin_path: Path, namb_path: Path) -> None:
     if len(img) > OCRAM_IMAGE_MAX:
         raise SystemExit(f"REFUSED: image {len(img)} > OCRAM_IMAGE_MAX {OCRAM_IMAGE_MAX}")
     if len(cold) > COLD_STAGING_MAX:
-        raise SystemExit(f"REFUSED: cold {len(cold)} > COLD_STAGING_MAX {COLD_STAGING_MAX}")
+        # Only the trailing .ext_ocram (the IR Reverb engine) falls outside (build_and_boot.py checks
+        # it); the firmware loads without it (fw/cold.h OCRAM_TEXT).
+        print(f"note: cold {len(cold)} B > staging {COLD_STAGING_MAX} B: the IR Reverb loads only once installed")
+        cold = cold[:COLD_STAGING_MAX]
     if NAMB_ADDR + len(namb) > OCRAM_SAFE_END:
         raise SystemExit(f"REFUSED: a2lite.namb {len(namb)} overflows OCRAM")
 

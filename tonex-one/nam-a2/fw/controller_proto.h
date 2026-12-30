@@ -82,6 +82,7 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_FEAT_OUT_PHASE_INV 0x100u /* v1.4.38 (#191): per-preset 180-deg output phase invert */
 #define PROTO_FEAT_PEDAL_FS      0x200u /* v1.4.39: TONEX Pedal per-preset Stomp Mode FS A/B/C (0x6B 0x0D) */
 #define PROTO_FEAT_SCENES        0x400u /* v1.4.40: per-preset gapless Scenes 1..4 (0x6B 0x0E) */
+#define PROTO_FEAT_IR_REVERB     0x800u /* IR Reverb: impulse upload (0x0F, replies 0x3E), FX_MODEL_IR_REVERB */
 
 /* ERROR codes. */
 #define PROTO_ERR_UNKNOWN 1u /* unknown command */

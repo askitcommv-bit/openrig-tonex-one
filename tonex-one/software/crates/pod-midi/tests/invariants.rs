@@ -8,7 +8,7 @@ use pod_midi::tonex::{
     TonexDynEqBand, TonexDynEqCfg, TonexEqBlockCut, TonexEqCutExt, TonexFxBlock, TonexKnobMap,
     TonexKnobTarget, TonexMtapCfg, TonexMtapTap, TonexMtapUnit, TonexNamCalCfg, TonexNamCalUnit,
     TonexNamOutMode, A2LITE_WEIGHT_COUNT, DELAY_LINE_SAMPLES, DELAY_TWIN, DYNEQ_BANDS,
-    FEEDBACK_HOLD, FXCAT_FEEDBACK, FXCAT_GATE, FXGATE_SOFT, FX_COMP, FX_DELAY, FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER, FX_GATE, FX_MOD, FX_MOD2, FX_MODEL_TWIN_ECHO,
+    FEEDBACK_HOLD, FXCAT_FEEDBACK, FXCAT_GATE, FXEXT_CONV_REVERB, FXGATE_SOFT, FX_COMP, FX_DELAY, FX_DRIVE, FX_DYNEQ, FX_EQ, FX_FILTER, FX_GATE, FX_MOD, FX_MOD2, FX_MODEL_IR_REVERB, FX_MODEL_TWIN_ECHO,
     FX_NUM_BLOCKS,
     MOD2_ROTARY_MODEL, MTAP_LEVEL_MAX, MTAP_ORIGINAL, MTAP_TAPS,
 };
@@ -56,9 +56,10 @@ fn pack_7bit_roundtrip_and_wire_cleanliness() {
     }
 }
 
-/// The Delay's ninth type is one number in every slot; every other number means what it always did.
+/// The Delay's and the Extended category's ninth types are one number each in every slot; every other
+/// number means what it always did.
 #[test]
-fn the_twin_echo_takes_one_free_number_and_moves_no_other() {
+fn the_ninth_types_take_one_free_number_each_and_move_no_other() {
     for blk in 0..FX_NUM_BLOCKS {
         for m in 0..=127u8 {
             let (eff, sub) = (fx_effective_block(blk, m), fx_sub_model(blk, m));
@@ -67,6 +68,10 @@ fn the_twin_echo_takes_one_free_number_and_moves_no_other() {
             } else if m == FX_MODEL_TWIN_ECHO {
                 assert_eq!((eff, sub), (FX_DELAY, DELAY_TWIN), "block {blk}");
                 assert_eq!(fx_encode_model(blk, FX_DELAY, DELAY_TWIN), m, "block {blk}");
+                assert_eq!(type_key(blk, m), m, "block {blk}");
+            } else if m == FX_MODEL_IR_REVERB {
+                assert_eq!((eff, sub), (FX_DYNEQ, FXEXT_CONV_REVERB), "block {blk}");
+                assert_eq!(fx_encode_model(blk, FX_DYNEQ, FXEXT_CONV_REVERB), m, "block {blk}");
                 assert_eq!(type_key(blk, m), m, "block {blk}");
             } else {
                 assert_eq!((eff, sub), (fx_cat_to_block(m >> 3).unwrap_or(blk), m & 7), "block {blk} model {m}");
@@ -79,12 +84,15 @@ fn the_twin_echo_takes_one_free_number_and_moves_no_other() {
     }
     for m in 0..=127u8 {
         let (cat, sub) = fx_type_parts(m);
-        let type_less_gate = cat == FXCAT_GATE && sub > 2 && sub != FXGATE_SOFT;
+        let type_less_gate = cat == FXCAT_GATE && sub > 2 && sub != FXGATE_SOFT && m != FX_MODEL_IR_REVERB;
         assert_eq!(fx_type_byte(cat, sub), if type_less_gate { FXCAT_GATE << 3 } else { m }, "{m}");
     }
     // a Gate's own slot can hold a 3: it plays the Classic Gate, not the Twin Echo that has 11 for its number;
-    // sub 4 (12) is Soft Gate, sub 5 (13) falls back to Classic Gate (8).
-    assert_eq!((type_key(FX_GATE, 3), type_key(FX_GATE, 11), type_key(FX_DRIVE, 12), type_key(FX_DRIVE, 13)), (8, 11, 12, 8));
+    // sub 4 (12) is Soft Gate, 13 is the IR Reverb, and sub 6 (14) falls back to Classic Gate (8).
+    assert_eq!(
+        (type_key(FX_GATE, 3), type_key(FX_GATE, 11), type_key(FX_DRIVE, 12), type_key(FX_DRIVE, 13), type_key(FX_DRIVE, 14)),
+        (8, 11, 12, 13, 8)
+    );
 }
 
 #[test]

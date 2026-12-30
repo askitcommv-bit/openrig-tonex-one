@@ -417,6 +417,7 @@ pub(super) fn default_param_labels_for(eff_blk: usize, sub: u8) -> [&'static str
         (FX_DYNEQ, FXEXT_RESONATOR) => ["Decay", "Root Note", "Damping", "Mix"],
         (FX_DYNEQ, FXEXT_FB_LOOPER) => ["Feedback", "Loop Time", "Filter / Drive", "Mix"],
         (FX_DYNEQ, FXEXT_DOUBLER) => ["Spread", "Doubled Lvl", "Detector", "Unused"],
+        (FX_DYNEQ, pod_midi::tonex::FXEXT_CONV_REVERB) => ["Pre-delay", "Tone", "Level", "Mix"],
         _ => default_param_labels(eff_blk),
     }
 }

@@ -11,7 +11,7 @@ use crate::theme;
 use crate::tonex::{block_category_title, TempoSubdiv, TonexIntent, TonexManager};
 use crate::views::{knob_menu, midi_menu, unsaved};
 use pod_midi::map::Target;
-use crate::views::tonex::{block_meta, block_subtitle, format_fx_param, show_stage_signal_flow};
+use crate::views::tonex::{block_meta, block_subtitle, format_fx_param, model_meta, show_stage_signal_flow};
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
 use openrig_core::ui_prefs::{
     StageCanvasItem, StageSliderStyle, STAGE_CONTENT_SCALE_MAX, STAGE_CONTENT_SCALE_MIN,
@@ -669,7 +669,7 @@ pub fn entries_for_block(ctx: &egui::Context, tonex: &TonexManager, b: usize) ->
     }
     let fb = tonex.fx[b];
     let eff = fx_effective_block(b, fb.model);
-    let (cat, _, col) = block_meta(eff);
+    let (cat, _, col) = model_meta(b, fb.model);
     let cat_title = block_category_title(eff);
     let sub = block_subtitle(tonex, b);
 
@@ -859,13 +859,12 @@ pub fn control_display_title(ctx: &egui::Context, tonex: &TonexManager, id: &Sta
         StageControlId::GlobalCc(k) => k.label().to_owned(),
         StageControlId::Action(a) => a.label().to_owned(),
         StageControlId::FxToggle(b) => {
-            let eff = fx_effective_block(*b, tonex.fx.get(*b).map_or(0, |f| f.model));
-            format!("{} On/Off", block_meta(eff).0)
+            let model = tonex.fx.get(*b).map_or(0, |f| f.model);
+            format!("{} On/Off", model_meta(*b, model).0)
         }
         StageControlId::FxParam { block, pidx } => {
             let model = tonex.fx.get(*block).map_or(0, |f| f.model);
-            let eff = fx_effective_block(*block, model);
-            format!("{} {}", block_meta(eff).0, knob_menu::setting_label(ctx, *block, model, *pidx))
+            format!("{} {}", model_meta(*block, model).0, knob_menu::setting_label(ctx, *block, model, *pidx))
         }
         StageControlId::EqBandParam { band, kind, .. } => format!("EQ B{} {}", band + 1, kind.label()),
         StageControlId::EqCutParam { high, .. } => if *high { "EQ Hi Cut" } else { "EQ Lo Cut" }.to_owned(),
@@ -1197,14 +1196,10 @@ pub fn draw_single_control(
             }
             let fb = tonex.fx[block];
             let eff = fx_effective_block(block, fb.model);
-            let (cat, _, col) = block_meta(eff);
+            let (cat, _, col) = model_meta(block, fb.model);
             let lbl = knob_menu::setting_label(ui.ctx(), block, fb.model, pidx).to_uppercase();
             let val = fb.p[pidx];
-            let def_v = default_fx_blocks()
-                .get(block)
-                .and_then(|b| b.p.get(pidx))
-                .copied()
-                .unwrap_or(64);
+            let def_v = slider_defaults(block, fb.model)[pidx];
             let max = if eff == FX_DELAY && pidx == 0 {
                 tonex.delay_time_limit(block).map_or(127, |(lim, _)| lim)
             } else {
@@ -2191,10 +2186,18 @@ fn show_default_fx(ui: &mut egui::Ui, tonex: &TonexManager, interactive: bool, m
     }
 }
 
+fn slider_defaults(block: usize, model: u8) -> [u8; 4] {
+    if fx_effective_block(block, model) == FX_DYNEQ {
+        pod_midi::tonex::ext_circuit_defaults(pod_midi::tonex::fx_sub_model(block, model))
+    } else {
+        default_fx_blocks()[block].p
+    }
+}
+
 fn fx_settings(ui: &mut egui::Ui, tonex: &TonexManager, block: usize, interactive: bool, m: StageMetrics, out: &mut Vec<Intent>) {
     let fb = tonex.fx[block];
     let eff = fx_effective_block(block, fb.model);
-    let (cat, _, col) = block_meta(eff);
+    let (cat, _, col) = model_meta(block, fb.model);
     egui::Frame::NONE
         .fill(col.gamma_multiply(0.07))
         .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.45)))
@@ -2237,7 +2240,7 @@ fn fx_settings(ui: &mut egui::Ui, tonex: &TonexManager, block: usize, interactiv
             let gap = if m.compact || m.short { 10.0 } else { 20.0 };
             let cols: f32 = if avail >= 380.0 { 4.0 } else { 2.0 };
             let w = ((avail - gap * (cols - 1.0)) / cols).floor().max(72.0).min(avail);
-            let def_b = default_fx_blocks();
+            let def_b = slider_defaults(block, fb.model);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(gap, 8.0);
                 let is_delay = eff == FX_DELAY;
@@ -2253,7 +2256,7 @@ fn fx_settings(ui: &mut egui::Ui, tonex: &TonexManager, block: usize, interactiv
                     } else {
                         127
                     };
-                    let def_v = def_b.get(block).and_then(|b| b.p.get(pidx)).copied().unwrap_or(64);
+                    let def_v = def_b[pidx];
                     let fmt = |v| format_fx_param(tonex, block, pidx, v);
                     let saved_value = unsaved::saved_param(ui.ctx(), block, pidx, value);
                     let (next, resp) = big_slider(
@@ -2747,7 +2750,7 @@ fn fx_chip(
     out: &mut Vec<Intent>,
 ) -> (bool, bool) {
     let fb = tonex.fx[block];
-    let (cat, _, base) = block_meta(fx_effective_block(block, fb.model));
+    let (cat, _, base) = model_meta(block, fb.model);
     let on = fb.enabled;
     let col = if on && tonex.bypass { theme::MUTED } else { base };
     let dense = m.compact || m.short;
@@ -3090,7 +3093,7 @@ fn footswitch_bar(
                 let side = (split(3.0) * 0.9).min((full - 2.0 * gap) * 0.32);
                 let mid = (full - 2.0 * (side + gap)).max(40.0);
                 let block_title = |b: usize| {
-                    let (cat, _, col) = block_meta(fx_effective_block(b, tonex.fx[b].model));
+                    let (cat, _, col) = model_meta(b, tonex.fx[b].model);
                     (format!("{cat}  {}", block_subtitle(tonex, b)), col)
                 };
                 for forward in [false, true] {

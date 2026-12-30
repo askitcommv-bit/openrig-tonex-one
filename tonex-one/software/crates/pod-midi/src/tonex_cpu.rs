@@ -27,6 +27,8 @@ pub const CAB_LONG: f32 = 10.5;
 pub const CAB_AC200: f32 = 12.5;
 /// A Twin Echo: two lines, twice the reads of a Modulated Delay. Measured on the pedal (a 4-Tap: 5.0).
 const TWIN_ECHO: f32 = 6.0;
+/// The IR Reverb's partitioned convolution (both channels, foreground and background stages).
+const IR_REVERB: f32 = 15.0;
 /// Delay, Reverb and Pitch each have memory for two blocks; a third one doesn't run.
 const TIME_INSTANCES: usize = 2;
 
@@ -37,6 +39,9 @@ const AMP_BUILTIN: [f32; 16] = [5.0, 6.0, 4.4, 7.0, 6.0, 7.0, 7.0, 7.0, 9.0, 8.0
 fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
     if (eff_blk, sub) == (FX_DELAY, DELAY_TWIN) {
         return TWIN_ECHO;
+    }
+    if (eff_blk, sub) == (FX_DYNEQ, crate::tonex::FXEXT_CONV_REVERB) {
+        return IR_REVERB;
     }
     let s = (sub & 7) as usize;
     let row: [f32; 8] = match eff_blk {
@@ -235,6 +240,7 @@ mod tests {
         assert_eq!(cost(FX_DYNEQ, FXEXT_RESONATOR), 12.0);
         assert_eq!(cost(FX_DYNEQ, FXEXT_FB_LOOPER), 5.1);
         assert_eq!(cost(FX_DYNEQ, crate::tonex::FXEXT_DOUBLER), 0.5);
+        assert_eq!(cost(FX_DYNEQ, crate::tonex::FXEXT_CONV_REVERB), IR_REVERB);
         assert_eq!(cost(FX_MOD, crate::tonex::FXMOD_MODERN_STEREO), 1.0);
         assert_eq!(cost(FX_MOD, crate::tonex::FXMOD_CLASSIC_STEREO), 0.5);
         assert_eq!(cost(FX_MOD, crate::tonex::FXMOD_STEREO_EXPANDER), 0.5);

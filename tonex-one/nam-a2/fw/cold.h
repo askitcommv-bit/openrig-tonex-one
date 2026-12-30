@@ -35,7 +35,11 @@
  * before the SDRAM output section. long_call: a Thumb BL cannot reach SDRAM
  * from OCRAM. Callers that see this use movw/movt/blx. */
 #if defined(__arm__)
+#if defined(OPTIMIZE_COLD_FOR_SIZE)
+#define COLD_TEXT   __attribute__((section(".coldtext"), noinline, long_call, optimize("Os")))
+#else
 #define COLD_TEXT   __attribute__((section(".coldtext"), noinline, long_call))
+#endif
 #define COLD_RODATA __attribute__((section(".coldrodata")))
 #define COLD_CALL   __attribute__((long_call))
 #else
@@ -73,6 +77,24 @@ extern uint32_t __ext_itcm_lma;
  * so a plain flag rather than a call). */
 extern int g_ext_itcm;
 static inline int ext_itcm_ready(void) { return g_ext_itcm; }
+
+/* Code carried at the end of the cold blob, after .ext_itcm, and copied into OCRAM2 (the boot-only
+ * cold staging area) by sdram_init: the IR Reverb engine (conv_rev.c). Being last, it is the part a
+ * RAM boot may leave out: the host parks only what fits in COLD_STAGING_MAX, and a blob cut short
+ * there loads without it (ext_ocram_ready() stays 0). An installed firmware reads the whole blob from
+ * its 256 KB flash slot. Code marked OCRAM_TEXT runs only once ext_ocram_ready(). */
+#define EXT_OCRAM_MAGIC 0x4D41524Fu /* "ORAM" little-endian, the first word of .ext_ocram */
+#define EXT_OCRAM_END   0x2027C000u /* the preload flag and the ROM stack sit above */
+#if defined(__arm__)
+#define OCRAM_TEXT __attribute__((section(".extocram"), noinline, long_call))
+#else
+#define OCRAM_TEXT COLD_TEXT
+#endif
+extern uint32_t __ext_ocram_start;
+extern uint32_t __ext_ocram_end;
+extern uint32_t __ext_ocram_lma;
+extern int g_ext_ocram;
+static inline int ext_ocram_ready(void) { return g_ext_ocram; }
 
 /* Returns the PC inside the cold window. Proves the fetch came from SDRAM. */
 uint32_t cold_ping_token(void);

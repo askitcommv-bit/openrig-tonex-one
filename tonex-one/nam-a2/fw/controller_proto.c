@@ -16,6 +16,7 @@ COLD_RODATA static const uint8_t k_gate[128] = {
     [0x07] = PRIV(0),  [0x08] = PRIV(0),  [0x09] = PRIV(0),  [0x0A] = PRIV(0),
     [0x0B] = PUB(0),   /* LOOPER (no op = state request) */
     [0x0E] = PRIV(1),  /* HW (v1.3.74-pedal.8): <0 report | 1 set LED colour order | 2 get>; reply 0x0E */
+    [0x0F] = PRIV(1),  /* IR_REVERB: <0 begin | 1 data | 2 commit | 3 status | 4 clear | 7 profile>; reply 0x3E (conv_rev.h) */
 #ifdef TONEX_PEDAL_IK129
     [0x0C] = PRIV(1),  /* IK125_DIAG: <sub 0=status|1=led|2=disp|3=clear>; reply 0x0D */
 #endif

@@ -21,6 +21,9 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySe
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod ir_reverb;
+pub use ir_reverb::ReverbStatus;
+
 /// Which pedal the Open Firmware runs on: PING reply byte 23 (the firmware's `board.h` `BOARD_ID_*`),
 /// and the name it enumerates under over USB (MIDI ports, audio devices).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -317,7 +320,7 @@ pub const FXDRV2_SAG: u8 = 5;
 pub const FXCAT_FEEDBACK: u8 = 14;
 pub const FEEDBACK_HOLD: u8 = 4;
 /// Extended FX category (FW v1.3.61, #33): sub-model 0 = Dynamic EQ (`FXEXT_DYNEQ`),
-/// plus v1.4.0 (app v1.6.0) sub-models 1..6.
+/// plus v1.4.0 (app v1.6.0) sub-models 1..6, the Attack Doubler at 7 and the IR Reverb at 8.
 pub const FXCAT_EXT: u8 = 15;
 pub const FXEXT_DYNEQ: u8 = 0;
 pub const FXEXT_AW_GALACTIC: u8 = 1;
@@ -327,6 +330,10 @@ pub const FXEXT_LOFI_REVERB: u8 = 4;
 pub const FXEXT_RESONATOR: u8 = 5;
 pub const FXEXT_FB_LOOPER: u8 = 6;
 pub const FXEXT_DOUBLER: u8 = 7;
+/// IR Reverb (convolution with an impulse response loaded into the pedal's RAM, fw `conv_rev.h`).
+/// The Extended category's ninth type: like the Twin Echo it goes by a Gate number,
+/// [`FX_MODEL_IR_REVERB`].
+pub const FXEXT_CONV_REVERB: u8 = 8;
 pub const FX_MODEL_DYNEQ: u8 = (FXCAT_EXT << 3) | FXEXT_DYNEQ;
 /// The Twin Echo's model byte, in every slot. A category has room for eight types and the Delay's
 /// eight are taken, so its ninth goes by a number no Gate uses (fw fx.h). Only [`fx_type_parts`]
@@ -334,6 +341,9 @@ pub const FX_MODEL_DYNEQ: u8 = (FXCAT_EXT << 3) | FXEXT_DYNEQ;
 pub const FX_MODEL_TWIN_ECHO: u8 = (FXCAT_GATE << 3) | 3;
 /// Gate sub-model 4: Soft Gate (sub 3 is reserved for [`FX_MODEL_TWIN_ECHO`]).
 pub const FXGATE_SOFT: u8 = 4;
+/// The IR Reverb's model byte, in every slot: Extended sub-model [`FXEXT_CONV_REVERB`] by the
+/// Gate number 5 (fw fx.h).
+pub const FX_MODEL_IR_REVERB: u8 = (FXCAT_GATE << 3) | 5;
 /// UI-only category ids. Not chain slots. Firmware v1.3.19+/v1.3.26+/v1.3.61+ runs them in any assignable slot.
 pub const FX_ACOUSTIC: usize = 14;
 pub const FX_FREEZE: usize = 15;
@@ -623,6 +633,8 @@ pub const fn fx_cat_to_block(cat: u8) -> Option<usize> {
 pub const fn fx_type_byte(category: u8, sub_model: u8) -> u8 {
     if category == FXCAT_DELAY && sub_model == DELAY_TWIN {
         FX_MODEL_TWIN_ECHO
+    } else if category == FXCAT_EXT && sub_model == FXEXT_CONV_REVERB {
+        FX_MODEL_IR_REVERB
     } else if category == FXCAT_GATE && sub_model > 2 && sub_model != FXGATE_SOFT {
         FXCAT_GATE << 3
     } else {
@@ -635,6 +647,8 @@ pub const fn fx_type_byte(category: u8, sub_model: u8) -> u8 {
 pub const fn fx_type_parts(raw_model: u8) -> (u8, u8) {
     if raw_model == FX_MODEL_TWIN_ECHO {
         (FXCAT_DELAY, DELAY_TWIN)
+    } else if raw_model == FX_MODEL_IR_REVERB {
+        (FXCAT_EXT, FXEXT_CONV_REVERB)
     } else {
         ((raw_model >> 3) & 0x0F, raw_model & 0x07)
     }
@@ -670,8 +684,14 @@ pub const fn fx_encode_model(blk: usize, eff_blk: usize, sub_model: u8) -> u8 {
         return sub_model & 0x7F;
     }
     match fx_block_to_cat(eff_blk) {
-        // the slot's own category stays 0, but the Twin Echo has one number everywhere
-        Some(cat) if eff_blk != blk || (cat == FXCAT_DELAY && sub_model == DELAY_TWIN) => fx_type_byte(cat, sub_model),
+        // the slot's own category stays 0, but the ninth types have one number everywhere
+        Some(cat)
+            if eff_blk != blk
+                || (cat == FXCAT_DELAY && sub_model == DELAY_TWIN)
+                || (cat == FXCAT_EXT && sub_model == FXEXT_CONV_REVERB) =>
+        {
+            fx_type_byte(cat, sub_model)
+        }
         _ => sub_model & 0x07,
     }
 }
@@ -729,6 +749,7 @@ pub const fn ext_circuit_defaults(sub: u8) -> [u8; 4] {
         FXEXT_RESONATOR => [80, 48, 64, 56],
         FXEXT_FB_LOOPER => [76, 48, 64, 52],
         FXEXT_DOUBLER => [22, 94, 0, 0],
+        FXEXT_CONV_REVERB => [0, 127, 64, 40],
         _ => [64, 64, 64, 64],
     }
 }
@@ -3464,6 +3485,7 @@ impl DspAudioModeReport {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TonexEvent {
     Telemetry(TonexTelemetry),
+    ReverbStatus(ReverbStatus),
     /// The firmware's board check ([`TonexMidi::request_board_check`], Firmware v1.3.74+): its own
     /// audio chip answered, so it runs on the pedal it was built for. `false` = the wrong pedal for
     /// this build: it stays silent and never writes flash.
@@ -6591,6 +6613,17 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                 };
                 return Some(TonexEvent::SlotSelected(slot.min(u8::MAX as usize) as u8));
             }
+            0x3E if bytes.len() >= 19 && bytes.last() == Some(&0xF7) => {
+                return Some(TonexEvent::ReverbStatus(ReverbStatus {
+                    sub: bytes[5],
+                    ok: bytes[6] == 1,
+                    state: bytes[7],
+                    channels: bytes[8],
+                    frames: unpack_u32_7(&bytes[9..12]) as usize,
+                    received: unpack_u32_7(&bytes[12..15]) as usize,
+                    max_frames: unpack_u32_7(&bytes[15..18]) as usize,
+                }));
+            }
             0x41 if bytes.len() >= 22 => {
                 let valid_mask = (bytes[10] as u16) | ((bytes[11] as u16) << 7) | (((bytes[12] & 0x03) as u16) << 14);
                 let fw_patch = if bytes.len() >= 23 && bytes[21] != 0xF7 {
@@ -7849,8 +7882,9 @@ pub fn extract_wav_ir_full(path: &Path) -> Result<WavIr> {
     Ok(WavIr { name, short, short_scale, long, ac200 })
 }
 
-fn decode_wav_ir_48k(path: &Path) -> Result<(String, Vec<f32>)> {
-    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Custom IR").to_string();
+/// Decodes up to `max_channels` channels and `max_frames` frames of a PCM / float WAV, at its own
+/// sample rate (returned with them).
+pub(crate) fn read_ir_channels(path: &Path, max_channels: usize, max_frames: usize) -> Result<(Vec<Vec<f32>>, u32)> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         bail!("{} is not a valid RIFF/WAVE (.wav) file", path.display());
@@ -7894,15 +7928,12 @@ fn decode_wav_ir_48k(path: &Path) -> Result<(String, Vec<f32>)> {
     }
 
     let frame_bytes = ch * bps;
-    let num_frames = (data.len() / frame_bytes).min(48_000); // cap at 1s for IRs
+    let num_frames = (data.len() / frame_bytes).min(max_frames);
     if num_frames == 0 {
         bail!("WAV file has no audio samples");
     }
 
-    let mut mono = Vec::with_capacity(num_frames);
-    for f in 0..num_frames {
-        let base = f * frame_bytes;
-        // Take Left channel (or mono) — preserves exact phase of stereo-exported mono IRs
+    let decode = |base: usize| {
         let s = match (audio_fmt, bits_per_sample) {
             (1, 16) => i16::from_le_bytes([data[base], data[base + 1]]) as f32 / 32768.0,
             (1, 24) => {
@@ -7916,8 +7947,19 @@ fn decode_wav_ir_48k(path: &Path) -> Result<(String, Vec<f32>)> {
             (3, 32) => f32::from_le_bytes([data[base], data[base + 1], data[base + 2], data[base + 3]]),
             _ => 0.0,
         };
-        mono.push(if s.is_finite() { s } else { 0.0 });
-    }
+        if s.is_finite() { s } else { 0.0 }
+    };
+    let samples = (0..ch.min(max_channels))
+        .map(|c| (0..num_frames).map(|f| decode(f * frame_bytes + c * bps)).collect())
+        .collect();
+    Ok((samples, sample_rate))
+}
+
+fn decode_wav_ir_48k(path: &Path) -> Result<(String, Vec<f32>)> {
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Custom IR").to_string();
+    // Left channel (or mono): preserves the exact phase of stereo-exported mono IRs. Cap at 1 s.
+    let (mut channels, sample_rate) = read_ir_channels(path, 1, 48_000)?;
+    let mono = channels.remove(0);
 
     // Trim excessive leading digital silence (> 8 samples below -80 dB of peak) BEFORE resampling
     // so acoustic IRs with 5-50 ms of leading silence keep their full 200 ms tail after resampling!

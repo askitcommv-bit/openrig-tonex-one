@@ -89,7 +89,7 @@ pub const DELAY_MODELS: [&str; 9] = [
 pub const REVERB_MODELS: [&str; 8] =
     ["Hall", "Plate", "Spring", "Studio Room", "Ambient Shimmer (+1 Oct)", "Studio Plate", "Cloud", "Shimmer Plate"];
 pub const ACOUSTIC_MODELS: [&str; 6] = ["Dreadnought", "Jumbo", "Parlor", "Nylon", "12-String Dread", "12-String Jumbo"];
-pub const EXT_MODELS: [&str; 8] = [
+pub const EXT_MODELS: [&str; 9] = [
     "Dynamic EQ",
     "Airwindows Galactic",
     "Airwindows kCyberCity",
@@ -98,6 +98,7 @@ pub const EXT_MODELS: [&str; 8] = [
     "String Resonator",
     "FX Feedback Looper",
     "Attack Doubler",
+    "IR Reverb (Convolution)",
 ];
 pub const FREEZE_MODELS: [&str; 4] = ["Latch (Tap to Hold)", "Momentary (Hold to Sustain)", "Auto Swell", "Sample Grabber"];
 pub const DRIVE2_MODELS: [&str; 6] = [
@@ -351,6 +352,7 @@ pub const CATALOG_IDS: &[(u8, u8, &str)] = &[
     (FXCAT_EXT, 5, "ext.resonator"),
     (FXCAT_EXT, 6, "ext.fb_looper"),
     (FXCAT_EXT, 7, "ext.doubler"),
+    (FXCAT_EXT, 8, "ext.ir_reverb"),
     (CAT_AMP, 0, "nam.capture"),
     (CAT_AMP, 1, "amp.twin"),
     (CAT_AMP, 2, "amp.bassman"),

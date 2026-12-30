@@ -36,6 +36,7 @@
 #include "out_route.h"
 #include "flash_owner.h"
 #include "gpio_probe_validate.h"
+#include "conv_rev.h"
 
 extern uint32_t __itcm_start, __itcm_end, __itcm_lma;
 extern uint32_t __data_start, __data_end, __data_lma;
@@ -2629,6 +2630,7 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
                                PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT |
                                PROTO_FEAT_OUT_PHASE_INV | PROTO_FEAT_PEDAL_FS | PROTO_FEAT_SCENES |
                                (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
+    if (conv_rev_loaded() && conv_rev_sdram_bytes()) h.features |= PROTO_FEAT_IR_REVERB;
     h.installed   = g_booted_from_flash;
     uint8_t msg[PROTO_HELLO_REPLY_LEN];
     usb_midi_send_sysex(msg, proto_hello_reply_msg(msg, &h));
@@ -5329,6 +5331,12 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         }
         out[k++] = 0xF7;
         usb_midi_send_sysex(out, k);
+    } else if (cmd == 0x0Fu && plen >= 1) { /* IR_REVERB (conv_rev.h), replies 0x3E */
+        uint8_t m[CONV_REV_REPLY_MAX] = { 0xF0, 0x7D, 0x4E, 0x32, 0x3E, (uint8_t)(p[0] & 0x7Fu), 0u, CONV_REV_NO_CODE };
+        uint32_t n = 19u;
+        m[18] = 0xF7;
+        if (conv_rev_loaded()) n = conv_rev_sysex(p, plen, m);
+        if (n) usb_midi_send_sysex(m, n);
     } else if (cmd == 0x0Eu && plen >= 1) { /* HW (v1.3.74-pedal.8, #25), reply 0x0E <sub> ...:
          * 0 = hardware report (hw_report.h): 0x0E 0 <count> <count x 8 nibbles>;
          * 1 <o0..o3> <save> = set each LED's colour order (board_led_set_order), saved to flash with
@@ -6489,6 +6497,10 @@ void fw_main(void) {
             (void)pump_audio_if_ready();
 #endif
 #endif
+            if (!bg_ran && dsp_idle_step()) { /* the IR Reverb's tail jobs */
+                bg_ran = 1;
+                (void)pump_audio_if_ready();
+            }
             if (!bg_ran && g_spec_block != SPEC_OFF && cold_code_ready() && ext_itcm_ready() &&
                 !g_pending_reboot && !g_usb_reattach &&
                 codec_rx_available() <= spec_max_rx && codec_tx_buffered() >= spec_min_tx &&

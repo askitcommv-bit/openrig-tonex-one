@@ -46,6 +46,7 @@ mod same_preset;
 mod scenes;
 mod swap_slots;
 mod type_mem;
+mod ir_reverb;
 pub mod hw_check;
 pub mod block_settings;
 pub use block_settings::BlockExtras;
@@ -1808,6 +1809,7 @@ const STORED_NOTE: &str = " (saved to pedal flash)";
 /// with what to do with it. The answer comes in a later intent, as on Android the picker answers
 /// frames later (see [`crate::file_requests`]).
 pub enum PickedFile {
+    ReverbIr(PathBuf),
     Capture { slot: u8, nam_unit: u8, path: PathBuf },
     Ir { slot: u8, cab_unit: u8, path: PathBuf },
     Ac200Ir { ac_slot: u8, assign_to_slot: Option<u8>, path: PathBuf },
@@ -1899,6 +1901,7 @@ pub enum TonexIntent {
     PickAc200IrFile { ac_slot: u8, assign_to_slot: Option<u8> },
     ClearAc200IrSlot { ac_slot: u8 },
     AssignAc200Ir { slot: u8, ac_slot: Option<u8> },
+    PickReverbIr,
     ClearIr { slot: u8, cab_unit: u8 },
     #[allow(dead_code)]
     SetAutoLevelNam(bool),
@@ -2946,6 +2949,9 @@ pub struct TonexManager {
     /// Wire-speed background worker borrowing `TonexMidi` during a live pedal pull.
     pedal_pull_job: Option<PedalPullJob>,
     auto_push_job: Option<AutoPushJob>,
+    reverb_job: Option<std::sync::mpsc::Receiver<ir_reverb::Upload>>,
+    pub reverb_status: Option<tonex::ReverbStatus>,
+    pub reverb_name: Option<String>,
     /// Suppresses delayed pre-save V16* replies for `(saved_slot, until)` without blocking clean slot-switch syncs.
     v16_save_suppress_until: Option<(u8, Instant)>,
     /// True when unsaved local edits existed before the current connection's undo reset.
@@ -3372,6 +3378,9 @@ impl TonexManager {
             pedal_pull: None,
             pedal_pull_job: None,
             auto_push_job: None,
+            reverb_job: None,
+            reverb_status: None,
+            reverb_name: None,
             v16_save_suppress_until: None,
             had_unsaved_before_reconnect: false,
             replay_events: Vec::new(),
@@ -4829,6 +4838,11 @@ impl TonexManager {
             && (self.device.is_some() || self.demo_connected)
     }
 
+    /// True offline or when the pedal runs the IR Reverb's engine (installed firmware that has it).
+    pub fn supports_ir_reverb(&self) -> bool {
+        !self.is_connected() || self.pedal_session.has_feature(pod_midi::tonex_proto::FEATURE_IR_REVERB)
+    }
+
     /// True offline or when connected to OpenRig firmware with Stereo Expanders & Attack Doubler.
     pub fn supports_stereo_expanders(&self) -> bool {
         self.fw_ver.is_none_or(|v| v >= pod_midi::tonex::STEREO_EXPANDERS_FW)
@@ -5462,9 +5476,13 @@ impl TonexManager {
                 || self.probe_paused_until.is_some_and(|until| Instant::now() < until))
     }
 
-    /// A backup, install, pull or push that runs in the background has the pedal now.
+    /// A backup, install, pull, push or IR Reverb upload running in the background has the pedal now.
     fn job_has_pedal(&self) -> bool {
-        self.backup_running() || self.flash_op_running() || self.pedal_pull_job.is_some() || self.auto_push_job.is_some()
+        self.backup_running()
+            || self.reverb_job.is_some()
+            || self.flash_op_running()
+            || self.pedal_pull_job.is_some()
+            || self.auto_push_job.is_some()
     }
 
     /// The BLE-MIDI pedal link `(link_id, display_name)` currently selected, if any.
@@ -5595,6 +5613,7 @@ impl TonexManager {
     /// this window's pedal ([`connect_own_pedal`]).
     pub fn try_connect(&mut self) {
         if self.device.is_some()
+            || self.reverb_job.is_some()
             || self.connect_probe.is_some()
             || self.fw_boot_active
             || self.backup_running()
@@ -6162,6 +6181,9 @@ impl TonexManager {
         }
         self.keep_drafts(false);
         self.pump_auto_push();
+        if self.pump_reverb_upload() {
+            return;
+        }
         // Handle 30s auto-stop of DI recording -> switch ToneX One into USB Re-Amp & restore Stereo Wet!
         if self.di_looper.take_auto_finished_rec() {
             self.finish_di_record_routing(true);
@@ -6744,7 +6766,13 @@ impl TonexManager {
                         _ => self.error = Some(format!("The pedal kept slot {n}: slot 1 and the only preset can't be cleared")),
                     }
                 }
+                TonexEvent::ReverbStatus(status) => self.reverb_status = Some(status),
                 TonexEvent::HelloReply(hello) => {
+                    if hello.has(pod_midi::tonex_proto::FEATURE_IR_REVERB) {
+                        if let Some(dev) = self.device.as_mut() {
+                            let _ = dev.request_reverb_status();
+                        }
+                    }
                     if hello.has(pod_midi::tonex_proto::FEATURE_SLOTS_150)
                         || (hello.slots as usize) >= MAX_NUM_SLOTS
                     {
@@ -6876,6 +6904,8 @@ impl TonexManager {
     /// session ended or a new one starts.
     fn clear_fw_status(&mut self) {
         self.pedal_session.reset();
+        self.reverb_name = None;
+        self.reverb_status = None;
         self.hw.reset();
         self.fw_ver = None;
         self.fw_from_flash = None;
@@ -10756,6 +10786,10 @@ impl TonexManager {
                 }
                 self.status = Some(format!("Cleared NAM 2 on slot {}", slot + 1));
             }
+            TonexIntent::PickReverbIr => {
+                crate::file_requests::open("Load reverb IR", "Reverb impulse response (.wav)", &["wav", "WAV"])
+                    .then(|path| Intent::Tonex(TonexIntent::FilePicked(PickedFile::ReverbIr(path))));
+            }
             TonexIntent::PickIrFile { slot, cab_unit } => {
                 let last_dir = self.ir_history.last_dir.clone();
                 crate::file_requests::open("Load IR", "Cabinet Impulse Response (.wav)", &["wav", "WAV"])
@@ -11496,8 +11530,6 @@ impl TonexManager {
                     // and switching away from Momentary/Feedbacker Hold sends CC 33 = 0 cleanly.
                     let to_mom = fx_effective_block(block, m) == FX_FREEZE && fx_sub_model(block, m) == 1;
                     self.release_freeze_if_transitioned(was_holds, to_mom);
-                    // Another circuit of the same type (Boost / Fuzz: RC Booster vs Fuzz Face; Pitch: Pitch
-                    // Glide vs the rest): its knobs mean other things, so its defaults come in.
                     let eff = fx_effective_block(block, m);
                     let prev_eff = fx_effective_block(block, prev_m);
                     if self.tempo.get(block) != TempoSubdiv::Free
@@ -11523,6 +11555,9 @@ impl TonexManager {
                     };
                     if let Some(d) = switch_defaults {
                         self.fx[block].p = d;
+                        if block == FX_EQ {
+                            [self.bass, self.mid, self.treble, _] = d;
+                        }
                         if let Some(dev) = self.device.as_mut() {
                             let _ = dev.set_fx_model(block as u8, m);
                             for (pidx, &v) in d.iter().enumerate() {
@@ -11667,7 +11702,7 @@ impl TonexManager {
                     }
                     self.fx[block].p = p;
                     if block == FX_NAM1 { self.gain = p[0]; }
-                    if block == FX_EQ && eff_blk == FX_EQ {
+                    if block == FX_EQ {
                         self.bass = p[0];
                         self.mid = p[1];
                         self.treble = p[2];
@@ -13302,7 +13337,7 @@ impl TonexManager {
         self.fx[block].model = encoded;
         self.clear_v16_extras_on_category_change(block, prev_model, encoded);
         self.fx[block].p = params;
-        if block == FX_EQ && target_cat_block == FX_EQ {
+        if block == FX_EQ {
             self.bass = params[0];
             self.mid = params[1];
             self.treble = params[2];
@@ -13337,6 +13372,7 @@ impl TonexManager {
     fn file_picked(&mut self, picked: PickedFile) {
         let pedal = self.pedal_name();
         match picked {
+            PickedFile::ReverbIr(path) => self.start_reverb_upload(path),
             PickedFile::ExportPreset { slot, path } => {
                 let preset = self.preset_for_export(slot);
                 let written = crate::tonex_bundle::export_preset(&path, preset)
@@ -15502,6 +15538,33 @@ mod preset_data_tests {
         assert!(mgr.ext_preset_alt_supported());
         mgr.fw_ver = None;
         assert!(mgr.ext_preset_alt_supported(), "offline: offered");
+    }
+
+    #[test]
+    fn ir_reverb_switch_and_preset_recall_preserve_model_and_knobs() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        let ir = fx_encode_model(FX_REVERB, FX_DYNEQ, pod_midi::tonex::FXEXT_CONV_REVERB);
+        mgr.apply(TonexIntent::SetFxModel { block: FX_REVERB, model: 7 });
+        mgr.apply(TonexIntent::SetFxModel { block: FX_REVERB, model: ir });
+        assert_eq!(mgr.fx[FX_REVERB].p, [0, 127, 64, 40]);
+        let p = [22, 103, 66, 80];
+        mgr.apply(TonexIntent::ApplyFxPreset { block: FX_REVERB, model: pod_midi::tonex::FXEXT_CONV_REVERB, p, extras: None });
+        let saved = serde_json::to_string(&mgr.live_preset(mgr.active_slot)).unwrap();
+        mgr.apply(TonexIntent::SetFxModel { block: FX_REVERB, model: 7 });
+        let cat = pod_midi::tonex::fx_block_to_cat(fx_effective_block(FX_REVERB, 7)).unwrap();
+        let key = pod_midi::tonex::fx_type_byte(cat, fx_sub_model(FX_REVERB, 7));
+        assert_eq!(Some(mgr.fx[FX_REVERB].p), pod_midi::tonex_models::type_default_params(FX_REVERB, key));
+        let recalled: TonexPreset = serde_json::from_str(&saved).unwrap();
+        mgr.set_from_snapshot(&snapshot_of(&recalled, mgr.active_slot));
+        assert_eq!(mgr.fx[FX_REVERB].model, ir);
+        assert_eq!(ir, pod_midi::tonex::FX_MODEL_IR_REVERB);
+        assert_eq!(mgr.fx[FX_REVERB].p, p);
+        mgr.apply(TonexIntent::SetFxModel { block: FX_REVERB, model: 0 });
+        mgr.apply(TonexIntent::SetFxModel { block: FX_EQ, model: fx_encode_model(FX_EQ, FX_DYNEQ, 0) });
+        mgr.apply(TonexIntent::SetFxModel { block: FX_EQ, model: ir });
+        assert_eq!(mgr.fx[FX_EQ].p, [0, 127, 64, 40]);
+        mgr.apply(TonexIntent::ApplyFxPreset { block: FX_EQ, model: pod_midi::tonex::FXEXT_CONV_REVERB, p, extras: None });
+        assert_eq!([mgr.bass, mgr.mid, mgr.treble], p[..3], "legacy EQ mirrors must not overwrite IR knobs on recall");
     }
 
     /// v1.3.46: Boost / Fuzz loads a circuit's own knobs between RC and Fuzz, keeps them Ge <-> Si.
