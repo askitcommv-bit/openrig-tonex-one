@@ -108,7 +108,7 @@ fn header() -> String {
          #define TT_EQ_PANELS 7u\n\n\
          typedef struct {\n    uint8_t p[4];  /* default knobs */\n    uint8_t flags; /* TT_* */\n    uint8_t eq;    /* EQ panel */\n} tt_info_t;\n\n",
     );
-    let _ = writeln!(s, "/* [category FXCAT_GATE..FXCAT_EXT][sub-model 0..7]; row 0 is unused.\n * The Delay's ninth type (FX_MODEL_TWIN_ECHO) has the place its number spells. */");
+    let _ = writeln!(s, "/* [category FXCAT_GATE..FXCAT_EXT][sub-model 0..7]; row 0 is unused.\n * The ninth types (FX_MODEL_TWIN_ECHO, FX_MODEL_IR_REVERB) have the place their numbers spell. */");
     let _ = writeln!(s, "TT_RO static const tt_info_t TT_FX[{}][8] = {{", FX_CATS + 1);
     for cat in 0..=FX_CATS {
         let _ = writeln!(s, "    {{ /* {cat} */");

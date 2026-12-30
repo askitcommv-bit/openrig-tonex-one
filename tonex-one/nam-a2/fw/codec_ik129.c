@@ -517,10 +517,14 @@ static void ik129_start_sai_edma(void) {
     DMAMUX_CHCFG2 = 0u;
     DMAMUX_CHCFG3 = 0u;
     DMAMUX_CHCFG4 = 0u;
-    DMA_DCHPRI0  = 0u;  DMA_DCHPRI1  = 1u;  DMA_DCHPRI2  = 2u;  DMA_DCHPRI3  = 3u;
-    DMA_DCHPRI4  = 4u;  DMA_DCHPRI5  = 5u;  DMA_DCHPRI6  = 6u;  DMA_DCHPRI7  = 7u;
-    DMA_DCHPRI8  = 8u;  DMA_DCHPRI9  = 9u;  DMA_DCHPRI10 = 10u; DMA_DCHPRI11 = 11u;
-    DMA_DCHPRI12 = 12u; DMA_DCHPRI13 = 13u; DMA_DCHPRI14 = 14u; DMA_DCHPRI15 = 15u;
+    /* Fixed priority (ERCA=0): Ch4 > Ch3 > Ch2 > Ch1 > Ch0 so the linked TX chain
+     * Ch1->Ch2->Ch3->Ch4 always finishes all 4 TDR lanes before Ch1 can re-arbitrate. The audio
+     * channels rank above all others, so the IR Reverb's bulk SDRAM loads (Ch5..10, 64-byte
+     * minor loops: conv_rev.c) never hold up a SAI request for more than one minor loop. */
+    DMA_DCHPRI0  = 11u; DMA_DCHPRI1  = 12u; DMA_DCHPRI2  = 13u; DMA_DCHPRI3  = 14u;
+    DMA_DCHPRI4  = 15u; DMA_DCHPRI5  = 0u;  DMA_DCHPRI6  = 1u;  DMA_DCHPRI7  = 2u;
+    DMA_DCHPRI8  = 3u;  DMA_DCHPRI9  = 4u;  DMA_DCHPRI10 = 5u;  DMA_DCHPRI11 = 6u;
+    DMA_DCHPRI12 = 7u;  DMA_DCHPRI13 = 8u;  DMA_DCHPRI14 = 9u;  DMA_DCHPRI15 = 10u;
     DMA_CR = DMA_CR_GRP1PRI;
 
     DMA_TCD0_SADDR = (const void *)&I2S1_RDR0;

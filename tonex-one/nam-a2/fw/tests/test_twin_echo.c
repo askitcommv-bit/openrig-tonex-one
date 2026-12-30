@@ -142,13 +142,17 @@ static fx_block_t delay(uint8_t type, uint8_t time, uint8_t fb, uint8_t mix, uin
 /* ---- the number it goes by --------------------------------------------------------------- */
 
 static void test_number(void) {
-    printf("one number is the Twin Echo in every slot, and every other number is what it was\n");
+    printf("one number is the Twin Echo in every slot (another the IR Reverb), and every other number is what it was\n");
     for (int blk = 0; blk < FX_NUM_BLOCKS; blk++) {
         const uint8_t def = fx_default_cat((uint8_t)blk);
         for (int m = 0; m < 128; m++) {
             const uint8_t cat = fx_effective_cat((uint8_t)blk, (uint8_t)m), sub = fx_sub_model((uint8_t)m);
             if (m == FX_MODEL_TWIN_ECHO) {
                 CHECK(sub == FXDLY_TWIN && cat == (def ? FXCAT_DELAY : 0u), "block %d", blk);
+                continue;
+            }
+            if (m == FX_MODEL_IR_REVERB) {
+                CHECK(sub == FXEXT_CONV_REVERB && cat == (def ? FXCAT_EXT : 0u), "block %d IR Reverb", blk);
                 continue;
             }
             const uint8_t ov = (uint8_t)(m >> 3);
@@ -163,7 +167,9 @@ static void test_number(void) {
             CHECK(type < 128u && type == fx_type_of((uint8_t)blk, seven), "block %d byte %d: seven bits", blk, m);
             CHECK((type == FX_MODEL_TWIN_ECHO) == (seven == FX_MODEL_TWIN_ECHO), "block %d byte %d: only its own number", blk, m);
             const uint8_t spelt = seven >> 3 ? seven : (uint8_t)(fx_default_cat((uint8_t)blk) << 3 | seven);
-            const int no_gate = seven != FX_MODEL_TWIN_ECHO && spelt >> 3 == FXCAT_GATE && (spelt & 7) > 2 && (spelt & 7) != FXGATE_SOFT;
+            CHECK((type == FX_MODEL_IR_REVERB) == (seven == FX_MODEL_IR_REVERB), "block %d byte %d: only the IR Reverb's number", blk, m);
+            const int no_gate = seven != FX_MODEL_TWIN_ECHO && seven != FX_MODEL_IR_REVERB && spelt >> 3 == FXCAT_GATE &&
+                                (spelt & 7) > 2 && (spelt & 7) != FXGATE_SOFT;
             CHECK(type == (no_gate ? FXCAT_GATE << 3 : spelt), "block %d byte %d is type %d", blk, m, type);
         }
     }

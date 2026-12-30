@@ -86,6 +86,9 @@ enum {
 #define FX_MODEL_TWIN_ECHO ((uint8_t)((FXCAT_GATE << 3) | 3u))
 /* Gate sub-model 4 is Soft Gate (sub 3 is reserved for FX_MODEL_TWIN_ECHO). */
 #define FXGATE_SOFT 4u
+/* The Extended category's eight are taken too: its ninth, the IR Reverb, goes by Gate number 5 the same way. */
+#define FXEXT_CONV_REVERB 8u /* Convolution reverb with an uploaded impulse (conv_rev.h) */
+#define FX_MODEL_IR_REVERB ((uint8_t)((FXCAT_GATE << 3) | 5u))
 
 /* Filter sub-model 5 is the ring modulator (fx_ringmod.h), dispatched apart from fx_process_filter. */
 #define FXFLT_RINGMOD 5u
@@ -277,21 +280,24 @@ static inline uint8_t fx_effective_cat(uint8_t blk, uint8_t raw_model) {
     uint8_t def = fx_default_cat(blk);
     if (def == 0u) return 0u;
     if (raw_model == FX_MODEL_TWIN_ECHO) return FXCAT_DELAY;
+    if (raw_model == FX_MODEL_IR_REVERB) return FXCAT_EXT;
     uint8_t ov = (raw_model >> 3) & 0x0Fu;
     if (ov >= FXCAT_GATE && ov <= FXCAT_EXT) return ov;
     return def;
 }
 
 static inline uint8_t fx_sub_model(uint8_t raw_model) {
-    return raw_model == FX_MODEL_TWIN_ECHO ? FXDLY_TWIN : raw_model & 0x07u;
+    if (raw_model == FX_MODEL_TWIN_ECHO) return FXDLY_TWIN;
+    if (raw_model == FX_MODEL_IR_REVERB) return FXEXT_CONV_REVERB;
+    return raw_model & 0x07u;
 }
 
 /* The model byte that names this type in any slot: a slot's own category spelled out. A Gate number without a
- * type plays as the Classic Gate, so it is that; only FX_MODEL_TWIN_ECHO itself is the Twin Echo. */
+ * type plays as the Classic Gate, so it is that; only FX_MODEL_TWIN_ECHO and FX_MODEL_IR_REVERB are themselves. */
 static inline uint8_t fx_type_of(uint8_t blk, uint8_t raw_model) {
     raw_model &= 0x7Fu;
     const uint8_t type = (raw_model >> 3) ? raw_model : (uint8_t)((fx_default_cat(blk) << 3) | raw_model);
-    const int gate = (type >> 3) == FXCAT_GATE && raw_model != FX_MODEL_TWIN_ECHO;
+    const int gate = (type >> 3) == FXCAT_GATE && raw_model != FX_MODEL_TWIN_ECHO && raw_model != FX_MODEL_IR_REVERB;
     const uint8_t sub = type & 7u;
     return (gate && sub > 2u && sub != FXGATE_SOFT) ? (uint8_t)(FXCAT_GATE << 3) : type;
 }

@@ -67,6 +67,8 @@ pub const FEATURE_BEAT: u16 = 1 << 7;
 pub const FEATURE_OUT_PHASE_INV: u16 = 1 << 8;
 pub const FEATURE_PEDAL_FS: u16 = 1 << 9;
 pub const FEATURE_SCENES: u16 = 1 << 10;
+/// IR Reverb: SysEx 0x0F uploads its impulse, 0x3E replies (Extended sub-model 8).
+pub const FEATURE_IR_REVERB: u16 = 1 << 11;
 
 /// Maximum entries returned in one `PRESETS_PAGE` (`0x0F`) reply.
 pub const PRESETS_PAGE_MAX: usize = 16;

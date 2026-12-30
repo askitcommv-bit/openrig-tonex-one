@@ -5,6 +5,7 @@
 #include "acoustic.h"
 #include "freeze.h"
 #include "fx_v16.h"
+#include "conv_rev.h"
 #include "feedback.h"
 #include "dyneq.h"
 #include "fx_ringmod.h"
@@ -2315,9 +2316,19 @@ int dsp_background_step(void) {
         return 1;
     } else if (g_cab_change.units && !sw_old_plays() && cab_change_step()) {
         return 1;
+    } else if (conv_rev_loaded() && conv_rev_bg_step()) {
+        return 1;
     } else {
         return fx_background_step() || (g_cap_ids && cap_ids_learn_step());
     }
+}
+
+/* A slice can run ~9 samples, so one starts only while the next block's input is not complete and
+ * two blocks of output remain queued: enough for that slice and the next block. */
+COLD_TEXT int dsp_idle_step(void) {
+    if (g_sw_state != SW_IDLE || !conv_rev_loaded() || codec_rx_available() >= (uint32_t)DSP_BLOCK_SIZE ||
+        codec_tx_buffered() < 2u * (uint32_t)DSP_BLOCK_SIZE) return 0;
+    return conv_rev_bg_step();
 }
 
 COLD_TEXT static int load_nam_unit_sync(uint8_t eng, uint8_t cap_idx, cap_id_t id) {
@@ -5038,6 +5049,7 @@ void dsp_init(void) {
         for (uint32_t i = 0u; i < CAB_IR_POOL_SIZE; i++) IR_POOL[i].valid = 0;
     }
     fx_init();
+    if (conv_rev_loaded()) (void)conv_rev_init(); /* IR Reverb spectra: before looper_init takes the rest of SDRAM */
     amp_sim_init();
     cab_ir_init();
     freeze_init();
@@ -5678,6 +5690,7 @@ static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_
             case FXEXT_RESONATOR:    fx_v16_process_resonator(sidx, bl, br, fb); break;
             case FXEXT_FB_LOOPER:    fx_v16_process_fb_looper(sidx, bl, br, fb); break;
             case FXEXT_DOUBLER:      fx_v16_process_doubler(sidx, bl, br, g_dry_sc, fb); break;
+            case FXEXT_CONV_REVERB:  if (conv_rev_loaded()) conv_rev_process(sidx, bl, br, &fb->set); break;
             default: break;
             }
         }
@@ -6017,6 +6030,7 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
     }
     if (!committing) {
         fx_begin_block();
+        if (conv_rev_loaded()) conv_rev_begin_block();
         if (!sp->enabled) {
             g_merge_on = 0u;
             /* Serial Mode: execute active modular blocks in chain_order[0..13], fast-skipping settled-off slots */
@@ -6621,6 +6635,7 @@ COLD_TEXT void dsp_on_audio_mode_change(void) {
     (void)dsp_tempo_apply();
     freeze_reset();
     cab_ir_on_audio_mode_change();
+    if (conv_rev_loaded()) conv_rev_restart();
     uint16_t saved_carry = g_sw_carry;
     uint8_t  saved_seamless = g_sw_seamless;
     g_sw_carry = 0u;

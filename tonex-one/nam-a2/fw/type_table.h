@@ -24,7 +24,7 @@ typedef struct {
 } tt_info_t;
 
 /* [category FXCAT_GATE..FXCAT_EXT][sub-model 0..7]; row 0 is unused.
- * The Delay's ninth type (FX_MODEL_TWIN_ECHO) has the place its number spells. */
+ * The ninth types (FX_MODEL_TWIN_ECHO, FX_MODEL_IR_REVERB) have the place their numbers spell. */
 TT_RO static const tt_info_t TT_FX[16][8] = {
     { /* 0 */
         { { 0, 0, 0, 0 }, 0x00, 0 },
@@ -42,7 +42,7 @@ TT_RO static const tt_info_t TT_FX[16][8] = {
         { {  58,  92,  24,  18 }, 0x09, 0 },
         { {  52,  58,  52,  40 }, 0x07, 0 },
         { {  34,  48,  64,   0 }, 0x09, 0 },
-        { { 0, 0, 0, 0 }, 0x00, 0 },
+        { {   0, 127,  64,  40 }, 0x01, 0 },
         { { 0, 0, 0, 0 }, 0x00, 0 },
         { { 0, 0, 0, 0 }, 0x00, 0 },
     },

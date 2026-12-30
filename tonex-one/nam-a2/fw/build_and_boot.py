@@ -94,6 +94,7 @@ SOURCES = [
     ("pedal_ui.c", os.path.join(SCRIPT_DIR, "pedal_ui.c"), ["-Os"]),
     ("controller_proto.c", os.path.join(SCRIPT_DIR, "controller_proto.c"), ["-Os", "-fno-tree-switch-conversion"]),  # all SDRAM: no switch tables in OCRAM .rodata
     ("fx.c",      os.path.join(SCRIPT_DIR, "fx.c"),      ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # half-float delay / reverb storage
+    ("conv_rev.c", os.path.join(SCRIPT_DIR, "conv_rev.c"), ["-O2", "-ffast-math", "-mfp16-format=ieee"]),  # IR Reverb convolution (all SDRAM .coldtext, fp16 spectra)
     ("fx_v16.c",  os.path.join(SCRIPT_DIR, "fx_v16.c"),  ["-Os", "-fno-tree-switch-conversion", "-ffast-math"]),  # M3 extended FX engines (all SDRAM .coldtext; -Os cuts SDRAM I-cache misses & frees Cold staging)
     ("fx_plate.c", os.path.join(SCRIPT_DIR, "fx_plate.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # Studio Plate / Cloud tank (ITCM via the cold blob)
     ("fx_spring.c", os.path.join(SCRIPT_DIR, "fx_spring.c"), ["-Os", "-ffast-math"]),  # Clean-room MIT Spring Reverb tank (ITCM via the cold blob)
@@ -215,6 +216,12 @@ def ik129_sources():
             continue
         if src_name in IK129_HAL_OVERRIDES:
             src_name, src_path, flags = IK129_HAL_OVERRIDES[src_name]
+        if src_name == "dsp.c":
+            flags = [*flags, "-DOPTIMIZE_COLD_FOR_SIZE"]
+        if src_name == "conv_rev.c":
+            # Full 48 kHz engine (CONV_REV_D=2 builds the 24 kHz one). The wet path starts 16 ms late
+            # instead of running the zero-latency partitions.
+            flags = [*flags, f"-DCR_D={os.environ.get('CONV_REV_D') or '1'}", "-DCR_FIRST=2"]
         out.append((src_name, src_path, list(ik_defs) + list(flags)))
     out.append((
         "ik125_panel_ik129.c",
@@ -419,14 +426,22 @@ def verify_build_layout(elf_path: str, bin_path: str, cold_path: str, map_path: 
         raise SystemExit(f"ERROR: .usbdma end 0x{usbdma_end:08X} > 0x{USBDMA_MAX:08X}")
 
     cold_len = os.path.getsize(cold_path)
-    cold_elf = secs[".text.cold"]["size"] + secs[".ext_itcm"]["size"]
+    ext_ocram = secs.get(".ext_ocram", {"size": 0})["size"]
+    cold_elf = secs[".text.cold"]["size"] + secs[".ext_itcm"]["size"] + ext_ocram
+    print(f"OCRAM2 code (.ext_ocram): {ext_ocram} / {EXT_OCRAM_MAX} bytes (the rest is ocram_alloc buffers)")
+    if ext_ocram > EXT_OCRAM_MAX:
+        raise SystemExit(f"ERROR: .ext_ocram {ext_ocram} B > {EXT_OCRAM_MAX} B")
     staging_max = cold_staging_max(COLD_STAGING_ADDR)
-    print(f"Cold blob: {cold_len} / {staging_max} bytes ({staging_max - cold_len} below RAM-boot staging limit; "
-          f"ELF sections={cold_elf} B)")
-    if cold_len > staging_max or cold_elf > staging_max:
-        raise SystemExit(
-            f"ERROR: cold blob {max(cold_len, cold_elf)} B > RAM-boot staging {staging_max} B (fw/cold.h)"
-        )
+    # .ext_ocram (the IR Reverb engine) comes last: a RAM boot may leave it out (fw/cold.h OCRAM_TEXT).
+    ram_part = max(cold_len, cold_elf) - ext_ocram
+    print(f"Cold blob: {cold_len} / {COLD_FLASH_MAX} bytes (flash slot; ELF sections={cold_elf} B), "
+          f"{ram_part} / {staging_max} bytes without .ext_ocram ({staging_max - ram_part} below RAM-boot staging limit)")
+    if cold_len > COLD_FLASH_MAX or cold_elf > COLD_FLASH_MAX:
+        raise SystemExit(f"ERROR: cold blob {max(cold_len, cold_elf)} B > flash slot {COLD_FLASH_MAX} B (fw/cold.h)")
+    if ram_part > staging_max:
+        raise SystemExit(f"ERROR: cold blob without .ext_ocram {ram_part} B > RAM-boot staging {staging_max} B (fw/cold.h)")
+    if max(cold_len, cold_elf) > staging_max:
+        print("NOTE: a RAM boot leaves .ext_ocram out (no IR Reverb until the firmware is installed)")
 
     check_dtcm_stack_headroom(elf_path, min_bytes=12288)
     ocram_usage = parse_map_ocram_bytes(map_path)
@@ -476,8 +491,10 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
     # Drop .text.cold from the OCRAM image. Its VMA is SDRAM and its LMA is a
     # dummy region, so a whole-ELF objcopy would be huge. The boot path parks
     # tonex_nam_a2.cold.bin in OCRAM; the firmware copies it after SEMC init.
-    run([OBJCOPY, "-O", "binary", "--remove-section=.text.cold", "--remove-section=.ext_itcm", elf, bin_path])
-    run([OBJCOPY, "-O", "binary", "--only-section=.text.cold", "--only-section=.ext_itcm", elf, cold_path])
+    run([OBJCOPY, "-O", "binary", "--remove-section=.text.cold", "--remove-section=.ext_itcm",
+         "--remove-section=.ext_ocram", elf, bin_path])
+    run([OBJCOPY, "-O", "binary", "--only-section=.text.cold", "--only-section=.ext_itcm",
+         "--only-section=.ext_ocram", elf, cold_path])
     run([SIZE, "-A", elf])
     cold_len = os.path.getsize(cold_path)
     staging_max = cold_staging_max(COLD_STAGING_ADDR)
@@ -526,6 +543,7 @@ USBDMA_MAX      = 0x20248000
 # Do not run the stock DCD here: it rewrites PLL_USB1, PFD_480 and CBCDR's AHB divider.
 COLD_STAGING_ADDR = 0x20248000  # shared ToneX One & ik129 boot-only staging (v1.4.0)
 COLD_PRELOAD_FLAG_ADDR = 0x2027C020
+EXT_OCRAM_MAX = 0x10000  # .ext_ocram code at 0x20248000 (fw/cold.h EXT_OCRAM_END bounds code + buffers)
 COLD_FLASH_MAX = 0x40000  # the cold blob's flash slot (cold.h, 256 KB in v1.4.0)
 
 
@@ -537,6 +555,17 @@ def cold_staging_max(staging_addr: int) -> int:
 
 COLD_STAGING_MAX = cold_staging_max(COLD_STAGING_ADDR)
 COLD_MAGIC = 0x444C4F43
+
+
+def ram_boot_cold(cold: bytes) -> bytes:
+    """The part of the cold blob a RAM boot parks: all of it when it fits, else up to the preload flag.
+    Only the trailing .ext_ocram (the IR Reverb engine) may fall outside (the build checks it), and the
+    firmware loads without it (fw/cold.h OCRAM_TEXT)."""
+    if len(cold) > COLD_STAGING_MAX:
+        print(f"note: cold blob is {len(cold)} B, staging holds {COLD_STAGING_MAX}: "
+              "the IR Reverb engine loads only once the firmware is installed")
+        return cold[:COLD_STAGING_MAX]
+    return cold
 
 
 def boot(bin_path: str):
@@ -566,10 +595,7 @@ def boot(bin_path: str):
     print(f"Connected to SDP (HAB=0x{sdp.read_status():08X}).")
 
     if cold:
-        if len(cold) > COLD_STAGING_MAX:
-            raise SystemExit(
-                f"refusing RAM boot: cold blob is {len(cold)} bytes, staging holds {COLD_STAGING_MAX}"
-            )
+        cold = ram_boot_cold(cold)
         sdp.write_file(COLD_STAGING_ADDR, cold)
         print(f"Parked cold blob at 0x{COLD_STAGING_ADDR:08X} ({len(cold)} bytes); firmware copies it after SEMC init")
 
@@ -605,8 +631,7 @@ def boot_tonex_one_plus(bin_path: str) -> int:
     print(f"tonex-one-plus image: {len(img)} B, cold: {len(cold)} B, a2lite.namb: {len(namb_bytes)} B")
     if len(img) > OCRAM_IMAGE_MAX:
         raise SystemExit(f"REFUSED: image {len(img)} > OCRAM_IMAGE_MAX {OCRAM_IMAGE_MAX}")
-    if len(cold) > COLD_STAGING_MAX:
-        raise SystemExit(f"REFUSED: cold {len(cold)} > COLD_STAGING_MAX {COLD_STAGING_MAX}")
+    cold = ram_boot_cold(cold)
     if cold and cold in code:
         raise SystemExit("refusing RAM boot: cold bytes are still inside the OCRAM image")
     if not ik129_boot.sdp_present():

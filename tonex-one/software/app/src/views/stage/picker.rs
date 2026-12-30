@@ -20,7 +20,7 @@ use super::layout::{
 use super::{bold_galley, bold_label, fit_galley, layout_picker_id, CARD_EDGE, STAGE_BG};
 use crate::theme;
 use crate::tonex::{block_category_title, TonexManager, TonexSelection};
-use crate::views::tonex::{block_meta, block_subtitle};
+use crate::views::tonex::{block_meta, block_subtitle, model_meta};
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
 use openrig_core::ui_prefs::{self, StageSliderStyle};
 use pod_midi::tonex::{fx_effective_block, FX_CAB1, FX_DELAY, FX_EQ, FX_MOD, FX_NAM1, FX_NUM_BLOCKS};
@@ -413,7 +413,7 @@ pub fn show_add_item_picker(ctx: &egui::Context, tonex: &TonexManager) {
                                     }
                                     let fb = tonex.fx[b];
                                     let eff = fx_effective_block(b, fb.model);
-                                    let (_, _, col) = block_meta(eff);
+                                    let (_, _, col) = model_meta(b, fb.model);
                                     let title = block_category_title(eff);
                                     let sub = block_subtitle(tonex, b);
                                     let tag = if fb.enabled { sub } else { format!("{sub} (off)") };

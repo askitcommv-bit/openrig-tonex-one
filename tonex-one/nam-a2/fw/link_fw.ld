@@ -10,6 +10,9 @@ MEMORY {
   /* External SDRAM CS0: cold code VMA. The first 256 KB are reserved so the bump
    * allocator starts after the window (128 KB until v1.3.83; sdram.h SDRAM_COLD_RESERVE). */
   SDRAM (rwx) : ORIGIN = 0x80000000, LENGTH = 0x40000   /* 256 KB cold window (v1.4.0) */
+  /* OCRAM2 cold staging, free once sdram_init has copied the blob out: .ext_ocram code, then
+   * ocram_alloc() buffers. Ends below the ROM stack and the preload / flash-boot flags. */
+  XOCRAM(rwx) : ORIGIN = 0x20248000, LENGTH = 0x34000
   /* Load address for .text.cold only. Not in the OCRAM boot image: objcopy
    * removes the section. Keeping the LMA out of OCRAM is what lets this window
    * grow - the 136 KB OCRAM region is already full. */
@@ -108,4 +111,15 @@ SECTIONS {
     __ext_itcm_end = .;
   } > ITCM AT > COLDLMA
   __ext_itcm_lma = LOADADDR(.ext_itcm);
+
+  /* Hot code that rides in the cold blob after .ext_itcm and runs from OCRAM2 (cached, far faster
+   * to refill than SDRAM). sdram_init copies it over the staging area once the rest is out. */
+  .ext_ocram : ALIGN(4) {
+    __ext_ocram_start = .;
+    LONG(0x4D41524F);                 /* EXT_OCRAM_MAGIC "ORAM" */
+    *(.extocram*)
+    . = ALIGN(32);
+    __ext_ocram_end = .;
+  } > XOCRAM AT > COLDLMA
+  __ext_ocram_lma = LOADADDR(.ext_ocram);
 }

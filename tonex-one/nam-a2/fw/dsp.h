@@ -538,6 +538,10 @@ const usb_uac2_dsp_t *dsp_usb2_hooks(void);
  * preset in place): one slice of at most ~0.45 ms. The main loop calls it whenever no audio block
  * is waiting. Returns 1 while more work is pending. */
 int dsp_background_step(void);
+/* One slice of deadline-bound idle work (IR Reverb tail jobs) while no preset switch is running and
+ * the next audio block is not close; the main loop calls it when nothing else ran. Returns 1 if it
+ * did work. */
+COLD_TEXT int dsp_idle_step(void);
 
 void dsp_process_hw_block(const float hw_l[DSP_MAX_BLOCK_SIZE], const float hw_r[DSP_MAX_BLOCK_SIZE],
                           float out_l[DSP_MAX_BLOCK_SIZE], float out_r[DSP_MAX_BLOCK_SIZE]);

@@ -170,8 +170,8 @@ F0 7D 4E 32 65 <proto_major> <proto_minor> <role> <fw_major> <fw_minor> <fw_patc
 - `fw_*`: the firmware version, for example `1 3 46`.
 - `installed`: `1` running from flash, `0` loaded into RAM for a test (it won't survive power off).
 - `features` (u14 bit field): bit 0 looper, bit 1 tuner stream, bit 2 meters, bit 3 preset names,
-  bit 4 blocks, bit 5 chain topology (`CHAIN_GET`). Check a bit before using its messages; other
-  bits are reserved and read as 0.
+  bit 4 blocks, bit 5 chain topology (`CHAIN_GET`), bit 11 IR Reverb (§4.11: its engine is loaded,
+  so impulses can be sent). Check a bit before using its messages; other bits are reserved and read as 0.
 
 A controller with a newer `proto_minor` than the pedal's uses only what the pedal's minor version
 supports. A different `proto_major` means incompatible: show "update the pedal / controller" and
@@ -339,7 +339,8 @@ parameter names of every model are in `sysex-catalog.json`, next to this documen
 
 Some messages pack both into one byte, `category << 3 | model` (the type switches `0x18`-`0x1A` and MIDI map
 action 25). A category has room for eight models there, so the Twin Echo goes by a number no Gate uses: **11**
-(not `9 << 3 | 8` = 80, which is the Hall reverb).
+(not `9 << 3 | 8` = 80, which is the Hall reverb). The same goes for the Extended category's (15) ninth
+model, the IR Reverb (model 8, §4.11): **13**.
 
 `sysex-catalog.json` is generated from OpenRig's effect catalog by a test that fails when the file
 is stale, so the two can't drift. A controller that meets a category or model it
@@ -430,6 +431,38 @@ pedal F0 7D 4E 32 4F <active_slot> <count=14>
 - `split_flags`: bit 0 = invert Path B phase (180 degrees).
 - `blend_cc`: `0..127` A/B blend (0 = 100% A, 64 = 100% A + 100% B, 127 = 100% B).
 
+### 4.11 IR Reverb impulse: IR_REVERB (`0x0F`) and its reply (`0x3E`)
+
+Editor only (`ERROR` 2 from other roles). The IR Reverb (Extended model 8, model byte **13**)
+convolves the signal with an impulse response the editor sends here. The impulse lives in the pedal's
+RAM, shared by every preset, and is gone after a power cycle: send it again after each boot. Presets
+store only the block and its knobs (Pre-delay, Tone, Level, Mix). Feature bit 11 says the engine is
+loaded: its code sits at the end of the firmware's cold code, which a RAM boot leaves out when it does
+not fit the boot's staging area, so it may run only once the firmware is installed.
+
+```
+host  F0 7D 4E 32 0F 00 <channels 1|2> <frames 3x7 LE> F7                     BEGIN
+host  F0 7D 4E 32 0F 01 <ch> <offset 3x7 LE> <n 1..64> <flags> <n samples> F7  DATA
+host  F0 7D 4E 32 0F 02 F7                                                     COMMIT
+host  F0 7D 4E 32 0F 03 F7                                                     STATUS
+host  F0 7D 4E 32 0F 04 F7                                                     CLEAR
+pedal F0 7D 4E 32 3E <sub> <ok> <state> <channels> <frames 3x7> <received 3x7> <max frames 3x7> ... F7
+```
+
+- Samples are 48 kHz, each a signed 28-bit value in four 7-bit groups, least significant first
+  (`2^27` = 1.0). Send channel 0 whole, then channel 1. A mono impulse plays on both sides.
+- `flags` bit 0 asks for a reply to that DATA message; acknowledge every 16th and the last one, and
+  check `received` (samples so far, both channels).
+- After COMMIT the pedal prepares the impulse in the background; poll STATUS until `state` is 3.
+- `state`: 0 empty (the block passes its input), 1 receiving, 2 preparing, 3 ready, 4 no memory,
+  5 not loaded (a RAM boot without the engine). `max frames` is the longest impulse it takes
+  (4 s on the TONEX Pedal, 2 s on the ToneX One).
+- The reply (73 bytes) carries engine statistics after `max frames`; `0x0F 07` (PROFILE, 83 bytes)
+  more. They are development aids and may change between builds.
+
+Pedal → host `0x0F` is `PRESETS_PAGE`, and host → pedal `0x3E` is `SLOT_DRAFT`; the reply goes the
+other way, so neither collides.
+
 ## 5. A typical controller session
 
 ```
@@ -490,6 +523,8 @@ host  F0 7D 4E 32 29 05 F7                                                SUBSCR
   `MM_ACT_SET_FX_EXTRA`: `arg0` = block, `arg1` = 0-3 the type's own extra settings, 4 Output Level,
   5 Wet Low Cut, 6 Wet High Cut, 7 Ducking, 8 Freeze Motion, 9 Shimmer Interval; ignored when the type
   has no such setting). Nothing new for controllers to send.
+- IR Reverb (still 1.0): Extended model 8 (model byte 13), its impulse upload `IR_REVERB` (`0x0F`,
+  editor only, §4.11) and feature bit 11 (`0x800`).
 
 ## 5. v1.6 Multiplexed Channel (`0x6B` -> `0x53`)
 

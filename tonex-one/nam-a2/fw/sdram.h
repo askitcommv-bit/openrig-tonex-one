@@ -36,6 +36,10 @@ int sdram_is_32mb(void);
  * non-ISR setup only for now. */
 void *sdram_alloc(size_t bytes);
 
+/* Bump allocator over the free OCRAM2 staging area after .ext_ocram (cached on-chip RAM, much
+ * faster than SDRAM on a cache miss). NULL without it or when the request does not fit. */
+void *ocram_alloc(size_t bytes);
+
 /* Bytes still free in the bump pool (0 if !sdram_ok()). */
 size_t sdram_bytes_free(void);
 

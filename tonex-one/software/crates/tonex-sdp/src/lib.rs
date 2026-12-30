@@ -241,9 +241,9 @@ pub fn boot_ram_firmware_with_timeout(
     if !cold_bin.is_empty() {
         // The image's RAM-boot staging area up to the preload flag at 0x2027_C020 (the
         // firmware's COLD_STAGING_MAX): a longer blob would be overwritten by the flag (#32).
-        if cold_bin.len() > staging_max {
-            bail!("Cold blob ({} B) exceeds the {staging_max} B RAM-boot staging area.", cold_bin.len());
-        }
+        // Only the blob's trailing .ext_ocram (the IR Reverb engine) may fall outside (the build
+        // checks it): the firmware then loads without it, and gets it once installed (fw/cold.h).
+        let cold_bin = &cold_bin[..cold_bin.len().min(staging_max)];
         if fw_bin.windows(cold_bin.len()).any(|w| w == cold_bin) {
             bail!("Refusing RAM boot: the cold-code bytes are still inside the OCRAM image.");
         }
@@ -299,15 +299,18 @@ mod bundled_version_tests {
         }
     }
 
-    /// Every image fits the RAM boot's slots, neither carries its cold code inside the OCRAM image,
-    /// and each enumerates under its own pedal's USB name.
+    /// Every image fits the RAM boot's slots (a cold blob longer than the staging area is cut at the
+    /// preload flag: only its IR Reverb engine is left for the installed firmware, as the firmware
+    /// build checks), neither carries its cold code inside the OCRAM image, and each enumerates under
+    /// its own pedal's USB name.
     #[test]
     fn every_image_fits_the_ram_boot() {
         let has = |hay: &[u8], s: &str| hay.windows(s.len()).any(|w| w == s.as_bytes());
         for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW, TONEX_ONE_PLUS_FW] {
             assert!(build_ivt(fw.fw_bin).len() <= OCRAM_IMAGE_MAX, "{}", fw.pedal);
-            assert!(!fw.cold_bin.is_empty() && fw.cold_bin.len() <= fw.cold_staging_max(), "{} cold blob reaches the preload flag", fw.pedal);
-            assert!(!fw.fw_bin.windows(fw.cold_bin.len()).any(|w| w == fw.cold_bin), "{}", fw.pedal);
+            assert!(!fw.cold_bin.is_empty() && fw.cold_bin.len() <= COLD_FLASH_MAX, "{} cold blob overflows its flash slot", fw.pedal);
+            let parked = &fw.cold_bin[..fw.cold_bin.len().min(fw.cold_staging_max())];
+            assert!(!fw.fw_bin.windows(parked.len()).any(|w| w == parked), "{}", fw.pedal);
             assert!(has(fw.fw_bin, fw.pedal), "{} image doesn't name its pedal", fw.pedal);
         }
         assert!(!has(TONEX_PEDAL_FW.fw_bin, "ToneX One") && !has(TONEX_ONE_FW.fw_bin, "ToneX Pedal"));
