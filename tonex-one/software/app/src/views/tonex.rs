@@ -4982,6 +4982,14 @@ fn input_inspector_card(
                 inline_label(ui, RichText::new("DI Riff Looper:").strong().size(12.0).color(theme::TEXT));
 
                 let is_rec = matches!(di.mode, LooperMode::Armed | LooperMode::Recording);
+                if is_rec && is_pedal {
+                    let source = match di.input {
+                        Some(crate::di_looper::DiInput::DedicatedThird) => "USB input 3 · Dry DI",
+                        Some(crate::di_looper::DiInput::SplitRight) => "USB input 2 · L=Wet / R=Dry",
+                        None => "Checking USB inputs…",
+                    };
+                    inline_label(ui, RichText::new(source).size(11.0).color(theme::CYAN));
+                }
                 let rec_lbl = match di.mode {
                     LooperMode::Armed => "■ Cancel Arm",
                     LooperMode::Recording => "■ Stop & Loop",
@@ -5859,7 +5867,12 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
             let own = tonex_out::is_own(tonex.route_mode, o);
             openrig_core::widgets::form_row(ui, label_w, name, |ui| {
                 for &m in OutMode::choices(o) {
-                    let tip = format!("{hint}. {}", m.hint(o));
+                    let detail = if o == Output::Usb && m == OutMode::Off && tonex.has_usb_di() {
+                        "Mute inputs 1–2. On High-Speed USB, dry DI remains available on input 3"
+                    } else {
+                        m.hint(o)
+                    };
+                    let tip = format!("{hint}. {detail}");
                     if openrig_core::widgets::choice_chip(ui, cur == m, m.label(), theme::CYAN)
                         .on_hover_text(tip)
                         .clicked()
@@ -5869,6 +5882,18 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
                     }
                 }
             });
+            if o == Output::Usb && tonex.has_usb_di() {
+                let note = match tonex.usb_audio.map(|r| r.link) {
+                    Some(pod_midi::tonex::UsbLink::Uac2) =>
+                        "Routing affects USB inputs 1–2 only. Record dry DI on input 3 without changing the stereo mix.",
+                    Some(pod_midi::tonex::UsbLink::Uac1) =>
+                        "Two USB inputs: the DI looper temporarily uses L=Wet / R=Dry. Use High-Speed USB for dry input 3.",
+                    _ => "High-Speed USB adds dry DI on input 3, independent of inputs 1–2.",
+                };
+                openrig_core::widgets::form_row(ui, label_w, "", |ui| {
+                    ui.label(RichText::new(note).size(11.0).color(theme::MUTED));
+                });
+            }
             let apply = APPLY[if o == Output::Usb { 0 } else { 1 }];
             openrig_core::widgets::form_row(ui, label_w, "", |ui| {
                 let h = ui.spacing().interact_size.y;

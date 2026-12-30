@@ -309,8 +309,8 @@ static void handle_setup(void) {
                     return;
                 } else if (didx == 3u) {
                     /* The board's serial plus this chip's unique ID: two pedals never share one,
-                     * of the same model either (chip_uid.h). "-U2" in UAC2 mode, so the host
-                     * keeps the UAC1 and UAC2 devices apart too. */
+                     * of the same model either (chip_uid.h). The UAC2 capture layout gets
+                     * its own suffix so the host doesn't reuse settings from a different layout. */
                     char serial[48];
                     char uid[CHIP_UID_HEX_LEN + 1u];
                     const char *s = board_info()->usb_serial;
@@ -319,7 +319,7 @@ static void handle_setup(void) {
                     chip_uid_hex(uid);
                     serial[n++] = '-';
                     for (unsigned i = 0u; i < CHIP_UID_HEX_LEN; i++) serial[n++] = uid[i];
-                    if (uac2_now()) { serial[n++] = '-'; serial[n++] = 'U'; serial[n++] = '2'; }
+                    if (uac2_now()) { serial[n++] = '-'; serial[n++] = 'U'; serial[n++] = USB_UAC2_SERIAL_DIGIT; }
                     serial[n] = '\0';
                     usb_ep0_send(g_ep0_buf, make_str_desc(serial), wLength);
                     return;

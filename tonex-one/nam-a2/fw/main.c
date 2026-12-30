@@ -2629,6 +2629,9 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
                                PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT |
                                PROTO_FEAT_OUT_PHASE_INV | PROTO_FEAT_PEDAL_FS | PROTO_FEAT_SCENES |
                                (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
+#ifdef TONEX_PEDAL_IK129
+    h.features   |= PROTO_FEAT_USB_DI;
+#endif
     h.installed   = g_booted_from_flash;
     uint8_t msg[PROTO_HELLO_REPLY_LEN];
     usb_midi_send_sysex(msg, proto_hello_reply_msg(msg, &h));

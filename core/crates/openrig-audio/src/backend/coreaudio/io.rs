@@ -272,6 +272,11 @@ fn frames_in(buffers: &[AudioBuffer]) -> usize {
 // ---------------------------------------------------------------------------------------------
 // Capture
 
+struct CaptureEnd {
+    producer: RingProducer<[f32; 2]>,
+    right: Option<usize>,
+}
+
 unsafe extern "C" fn capture_ioproc(
     _device: AudioObjectID,
     _now: *const AudioTimeStamp,
@@ -281,39 +286,75 @@ unsafe extern "C" fn capture_ioproc(
     _output_time: *const AudioTimeStamp,
     client: *mut c_void,
 ) -> OSStatus {
-    let shared = &*(client as *const Shared<RingProducer<[f32; 2]>>);
-    let producer = &mut *shared.end.get();
+    let shared = &*(client as *const Shared<CaptureEnd>);
+    let capture = &mut *shared.end.get();
     let scratch = &mut *shared.scratch.get();
     let buffers = AudioBufferList::buffers(input);
     let frames = frames_in(buffers);
     shared.cycle_frames.store(frames as u32, Ordering::Relaxed);
-    // L = device channel 0, R = channel 1 (or L again on a mono device), across the streams.
+    capture_frames(capture, scratch, buffers, frames);
+    shared.signals.signal();
+    0
+}
+
+/// `buffers` must contain the HAL's interleaved float input for this cycle.
+unsafe fn capture_frames(capture: &mut CaptureEnd, scratch: &mut [[f32; 2]], buffers: &[AudioBuffer], frames: usize) {
+    // The mapped input can live in a different stream from the first channel.
     let left = locate(buffers, 0);
-    let right = if total_channels(buffers) > 1 { locate(buffers, 1) } else { left };
+    let right = locate(buffers, capture.right.unwrap_or_else(|| usize::from(total_channels(buffers) > 1)));
     let (Some((lb, ls, lo)), Some((rb, rs, ro))) = (left, right) else {
-        shared.signals.signal();
-        return 0;
+        return;
     };
     let (l, r) = (lb.mData as *const f32, rb.mData as *const f32);
+    let frames = frames.min(rb.mDataByteSize as usize / 4 / rs);
     let mut done = 0;
     while done < frames {
-        let n = (frames - done).min(IO_CHUNK_FRAMES);
+        let n = (frames - done).min(scratch.len());
         for (i, slot) in scratch[..n].iter_mut().enumerate() {
             let f = done + i;
             *slot = [*l.add(f * ls + lo), *r.add(f * rs + ro)];
         }
         // A full ring means the worker stalled; dropping the newest frames is the router's
         // drift loop's problem to recover from, never a reason to block this thread.
-        producer.push_slice(&scratch[..n]);
+        capture.producer.push_slice(&scratch[..n]);
         done += n;
     }
-    shared.signals.signal();
-    0
+}
+
+#[test]
+fn capture_maps_third_input_before_stereo_ring() {
+    fn buffer(samples: &mut [f32], channels: u32) -> AudioBuffer {
+        AudioBuffer {
+            mNumberChannels: channels,
+            mDataByteSize: std::mem::size_of_val(samples) as u32,
+            mData: samples.as_mut_ptr().cast(),
+        }
+    }
+    let (producer, mut consumer) = spsc_ring(8);
+    let mut end = CaptureEnd { producer, right: Some(2) };
+    let mut read = |buffers: &[AudioBuffer], right| {
+        end.right = right;
+        // SAFETY: samples below are live interleaved float slices with two complete frames.
+        unsafe { capture_frames(&mut end, &mut [[0.0; 2]; 1], buffers, frames_in(buffers)) };
+        let mut result = [[0.0; 2]; 2];
+        assert_eq!(consumer.pop_slice(&mut result), 2);
+        result
+    };
+    let mut interleaved = [0.5, 0.7, 0.0, 0.6, 0.8, -0.2];
+    let three = [buffer(&mut interleaved, 3)];
+    let expected = [[0.5, 0.0], [0.6, -0.2]];
+    assert_eq!(read(&three, Some(2)), expected);
+    assert_eq!(read(&three, None), [[0.5, 0.7], [0.6, 0.8]]);
+    let mut wet = [0.5, 0.7, 0.6, 0.8];
+    let mut dry = [0.0, -0.2];
+    let split = [buffer(&mut wet, 2), buffer(&mut dry, 1)];
+    assert_eq!(read(&split, Some(2)), expected);
+    assert_eq!(read(&split[1..], None), [[0.0, 0.0], [-0.2, -0.2]]);
 }
 
 /// Low-latency Core Audio capture stream (input side of a device).
 pub struct CaptureStream {
-    reg: Registration<RingProducer<[f32; 2]>>,
+    reg: Registration<CaptureEnd>,
     consumer: RingConsumer<[f32; 2]>,
     info: StreamInfo,
 }
@@ -330,8 +371,19 @@ impl CaptureStream {
         let info = negotiate(dev, Flow::Recording, mode, buffer)
             .with_context(|| format!("opening {} for capture", device::name(dev)))?;
         let (producer, consumer) = spsc_ring::<[f32; 2]>(queue_capacity(&info));
-        let reg = Registration::new(dev, producer, capture_ioproc, Flow::Recording)?;
+        let reg = Registration::new(dev, CaptureEnd { producer, right: None }, capture_ioproc, Flow::Recording)?;
         Ok(Self { reg, consumer, info })
+    }
+
+    /// Before starting, map a zero-based physical input to R. Leave the default mapping
+    /// untouched if the device doesn't offer that input. `info()` describes the stereo ring.
+    pub fn select_right_channel(&mut self, channel: usize) -> bool {
+        if self.reg.started || channel >= device::channel_count(self.reg.device, Flow::Recording) as usize {
+            return false;
+        }
+        // SAFETY: AudioDeviceStart has not run; only this owner can access the ring end.
+        unsafe { (*self.reg.shared().end.get()).right = Some(channel) };
+        true
     }
 
     /// Capturing what the Mac plays needs a virtual device or a process tap (macOS 14.4+); not
