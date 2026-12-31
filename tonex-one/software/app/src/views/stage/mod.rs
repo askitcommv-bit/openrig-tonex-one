@@ -87,12 +87,29 @@ pub fn neighbour_slot(tonex: &TonexManager, forward: bool) -> Option<u8> {
     step_in(tonex, order, forward)
 }
 
-/// Previous / next preset for mapped keys or controllers.
-pub fn preset_step(tonex: &TonexManager, forward: bool) -> Option<u8> {
-    neighbour_slot(tonex, forward).or_else(|| match footswitch(tonex) {
-        Footswitch::Looper | Footswitch::Pedalboard => step_in(tonex, (0..tonex.slot_count()).collect(), forward),
-        _ => None,
-    })
+/// Previous / next valid preset slot across the whole setlist (wrapping cleanly), matching the
+/// pedal firmware's standalone `MM_ACT_PREV_SLOT` / `MM_ACT_NEXT_SLOT` (`select_prev/next_valid_slot`).
+/// When browsing a non-pedal setlist while connected, steps across the viewed setlist's populated slots.
+pub fn step_all_presets(tonex: &TonexManager, forward: bool) -> Option<u8> {
+    let count = tonex.slot_count();
+    if count == 0 {
+        return None;
+    }
+    let cur = tonex.active_slot as usize;
+    let browsing_other = tonex.is_browsing_other_setlist();
+    let connected = tonex.is_connected();
+    let usable = |s: usize| {
+        if browsing_other {
+            tonex.presets().get(s).is_some_and(|p| !p.name.trim().is_empty())
+        } else {
+            slot_usable(tonex, connected, s)
+        }
+    };
+    (1..=count)
+        .map(|step| if forward { (cur + step) % count } else { (cur + count - step % count) % count })
+        .filter(|&s| s != cur)
+        .find(|&s| usable(s))
+        .map(|s| s as u8)
 }
 
 pub(super) fn map_step_button(resp: &egui::Response, forward: bool, out: &mut Vec<Intent>) {
@@ -2419,23 +2436,29 @@ mod tests {
     }
 
     #[test]
-    fn previous_and_next_preset_mappings_follow_the_footswitch_order() {
+    fn previous_and_next_preset_mappings_step_all_valid_slots_matching_firmware() {
         let mut m = mgr();
         for s in [2, 9, 14] {
             m.presets_mut()[s].name = format!("Song {s}");
         }
         m.active_slot = 14;
-        assert_eq!((preset_step(&m, true), preset_step(&m, false)), (Some(2), Some(9)));
-        for looper_or_pedalboard in [3, 4] {
-            m.stomp_mode = looper_or_pedalboard;
-            assert_eq!(neighbour_slot(&m, true), None);
-            assert_eq!((preset_step(&m, true), preset_step(&m, false)), (Some(2), Some(9)));
+        assert_eq!((step_all_presets(&m, true), step_all_presets(&m, false)), (Some(2), Some(9)));
+        for mode in [0, 1, 2, 3, 4] {
+            m.stomp_mode = mode;
+            if matches!(mode, 3 | 4) {
+                assert_eq!(neighbour_slot(&m, true), None);
+            }
+            assert_eq!((step_all_presets(&m, true), step_all_presets(&m, false)), (Some(2), Some(9)));
         }
         m.stomp_mode = 0;
         m.ab_slot_a = 2;
         m.ab_slot_b = 9;
-        m.active_slot = 2;
-        assert_eq!(preset_step(&m, true), Some(9));
+        m.active_slot = 9;
+        // A/B Dual footswitch alternates 2 <-> 9, while Previous/Next Preset steps across all valid
+        // slots (matching firmware MM_ACT_NEXT_SLOT / MM_ACT_PREV_SLOT standalone behavior).
+        assert_eq!(neighbour_slot(&m, true), Some(2));
+        assert_eq!(step_all_presets(&m, true), Some(14));
+        assert_eq!(step_all_presets(&m, false), Some(2));
     }
 
     #[test]
@@ -4157,7 +4180,7 @@ mod tests {
         assert_eq!(super::neighbour_slot(&m, true), Some(18));
         assert_eq!(super::neighbour_slot(&m, false), Some(29));
         m.active_slot = 29;
-        assert_eq!(super::preset_step(&m, true), Some(15));
+        assert_eq!(super::neighbour_slot(&m, true), Some(15));
 
         // First 4 Slots of Bank 02 (slots 15..=18) skips slot 29 and enters at 15 from outside range
         m.fs_opts_cfg.ext_cycle_bank = 4;
@@ -4168,5 +4191,34 @@ mod tests {
         assert_eq!(super::neighbour_slot(&m, true), Some(15));
         m.active_slot = 29;
         assert_eq!(super::neighbour_slot(&m, true), Some(15));
+    }
+
+    #[test]
+    fn step_all_presets_steps_across_all_valid_slots_regardless_of_footswitch_mode() {
+        let ctx = egui::Context::default();
+        let mut m = TonexManager::new(ctx);
+        m.pedal_total_slots = 150;
+        m.stomp_mode = 0; // A/B Dual
+        m.setlists[m.active_setlist].slots = vec![crate::tonex::TonexPreset::default(); 150];
+        for s in [0usize, 15, 30] {
+            m.setlists[m.active_setlist].slots[s].name = format!("Slot {}", s + 1);
+        }
+        m.active_slot = 0;
+        assert_eq!(super::step_all_presets(&m, true), Some(15));
+        assert_eq!(super::step_all_presets(&m, false), Some(30));
+        m.active_slot = 30;
+        assert_eq!(super::step_all_presets(&m, true), Some(0));
+
+        // Selecting slot 30 from slot 0 auto-follows the sidebar bank page to bank 2 (30 / 15).
+        m.active_slot = 0;
+        m.preset_bank = 0;
+        m.apply(TonexIntent::SelectSlot(30));
+        assert_eq!(m.active_slot, 30);
+        assert_eq!(m.preset_bank, 2);
+
+        // Re-selecting the active slot after browsing to another bank also re-aligns the bank.
+        m.preset_bank = 0;
+        m.apply(TonexIntent::SelectSlot(30));
+        assert_eq!(m.preset_bank, 2);
     }
 }

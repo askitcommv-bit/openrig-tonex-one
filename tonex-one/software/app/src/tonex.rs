@@ -3644,6 +3644,15 @@ impl TonexManager {
         slot.min(max)
     }
 
+    /// Keeps the sidebar's 15-slot bank page aligned with `slot` on 150-slot setlists.
+    fn follow_bank_for_slot(&mut self, slot: u8) {
+        let total = self.slot_count().min(self.presets().len());
+        if total > 16 {
+            let num_banks = num_banks_for_slots(total);
+            self.preset_bank = ((slot as usize) / BANK_SIZE).min(num_banks.saturating_sub(1));
+        }
+    }
+
     #[inline]
     fn clamp_setlist_slot(&self, slot: u8) -> u8 {
         let max = self.presets().len().saturating_sub(1).min(u8::MAX as usize) as u8;
@@ -6648,6 +6657,7 @@ impl TonexManager {
                         self.clear_pending_slot_sends();
                         self.active_slot = s;
                         self.selected_slot = s;
+                        self.follow_bank_for_slot(s);
                         self.baseline = None;
                         self.draft_replayed_slot = None;
                         self.pending_jump_scene = None;
@@ -9938,7 +9948,7 @@ impl TonexManager {
             TonexIntent::SelectSlot(slot) => {
                 let slot = self.clamp_slot(slot);
                 let loaded_hw = self.slot_is_loaded(slot as usize);
-                if !loaded_hw && self.device.is_some() {
+                if !loaded_hw && self.device.is_some() && !self.is_browsing_other_setlist() {
                     if let Err(reading) = self.slots_read(&[slot]) {
                         self.status = Some(reading);
                         return;
@@ -9951,8 +9961,10 @@ impl TonexManager {
                     }
                 }
                 self.selected_slot = slot;
-                if slot == self.active_slot && (loaded_hw || self.device.is_none()) {
-                    // Already on this slot — don't reload and wipe any unsaved live edits!
+                if slot == self.active_slot && (loaded_hw || self.device.is_none() || self.is_browsing_other_setlist()) {
+                    // Already on this slot - don't reload and wipe any unsaved live edits,
+                    // but still keep the sidebar bank aligned with the active slot.
+                    self.follow_bank_for_slot(slot);
                     return;
                 }
                 if slot != self.active_slot {
@@ -9966,6 +9978,7 @@ impl TonexManager {
                     // Offline or browsing a non-pedal setlist: preserve & restore in-app unsaved drafts
                     // without sending slot-change MIDI to the pedal!
                     self.active_slot = slot;
+                    self.follow_bank_for_slot(slot);
                     self.draft_replayed_slot = None;
                     let base = self.preset_snapshot(slot);
                     if let Some(draft) = self.unsaved_drafts[slot as usize].clone() {
@@ -9999,6 +10012,7 @@ impl TonexManager {
                                 let _ = dev.get_scenes_meta(Some(slot));
                             }
                             self.active_slot = slot;
+                            self.follow_bank_for_slot(slot);
                             self.baseline = None;
                             self.draft_replayed_slot = None;
                             self.arm_readback_suppression(500);
@@ -10021,6 +10035,7 @@ impl TonexManager {
                             }
                         }
                         self.active_slot = slot;
+                        self.follow_bank_for_slot(slot);
                         self.baseline = None;
                         self.draft_replayed_slot = None;
                         self.arm_readback_suppression(500);

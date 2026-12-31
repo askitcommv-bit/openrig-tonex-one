@@ -1433,12 +1433,12 @@ fn copy_backup(src_bin: &std::path::Path, dst_bin: &std::path::Path) -> Result<(
     Ok(())
 }
 
-/// Runs a controller's or key's action on the pedal. Previous / next preset step the way the
-/// footswitch does (Stage view's order), which only the views know.
+/// Runs a controller's or key's action on the pedal. Previous / next preset step across all
+/// valid slots in the active setlist (matching firmware `MM_ACT_PREV_SLOT` / `MM_ACT_NEXT_SLOT`).
 fn run_control_action(tonex: &mut crate::tonex::TonexManager, action: pod_midi::router::TonexAction) {
     match action {
         pod_midi::router::TonexAction::StepPreset { forward } => {
-            if let Some(slot) = views::stage::preset_step(tonex, forward) {
+            if let Some(slot) = views::stage::step_all_presets(tonex, forward) {
                 tonex.apply(crate::tonex::TonexIntent::SelectSlot(slot));
             }
         }

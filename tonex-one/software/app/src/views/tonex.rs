@@ -1208,7 +1208,51 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                         },
                     );
                     ui.add_space(4.0);
-                    rig::preset_filter(ui, &mut tonex.preset_search, "Filter slots...", bank_row_w);
+                }
+                {
+                    let filter_row_w = (panel_w - row_right_pad).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(filter_row_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(filter_row_w);
+                            ui.spacing_mut().item_spacing.x = row_gap;
+                            let saved_pad = ui.spacing().button_padding;
+                            ui.spacing_mut().button_padding = vec2(4.0, 2.0);
+
+                            let prev_p_target = Target::TonexPreviousPreset;
+                            let prev_p_info = midi_menu::info_published(ui.ctx(), &prev_p_target);
+                            let prev_p_tip = match mapping_hint(&prev_p_info) {
+                                Some(k) => format!("Previous preset ({k})"),
+                                None => "Previous preset (right-click to map Key / MIDI)".to_string(),
+                            };
+                            let prev_p_btn = ui
+                                .add_sized(vec2(btn_sq, row_h), egui::Button::new("<"))
+                                .on_hover_text(prev_p_tip);
+                            midi_menu::attach_with_published(&prev_p_btn, prev_p_target, out, |_, _| {});
+                            if prev_p_btn.clicked() {
+                                out.push(Intent::ControlAction(pod_midi::router::TonexAction::StepPreset { forward: false }));
+                            }
+
+                            let next_p_target = Target::TonexNextPreset;
+                            let next_p_info = midi_menu::info_published(ui.ctx(), &next_p_target);
+                            let next_p_tip = match mapping_hint(&next_p_info) {
+                                Some(k) => format!("Next preset ({k})"),
+                                None => "Next preset (right-click to map Key / MIDI)".to_string(),
+                            };
+                            let next_p_btn = ui
+                                .add_sized(vec2(btn_sq, row_h), egui::Button::new(">"))
+                                .on_hover_text(next_p_tip);
+                            midi_menu::attach_with_published(&next_p_btn, next_p_target, out, |_, _| {});
+                            if next_p_btn.clicked() {
+                                out.push(Intent::ControlAction(pod_midi::router::TonexAction::StepPreset { forward: true }));
+                            }
+
+                            ui.spacing_mut().button_padding = saved_pad;
+                            let filter_w = (filter_row_w - 2.0 * btn_sq - 2.0 * row_gap).max(56.0);
+                            rig::preset_filter(ui, &mut tonex.preset_search, "Filter slots...", filter_w);
+                        },
+                    );
                     ui.add_space(4.0);
                 }
                 let query = tonex.preset_search.trim().to_ascii_lowercase();
@@ -10757,17 +10801,27 @@ mod tests {
 
     #[test]
     fn sidebar_150_slot_heading_and_bank_rows_fit_without_clipping() {
-        for (sidebar_w, bank_names) in [(240.0_f32, vec!["Clean".to_string()]), (176.0_f32, vec![])] {
+        for (sidebar_w, total_slots, bank_names, touch, filter_text) in [
+            (240.0_f32, 150usize, vec!["Clean".to_string()], false, ""),
+            (240.0_f32, 150usize, vec!["Clean".to_string()], false, "Clean"),
+            (176.0_f32, 150usize, vec![], false, ""),
+            (176.0_f32, 150usize, vec![], false, "Clean"),
+            (176.0_f32, 16usize, vec![], false, "Clean"),
+            (280.0_f32, 150usize, vec!["Clean".to_string()], true, "Clean"),
+            (220.0_f32, 16usize, vec![], true, "Clean"),
+        ] {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sidebar_w + 24.0, 720.0));
             let ctx = egui::Context::default();
             openrig_core::theme::apply(&ctx);
-            let lay = openrig_core::layout::Layout::classify(egui::vec2(1280.0, 720.0), false);
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("openrig_layout"), lay));
+            let lay = openrig_core::layout::Layout::classify(egui::vec2(if touch { 400.0 } else { 1280.0 }, 720.0), touch);
+            openrig_core::layout::set(&ctx, lay);
 
             let mut tonex = crate::tonex::TonexManager::new(ctx.clone());
             tonex.fw_ver = Some((1, 4, 1));
-            tonex.setlists[0].slots.resize_with(150, Default::default);
+            tonex.pedal_total_slots = total_slots;
+            tonex.setlists[0].slots.resize_with(total_slots, Default::default);
             tonex.setlists[0].bank_names = bank_names.clone();
+            tonex.preset_search = filter_text.to_string();
             let mut shell = openrig_core::CoreShell::new(openrig_core::AppMeta::generic(
                 env!("CARGO_PKG_VERSION"),
             ));
@@ -10775,12 +10829,16 @@ mod tests {
             let mut out = Vec::new();
             let mut max_text_right = 0.0_f32;
             let mut min_prev_left = f32::INFINITY;
-            let mut saw_150_heading = false;
+            let mut saw_heading = false;
             let mut saw_bank_label = false;
+            let mut prev_count = 0usize;
+            let mut next_count = 0usize;
+            let mut saw_clear = false;
 
             let panel_left = 12.0_f32;
             let panel_right = 12.0 + sidebar_w;
             let expect_lbl = if bank_names.is_empty() { "Bank 01" } else { "01 Clean" };
+            let expect_heading = format!("{total_slots} hardware preset slots");
             for _ in 0..2 {
                 let output = ctx.run(
                     egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -10793,37 +10851,63 @@ mod tests {
                             });
                     },
                 );
-                saw_150_heading = false;
+                saw_heading = false;
                 saw_bank_label = false;
                 max_text_right = 0.0;
                 min_prev_left = f32::INFINITY;
+                prev_count = 0;
+                next_count = 0;
+                saw_clear = false;
+                let mut preset_arrow_y = 0.0_f32;
+                let mut clear_ys: Vec<(f32, f32)> = Vec::new();
                 for shape in &output.shapes {
                     if let egui::Shape::Text(t) = &shape.shape {
                         let s = t.galley.job.text.as_str();
-                        if s.to_ascii_lowercase().contains("150 hardware preset slots") {
-                            saw_150_heading = true;
+                        let rect = t.visual_bounding_rect();
+                        if s.to_ascii_lowercase().contains(&expect_heading) {
+                            saw_heading = true;
                         }
                         if s.contains(expect_lbl) {
                             saw_bank_label = true;
                         }
                         if s == "<" {
-                            min_prev_left = min_prev_left.min(t.visual_bounding_rect().left());
+                            prev_count += 1;
+                            min_prev_left = min_prev_left.min(rect.left());
+                            preset_arrow_y = preset_arrow_y.max(rect.center().y);
+                        }
+                        if s == ">" {
+                            next_count += 1;
+                        }
+                        if s == "×" {
+                            clear_ys.push((rect.center().y, rect.right()));
                         }
                         if s.contains("Main Setlist") || s == "+" || s == "<" || s == ">" || s.contains(expect_lbl) {
-                            max_text_right = max_text_right.max(t.visual_bounding_rect().right());
+                            max_text_right = max_text_right.max(rect.right());
                         }
                     }
                 }
+                for (cy, cr) in clear_ys {
+                    if (cy - preset_arrow_y).abs() <= 12.0 {
+                        saw_clear = true;
+                        max_text_right = max_text_right.max(cr);
+                    }
+                }
             }
-            assert!(saw_150_heading, "sidebar_w={sidebar_w}: missing '150 Hardware Preset Slots' heading");
-            assert!(saw_bank_label, "sidebar_w={sidebar_w}: missing bank label {expect_lbl:?}");
+            let want_arrows = if total_slots > 16 { 2 } else { 1 };
+            assert!(saw_heading, "sidebar_w={sidebar_w} slots={total_slots}: missing heading {expect_heading:?}");
+            if total_slots > 16 {
+                assert!(saw_bank_label, "sidebar_w={sidebar_w}: missing bank label {expect_lbl:?}");
+            }
+            assert_eq!(prev_count, want_arrows, "sidebar_w={sidebar_w} slots={total_slots}: expected {want_arrows} '<' buttons");
+            assert_eq!(next_count, want_arrows, "sidebar_w={sidebar_w} slots={total_slots}: expected {want_arrows} '>' buttons");
+            assert_eq!(saw_clear, !filter_text.is_empty(), "sidebar_w={sidebar_w} filter={filter_text:?}: clear button visibility");
             assert!(
                 min_prev_left >= panel_left - 1.5,
-                "sidebar_w={sidebar_w}: '<' button clipped past left edge: min_prev_left={min_prev_left:.1} < panel_left={panel_left:.1}"
+                "sidebar_w={sidebar_w} touch={touch}: '<' button clipped past left edge: min_prev_left={min_prev_left:.1} < panel_left={panel_left:.1}"
             );
             assert!(
                 max_text_right <= panel_right + 1.0,
-                "sidebar_w={sidebar_w}: sidebar row widget clipped past right edge: max_text_right={max_text_right:.1} > panel_right={panel_right:.1}"
+                "sidebar_w={sidebar_w} touch={touch} filter={filter_text:?}: sidebar row widget clipped past right edge: max_text_right={max_text_right:.1} > panel_right={panel_right:.1}"
             );
         }
     }

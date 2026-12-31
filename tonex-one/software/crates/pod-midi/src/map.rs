@@ -174,8 +174,8 @@ pub enum Target {
     /// Switch `block` to the type `model` (its model byte), with that type's own settings in the
     /// preset; on/off stays as it was (firmware v1.3.55+, pedal MIDI map action 25).
     TonexSetBlockType { block: usize, model: u8 },
-    /// The previous / next preset, in the order the footswitch steps through them (Stage view's
-    /// ◀ / ▶). Run by the app: the pedal's own mapping table has no such function.
+    /// Step to the previous / next valid preset slot (synced to the pedal's standalone MIDI table
+    /// as `MM_ACT_PREV_SLOT` / `MM_ACT_NEXT_SLOT` so it works both in the app and standalone).
     TonexPreviousPreset,
     TonexNextPreset,
     /// Step backward/forward across 15-slot preset banks (150-slot firmware). Run by the app.

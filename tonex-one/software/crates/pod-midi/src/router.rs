@@ -49,8 +49,8 @@ pub enum TonexAction {
     StepScene { forward: bool },
     /// Switch a block to a type with its own settings (on/off stays).
     SetBlockType { block: usize, model: u8 },
-    /// The previous (`forward: false`) or next preset, in the footswitch's order: the app works
-    /// out which slot that is (Stage view's ◀ / ▶).
+    /// Step to the previous (`forward: false`) or next valid preset slot (matching firmware
+    /// `MM_ACT_PREV_SLOT` / `MM_ACT_NEXT_SLOT` standalone behavior).
     StepPreset { forward: bool },
     /// Step backward (`forward: false`) or forward (`forward: true`) across preset banks (app-run).
     StepBank { forward: bool },

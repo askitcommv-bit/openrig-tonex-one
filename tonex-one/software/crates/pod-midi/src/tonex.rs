@@ -7461,6 +7461,10 @@ pub const PEDAL_MAP_PRESS_MASK: u8 = 0x06;
 /// Set Block Type (fw midi_map.h MM_ACT_SET_BLOCK_TYPE, [`TYPE_FW`]): `arg0` the model byte,
 /// `arg1` the block in bits 3..6 above the press bits.
 pub const PEDAL_ACT_SET_BLOCK_TYPE: u8 = 25;
+/// The pedal's table actions that step to the next / previous valid preset slot standalone
+/// (fw `MM_ACT_NEXT_SLOT = 9`, `MM_ACT_PREV_SLOT = 10`).
+pub const PEDAL_ACT_NEXT_SLOT: u8 = 9;
+pub const PEDAL_ACT_PREV_SLOT: u8 = 10;
 /// The pedal's table action that flips the knob lock (Firmware v1.3.74, `MM_ACT_TOGGLE_KNOB_LOCK`).
 pub const PEDAL_ACT_KNOB_LOCK: u8 = 26;
 /// Follow a value on a setting besides the four knobs (fw `MM_ACT_SET_FX_EXTRA`, [`FX_EXTRA_MAP_FW`]):
@@ -7515,6 +7519,8 @@ pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
         Target::TonexFxExtra { block, idx } => Some((PEDAL_ACT_SET_FX_EXTRA, (*block as u8) & 0x0F, idx & 0x7F)),
         Target::TonexParam { cc } => Some((7, cc & 0x7F, 0)),
         Target::TonexStompMode { mode } => Some((8, (*mode).min(4), 0)),
+        Target::TonexNextPreset => Some((PEDAL_ACT_NEXT_SLOT, 0, 0)),
+        Target::TonexPreviousPreset => Some((PEDAL_ACT_PREV_SLOT, 0, 0)),
         Target::TonexSave => Some((11, 0, 0)),
         Target::TonexSplitBlend => Some((12, 0, 0)),
         Target::TonexSplitToggle => Some((13, 0, 0)),
@@ -7584,6 +7590,8 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         PEDAL_ACT_SET_FX_EXTRA if (e.arg0 as usize) < FX_NUM_BLOCKS => Target::TonexFxExtra { block: e.arg0 as usize, idx: e.arg1 },
         7 => Target::TonexParam { cc: e.arg0 & 0x7F },
         8 => Target::TonexStompMode { mode: e.arg0.min(4) },
+        PEDAL_ACT_NEXT_SLOT => Target::TonexNextPreset,
+        PEDAL_ACT_PREV_SLOT => Target::TonexPreviousPreset,
         11 => Target::TonexSave,
         12 => Target::TonexSplitBlend,
         13 => Target::TonexSplitToggle,
@@ -9786,6 +9794,39 @@ mod tests {
     fn a_knob_lock_mapping_runs_on_the_pedal_and_shows_its_state() {
         use crate::map::Target;
         assert_eq!(pedal_map_entry(&Target::TonexKnobLock), Some((PEDAL_ACT_KNOB_LOCK, 0, 0)));
+        assert_eq!(pedal_map_entry(&Target::TonexNextPreset), Some((PEDAL_ACT_NEXT_SLOT, 0, 0)));
+        assert_eq!(pedal_map_entry(&Target::TonexPreviousPreset), Some((PEDAL_ACT_PREV_SLOT, 0, 0)));
+        for (act, want) in [
+            (PEDAL_ACT_NEXT_SLOT, Target::TonexNextPreset),
+            (PEDAL_ACT_PREV_SLOT, Target::TonexPreviousPreset),
+        ] {
+            for (msg_type, number, press_bits, want_press) in [
+                (2u8, 21u8, 0u8, crate::map::Press::Any),
+                (2u8, 21u8, 1u8 << PEDAL_MAP_PRESS_SHIFT, crate::map::Press::Tap),
+                (2u8, 21u8, 2u8 << PEDAL_MAP_PRESS_SHIFT, crate::map::Press::Hold),
+                (3u8, 5u8, 0u8, crate::map::Press::Any),
+                (4u8, 2u8, 0u8, crate::map::Press::Any),
+            ] {
+                let channel = if msg_type == 4 { 127 } else { 0 };
+                let e = PedalMapEntry {
+                    msg_type,
+                    channel,
+                    number,
+                    action: act,
+                    arg0: 0,
+                    arg1: press_bits,
+                    flags: 0,
+                    on: 0,
+                    off: 0,
+                };
+                let m = pedal_entry_mapping(&e).expect("round-trip preset step");
+                assert_eq!(m.target, want);
+                assert_eq!(m.press, want_press);
+                assert!(pedal_can_store(&m, PedalFw::CURRENT));
+                let packed = pedal_map_arg1(&m, 0);
+                assert_eq!(packed, press_bits);
+            }
+        }
         let mut s = TonexLedState::default();
         assert_eq!(target_is_on(&Target::TonexKnobLock, &s), Some(false));
         s.knob_lock = true;
