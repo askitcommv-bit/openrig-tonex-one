@@ -1858,7 +1858,7 @@ fn block_tile(
                 pos2(power_rect.left() - 2.0, rect.top() + head_y + 6.0),
                 true,
                 m.key.as_deref(),
-                m.midi.as_deref(),
+                m.effective_midi(),
             );
         } else {
             crate::widgets::paint_mapping_badges(
@@ -1866,7 +1866,7 @@ fn block_tile(
                 pos2(rect.left() + 8.0, rect.bottom() - 11.5),
                 false,
                 m.key.as_deref(),
-                m.midi.as_deref(),
+                m.effective_midi(),
             );
         }
     }

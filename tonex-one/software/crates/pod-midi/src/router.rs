@@ -188,42 +188,58 @@ pub enum SharedChoice {
 enum LearnState {
     #[default]
     Idle,
-    /// The function being learned, and when it will run (Hold = "Learn MIDI for Hold").
-    Listening(Target, Press),
-    /// A learned control that already runs other functions, waiting for the user's [`SharedChoice`].
-    PendingShared(Control, Target),
+    /// The function being learned, when it will run, and its scope (`None` = Global, `Some(slot)` = per-preset).
+    Listening(Target, Press, Option<u8>),
+    /// A learned control that already runs other functions in the same scope, waiting for the user's [`SharedChoice`].
+    PendingShared(Control, Target, Option<u8>),
 }
 
 pub struct Router {
     map: MidiMap,
+    active_slot: Option<u8>,
     learn_state: LearnState,
     changed: bool,
-    /// The mapping a learn just made, until [`Router::take_learned`].
-    learned: Option<(Control, Target)>,
+    /// The mapping a learn just made `(control, target, scope)`, until [`Router::take_learned`].
+    learned: Option<(Control, Target, Option<u8>)>,
 }
 
 impl Router {
     pub fn new(map: MidiMap) -> Self {
-        Router { map, learn_state: LearnState::Idle, changed: false, learned: None }
+        Router { map, active_slot: None, learn_state: LearnState::Idle, changed: false, learned: None }
+    }
+
+    /// Sets the pedal's currently active 0-based hardware preset slot so per-preset overrides
+    /// resolve against the live preset (falling back to Global on un-overridden controls).
+    pub fn set_active_slot(&mut self, slot: Option<u8>) {
+        self.active_slot = slot;
+    }
+
+    pub fn active_slot(&self) -> Option<u8> {
+        self.active_slot
     }
 
     /// A learn that is waiting for the user: the control, the function being learned, and what the
-    /// control already runs (with " tap" / " hold" where it's timed).
+    /// control already runs in the same scope (with " tap" / " hold" where it's timed).
     pub fn pending_learn(&self) -> Option<(Control, &Target, Vec<String>)> {
-        let LearnState::PendingShared(control, target) = &self.learn_state else {
+        let LearnState::PendingShared(control, target, scope) = &self.learn_state else {
             return None;
         };
-        let others = self.map.others_on(*control, target).into_iter().map(|m| format!("{}{}", m.target.label(), m.press.suffix())).collect();
+        let others = self
+            .map
+            .others_on_in(*control, target, *scope)
+            .into_iter()
+            .map(|m| format!("{}{}", m.target.label(), m.press.suffix()))
+            .collect();
         Some((*control, target, others))
     }
 
-    /// The one function the pending learn's control runs on a press, when "tap = the new one, hold =
-    /// that one" makes sense (both act on a press and the control has a release).
+    /// The one function the pending learn's control runs on a press in the same scope, when
+    /// "tap = the new one, hold = that one" makes sense (both act on a press and the control has a release).
     pub fn tap_hold_partner(&self) -> Option<&Target> {
-        let LearnState::PendingShared(control, target) = &self.learn_state else {
+        let LearnState::PendingShared(control, target, scope) = &self.learn_state else {
             return None;
         };
-        let others = self.map.others_on(*control, target);
+        let others = self.map.others_on_in(*control, target, *scope);
         match others.as_slice() {
             [m] if m.press.is_any()
                 && press_for(m.control, &m.target, m.by_value, Press::Tap) == Press::Tap
@@ -241,21 +257,21 @@ impl Router {
             return;
         }
         let partner = self.tap_hold_partner().cloned();
-        let LearnState::PendingShared(control, target) = std::mem::take(&mut self.learn_state) else {
+        let LearnState::PendingShared(control, target, scope) = std::mem::take(&mut self.learn_state) else {
             return;
         };
         match choice {
             SharedChoice::Cancel => return,
-            SharedChoice::Replace => self.map.replace_with(control, target.clone(), false, Press::Any),
-            SharedChoice::Add => self.map.assign(control, target.clone()),
+            SharedChoice::Replace => self.map.replace_with_scope(control, target.clone(), false, Press::Any, scope),
+            SharedChoice::Add => self.map.assign_with_scope(control, target.clone(), false, Press::Any, scope),
             SharedChoice::TapHold => {
-                self.map.assign_with(control, target.clone(), false, Press::Tap);
+                self.map.assign_with_scope(control, target.clone(), false, Press::Tap, scope);
                 if let Some(hold) = partner {
-                    self.map.set_press(&hold, Press::Hold);
+                    self.map.set_press_in(&hold, scope, Press::Hold);
                 }
             }
         }
-        self.learned = Some((control, target));
+        self.learned = Some((control, target, scope));
         self.changed = true;
     }
 
@@ -263,13 +279,24 @@ impl Router {
         &self.map
     }
 
+    /// Learns a Global mapping (`preset_slot = None`).
     pub fn learn(&mut self, target: Target) {
-        self.learn_state = LearnState::Listening(target, Press::Any);
+        self.learn_in(target, None);
     }
 
-    /// Learns a button that runs `target` when held 0.6 s ([`MidiMap::assign_hold`]).
+    /// Learns a mapping in `scope` (`None` = Global, `Some(slot)` = per-preset for `slot`).
+    pub fn learn_in(&mut self, target: Target, scope: Option<u8>) {
+        self.learn_state = LearnState::Listening(target, Press::Any, scope);
+    }
+
+    /// Learns a Global button that runs `target` when held 0.6 s.
     pub fn learn_hold(&mut self, target: Target) {
-        self.learn_state = LearnState::Listening(target, Press::Hold);
+        self.learn_hold_in(target, None);
+    }
+
+    /// Learns a button in `scope` that runs `target` when held 0.6 s ([`MidiMap::assign_hold_in`]).
+    pub fn learn_hold_in(&mut self, target: Target, scope: Option<u8>) {
+        self.learn_state = LearnState::Listening(target, Press::Hold, scope);
     }
 
     pub fn cancel_learn(&mut self) {
@@ -278,36 +305,72 @@ impl Router {
 
     pub fn learning(&self) -> Option<&Target> {
         match &self.learn_state {
-            LearnState::Listening(t, _) => Some(t),
+            LearnState::Listening(t, _, _) => Some(t),
             LearnState::Idle | LearnState::PendingShared(..) => None,
         }
     }
 
     pub fn learning_press(&self) -> Option<Press> {
         match &self.learn_state {
-            LearnState::Listening(_, p) => Some(*p),
+            LearnState::Listening(_, p, _) => Some(*p),
             LearnState::Idle | LearnState::PendingShared(..) => None,
         }
     }
 
-    /// Maps `control` to `target` by hand (see [`MidiMap::assign_with`]: anything else on
-    /// `control` keeps running too); ends a learn.
+    pub fn learning_scope(&self) -> Option<u8> {
+        match &self.learn_state {
+            LearnState::Listening(_, _, scope) | LearnState::PendingShared(_, _, scope) => *scope,
+            LearnState::Idle => None,
+        }
+    }
+
+    /// Maps `control` to `target` by hand in Global scope; ends a learn.
     pub fn assign(&mut self, control: Control, target: Target, by_value: bool, press: Press) {
+        self.assign_in(control, target, by_value, press, None);
+    }
+
+    /// Maps `control` to `target` by hand in `scope` (`None` = Global, `Some(slot)` = per-preset).
+    pub fn assign_in(&mut self, control: Control, target: Target, by_value: bool, press: Press, scope: Option<u8>) {
         self.learn_state = LearnState::Idle;
-        self.map.assign_with(control, target, by_value, press);
+        self.map.assign_with_scope(control, target, by_value, press, scope);
         self.changed = true;
     }
 
-    /// [`Router::assign`], and `control` stops doing anything else (see [`MidiMap::replace_with`]).
+    /// [`Router::assign`], removing overlapping Global mappings on `control`.
     pub fn assign_replacing(&mut self, control: Control, target: Target, by_value: bool, press: Press) {
+        self.assign_replacing_in(control, target, by_value, press, None);
+    }
+
+    /// [`Router::assign_in`], removing overlapping same-scope mappings on `control`.
+    pub fn assign_replacing_in(
+        &mut self,
+        control: Control,
+        target: Target,
+        by_value: bool,
+        press: Press,
+        scope: Option<u8>,
+    ) {
         self.learn_state = LearnState::Idle;
-        self.map.replace_with(control, target, by_value, press);
+        self.map.replace_with_scope(control, target, by_value, press, scope);
         self.changed = true;
     }
 
-    /// When the mapping for `target` runs (on the press, a tap or a hold).
+    /// When the Global mapping for `target` runs (on the press, a tap or a hold).
     pub fn set_press(&mut self, target: &Target, press: Press) {
-        if self.map.set_press(target, press) {
+        self.set_press_in(target, None, press);
+    }
+
+    /// When the mapping for `(target, scope)` runs (on the press, a tap or a hold).
+    pub fn set_press_in(&mut self, target: &Target, scope: Option<u8>, press: Press) {
+        if self.map.set_press_in(target, scope, press) {
+            self.changed = true;
+        }
+    }
+
+    /// Moves the mapping for `(target, old_scope)` to `new_scope` (`None` = Global, `Some(slot)` =
+    /// per-preset override) in place.
+    pub fn set_scope_in(&mut self, target: &Target, old_scope: Option<u8>, new_scope: Option<u8>) {
+        if self.map.set_scope_in(target, old_scope, new_scope) {
             self.changed = true;
         }
     }
@@ -319,20 +382,33 @@ impl Router {
         self.set_press(hold, Press::Hold);
     }
 
-    /// True when a press of `control` has tap or hold mappings: the caller times it
-    /// (`openrig_core::PressTimer`) and asks [`Router::timed_actions`] on its tap or hold.
+    /// True when a press of `control` has tap or hold mappings to time for the active preset.
     pub fn is_timed(&self, control: Control) -> bool {
-        self.map.is_timed(control)
+        self.map.is_timed_in(control, self.active_slot)
     }
 
-    /// What a tap (`Press::Tap`) or a hold (`Press::Hold`) of `control` runs.
+    /// What a tap (`Press::Tap`) or a hold (`Press::Hold`) of `control` runs for the active preset.
     pub fn timed_actions(&self, control: Control, press: Press) -> Vec<TonexAction> {
-        self.map.mappings_for(control).filter(|m| m.press == press && !press.is_any()).filter_map(|m| press_action(&m.target)).collect()
+        self.map
+            .mappings_for_in(control, self.active_slot)
+            .into_iter()
+            .filter(|m| m.press == press && !press.is_any())
+            .filter_map(|m| press_action(&m.target))
+            .collect()
     }
 
     pub fn forget(&mut self, target: &Target) {
-        self.map.forget_target(target);
-        self.changed = true;
+        self.forget_in(target, None);
+    }
+
+    /// Removes `(target, scope)` and returns whether a mapping was removed.
+    pub fn forget_in(&mut self, target: &Target, scope: Option<u8>) -> bool {
+        if self.map.forget_target_in(target, scope) {
+            self.changed = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn clear(&mut self) {
@@ -346,57 +422,84 @@ impl Router {
         self.changed = true;
     }
 
+    /// The control, function and scope a learn just mapped, once (to tell the user what it runs).
+    pub fn take_learned_scoped(&mut self) -> Option<(Control, Target, Option<u8>)> {
+        self.learned.take()
+    }
+
     /// The control and function a learn just mapped, once (to tell the user what else it runs).
     pub fn take_learned(&mut self) -> Option<(Control, Target)> {
-        self.learned.take()
+        self.learned.take().map(|(c, t, _)| (c, t))
     }
 
     pub fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
     }
 
-    /// What `msg` does: one action per mapping it runs ([`MidiMap::mappings_for`]: several
-    /// functions can share a control, and a control on any channel runs with one on its exact
-    /// channel). While learning, the first press (or any fader move) maps its control instead; when
-    /// that control already runs other functions, the learn waits for the user's [`SharedChoice`]
-    /// ([`Router::pending_learn`]). "Learn MIDI for Hold" doesn't ask: it makes those a tap.
+    /// What `msg` does for the active preset: per-preset mappings on `active_slot` shadow Global
+    /// mappings on the same control; un-overridden controls fall back to Global.
     pub fn handle_tonex(&mut self, msg: Message, allow_learn: bool) -> Vec<TonexAction> {
         if allow_learn && matches!(self.learn_state, LearnState::Listening(..)) {
-            let LearnState::Listening(target, press) = std::mem::take(&mut self.learn_state) else {
+            let LearnState::Listening(target, press, scope) = std::mem::take(&mut self.learn_state) else {
                 unreachable!();
             };
             if msg.is_press() || (target.is_continuous() && matches!(msg, Message::Cc { .. })) {
                 if press == Press::Hold {
-                    self.map.assign_hold(msg.control(), target.clone());
-                } else if !self.map.others_on(msg.control(), &target).is_empty() {
-                    self.learn_state = LearnState::PendingShared(msg.control(), target);
+                    self.map.assign_hold_in(msg.control(), target.clone(), scope);
+                } else if !self.map.others_on_in(msg.control(), &target, scope).is_empty() {
+                    self.learn_state = LearnState::PendingShared(msg.control(), target, scope);
                     return Vec::new();
                 } else {
-                    self.map.assign(msg.control(), target.clone());
+                    self.map.assign_with_scope(msg.control(), target.clone(), false, Press::Any, scope);
                 }
-                self.learned = Some((msg.control(), target));
+                self.learned = Some((msg.control(), target, scope));
                 self.changed = true;
             } else {
-                self.learn_state = LearnState::Listening(target, press);
+                self.learn_state = LearnState::Listening(target, press, scope);
             }
             return Vec::new();
         }
-        self.map.mappings_for(msg.control()).filter_map(|m| action_for(m, msg)).collect()
+        self.map
+            .mappings_for_in(msg.control(), self.active_slot)
+            .into_iter()
+            .filter_map(|m| action_for(m, msg))
+            .collect()
     }
 
-    /// Light value for every mapping whose function has an on/off state (see
-    /// [`crate::tonex::target_is_on`]), the same as the pedal sends when the controller is plugged
-    /// into it. `lit` = the controller's usual "lit" value, for mappings without their own light.
+    /// Light value for every active mapping whose function has an on/off state. Per-preset
+    /// overrides on `state.active_slot` drive their controls' LEDs instead of shadowed Global rows.
+    /// Physical LED controls are normalized by `send_channel()` and deduplicated so shared
+    /// controls (e.g. Tap + Hold, or omni + ch 1) prefer a lit (`on`) state over dark (`off`) and
+    /// never emit conflicting duplicate wire messages.
     pub fn tonex_leds(&self, state: &crate::tonex::TonexLedState, lit: u8) -> Vec<(Control, u8)> {
-        self.map
-            .mappings
-            .iter()
-            .filter_map(|m| {
-                let on = crate::tonex::target_is_on(&m.target, state)?;
-                let l = self.map.light_for(m, lit);
-                Some((m.control, if on { l.on } else { l.off }))
-            })
-            .collect()
+        let cur = state.active_slot;
+        let mut out: Vec<(Control, bool, u8)> = Vec::new();
+        for m in &self.map.mappings {
+            let active = match m.preset_slot {
+                Some(s) => s == cur,
+                None => !self
+                    .map
+                    .is_control_overridden_on(m.control.with_channel(m.control.send_channel()), cur),
+            };
+            if !active {
+                continue;
+            }
+            let Some(on) = crate::tonex::target_is_on(&m.target, state) else {
+                continue;
+            };
+            let phys = m.control.with_channel(m.control.send_channel());
+            let l = self.map.light_for(m, lit);
+            let val = if on { l.on } else { l.off };
+            if let Some(existing) = out.iter_mut().find(|(c, _, _)| *c == phys) {
+                if on && !existing.1 {
+                    existing.1 = true;
+                    existing.2 = val;
+                }
+            } else {
+                out.push((phys, on, val));
+            }
+        }
+        out.into_iter().map(|(c, _, v)| (c, v)).collect()
     }
 
     /// Sets the default light (for mappings without their own values).
@@ -416,29 +519,41 @@ impl Router {
         }
     }
 
-    /// "On/Off by value" on the mapping for `target` (see [`Mapping::by_value`]).
+    /// "On/Off by value" on the Global mapping for `target`.
     pub fn set_by_value(&mut self, target: &Target, on: bool) {
-        if self.map.set_by_value(target, on) {
+        self.set_by_value_in(target, None, on);
+    }
+
+    /// "On/Off by value" on `(target, scope)` (see [`Mapping::by_value`]).
+    pub fn set_by_value_in(&mut self, target: &Target, scope: Option<u8>, on: bool) {
+        if self.map.set_by_value_in(target, scope, on) {
             self.changed = true;
         }
     }
 
     pub fn set_light(&mut self, target: &Target, light: Option<Light>) {
-        if self.map.set_light(target, light) {
+        self.set_light_in(target, None, light);
+    }
+
+    pub fn set_light_in(&mut self, target: &Target, scope: Option<u8>, light: Option<Light>) {
+        if self.map.set_light_in(target, scope, light) {
             self.changed = true;
         }
     }
 
     /// Takes in mappings made on the pedal itself (ALT + controller button = select this preset).
-    /// Like on the pedal, a button that already selected a preset now selects this one; anything
-    /// else mapped to it stays.
+    /// Always imports into Global scope (matching the pedal's standalone table).
     pub fn import(&mut self, mappings: &[Mapping]) {
         for m in mappings {
             if matches!(m.target, Target::TonexPreset { .. }) {
-                self.map.mappings.retain(|o| o.control != m.control || !matches!(o.target, Target::TonexPreset { .. }));
+                self.map.mappings.retain(|o| {
+                    o.preset_slot.is_some()
+                        || o.control != m.control
+                        || !matches!(o.target, Target::TonexPreset { .. })
+                });
             }
-            self.map.assign_with(m.control, m.target.clone(), m.by_value, m.press);
-            self.map.set_light(&m.target, m.light);
+            self.map.assign_with_scope(m.control, m.target.clone(), m.by_value, m.press, None);
+            self.map.set_light_in(&m.target, None, m.light);
             self.changed = true;
         }
     }
@@ -871,5 +986,167 @@ mod tests {
         assert_eq!(press_action(&prev), Some(TonexAction::StepBank { forward: false }));
         assert_eq!(press_action(&next), Some(TonexAction::StepBank { forward: true }));
         assert_eq!(press_action(&bank3), Some(TonexAction::SelectBank { bank: 2 }));
+    }
+
+    #[test]
+    fn per_preset_midi_overrides_global_with_fallback_leds_taphold_and_json_compat() {
+        let exp = Control::Cc { channel: 0, cc: 11 };
+        let stomp = Control::Cc { channel: 0, cc: 20 };
+        let global_vol = Target::TonexParam { cc: 20 };
+        let wah_pos = Target::TonexFxParam { block: 10, pidx: 0 };
+        let delay_mix = Target::TonexFxParam { block: 7, pidx: 2 };
+        let drive_tog = Target::TonexToggleBlock { block: 2 };
+        let rev_tog = Target::TonexToggleBlock { block: 8 };
+
+        let mut r = router_with(&[
+            (exp, global_vol.clone()),
+            (stomp, drive_tog.clone()),
+        ]);
+
+        // Learn CC 11 for Preset 0 (Wah) does NOT conflict with Global CC 11 (Volume).
+        r.set_active_slot(Some(0));
+        r.learn_in(wah_pos.clone(), Some(0));
+        assert!(r.handle_tonex(Message::Cc { channel: 0, cc: 11, value: 64 }, true).is_empty());
+        assert_eq!(r.pending_learn(), None, "per-preset override must not prompt against Global");
+        assert_eq!(r.take_learned_scoped(), Some((exp, wah_pos.clone(), Some(0))));
+
+        // Assign CC 11 on Preset 1 (Delay Mix) and CC 20 on Preset 1 (Reverb toggle).
+        r.assign_in(exp, delay_mix.clone(), false, Press::Any, Some(1));
+        r.assign_in(stomp, rev_tog.clone(), false, Press::Any, Some(1));
+
+        // Preset 0: CC 11 -> Wah ONLY (never Global Vol); CC 20 -> Global Drive fallback!
+        r.set_active_slot(Some(0));
+        assert_eq!(
+            r.handle_tonex(Message::Cc { channel: 0, cc: 11, value: 90 }, false),
+            vec![TonexAction::SetFxParam { block: 10, pidx: 0, value: 90 }]
+        );
+        assert_eq!(
+            r.handle_tonex(Message::Cc { channel: 0, cc: 20, value: 127 }, false),
+            vec![TonexAction::ToggleBlock(2)]
+        );
+
+        // Preset 1: CC 11 -> Delay Mix ONLY; CC 20 -> Reverb ONLY (never Drive)!
+        r.set_active_slot(Some(1));
+        assert_eq!(
+            r.handle_tonex(Message::Cc { channel: 0, cc: 11, value: 42 }, false),
+            vec![TonexAction::SetFxParam { block: 7, pidx: 2, value: 42 }]
+        );
+        assert_eq!(
+            r.handle_tonex(Message::Cc { channel: 0, cc: 20, value: 127 }, false),
+            vec![TonexAction::ToggleBlock(8)]
+        );
+
+        // Preset 2 (no overrides): both controls fall back to Global!
+        r.set_active_slot(Some(2));
+        assert_eq!(
+            r.handle_tonex(Message::Cc { channel: 0, cc: 11, value: 100 }, false),
+            vec![TonexAction::SetCc { cc: 20, value: 100 }]
+        );
+        assert_eq!(
+            r.handle_tonex(Message::Cc { channel: 0, cc: 20, value: 127 }, false),
+            vec![TonexAction::ToggleBlock(2)]
+        );
+
+        // LEDs: Preset 0 shows Global Drive (ON -> 127); Preset 1 shows Reverb override (OFF -> 0).
+        let mut led_st = crate::tonex::TonexLedState::default();
+        led_st.fx_enabled[2] = true;  // Drive ON
+        led_st.fx_enabled[8] = false; // Reverb OFF
+        led_st.active_slot = 0;
+        assert_eq!(r.tonex_leds(&led_st, 127), vec![(stomp, 127)]);
+        led_st.active_slot = 1;
+        assert_eq!(r.tonex_leds(&led_st, 127), vec![(stomp, 0)]);
+
+        // Shared control (Tap = Drive ON, Hold = Tuner OFF) deduplicates and prefers lit (ON).
+        let shared = Control::Cc { channel: crate::map::ANY_CHANNEL, cc: 25 };
+        r.assign_in(shared, drive_tog.clone(), false, Press::Tap, Some(3));
+        r.assign_in(Control::Cc { channel: 0, cc: 25 }, Target::TonexTuner, false, Press::Hold, Some(3));
+        led_st.active_slot = 3;
+        led_st.tuner = false;
+        let leds_3 = r.tonex_leds(&led_st, 127);
+        let cc25_leds: Vec<_> = leds_3.iter().filter(|(c, _)| matches!(c, Control::Cc { cc: 25, .. })).collect();
+        assert_eq!(cc25_leds, vec![&(Control::Cc { channel: 0, cc: 25 }, 127)]);
+        assert!(r.forget_in(&drive_tog, Some(3)));
+        assert!(r.forget_in(&Target::TonexTuner, Some(3)));
+
+        // Learning a second target on CC 11 inside the SAME Preset 0 DOES prompt shared conflict.
+        r.set_active_slot(Some(0));
+        r.learn_in(delay_mix.clone(), Some(0));
+        r.handle_tonex(Message::Cc { channel: 0, cc: 11, value: 50 }, true);
+        assert!(r.pending_learn().is_some(), "same-preset conflict must prompt");
+        r.resolve_learn(SharedChoice::Cancel);
+
+        // Pedal standalone table never stores per-preset mappings.
+        let stored = crate::tonex::pedal_stored(r.map(), crate::tonex::PedalFw::CURRENT);
+        for (m, &ok) in r.map().mappings.iter().zip(&stored) {
+            if m.preset_slot.is_some() {
+                assert!(!ok, "per-preset mapping must not be stored in global pedal table");
+            }
+        }
+
+        // Tap / Hold respects per-preset override without firing shadowed Global tap/hold.
+        let hold_btn = Control::Cc { channel: 0, cc: 30 };
+        r.assign_in(hold_btn, Target::TonexTuner, false, Press::Hold, None);
+        r.assign_in(hold_btn, Target::TonexTrails, false, Press::Hold, Some(0));
+        r.set_active_slot(Some(0));
+        assert!(r.is_timed(hold_btn));
+        assert_eq!(r.timed_actions(hold_btn, Press::Hold), vec![TonexAction::ToggleTrails]);
+        r.set_active_slot(Some(2));
+        assert_eq!(r.timed_actions(hold_btn, Press::Hold), vec![TonexAction::ToggleTuner]);
+
+        // JSON round-trip preserves preset_slot and omits it for Global mappings.
+        let json = r.map().to_json();
+        assert_eq!(json.matches("preset_slot").count(), 4);
+        let back = MidiMap::from_json(&json).unwrap();
+        assert_eq!(back, *r.map());
+
+        // Forgetting Preset 0 Wah leaves Global Volume and Preset 1 Delay Mix intact.
+        assert!(r.forget_in(&wah_pos, Some(0)));
+        r.set_active_slot(Some(0));
+        assert_eq!(
+            r.handle_tonex(Message::Cc { channel: 0, cc: 11, value: 77 }, false),
+            vec![TonexAction::SetCc { cc: 20, value: 77 }]
+        );
+
+        // set_scope_in moves a Global mapping to Preset 2 in place without disturbing other rows,
+        // and moving a per-preset mapping to a scope that already has the same target deduplicates cleanly.
+        let mut s = Router::new(MidiMap::default());
+        let p0 = Control::Note { channel: 0, note: 56 };
+        let sc1 = Control::Note { channel: 0, note: 57 };
+        let sc2 = Control::Note { channel: 0, note: 58 };
+        s.assign_in(p0, Target::TonexPreset { slot: 0 }, false, Press::Any, None);
+        s.assign_in(sc1, Target::TonexScene { scene: 0 }, false, Press::Any, None);
+        s.assign_in(sc2, Target::TonexScene { scene: 1 }, false, Press::Any, None);
+        s.set_scope_in(&Target::TonexScene { scene: 0 }, None, Some(2));
+        // Order preserved (Scene 1 stays at index 1) and scoped to Preset 03 (slot 2).
+        assert_eq!(s.map().mappings[1].target, Target::TonexScene { scene: 0 });
+        assert_eq!(s.map().mappings[1].preset_slot, Some(2));
+        s.set_active_slot(Some(0));
+        assert!(s.handle_tonex(Message::Note { channel: 0, note: 57, velocity: 127 }, true).is_empty());
+        s.set_active_slot(Some(2));
+        assert_eq!(
+            s.handle_tonex(Message::Note { channel: 0, note: 57, velocity: 127 }, true),
+            vec![TonexAction::SelectScene(0)]
+        );
+        // Add a second Global mapping for Scene 1, then move the Preset 2 one back to Global -> deduplicates.
+        s.assign_in(Control::Note { channel: 0, note: 60 }, Target::TonexScene { scene: 0 }, false, Press::Any, None);
+        s.set_scope_in(&Target::TonexScene { scene: 0 }, Some(2), None);
+        let sc1_rows: Vec<_> = s.map().mappings.iter().filter(|m| m.target == Target::TonexScene { scene: 0 }).collect();
+        assert_eq!(sc1_rows.len(), 1);
+        assert_eq!(sc1_rows[0].control, sc1);
+        assert_eq!(sc1_rows[0].preset_slot, None);
+
+        // No-op set_scope_in does not mark changed; Preset A -> Preset B & Press::Hold stay intact and app-only.
+        let _ = s.take_changed();
+        s.set_scope_in(&Target::TonexScene { scene: 0 }, None, None);
+        assert!(!s.take_changed());
+        s.set_press_in(&Target::TonexScene { scene: 1 }, None, Press::Hold);
+        let _ = s.take_changed();
+        s.set_scope_in(&Target::TonexScene { scene: 1 }, None, Some(1));
+        assert!(s.take_changed());
+        s.set_scope_in(&Target::TonexScene { scene: 1 }, Some(1), Some(4));
+        assert!(s.take_changed());
+        let moved = s.map().mapping_for_target_exact(&Target::TonexScene { scene: 1 }, Some(4)).unwrap();
+        assert_eq!(moved.press, Press::Hold);
+        assert!(!crate::tonex::pedal_can_store(moved, crate::tonex::PedalFw::CURRENT));
     }
 }

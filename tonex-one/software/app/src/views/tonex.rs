@@ -394,8 +394,8 @@ fn mapping_hint(info: &openrig_core::mapping::MappingInfo) -> Option<String> {
     if let Some(k) = &info.key {
         parts.push(k.clone());
     }
-    if let Some(m) = &info.midi {
-        parts.push(m.clone());
+    if let Some(m) = info.effective_midi() {
+        parts.push(m.to_string());
     }
     (!parts.is_empty()).then(|| parts.join(" / "))
 }
@@ -1438,7 +1438,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             let mut title_right = rect.right() - if touch { 78.0 } else { 8.0 };
                             // Key and MIDI badges, the same shared widget every OpenRig app uses.
                             let map = midi_menu::info(ui.ctx(), &Target::TonexPreset { slot: s_u8 }, midi);
-                            let used = openrig_core::widgets::paint_mapping_badges(painter, pos2(title_right, top_cy), true, map.key.as_deref(), map.midi.as_deref());
+                            let used = openrig_core::widgets::paint_mapping_badges(painter, pos2(title_right, top_cy), true, map.key.as_deref(), map.effective_midi());
                             if used > 0.0 {
                                 title_right = (title_right - used - 3.0).max(title_left);
                             }
@@ -2734,9 +2734,9 @@ pub fn show_workspace(
                             badges.push(k.clone());
                         }
                     }
-                    if let Some(m) = &info.midi {
-                        if !badges.contains(m) {
-                            badges.push(m.clone());
+                    if let Some(m) = info.effective_midi() {
+                        if !badges.iter().any(|b| b == m) {
+                            badges.push(m.to_string());
                         }
                     }
                 }

@@ -2,6 +2,37 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.4-rc.3] - 2026-12-31
+
+Test build with bundled firmware **v1.4.42** (unchanged from `v1.6.4-rc.1`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added & Improved
+- **Controllers -> MIDI inline Global / Per-Preset scope switcher (`#178`):** Every mappable row in **Controllers -> MIDI** now lets you switch its scope in place between **Global** and any preset (with the active preset pinned right under Global for one-click conversion of existing Global mappings). Global-only navigation and panel controls remain read-only `Global`.
+- **Controllers -> MIDI full horizontal & vertical alignment polish:** Replaced loose inline rows with an aligned tabular grid (`Trigger | Action | Scope | Light | Press | by value | Remove`) with subtle zebra shading, left-aligned truncating action labels, full-width live MIDI input strip, and matched vertical centerlines across the `Show:` / `Preset` filter bar, `Default light`, and `Quick setup` controls (touch phones and tablets use a clean wrapped layout).
+
+## [v1.6.4-rc.2] - 2026-12-31
+
+Test build with bundled firmware **v1.4.42** (unchanged from `v1.6.4-rc.1`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added
+- **Per-preset MIDI overrides with Global fallback (`#178`):** Every existing MIDI mapping remains Global by default, and any block bypass, parameter, scene, or rig control can now also be mapped per preset without affecting other presets:
+  - Right-click any supported control for **Learn MIDI for Preset XX...**, **Learn MIDI for Hold (Preset XX)...**, and **Forget MIDI (Preset XX)** alongside the existing Global actions.
+  - **Assign MIDI manually...** adds a **Scope** selector (**Global (all presets)** vs **This preset (Preset XX)**) with live conflict and override notes.
+  - Active preset overrides automatically shadow any Global mapping on the same MIDI control (zero double-triggers, with shadowed Global badges and pad LEDs cleanly suppressed on that preset and restored when switching away).
+  - **Controllers -> MIDI** adds combinable **Show** (`All | Global | Per-preset`) and **Preset** (`All presets | Preset XX (current) | ...`) filters plus inline `Global` / `Preset XX` / `overridden` badges.
+  - Preset/bank switching and panel toggle targets stay Global-only so navigation controls never get stranded. Per-preset overrides work while OpenRig is running and do not consume the pedal's 64-entry standalone MIDI map.
+
+## [v1.6.4-rc.1] - 2026-12-30
+
+Test build with bundled firmware **v1.4.42** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Fixed
+- **Split A/B spillover pop & cross-output bleed at <100% Path Level (`#195`):** Delay and Reverb spillover tails now capture and preserve their split lane's stereo merge gain, pan, 180 deg phase invert, envelope blend, and block output volume (`fw/spillover.h`, `fw/dsp.c`) and render orphaned tails onto zeroed temporary buffers in `spillover_finish_tails()`. Also aligned Reverb `!input_en` dry-cut release (`fw/fx.c`) to the exact 5 ms `FX_ONOFF_STEP` handoff window so Mix > 50% / Kill Dry reverbs toggle off with zero step discontinuity across Serial and Split A/B rigs.
+- **Zero-overshoot brickwall C1 soft-knee output limiter (`PR #196` by `@AgenticElemental`):** Replaced the 1-pole output limiter attack in `fw/dsp.c` with `fw/out_lim.h` (strictly linear below `0.85 * ceil`, C1 soft knee, instant sample-0 attack, 4 ms peak hold reloaded within 0.2% of active gain to prevent >=125 Hz sawtooth pumping, exact unity release snap, and `bad_float` reset).
+- **Reverb 10 s trails smooth fadeout & clean tank clearing (`PR #196` by `@AgenticElemental`):** Added a 200 ms smoothstep fadeout (`9800..10000 ms`) with unfaded peak tracking, exact 10 s cap `clear_req` + cooperative background clear promotion (`fx_background_step()`), and preservation of active reverb tanks across 12 <-> 48 sample audio mode switches in both firmware and `openrig-fx`.
+- **Tape & BBD Analog Delay LPF-state saturation fix (`PR #196` by `@AgenticElemental`):** Moved Tape (`mode 0`) and BBD Analog (`mode 3`) saturation off the 48 kHz 1-pole LPF state onto the wet/feedback path in firmware and `openrig-fx`, eliminating the +5.7 dB dark-BBD low-frequency boost and keeping max 96% feedback clean.
+- **Smooth Pade `[3/2]` `fast_tanh` / `v16_tanh` clamp (`PR #196` by `@AgenticElemental`):** Widened the clamp from `+/-2.5` to `+/-2.98` (exact `+/-1.0f` at the endpoint, strictly inside `[-1, 1]`) and moved `v16_tanh` to `V16_HELPER` (`.coldtext`), reclaiming Cold code headroom across all 3 ARM boards.
+
 ## [v1.6.3] - 2026-12-30
 
 Full release with bundled firmware **v1.4.41** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta BLE + USB).

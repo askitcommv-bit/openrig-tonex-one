@@ -15,13 +15,14 @@
 
 static inline DSP_ALWAYS_INLINE float f_abs(float x) { return (x < 0.0f) ? -x : x; }
 
-/* Pade tanh, exact at 0 and saturating to +-1 beyond +-2.5. */
+/* Pade [3/2] tanh: smooth across all x with exact +-1.0f at +-2.98f (zero float32 jump,
+ * near-zero slope 1.1e-5, and strictly within [-1, 1] without 1-ULP overshoot above 2.983f). */
 #if defined(__arm__)
 __attribute__((section(".itcm")))
 #endif
 static inline float fast_tanh(float x) {
-    if (x > 2.5f) return 1.0f;
-    if (x < -2.5f) return -1.0f;
+    if (x > 2.98f) return 1.0f;
+    if (x < -2.98f) return -1.0f;
     float x2 = x * x;
     return x * (27.0f + x2) / (27.0f + 9.0f * x2);
 }

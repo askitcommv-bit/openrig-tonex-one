@@ -7621,7 +7621,7 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         _ => crate::map::Press::Any,
     };
     let press = crate::map::press_for(control, &target, by_value, press);
-    Some(Mapping { control, target, light, by_value, press })
+    Some(Mapping { control, target, light, by_value, press, preset_slot: None })
 }
 
 /// What a controller's light shows for a mapped function.
@@ -7736,7 +7736,8 @@ pub fn pedal_reserved(control: crate::map::Control, fw: PedalFw) -> bool {
 /// [`crate::tonex_tempo::TEMPO_FW`] and a block's Output Level or other extra setting
 /// [`FX_EXTRA_MAP_FW`] (older firmware stores them and does nothing).
 pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
-    pedal_map_entry(&m.target).is_some()
+    m.preset_slot.is_none()
+        && pedal_map_entry(&m.target).is_some()
         && (fw.tempo() || m.target != crate::map::Target::TonexTapTempo)
         && (fw.beat_clock() || m.target != crate::map::Target::TonexBeatOne)
         && (fw.type_switch() || !matches!(m.target, crate::map::Target::TonexSetBlockType { .. }))

@@ -33,3 +33,11 @@ gcc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-attributes -fsanitiz
     -fno-sanitize-recover=undefined -ffunction-sections -Wl,--gc-sections \
     -DDSP_BLOCK_SIZE=12 -o "$out/test_ac200_phase_12" "$dir/test_ac200_phase.c" -lm
 "$out/test_ac200_phase_12"
+gcc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-attributes -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -ffunction-sections -Wl,--gc-sections \
+    -DDSP_BLOCK_SIZE=12 -o "$out/test_audio_dsp_fixes_12" "$dir/test_audio_dsp_fixes.c" -lm
+"$out/test_audio_dsp_fixes_12"
+gcc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-attributes -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -ffunction-sections -Wl,--gc-sections \
+    -DDSP_BLOCK_SIZE=12 -o "$out/test_spillover_12" "$dir/test_spillover.c" -lm
+"$out/test_spillover_12"

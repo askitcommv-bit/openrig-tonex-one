@@ -34,9 +34,9 @@ fn mappings_set_up_without_a_controller_carry_over_to_the_next_one() {
     s.edit(|r| r.assign(c, Target::TonexTuner, false, Press::Any));
     assert!(dir.join("midi").join("FCB1010.json").exists());
     s.edit(|r| r.assign(c, Target::TonexTrails, false, Press::Any));
-    let note = learn_notice(s.router().map(), c, &Target::TonexTrails).expect("shares the control");
+    let note = learn_notice(s.router().map(), c, &Target::TonexTrails, None).expect("shares the control");
     assert!(note.contains("Also runs ToneX tuner on/off: both will run."), "{note}");
-    assert_eq!(learn_notice(s.router().map(), Control::Note { channel: 0, note: 1 }, &Target::TonexSave), None);
+    assert_eq!(learn_notice(s.router().map(), Control::Note { channel: 0, note: 1 }, &Target::TonexSave, None), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

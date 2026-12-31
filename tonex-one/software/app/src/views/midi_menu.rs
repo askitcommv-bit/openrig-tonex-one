@@ -5,7 +5,7 @@ use crate::intent::Intent;
 use crate::theme;
 use eframe::egui::{self, RichText};
 use openrig_core::mapping::{
-    attach_mapping_menu, device_memory_full_prompt, shared_control_prompt, SharedControlChoice, SharedControlPrompt, manual_midi_dialog, DeviceMidiMemory, MidiInputActivity, MidiMenuSection, ManualMidi, ManualMidiDialog,
+    attach_mapping_menu, device_memory_full_prompt, shared_control_prompt, SharedControlChoice, SharedControlPrompt, manual_midi_dialog, DeviceMidiMemory, MidiFilter, MidiInputActivity, MidiMenuSection, MidiScopeKind, ManualMidi, ManualMidiDialog,
     ManualMidiNotes, ManualMidiOutcome, MappingAction, MappingInfo, MappingRow, MappingSummary, MidiKind, MidiLight, MidiRole, MidiRows, PillAction,
     QuickMap, QuickMaps,
 };
@@ -65,6 +65,56 @@ pub fn set_pedal_fw(ctx: &egui::Context, fw: PedalFw) {
 /// The pedal's firmware this frame ([`PedalFw::CURRENT`] when unknown).
 pub fn pedal_fw(ctx: &egui::Context) -> PedalFw {
     ctx.data(|d| d.get_temp::<PedalFw>(pedal_fw_id())).unwrap_or_default()
+}
+
+fn active_slot_id() -> egui::Id {
+    egui::Id::new("tonex_midi_active_slot")
+}
+
+/// Says for this frame which 0-based hardware preset slot is active (for per-preset MIDI UI).
+pub fn set_active_slot(ctx: &egui::Context, slot: u8) {
+    ctx.data_mut(|d| d.insert_temp(active_slot_id(), slot));
+}
+
+/// Currently active 0-based hardware preset slot for this frame, if published.
+pub fn active_slot(ctx: &egui::Context) -> Option<u8> {
+    ctx.data(|d| d.get_temp::<u8>(active_slot_id()))
+}
+
+fn slot_count_id() -> egui::Id {
+    egui::Id::new("tonex_midi_slot_count")
+}
+
+/// Says for this frame how many preset slots the connected pedal exposes (e.g. 20 or 150).
+pub fn set_slot_count(ctx: &egui::Context, count: usize) {
+    ctx.data_mut(|d| d.insert_temp(slot_count_id(), count));
+}
+
+/// Number of preset slots offered in the per-row scope dropdown (defaults to 20 when offline).
+pub fn slot_count(ctx: &egui::Context) -> usize {
+    ctx.data(|d| d.get_temp::<usize>(slot_count_id())).unwrap_or(20).clamp(1, 150)
+}
+
+/// Human-readable 1-based preset label ("Preset 01").
+pub fn preset_label(slot: u8) -> String {
+    format!("Preset {:02}", slot + 1)
+}
+
+/// True when `target` makes sense to scope to a single preset (every FX/amp/cab/scene/parameter
+/// control; preset & bank navigation and app panels remain Global so switching presets never breaks).
+pub fn target_supports_per_preset(target: &Target) -> bool {
+    target.is_tonex()
+        && !matches!(
+            target,
+            Target::TonexPreset { .. }
+                | Target::TonexSlotScene { .. }
+                | Target::TonexPreviousPreset
+                | Target::TonexNextPreset
+                | Target::TonexPreviousBank
+                | Target::TonexNextBank
+                | Target::TonexBank { .. }
+                | Target::TonexTogglePanel { .. }
+        )
 }
 
 /// What a MIDI message does to `target`.
@@ -127,39 +177,77 @@ pub fn control_of_manual(v: &ManualMidi) -> Control {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManualAssign {
     pub target: Target,
+    /// 0-based preset slot offered in the Scope row (when `target_supports_per_preset`).
+    pub preset_slot: Option<u8>,
     pub dialog: ManualMidiDialog,
 }
 
-/// Opens the dialog on `target`'s mapping, or on a suggestion: a CC on channel 1 that nothing
-/// uses yet (channel 2 with firmware before v1.3.46, where channel 1's CC 14–36 belong to OpenRig).
-pub fn manual_dialog_for(target: Target, map: &MidiMap, fw: PedalFw) -> ManualAssign {
+/// Opens the dialog on `target`'s mapping (preferring an existing per-preset override on
+/// `active_slot`, else Global), or on a suggestion: a CC on channel 1 that nothing uses yet.
+pub fn manual_dialog_for(target: Target, map: &MidiMap, fw: PedalFw, active_slot: Option<u8>) -> ManualAssign {
     let kinds = manual_kinds(&target);
-    let value = match map.mappings.iter().find(|m| m.target == target) {
-        Some(m) if kinds.contains(&manual_of(m.control, m.by_value, m.press).kind) => manual_of(m.control, m.by_value, m.press),
-        _ => {
+    let preset_slot = target_supports_per_preset(&target).then_some(active_slot).flatten();
+    let preset_existing = preset_slot
+        .and_then(|s| map.mapping_for_target_exact(&target, Some(s)))
+        .filter(|m| kinds.contains(&manual_of(m.control, m.by_value, m.press).kind));
+    let global_existing = map
+        .mapping_for_target_exact(&target, None)
+        .filter(|m| kinds.contains(&manual_of(m.control, m.by_value, m.press).kind));
+    let for_preset = preset_existing.is_some();
+    let value = match preset_existing.or(global_existing) {
+        Some(m) => manual_of(m.control, m.by_value, m.press),
+        None => {
             let channel = if fw.legacy_cc() { 1 } else { 0 };
             let used = |cc: u8| map.mappings.iter().any(|m| matches!(m.control, Control::Cc { cc: c, .. } if c == cc) && m.control.overlaps(Control::Cc { channel, cc }));
             let number = (20..=119).chain(0..20).find(|&cc| !used(cc)).unwrap_or(20);
             ManualMidi { kind: MidiKind::Cc, channel: Some(channel), number, by_value: false, press: openrig_core::Press::Any }
         }
     };
-    let dialog = ManualMidiDialog { function: target.label(), role: role_of(&target), kinds, value };
-    ManualAssign { target, dialog }
+    let dialog = ManualMidiDialog {
+        function: target.label(),
+        role: role_of(&target),
+        kinds,
+        value,
+        preset_label: preset_slot.map(preset_label),
+        for_preset,
+    };
+    ManualAssign { target, preset_slot, dialog }
 }
 
-/// What to tell the user about assigning `control` to `target` in `map`: what else that message
-/// runs (on its exact channel or any channel, both ways), and whether the pedal can hold it.
-/// `fw`: the pedal's firmware. `press`: when the new mapping runs; the other half of a tap / hold
-/// pair never runs with it, so it isn't named.
-pub fn manual_notes(map: &MidiMap, target: &Target, control: Control, press: Press, fw: PedalFw) -> ManualMidiNotes {
+/// What to tell the user about assigning `control` to `target` in `map` for `scope` (`None` =
+/// Global, `Some(slot)` = per-preset): what else that message runs in the same scope, whether it
+/// overrides a Global mapping, and whether the pedal can hold it standalone.
+pub fn manual_notes(
+    map: &MidiMap,
+    target: &Target,
+    control: Control,
+    press: Press,
+    scope: Option<u8>,
+    fw: PedalFw,
+) -> ManualMidiNotes {
     let press = press_for(control, target, false, press);
     let also_runs = map
-        .others_on(control, target)
+        .others_on_in(control, target, scope)
         .into_iter()
         .filter(|m| press.is_any() || m.press != press.partner())
         .map(|m| format!("{}{}", m.target.label(), m.press.suffix()))
         .collect();
-    let warning = if pedal_map_entry(target).is_none() {
+    let warning = if let Some(slot) = scope {
+        let shadowed: Vec<String> = map
+            .global_overridden_by(control, Some(slot))
+            .into_iter()
+            .map(|m| m.target.label())
+            .collect();
+        let pl = preset_label(slot);
+        if shadowed.is_empty() {
+            Some(format!("Per-preset mapping for {pl} only: works while OpenRig runs (not stored in the pedal's standalone global table)."))
+        } else {
+            Some(format!(
+                "Per-preset mapping for {pl}: overrides Global ({}) on {pl} while other presets keep Global. Works while OpenRig runs.",
+                shadowed.join(", ")
+            ))
+        }
+    } else if pedal_map_entry(target).is_none() {
         Some("The pedal can't run this function by itself: it works while OpenRig runs, with the controller on the computer.".to_string())
     } else if matches!(control, Control::Mmc { .. }) && !fw.runs_mmc() {
         Some("The pedal's firmware is older than v1.3.47, which can't run MMC commands by itself: this one works only while \
@@ -188,24 +276,36 @@ pub fn manual_dialog(ctx: &egui::Context, state: &mut Option<ManualAssign>, midi
         *state = None;
         return;
     };
-    let notes = manual_notes(r.map(), &a.target, control_of_manual(&a.dialog.value), map_press(a.dialog.value.press), pedal_fw(ctx));
+    let scope = a.dialog.for_preset.then_some(a.preset_slot).flatten();
+    let notes = manual_notes(
+        r.map(),
+        &a.target,
+        control_of_manual(&a.dialog.value),
+        map_press(a.dialog.value.press),
+        scope,
+        pedal_fw(ctx),
+    );
     match manual_midi_dialog(ctx, &mut a.dialog, &notes) {
         Some(ManualMidiOutcome::Assign(v)) => {
+            let preset_slot = a.dialog.for_preset.then_some(a.preset_slot).flatten();
             out.push(Intent::MidiAssign {
                 target: a.target.clone(),
                 control: control_of_manual(&v),
                 by_value: v.by_value,
                 press: map_press(v.press),
+                preset_slot,
                 replace: false,
             });
             *state = None;
         }
         Some(ManualMidiOutcome::Replace(v)) => {
+            let preset_slot = a.dialog.for_preset.then_some(a.preset_slot).flatten();
             out.push(Intent::MidiAssign {
                 target: a.target.clone(),
                 control: control_of_manual(&v),
                 by_value: v.by_value,
                 press: map_press(v.press),
+                preset_slot,
                 replace: true,
             });
             *state = None;
@@ -237,20 +337,35 @@ fn published(ctx: &egui::Context) -> Option<Arc<PublishedMidi>> {
     ctx.data(|d| d.get_temp::<Arc<PublishedMidi>>(published_id()))
 }
 
-/// How `target` is mapped right now (using the per-frame published MIDI map).
-pub fn info_published(ctx: &egui::Context, target: &Target) -> MappingInfo {
-    let p = published(ctx);
-    let map = p.as_ref().and_then(|pm| pm.map.as_ref());
-    let mapping = map.and_then(|m| m.mapping_for_target(target));
+fn build_mapping_info(ctx: &egui::Context, target: &Target, map: Option<&MidiMap>) -> MappingInfo {
+    let cur_slot = active_slot(ctx);
+    let slot = target_supports_per_preset(target).then_some(cur_slot).flatten();
+    let global_m = map.and_then(|m| m.mapping_for_target_exact(target, None));
+    let preset_m = slot.and_then(|s| map.and_then(|m| m.mapping_for_target_exact(target, Some(s))));
+    let midi_shadowed = preset_m.is_none()
+        && global_m.is_some_and(|gm| {
+            cur_slot.is_some_and(|s| map.is_some_and(|mp| mp.is_control_overridden_on(gm.control, s)))
+        });
     MappingInfo {
         key_mappable: target.is_key_mappable(),
         key: crate::key_map::label_for(ctx, target),
         midi_connected: map.is_some() && controller_connected(ctx),
-        midi: mapping.map(|m| format!("{}{}", short(m.control), m.press.suffix())),
-        midi_long: mapping.map(|m| format!("{}{}", describe(m.control), m.press.suffix())),
+        midi: global_m.map(|m| format!("{}{}", short(m.control), m.press.suffix())),
+        midi_long: global_m.map(|m| format!("{}{}", describe(m.control), m.press.suffix())),
+        midi_preset_label: slot.map(preset_label),
+        midi_preset: preset_m.map(|m| format!("{}{} · P{:02}", short(m.control), m.press.suffix(), slot.unwrap_or(0) + 1)),
+        midi_preset_long: preset_m.map(|m| format!("{}{}", describe(m.control), m.press.suffix())),
+        midi_shadowed,
         midi_manual: if map.is_some() { manual_kinds(target) } else { Vec::new() },
         press_modes: target.takes_press(),
     }
+}
+
+/// How `target` is mapped right now (using the per-frame published MIDI map).
+pub fn info_published(ctx: &egui::Context, target: &Target) -> MappingInfo {
+    let p = published(ctx);
+    let map = p.as_ref().and_then(|pm| pm.map.as_deref());
+    build_mapping_info(ctx, target, map)
 }
 
 fn shown_open_id() -> egui::Id {
@@ -279,31 +394,33 @@ pub fn attach_with_published(
     }
 }
 
-/// Compact amber badge after a slider when a MIDI controller CC/note is mapped to `target`.
+/// Compact badge after a slider when a MIDI controller CC/note drives `target` on the active
+/// preset: cyan (`CC 11 · P01`) for per-preset overrides, amber (`CC 11`) for un-overridden Global.
 pub fn badge_published(ui: &mut egui::Ui, target: &Target) {
-    let info = info_published(ui.ctx(), target);
-    if let Some(m) = info.midi {
-        let hover = info
-            .midi_long
-            .map(|l| format!("Controlled by MIDI {l}"))
-            .unwrap_or_else(|| format!("Controlled by MIDI {m}"));
-        ui.label(RichText::new(m).size(10.5).strong().color(theme::WARN))
-            .on_hover_text(hover);
+    let p = published(ui.ctx());
+    let Some(map) = p.as_ref().and_then(|pm| pm.map.as_deref()) else {
+        return;
+    };
+    let slot = active_slot(ui.ctx());
+    let Some(m) = map.mapping_for_target_in(target, slot) else {
+        return;
+    };
+    let short_txt = format!("{}{}", short(m.control), m.press.suffix());
+    let long_txt = format!("{}{}", describe(m.control), m.press.suffix());
+    if let Some(s) = m.preset_slot {
+        let pl = preset_label(s);
+        let badge = format!("{short_txt} · P{:02}", s + 1);
+        ui.label(RichText::new(badge).size(10.5).strong().color(theme::CYAN))
+            .on_hover_text(format!("Controlled by MIDI {long_txt} ({pl} only)"));
+    } else {
+        ui.label(RichText::new(short_txt).size(10.5).strong().color(theme::WARN))
+            .on_hover_text(format!("Controlled by MIDI {long_txt} (Global)"));
     }
 }
 
 /// How `target` is mapped right now (menu section and badges).
 pub fn info(ctx: &egui::Context, target: &Target, midi: Midi) -> MappingInfo {
-    let mapping = midi.and_then(|r| r.map().mapping_for_target(target));
-    MappingInfo {
-        key_mappable: target.is_key_mappable(),
-        key: crate::key_map::label_for(ctx, target),
-        midi_connected: midi.is_some() && controller_connected(ctx),
-        midi: mapping.map(|m| format!("{}{}", short(m.control), m.press.suffix())),
-        midi_long: mapping.map(|m| format!("{}{}", describe(m.control), m.press.suffix())),
-        midi_manual: if midi.is_some() { manual_kinds(target) } else { Vec::new() },
-        press_modes: target.takes_press(),
-    }
+    build_mapping_info(ctx, target, midi.map(Router::map))
 }
 
 /// The intent for a pick in the mapping section.
@@ -313,8 +430,11 @@ pub fn intent(target: Target, action: MappingAction) -> Intent {
         MappingAction::LearnKeyHold => Intent::KeyLearnHold(target),
         MappingAction::ForgetKey => Intent::KeyForget(target),
         MappingAction::LearnMidi => Intent::MidiLearn(target),
+        MappingAction::LearnMidiForPreset => Intent::MidiLearnForPreset(target),
         MappingAction::LearnMidiHold => Intent::MidiLearnHold(target),
-        MappingAction::ForgetMidi => Intent::MidiForget(target),
+        MappingAction::LearnMidiHoldForPreset => Intent::MidiLearnHoldForPreset(target),
+        MappingAction::ForgetMidi => Intent::MidiForget(target, None),
+        MappingAction::ForgetMidiForPreset => Intent::MidiForgetForPreset(target),
         MappingAction::AssignMidi => Intent::MidiAssignOpen(target),
     }
 }
@@ -458,9 +578,16 @@ pub fn live_activity(ctx: &egui::Context, surface: &crate::midi_surface::MidiSur
         .map(|router| {
             router
                 .map()
-                .mappings_for(ctrl)
+                .mappings_for_in(ctrl, router.active_slot())
+                .into_iter()
                 .filter(|m| m.target.is_tonex())
-                .map(|m| target_display_name(ctx, &m.target))
+                .map(|m| {
+                    let name = target_display_name(ctx, &m.target);
+                    match m.preset_slot {
+                        Some(s) => format!("{name} ({})", preset_label(s)),
+                        None => name,
+                    }
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -534,15 +661,15 @@ pub fn panel(
         .unwrap_or_default();
     let lit = pod_midi::map::lit_velocity(device.unwrap_or(""));
     let mine: Vec<&pod_midi::map::Mapping> = midi.map(|r| r.map().mappings.iter().filter(|m| m.target.is_tonex()).collect()).unwrap_or_default();
-    let midi_rows: Vec<(MappingRow, Target)> = mine
+    let midi_rows: Vec<(MappingRow, Target, Option<u8>)> = mine
         .iter()
-        .map(|m| (MappingRow { trigger: short(m.control), action: target_display_name(ctx, &m.target) }, m.target.clone()))
+        .map(|m| (MappingRow { trigger: short(m.control), action: target_display_name(ctx, &m.target) }, m.target.clone(), m.preset_slot))
         .collect();
     let connected = controller_connected(ctx);
     let summary = MappingSummary {
         keys: keys.iter().map(|(r, _)| r.clone()).collect(),
         midi_device: device.map(|d| if connected { d.to_string() } else { format!("{d} (not connected)") }),
-        midi: midi_rows.iter().map(|(r, _)| r.clone()).collect(),
+        midi: midi_rows.iter().map(|(r, _, _)| r.clone()).collect(),
         midi_files: midi.is_some(),
         midi_displays: midi.is_some(),
     };
@@ -552,6 +679,81 @@ pub fn panel(
         DeviceMidiMemory { stored, ..all }
     });
     let map = midi.map(|r| r.map());
+    let cur_slot = active_slot(ctx);
+    let filter_id = egui::Id::new("tonex_midi_panel_filter");
+    let (saved_scope, saved_preset): (MidiScopeKind, Option<u8>) = ctx
+        .data(|d| d.get_temp(filter_id))
+        .unwrap_or((MidiScopeKind::All, None));
+    let mut preset_slots = map.map(MidiMap::preset_slots_with_mappings).unwrap_or_default();
+    if let Some(s) = cur_slot {
+        if !preset_slots.contains(&s) {
+            preset_slots.push(s);
+            preset_slots.sort_unstable();
+        }
+    }
+    let mut preset_options = vec![(None, "All presets".to_string())];
+    for s in preset_slots {
+        let lbl = if Some(s) == cur_slot {
+            format!("{} (current)", preset_label(s))
+        } else {
+            preset_label(s)
+        };
+        preset_options.push((Some(s), lbl));
+    }
+    let valid_preset = saved_preset.filter(|&s| preset_options.iter().any(|(opt, _)| *opt == Some(s)));
+    let filter = MidiFilter {
+        scope: saved_scope,
+        preset_options,
+        preset: valid_preset,
+    };
+    let row_scopes: Vec<Option<String>> = mine.iter().map(|m| m.preset_slot.map(preset_label)).collect();
+    let total_slots = slot_count(ctx);
+    let mut scope_options: Vec<(Option<u8>, String)> = Vec::with_capacity(total_slots + 2);
+    scope_options.push((None, "Global".to_string()));
+    if let Some(s) = cur_slot {
+        scope_options.push((Some(s), format!("{} (current)", preset_label(s))));
+    }
+    for s in 0..(total_slots.min(150) as u8) {
+        if Some(s) != cur_slot {
+            scope_options.push((Some(s), preset_label(s)));
+        }
+    }
+    if let Some(mp) = map {
+        for s in mp.preset_slots_with_mappings() {
+            if !scope_options.iter().any(|(opt, _)| *opt == Some(s)) {
+                scope_options.push((Some(s), preset_label(s)));
+            }
+        }
+    }
+    let row_scope_edit: Vec<Option<Option<u8>>> = mine
+        .iter()
+        .map(|m| target_supports_per_preset(&m.target).then_some(m.preset_slot))
+        .collect();
+    let row_overridden: Vec<bool> = mine
+        .iter()
+        .map(|m| {
+            m.preset_slot.is_none()
+                && filter
+                    .preset
+                    .or(cur_slot)
+                    .is_some_and(|s| map.is_some_and(|mp| mp.is_control_overridden_on(m.control, s)))
+        })
+        .collect();
+    let row_visible: Vec<bool> = mine
+        .iter()
+        .map(|m| {
+            let scope_ok = match filter.scope {
+                MidiScopeKind::All => true,
+                MidiScopeKind::Global => m.preset_slot.is_none(),
+                MidiScopeKind::PerPreset => m.preset_slot.is_some(),
+            };
+            let preset_ok = match filter.preset {
+                None => true,
+                Some(slot) => m.preset_slot.is_none() || m.preset_slot == Some(slot),
+            };
+            scope_ok && preset_ok
+        })
+        .collect();
     let shown: Vec<Option<MidiLight>> = mine
         .iter()
         .map(|m| {
@@ -565,7 +767,22 @@ pub fn panel(
         let l = mp.default_light.unwrap_or(Light { on: lit, off: 0 });
         MidiLight { on: l.on, off: l.off }
     });
-    let pressed_row = pressed.and_then(|c| mine.iter().position(|m| m.control.overlaps(c)));
+    let pressed_row = pressed.and_then(|c| {
+        mine.iter()
+            .enumerate()
+            .find(|(i, m)| row_visible.get(*i).copied().unwrap_or(true) && m.control.overlaps(c) && m.preset_slot == cur_slot)
+            .or_else(|| {
+                mine.iter()
+                    .enumerate()
+                    .find(|(i, m)| row_visible.get(*i).copied().unwrap_or(true) && m.control.overlaps(c) && m.preset_slot.is_none())
+            })
+            .or_else(|| {
+                mine.iter()
+                    .enumerate()
+                    .find(|(i, m)| row_visible.get(*i).copied().unwrap_or(true) && m.control.overlaps(c))
+            })
+            .map(|(i, _)| i)
+    });
     // Tap / hold per row, where it means something (a button, not a knob, program change or by-value).
     let presses: Vec<Option<openrig_core::Press>> = mine
         .iter()
@@ -580,6 +797,12 @@ pub fn panel(
         default_light: default_shown,
         apply_default_to_all: false,
         presses: presses.clone(),
+        filter: Some(filter),
+        row_scopes,
+        scope_options,
+        row_scope_edit: row_scope_edit.clone(),
+        row_overridden,
+        row_visible,
     };
     let by_value: Vec<Option<bool>> = mine.iter().map(|m| m.target.is_switch().then_some(m.by_value)).collect();
     let mut by_value_edit = by_value.clone();
@@ -601,6 +824,9 @@ pub fn panel(
         section,
         bt,
     );
+    if let Some(f) = extra.filter {
+        ctx.data_mut(|d| d.insert_temp(filter_id, (f.scope, f.preset)));
+    }
     if shown_panel.start_bluetooth {
         out.push(Intent::BluetoothStart);
     }
@@ -608,10 +834,21 @@ pub fn panel(
     if let Some((i, channel)) = quick.picked {
         out.push(Intent::MidiQuickSetup { setup: QuickSetup::ALL[i], channel: channel.unwrap_or(ANY_CHANNEL) });
     }
+    for ((m, before), after) in mine.iter().zip(&row_scope_edit).zip(&extra.row_scope_edit) {
+        if let (Some(b), Some(a)) = (before, after) {
+            if b != a {
+                out.push(Intent::MidiSetScope {
+                    target: m.target.clone(),
+                    old_scope: *b,
+                    new_scope: *a,
+                });
+            }
+        }
+    }
     for ((m, before), after) in mine.iter().zip(&by_value).zip(&by_value_edit) {
         if let (Some(b), Some(a)) = (before, after) {
             if b != a {
-                out.push(Intent::MidiSetByValue(m.target.clone(), *a));
+                out.push(Intent::MidiSetByValue(m.target.clone(), m.preset_slot, *a));
             }
         }
     }
@@ -623,7 +860,7 @@ pub fn panel(
     for ((m, before), after) in mine.iter().zip(&presses).zip(&extra.presses) {
         if let (Some(b), Some(a)) = (before, after) {
             if b != a {
-                out.push(Intent::MidiSetPress(m.target.clone(), map_press(*a)));
+                out.push(Intent::MidiSetPress(m.target.clone(), m.preset_slot, map_press(*a)));
             }
         }
     }
@@ -633,14 +870,14 @@ pub fn panel(
     for ((m, before), after) in mine.iter().zip(&shown).zip(&extra.lights) {
         if let (Some(_), Some(a)) = (before, after) {
             if before != after {
-                out.push(Intent::MidiSetLight(m.target.clone(), Some(Light { on: a.on, off: a.off })));
+                out.push(Intent::MidiSetLight(m.target.clone(), m.preset_slot, Some(Light { on: a.on, off: a.off })));
             }
         }
     }
     let intent = match picked {
         Some(PillAction::ForgetKey(i)) => Intent::KeyForget(keys[i].1.clone()),
         Some(PillAction::ClearKeys) => Intent::KeyClear,
-        Some(PillAction::ForgetMidi(i)) => Intent::MidiForget(midi_rows[i].1.clone()),
+        Some(PillAction::ForgetMidi(i)) => Intent::MidiForget(midi_rows[i].1.clone(), midi_rows[i].2),
         Some(PillAction::ClearMidi) => Intent::MidiClear,
         Some(PillAction::ExportMidi) => Intent::MidiExport,
         Some(PillAction::ImportMidi) => Intent::MidiImport,
@@ -661,20 +898,24 @@ mod tests {
         let cc20 = Control::Cc { channel: 0, cc: 20 };
         map.assign(cc20, Target::TonexTuner);
         // Any channel over an exact-channel mapping, and the other way round: both warn.
-        let n = manual_notes(&map, &Target::TonexBypass, cc20.with_channel(ANY_CHANNEL), Press::Any, PedalFw::CURRENT);
+        let n = manual_notes(&map, &Target::TonexBypass, cc20.with_channel(ANY_CHANNEL), Press::Any, None, PedalFw::CURRENT);
         assert_eq!(n.also_runs, vec![Target::TonexTuner.label()]);
         map.assign(Control::Note { channel: ANY_CHANNEL, note: 60 }, Target::TonexTrails);
-        let n = manual_notes(&map, &Target::TonexBypass, Control::Note { channel: 4, note: 60 }, Press::Any, PedalFw::CURRENT);
+        let n = manual_notes(&map, &Target::TonexBypass, Control::Note { channel: 4, note: 60 }, Press::Any, None, PedalFw::CURRENT);
         assert_eq!(n.also_runs, vec![Target::TonexTrails.label()]);
-        assert!(manual_notes(&map, &Target::TonexTuner, cc20, Press::Any, PedalFw::CURRENT).also_runs.is_empty(), "its own mapping isn't 'also'");
+        assert!(manual_notes(&map, &Target::TonexTuner, cc20, Press::Any, None, PedalFw::CURRENT).also_runs.is_empty(), "its own mapping isn't 'also'");
+        // Per-preset scope does not conflict with Global on the same CC; instead notes override.
+        let pn = manual_notes(&map, &Target::TonexBypass, cc20, Press::Any, Some(0), PedalFw::CURRENT);
+        assert!(pn.also_runs.is_empty());
+        assert!(pn.warning.as_deref().is_some_and(|w| w.contains("Preset 01") && w.contains("overrides Global")));
         // From v1.3.46, channel 1's CC 14–36 and PC 0–15 are the user's: no warning, stored on the pedal.
-        assert_eq!(manual_notes(&map, &Target::TonexBypass, Control::Pc { channel: 0, program: 0 }, Press::Any, PedalFw::CURRENT).warning, None);
-        let old = manual_notes(&map, &Target::TonexBypass, Control::Pc { channel: 0, program: 0 }, Press::Any, PedalFw(Some((1, 3, 40))));
+        assert_eq!(manual_notes(&map, &Target::TonexBypass, Control::Pc { channel: 0, program: 0 }, Press::Any, None, PedalFw::CURRENT).warning, None);
+        let old = manual_notes(&map, &Target::TonexBypass, Control::Pc { channel: 0, program: 0 }, Press::Any, None, PedalFw(Some((1, 3, 40))));
         assert!(old.warning.is_some_and(|w| w.contains("older than v1.3.46")));
         // The suggestion starts on channel 1 now (channel 2 for older firmware) and skips a CC in use.
-        let d = manual_dialog_for(Target::TonexSave, &map, PedalFw::CURRENT).dialog.value;
+        let d = manual_dialog_for(Target::TonexSave, &map, PedalFw::CURRENT, Some(0)).dialog.value;
         assert_eq!((d.channel, d.number), (Some(0), 21));
-        assert_eq!(manual_dialog_for(Target::TonexSave, &map, PedalFw(Some((1, 3, 40)))).dialog.value.channel, Some(1));
+        assert_eq!(manual_dialog_for(Target::TonexSave, &map, PedalFw(Some((1, 3, 40))), Some(0)).dialog.value.channel, Some(1));
     }
 
     #[test]
@@ -691,8 +932,8 @@ mod tests {
         assert_eq!(control_of_manual(&v), play, "the dialog round-trips it");
         // The pedal runs it by itself from v1.3.47; before, it says so.
         let map = MidiMap::default();
-        assert_eq!(manual_notes(&map, &Target::TonexBypass, play, Press::Any, PedalFw::CURRENT).warning, None);
-        let old = manual_notes(&map, &Target::TonexBypass, play, Press::Any, PedalFw(Some((1, 3, 46))));
+        assert_eq!(manual_notes(&map, &Target::TonexBypass, play, Press::Any, None, PedalFw::CURRENT).warning, None);
+        let old = manual_notes(&map, &Target::TonexBypass, play, Press::Any, None, PedalFw(Some((1, 3, 46))));
         assert!(old.warning.is_some_and(|w| w.contains("older than v1.3.47") && w.contains("only while")));
     }
 
@@ -702,7 +943,7 @@ mod tests {
         let mut r = Router::new(MidiMap::default());
         r.assign(stomp, Target::TonexTapTempo, false, Press::Tap);
         r.assign(stomp, Target::TonexTuner, false, Press::Hold);
-        let a = manual_dialog_for(Target::TonexTuner, r.map(), PedalFw::CURRENT);
+        let a = manual_dialog_for(Target::TonexTuner, r.map(), PedalFw::CURRENT, Some(0));
         assert_eq!(a.dialog.value.press, openrig_core::Press::Hold, "the dialog opens on the mapping's hold");
         assert_eq!(map_press(core_press(Press::Tap)), Press::Tap);
         let ctx = egui::Context::default();
@@ -710,9 +951,56 @@ mod tests {
         assert_eq!(info.midi.as_deref(), Some("CC 80 hold"));
         assert!(info.press_modes, "a button offers Learn MIDI for Hold");
         assert!(!super::info(&ctx, &Target::TonexParam { cc: 18 }, Some(&r)).press_modes, "a knob doesn't");
-        let notes = manual_notes(r.map(), &Target::TonexSave, stomp, Press::Any, PedalFw::CURRENT);
+        let notes = manual_notes(r.map(), &Target::TonexSave, stomp, Press::Any, None, PedalFw::CURRENT);
         assert_eq!(notes.also_runs, vec!["ToneX tap tempo tap".to_string(), "ToneX tuner on/off hold".to_string()], "an on-press mapping runs with both halves");
-        let notes = manual_notes(r.map(), &Target::TonexTuner, stomp, Press::Hold, PedalFw::CURRENT);
+        let notes = manual_notes(r.map(), &Target::TonexTuner, stomp, Press::Hold, None, PedalFw::CURRENT);
         assert!(notes.also_runs.is_empty(), "the tap half never runs with the hold: {:?}", notes.also_runs);
+    }
+
+    #[test]
+    fn per_preset_menu_info_and_badges_reflect_active_slot_and_shadowing() {
+        let exp = Control::Cc { channel: 0, cc: 11 };
+        let global_vol = Target::TonexParam { cc: 20 };
+        let wah_pos = Target::TonexFxParam { block: 10, pidx: 0 };
+        let mut r = Router::new(MidiMap::default());
+        r.assign_in(exp, global_vol.clone(), false, Press::Any, None);
+        r.assign_in(exp, wah_pos.clone(), false, Press::Any, Some(0));
+
+        let ctx = egui::Context::default();
+        set_controller_connected(&ctx, true);
+        set_active_slot(&ctx, 0);
+
+        // Preset-switch controls never offer per-preset scoping; FX/param controls do.
+        assert_eq!(info(&ctx, &Target::TonexPreset { slot: 0 }, Some(&r)).midi_preset_label, None);
+        let wah_info = info(&ctx, &wah_pos, Some(&r));
+        assert_eq!(wah_info.midi_preset_label.as_deref(), Some("Preset 01"));
+        assert_eq!(wah_info.midi_preset.as_deref(), Some("CC 11 · P01"));
+        assert_eq!(wah_info.effective_midi(), Some("CC 11 · P01"));
+        assert_eq!(wah_info.midi, None);
+        let vol_info_p0 = info(&ctx, &global_vol, Some(&r));
+        assert!(vol_info_p0.midi_shadowed);
+        assert_eq!(vol_info_p0.effective_midi(), None);
+        set_active_slot(&ctx, 1);
+        let vol_info_p1 = info(&ctx, &global_vol, Some(&r));
+        assert!(!vol_info_p1.midi_shadowed);
+        assert_eq!(vol_info_p1.effective_midi(), Some("CC 11"));
+        set_active_slot(&ctx, 0);
+        assert!(matches!(
+            intent(wah_pos.clone(), MappingAction::ForgetMidiForPreset),
+            Intent::MidiForgetForPreset(_)
+        ));
+
+        // Effective mapping lookup hides shadowed Global CC 11 on Preset 01, restores on Preset 02.
+        assert_eq!(r.map().mapping_for_target_in(&global_vol, Some(0)), None);
+        assert_eq!(r.map().mapping_for_target_in(&wah_pos, Some(0)).map(|m| m.preset_slot), Some(Some(0)));
+        assert_eq!(r.map().mapping_for_target_in(&global_vol, Some(1)).map(|m| m.preset_slot), Some(None));
+        assert_eq!(r.map().mapping_for_target_in(&wah_pos, Some(1)), None);
+
+        // Manual dialog opens pre-selected to Per-Preset when editing an existing Preset 01 override.
+        let dlg_wah = manual_dialog_for(wah_pos.clone(), r.map(), PedalFw::CURRENT, Some(0));
+        assert!(dlg_wah.dialog.for_preset);
+        assert_eq!(dlg_wah.dialog.preset_label.as_deref(), Some("Preset 01"));
+        let dlg_vol = manual_dialog_for(global_vol.clone(), r.map(), PedalFw::CURRENT, Some(0));
+        assert!(!dlg_vol.dialog.for_preset);
     }
 }
