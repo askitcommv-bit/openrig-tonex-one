@@ -83,10 +83,11 @@ static void init_base_rig(rig_t *r) {
 static uint32_t no_clock(void) { return 0u; }
 
 /* A Delay / Reverb block as dsp.c runs it (run_time_fx) */
-static void run_time(int t, float *l, float *r, const fx_run_t *b, int on, uint8_t trails_en) {
+static void run_time(int t, float *l, float *r, const fx_run_t *b, int on, uint8_t trails_en, float gl, float gr) {
     if (trails_en && !spill_settled(&g_tails, t, on)) {
-        spill_play(&g_tails, t, l, r, b, on, on);
+        spill_play(&g_tails, t, l, r, b, on, on, gl, gr);
     } else if (on) {
+        spill_set_gain(&g_tails, t, gl, gr);
         g_tails.ran |= (uint8_t)(1u << t);
         spill_run(t, l, r, b, 1);
     }
@@ -110,7 +111,7 @@ static void run_chain(const rig_t *r, uint8_t trails_en, float l[DSP_BLOCK_SIZE]
         fx_run_t *last = (cat == FXCAT_DELAY) ? &g_last_dly[inst] : &g_last_rev[inst];
         if (fb->enabled) fx_run_set(last, fb);
         if (fb->enabled && cat == FXCAT_DELAY) fx_delay_set_ext_p(inst, r->ext_p[blk]);
-        run_time(cat == FXCAT_DELAY ? SPILL_DELAY(inst) : SPILL_REVERB(inst), l, r_ch, last, fb->enabled, trails_en);
+        run_time(cat == FXCAT_DELAY ? SPILL_DELAY(inst) : SPILL_REVERB(inst), l, r_ch, last, fb->enabled, trails_en, 1.0f, 1.0f);
     }
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         const float g = behind * (env ? env[i] : 1.0f);
@@ -627,6 +628,239 @@ static void test_m_too_much(void) {
     CHECK(spill_out_blocks(101u, 100u, 300000u) == SPILL_OUT_MAX, "never longer than needed");
 }
 
+/* Simulates Split A/B (Y) with separate outputs: Path A -> (al, ar), Path B -> (bl, br).
+ * Time FX in Path B pass (bl, br) into spill_play / spill_set_gain just like dsp.c (#195). */
+static void run_split_b_chain(const rig_t *r, uint8_t trails_en,
+                              float in_l[DSP_BLOCK_SIZE], float in_r[DSP_BLOCK_SIZE],
+                              float al, float ar, float bl, float br,
+                              const float *env, float t0, float t1) {
+    float pb_l[DSP_BLOCK_SIZE], pb_r[DSP_BLOCK_SIZE];
+    memcpy(pb_l, in_l, sizeof(pb_l));
+    memcpy(pb_r, in_r, sizeof(pb_r));
+    spillover_assign_time_fx(r->fx, &r->mtap, trails_en, g_last_dly,
+                             g_dly_pref, g_rev_pref, g_inst_map);
+    spill_begin(&g_tails, t0, t1);
+    for (int step = 0; step < FX_NUM_BLOCKS; step++) {
+        uint8_t blk = r->order[step];
+        if (blk >= FX_NUM_BLOCKS) continue;
+        const fx_block_t *fb = &r->fx[blk];
+        uint8_t cat = fx_effective_cat(blk, fb->model);
+        uint8_t inst = g_inst_map[blk];
+        if ((cat != FXCAT_DELAY && cat != FXCAT_REVERB) || inst == TIME_INST_NONE) continue;
+        fx_run_t *last = (cat == FXCAT_DELAY) ? &g_last_dly[inst] : &g_last_rev[inst];
+        if (fb->enabled) fx_run_set(last, fb);
+        if (fb->enabled && cat == FXCAT_DELAY) fx_delay_set_ext_p(inst, r->ext_p[blk]);
+        run_time(cat == FXCAT_DELAY ? SPILL_DELAY(inst) : SPILL_REVERB(inst),
+                 pb_l, pb_r, last, fb->enabled, trails_en, bl, br);
+    }
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        const float fe = env ? env[i] : 1.0f;
+        const float la = in_l[i] * al + pb_l[i] * bl;
+        const float ra = in_r[i] * ar + pb_r[i] * br;
+        in_l[i] = la * fe;
+        in_r[i] = ra * fe;
+    }
+    spillover_finish_tails(&g_tails, trails_en, in_l, in_r, g_last_dly, g_last_rev, no_clock);
+}
+
+static void test_o_split_ab_path_level_pop(void) {
+    printf("(o) Split A/B separate outputs: toggling/scene-switching Delay or Reverb at 10%% Path Level has zero pop and zero cross-bleed (#195)\n");
+    const float br_levels[3] = { 0.104f, 0.0f, -0.104f }; /* 10%, 0% muted, 10% phase-inverted */
+    for (int rev = 0; rev < 2; rev++) {
+        for (int lv = 0; lv < 3; lv++) {
+            const float br = br_levels[lv];
+            setup_fx_mem();
+            rig_t a;
+            init_base_rig(&a);
+            if (rev) {
+                /* Mix=102 (~80%) exercises dry_cut_slew > 0 alongside Path A live audio! */
+                a.fx[FX_REVERB] = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 0u), { 90u, 35u, 102u, 96u } };
+            } else {
+                a.fx[FX_DELAY]  = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY  << 3) | 2u), { 14u, 70u, 100u, 90u } };
+            }
+            const uint8_t blk_id = rev ? FX_REVERB : FX_DELAY;
+            float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE];
+            float steady_r_step = 0.0f, steady_r_pk = 0.0f;
+            float worst_r_step = 0.0f, worst_l_err = 0.0f, off_r_pk = 0.0f;
+            int blk = 0;
+            g_was = 0.0f;
+
+            /* Prime Path B Delay/Reverb while Path A plays continuous tone on Left only (al=1, ar=0, bl=0, br=level) */
+            for (; blk < 24000 / DSP_BLOCK_SIZE; blk++) {
+                float ref_l[DSP_BLOCK_SIZE];
+                tone(l, r, blk, 0.25f);
+                memcpy(ref_l, l, sizeof(ref_l));
+                run_split_b_chain(&a, 1u, l, r, 1.0f, 0.0f, 0.0f, br, NULL, 1.0f, 1.0f);
+                const float j = block_jump(r);
+                if (blk * DSP_BLOCK_SIZE >= 9600) {
+                    steady_r_step = fmaxf(steady_r_step, j);
+                    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                        steady_r_pk = fmaxf(steady_r_pk, fabsf(r[i]));
+                        worst_l_err = fmaxf(worst_l_err, fabsf(l[i] - ref_l[i]));
+                    }
+                }
+            }
+            CHECK(br == 0.0f ? (steady_r_pk == 0.0f) : (steady_r_pk > 0.01f && steady_r_pk < 0.12f),
+                  "steady Path B level matches br=%.3f (pk=%.4f)", br, steady_r_pk);
+
+            /* Toggle OFF (or switch to Scene 2 where Path B FX is OFF), then back ON */
+            for (int part = 0; part < 2; part++) {
+                a.fx[blk_id].enabled = (uint8_t)part;
+                for (int k = 0; k < 4800 / DSP_BLOCK_SIZE; k++, blk++) {
+                    float ref_l[DSP_BLOCK_SIZE];
+                    tone(l, r, blk, 0.25f);
+                    memcpy(ref_l, l, sizeof(ref_l));
+                    run_split_b_chain(&a, 1u, l, r, 1.0f, 0.0f, 0.0f, br, NULL, 1.0f, 1.0f);
+                    worst_r_step = fmaxf(worst_r_step, block_jump(r));
+                    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                        worst_l_err = fmaxf(worst_l_err, fabsf(l[i] - ref_l[i]));
+                        if (part == 0) off_r_pk = fmaxf(off_r_pk, fabsf(r[i]));
+                    }
+                }
+            }
+            printf("  %s br=%+.3f: off_r_pk=%.4f (steady=%.4f) worst_r_step=%.5f (steady=%.5f) l_err=%.6f\n",
+                   rev ? "reverb" : "delay ", br, off_r_pk, steady_r_pk, worst_r_step, steady_r_step, worst_l_err);
+            CHECK(worst_l_err < 1e-5f, "zero Path B bleed or ducking on Path A Left output (err=%.6f)", worst_l_err);
+            if (br == 0.0f) {
+                CHECK(off_r_pk == 0.0f && worst_r_step == 0.0f, "muted Path B stays strictly silent");
+            } else {
+                /* With Reverb Mix=80%, turning it off restores dry from ~40% to 100% (at br level),
+                 * so off_r_pk = dry*br + tail*br (~0.044); without #195 fix it jumps to ~0.30+ (+20 dB)! */
+                const float max_expected_pk = steady_r_pk + 0.25f * fabsf(br);
+                CHECK(off_r_pk <= max_expected_pk * 1.15f, "no +20 dB level jump on Path B Right output (pk=%.4f max=%.4f)",
+                      off_r_pk, max_expected_pk * 1.15f);
+                CHECK(worst_r_step <= steady_r_step * 2.0f + 0.001f, "no click/step on Path B Right output");
+            }
+        }
+    }
+
+    /* Also verify orphaned Path B tail across preset switch to dry Serial preset keeps exact (0.0, 0.104) */
+    setup_fx_mem();
+    rig_t a, dry;
+    init_base_rig(&a);
+    a.fx[FX_DELAY] = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY << 3) | 2u), { 14u, 70u, 100u, 90u } };
+    init_base_rig(&dry);
+    float l[DSP_BLOCK_SIZE], r[DSP_BLOCK_SIZE], env[DSP_BLOCK_SIZE];
+    float steady_r_pk = 0.0f, steady_r_step = 0.0f, sw_r_step = 0.0f, sw_l_pk = 0.0f, sw_r_pk = 0.0f;
+    int blk = 0;
+    g_was = 0.0f;
+    for (; blk < 24000 / DSP_BLOCK_SIZE; blk++) {
+        tone(l, r, blk, 0.25f);
+        run_split_b_chain(&a, 1u, l, r, 1.0f, 0.0f, 0.0f, 0.104f, NULL, 1.0f, 1.0f);
+        const float j = block_jump(r);
+        if (blk * DSP_BLOCK_SIZE >= 9600) {
+            steady_r_step = fmaxf(steady_r_step, j);
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) steady_r_pk = fmaxf(steady_r_pk, fabsf(r[i]));
+        }
+    }
+    float t = 1.0f;
+    while (t > 0.0f) {
+        const float t0 = t;
+        (void)sw_fade_block(&t, SW_FADE_DOWN, env, DSP_BLOCK_SIZE);
+        tone(l, r, blk++, 0.25f);
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) { l[i] *= env[i]; r[i] *= env[i]; }
+        run_split_b_chain(&a, 1u, l, r, 1.0f, 0.0f, 0.0f, 0.104f, env, t0, t);
+        sw_r_step = fmaxf(sw_r_step, block_jump(r));
+    }
+    switch_preset(&dry, 1u);
+    for (int k = 0; k < 4800 / DSP_BLOCK_SIZE; k++) {
+        memset(l, 0, sizeof(l));
+        memset(r, 0, sizeof(r));
+        run_block(&dry, 1u, l, r);
+        sw_r_step = fmaxf(sw_r_step, block_jump(r));
+        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+            sw_l_pk = fmaxf(sw_l_pk, fabsf(l[i]));
+            sw_r_pk = fmaxf(sw_r_pk, fabsf(r[i]));
+        }
+    }
+    printf("  preset switch to dry: l_pk=%.6f r_pk=%.4f (steady=%.4f) step=%.5f\n", sw_l_pk, sw_r_pk, steady_r_pk, sw_r_step);
+    CHECK(sw_l_pk < 1e-6f, "orphaned Path B tail never bleeds into Left after preset switch");
+    CHECK(sw_r_pk > 0.005f && sw_r_pk <= steady_r_pk * 1.15f, "orphaned Path B tail stays at 10%% on Right");
+    CHECK(sw_r_step <= steady_r_step * 2.0f + 0.001f, "smooth preset switch handoff on Right");
+
+    /* Changing Path B level from 10% -> 50% while tail rings behind chain, then toggling Delay back ON */
+    setup_fx_mem();
+    init_base_rig(&a);
+    a.fx[FX_DELAY] = (fx_block_t){ 1u, (uint8_t)((FXCAT_DELAY << 3) | 2u), { 14u, 70u, 100u, 90u } };
+    blk = 0;
+    g_was = 0.0f;
+    steady_r_step = 0.0f;
+    float mid_step = 0.0f;
+    for (; blk < 24000 / DSP_BLOCK_SIZE; blk++) {
+        tone(l, r, blk, 0.25f);
+        run_split_b_chain(&a, 1u, l, r, 1.0f, 0.0f, 0.0f, 0.104f, NULL, 1.0f, 1.0f);
+        if (blk * DSP_BLOCK_SIZE >= 9600) steady_r_step = fmaxf(steady_r_step, block_jump(r));
+        else (void)block_jump(r);
+    }
+    a.fx[FX_DELAY].enabled = 0u;
+    /* Keep feeding continuous tone while Delay's own input ramp (5 ms) closes cleanly, then silence */
+    for (int k = 0; k < 1200 / DSP_BLOCK_SIZE; k++, blk++) {
+        tone(l, r, blk, 0.25f);
+        run_split_b_chain(&a, 1u, l, r, 1.0f, 0.0f, 0.0f, 0.104f, NULL, 1.0f, 1.0f);
+        (void)block_jump(r);
+    }
+    for (int k = 0; k < 1200 / DSP_BLOCK_SIZE; k++, blk++) {
+        memset(l, 0, sizeof(l));
+        memset(r, 0, sizeof(r));
+        run_split_b_chain(&a, 1u, l, r, 1.0f, 0.0f, 0.0f, 0.104f, NULL, 1.0f, 1.0f);
+        (void)block_jump(r);
+    }
+    /* Now raise Path B level to 50% (0.50) and re-enable Delay while tail rings behind chain at 0.104 */
+    a.fx[FX_DELAY].enabled = 1u;
+    for (int k = 0; k < 2400 / DSP_BLOCK_SIZE; k++, blk++) {
+        memset(l, 0, sizeof(l));
+        memset(r, 0, sizeof(r));
+        run_split_b_chain(&a, 1u, l, r, 1.0f, 0.0f, 0.0f, 0.50f, NULL, 1.0f, 1.0f);
+        mid_step = fmaxf(mid_step, block_jump(r));
+    }
+    printf("  re-enable after level change 10%%->50%%: step=%.5f (steady@10%%=%.5f)\n", mid_step, steady_r_step);
+    CHECK(mid_step <= steady_r_step * 6.0f + 0.002f, "re-enabling after Path Level change crossfades smoothly");
+
+    /* Reverb Mix=127 (Kill Dry, dry_cut_slew=1.0) toggle-off must have zero step at t=5.0 ms
+     * handoff boundary (sample 240) in both Serial (100%) and Split A/B Path B (10%)! */
+    for (int split_mode = 0; split_mode < 2; split_mode++) {
+        setup_fx_mem();
+        init_base_rig(&a);
+        a.fx[FX_REVERB] = (fx_block_t){ 1u, (uint8_t)((FXCAT_REVERB << 3) | 0u), { 90u, 35u, 127u, 96u } };
+        const float br = split_mode ? 0.104f : 1.0f;
+        const float al = split_mode ? 1.0f : 0.0f;
+        float handoff_step = 0.0f, post_steady_step = 0.0f;
+        blk = 0;
+        g_was = 0.0f;
+        for (; blk < 24000 / DSP_BLOCK_SIZE; blk++) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                float x = 0.5f * sinf(6.2831853f * 110.0f * (float)(blk * DSP_BLOCK_SIZE + i) / 48000.0f);
+                l[i] = r[i] = x;
+            }
+            if (split_mode) run_split_b_chain(&a, 1u, l, r, al, 0.0f, 0.0f, br, NULL, 1.0f, 1.0f);
+            else            run_block(&a, 1u, l, r);
+            (void)block_jump(r);
+        }
+        a.fx[FX_REVERB].enabled = 0u;
+        for (int k = 0; k < 1440 / DSP_BLOCK_SIZE; k++, blk++) {
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                float x = 0.5f * sinf(6.2831853f * 110.0f * (float)(blk * DSP_BLOCK_SIZE + i) / 48000.0f);
+                l[i] = r[i] = x;
+            }
+            if (split_mode) run_split_b_chain(&a, 1u, l, r, al, 0.0f, 0.0f, br, NULL, 1.0f, 1.0f);
+            else            run_block(&a, 1u, l, r);
+            const float j = block_jump(r);
+            /* Inspect exact sample-240 handoff boundary (240..288) vs steady dry+wet tail after (384..1440) */
+            if (k * DSP_BLOCK_SIZE >= 192 && k * DSP_BLOCK_SIZE < 336) {
+                handoff_step = fmaxf(handoff_step, j);
+            } else if (k * DSP_BLOCK_SIZE >= 384) {
+                post_steady_step = fmaxf(post_steady_step, j);
+            }
+        }
+        printf("  reverb Mix=127 %s handoff@5ms: step=%.5f (post_steady=%.5f, dc=%.6f)\n",
+               split_mode ? "split-10%" : "serial   ", handoff_step, post_steady_step, g_rev[0].dry_cut_slew);
+        CHECK(g_rev[0].dry_cut_slew == 0.0f, "dry_cut_slew reached exact 0.0");
+        CHECK(handoff_step <= post_steady_step * 1.35f + 0.0005f,
+              "zero sample-240 dry discontinuity on Reverb Mix=127 %s (step=%.5f steady=%.5f)",
+              split_mode ? "split-10%" : "serial", handoff_step, post_steady_step);
+    }
+}
+
 int main(void) {
     test_a_delay_reverb_to_dry_preset();
     test_b_delay_slot_x_to_slot_y();
@@ -642,6 +876,7 @@ int main(void) {
     test_l_in_the_way();
     test_m_too_much();
     test_n_ends_with_its_block();
+    test_o_split_ab_path_level_pop();
     printf(g_failed ? "test_spillover: FAILED\n" : "test_spillover: all passed\n");
     return g_failed;
 }

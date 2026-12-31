@@ -282,9 +282,10 @@ fn desktop_bar(
                                     panel: panel.key.to_string(),
                                 };
                                 let info = midi_menu::info(&resp.ctx, &target, midi_router);
-                                if info.key.is_some() || info.midi.is_some() {
+                                let midi_badge = info.effective_midi();
+                                if info.key.is_some() || midi_badge.is_some() {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if let Some(m) = &info.midi {
+                                        if let Some(m) = midi_badge {
                                             ui.label(
                                                 RichText::new(m)
                                                     .monospace()

@@ -34,6 +34,7 @@
 #include "hdr_adc.h"
 #include "usb_mono.h"
 #include "out_hold.h"
+#include "out_lim.h"
 #include "usb_dev.h"
 #include "usb_uac2.h"
 #include "cold.h"
@@ -4789,8 +4790,7 @@ COLD_TEXT void dsp_set_out_limiter(uint8_t en, uint8_t ceil_cc) {
     if (lin > 0.99f) lin = 0.99f;
     g_out_lim_ceil = lin;
     if (!g_dsp.out_lim_en) {
-        g_out_lim_g = 1.0f;
-        g_out_lim_hold = 0u;
+        out_lim_reset(&g_out_lim_g, &g_out_lim_hold);
         g_meter_lim_min_g = 1.0f;
     }
 }
@@ -5463,15 +5463,24 @@ static __attribute__((noinline)) int blk_change_step(uint8_t blk, uint8_t cat, f
     return 1;
 }
 
-EXT_ITCM static void run_time_fx_going(int t, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int on) {
-    spill_play(&g_tails, t, l, r, b, on, on && g_bypass_t < 1.0f);
+static float g_tail_gl __attribute__((section(".dtcm"))) = 1.0f;
+static float g_tail_gr __attribute__((section(".dtcm"))) = 1.0f;
+
+COLD_TEXT __attribute__((optimize("Os")))
+static void run_time_fx_going(int t, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE],
+                              const fx_run_t *b, int on, float gl, float gr) {
+    spill_play(&g_tails, t, l, r, b, on, on && g_bypass_t < 1.0f, gl, gr);
 }
 
 /* A Delay / Reverb block: `t` is its tail (spillover.h), `b` the settings it plays with */
-static void run_time_fx(int t, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int on) {
-    if (g_dsp.trails_en && ext_itcm_ready() && !spill_settled(&g_tails, t, on)) {
-        run_time_fx_going(t, l, r, b, on);
+static void run_time_fx(uint8_t blk, int t, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b, int on) {
+    const float bv = (blk < FX_NUM_BLOCKS) ? ((g_blk_on[blk] > 0.0f) ? g_blk_vol_slew[blk] : blk_out_vol(blk)) : 1.0f;
+    const float gl = g_tail_gl * bv;
+    const float gr = g_tail_gr * bv;
+    if (g_dsp.trails_en && cold_code_ready() && !spill_settled(&g_tails, t, on)) {
+        run_time_fx_going(t, l, r, b, on, gl, gr);
     } else if (on) {
+        spill_set_gain(&g_tails, t, gl, gr);
         g_tails.ran |= (uint8_t)(1u << t);
         spill_run(t, l, r, b, g_bypass_t < 1.0f);
     }
@@ -5519,8 +5528,8 @@ static int run_block_dsp(uint8_t blk, float bl[DSP_MAX_BLOCK_SIZE], float br[DSP
     if (!run->enabled) {
         /* The tail of a Delay / Reverb rings on behind the chain, so a Noise Gate after the block
          * can't choke it (#100). */
-        if (cat == FXCAT_DELAY)  run_time_fx(SPILL_DELAY(inst), bl, br, &g_last_dly_cfg[inst], 0);
-        if (cat == FXCAT_REVERB) run_time_fx(SPILL_REVERB(inst), bl, br, &g_last_rev_cfg[inst], 0);
+        if (cat == FXCAT_DELAY)  run_time_fx(blk, SPILL_DELAY(inst), bl, br, &g_last_dly_cfg[inst], 0);
+        if (cat == FXCAT_REVERB) run_time_fx(blk, SPILL_REVERB(inst), bl, br, &g_last_rev_cfg[inst], 0);
         /* A Feedbacker switched off mid-howl fades out instead of cutting off with a click */
         if (cold_code_ready() && cat == FXCAT_FEEDBACK && feedback_ringing(fx_slot_index(blk))) {
             feedback_process(fx_slot_index(blk), bl, br, run, 0);
@@ -5637,12 +5646,12 @@ static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_
     case FXCAT_DELAY:
         g_last_dly_cfg[inst] = *fb;
         fx_delay_set_ext_p(inst, blk_ext_p(blk));
-        run_time_fx(SPILL_DELAY(inst), bl, br, fb, 1);
+        run_time_fx(blk, SPILL_DELAY(inst), bl, br, fb, 1);
         break;
     case FXCAT_REVERB:
         g_last_rev_cfg[inst] = *fb;
         fx_reverb_set_ext_p(inst, blk_ext_p(blk)[0], blk_ext_p(blk)[1]);
-        run_time_fx(SPILL_REVERB(inst), bl, br, fb, 1);
+        run_time_fx(blk, SPILL_REVERB(inst), bl, br, fb, 1);
         break;
     case FXCAT_ACOUSTIC:
         if (ext_itcm_ready()) acoustic_process(sidx, bl, br, fb); /* its body EQ is worked out in cold code: dry without */
@@ -5689,8 +5698,8 @@ static void run_block_body(uint8_t blk, uint8_t cat, uint8_t inst, float bl[DSP_
 
 static uint32_t tail_clock(void) { return board_cycles(); }
 
-/* The tails behind the chain (spillover.h) */
-__attribute__((noinline, optimize("Os")))
+/* The tails behind the chain (spillover.h), running from L1-I-cached SDRAM cold code */
+COLD_TEXT __attribute__((optimize("Os")))
 static void finish_tails(void) {
     spillover_finish_tails(&g_tails, g_dsp.trails_en, g_buf_l, g_buf_r, g_last_dly_cfg, g_last_rev_cfg, tail_clock);
 }
@@ -5798,7 +5807,7 @@ typedef struct { float al, ar, bl, br; } merge_gain_t;
 static merge_gain_t g_merge    __attribute__((section(".dtcm")));      /* what they are now */
 static uint8_t      g_merge_on __attribute__((section(".dtcm"))) = 0u; /* 0: the paths were not split */
 
-static inline merge_gain_t merge_gain_of(const split_cfg_t *sp, uint8_t blend_cc) {
+static inline DSP_ALWAYS_INLINE merge_gain_t merge_gain_of(const split_cfg_t *sp, uint8_t blend_cc) {
     float ga = (float)sp->level_a * (1.0f / 96.0f), gb = (float)sp->level_b * (1.0f / 96.0f);
     if (sp->flags & 1u) gb = -gb; /* 180 deg phase invert on Path B */
     if (blend_cc > 64u)      ga *= (float)(127u - blend_cc) * (1.0f / 63.0f);
@@ -5808,10 +5817,17 @@ static inline merge_gain_t merge_gain_of(const split_cfg_t *sp, uint8_t blend_cc
                            gb * ((pb <= 0.5f) ? 1.0f : 2.0f * (1.0f - pb)), gb * ((pb >= 0.5f) ? 1.0f : 2.0f * pb) };
 }
 
-/* MERGE: g_pathb goes into g_buf. A level, a pan or the blend that is turned gets there in small steps. */
-__attribute__((section(".itcm"), noinline, optimize("Os")))
-static void merge_paths(const split_cfg_t *sp) {
-    const int by_env = g_et_out.enabled && g_et_cfg && g_et_cfg->target_kind == ENV_TGT_SPLIT_BLEND;
+static inline DSP_ALWAYS_INLINE void split_env_blend(float b_cc, float *ea, float *eb) {
+    *ea = (b_cc > 64.0f) ? (127.0f - b_cc) * (1.0f / 63.0f) : 1.0f;
+    *eb = (b_cc < 64.0f) ? b_cc * (1.0f / 64.0f) : 1.0f;
+}
+
+/* Advances the per-block split merge gains ahead of LANE_PRE/A/B so spillover tails capture
+ * the exact lane level/pan/phase that merge_paths() applies (#195). Runs once per block in .text
+ * (not .itcm) so it uses zero ITCM space. */
+static __attribute__((noinline, optimize("Os")))
+void merge_prepare(const split_cfg_t *sp, int by_env, merge_gain_t *g0, merge_gain_t *g1,
+                   float tail_g[3][2]) {
     const merge_gain_t to = merge_gain_of(sp, by_env ? 64u : sp->blend_cc);
     merge_gain_t *G = &g_merge;
     if (!g_merge_on) *G = to;
@@ -5821,16 +5837,32 @@ static void merge_paths(const split_cfg_t *sp) {
     G->ar = dsp_gain_step(g.ar, to.ar);
     G->bl = dsp_gain_step(g.bl, to.bl);
     G->br = dsp_gain_step(g.br, to.br);
+    *g0 = g;
+    *g1 = *G;
+    float ea = 1.0f, eb = 1.0f;
+    if (by_env) split_env_blend(g_et_out.mod_env[DSP_BLOCK_SIZE - 1], &ea, &eb);
+    const float tal = g.al * ea, tar = g.ar * ea;
+    const float tbl = g.bl * eb, tbr = g.br * eb;
+    if (sp->split_type == 0u && !(sp->flags & 1u)) {
+        tail_g[0][0] = tal + tbl;
+        tail_g[0][1] = tar + tbr;
+    } else {
+        tail_g[0][0] = (fast_abs(tal) >= fast_abs(tbl)) ? tal : tbl;
+        tail_g[0][1] = (fast_abs(tar) >= fast_abs(tbr)) ? tar : tbr;
+    }
+    tail_g[1][0] = tal; tail_g[1][1] = tar;
+    tail_g[2][0] = tbl; tail_g[2][1] = tbr;
+}
+
+/* MERGE: g_pathb goes into g_buf. A level, a pan or the blend that is turned gets there in small steps. */
+__attribute__((section(".itcm"), noinline, optimize("Os")))
+static void merge_paths(merge_gain_t g, merge_gain_t g1, int by_env) {
     const float per_smp = DSP_BLK_INV;
-    const merge_gain_t d = { (G->al - g.al) * per_smp, (G->ar - g.ar) * per_smp,
-                             (G->bl - g.bl) * per_smp, (G->br - g.br) * per_smp };
+    const merge_gain_t d = { (g1.al - g.al) * per_smp, (g1.ar - g.ar) * per_smp,
+                             (g1.bl - g.bl) * per_smp, (g1.br - g.br) * per_smp };
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
         float ea = 1.0f, eb = 1.0f;
-        if (by_env) { /* the envelope trigger is the blend */
-            const float b_cc = g_et_out.mod_env[i];
-            if (b_cc > 64.0f)      ea = (127.0f - b_cc) * (1.0f / 63.0f);
-            else if (b_cc < 64.0f) eb = b_cc * (1.0f / 64.0f);
-        }
+        if (by_env) split_env_blend(g_et_out.mod_env[i], &ea, &eb);
         g.al += d.al; g.ar += d.ar; g.bl += d.bl; g.br += d.br;
         g_buf_l[i] = g_buf_l[i] * g.al * ea + g_pathb_l[i] * g.bl * eb;
         g_buf_r[i] = g_buf_r[i] * g.ar * ea + g_pathb_r[i] * g.br * eb;
@@ -6019,6 +6051,8 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
         fx_begin_block();
         if (!sp->enabled) {
             g_merge_on = 0u;
+            g_tail_gl = 1.0f;
+            g_tail_gr = 1.0f;
             /* Serial Mode: execute active modular blocks in chain_order[0..13], fast-skipping settled-off slots */
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
@@ -6035,6 +6069,13 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
              *   3. LANE_A on Path A, LANE_B on Path B
              *   4. MERGE (Level A/B, Pan A/B, Phase 180 B, A/B Blend)
              *   5. LANE_POST (can be empty -> Merge rejoins right at OUT!) */
+            const int by_env = g_et_out.enabled && g_et_cfg && g_et_cfg->target_kind == ENV_TGT_SPLIT_BLEND;
+            merge_gain_t mg0, mg1;
+            float tail_g[3][2];
+            merge_prepare(sp, by_env, &mg0, &mg1, tail_g);
+            g_tail_gl = tail_g[0][0];
+            g_tail_gr = tail_g[0][1];
+
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_PRE && !block_rests(blk, &fx_arr[blk])) {
@@ -6076,6 +6117,8 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
             int pf_split = pre_faded;
 
             /* Run Path A (top lane) */
+            g_tail_gl = tail_g[1][0];
+            g_tail_gr = tail_g[1][1];
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_A && !block_rests(blk, &fx_arr[blk])) {
@@ -6085,6 +6128,8 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
             }
 
             /* Run Path B (bottom lane) */
+            g_tail_gl = tail_g[2][0];
+            g_tail_gr = tail_g[2][1];
             int pf_b = pf_split;
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
@@ -6097,9 +6142,11 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
             if (pf_b && !pre_faded) apply_env(g_buf_l, g_buf_r, pre_env);
             pre_faded = pre_faded || pf_b;
 
-            merge_paths(sp);
+            merge_paths(mg0, mg1, by_env);
 
             /* Run Post-Merge shared chain */
+            g_tail_gl = 1.0f;
+            g_tail_gr = 1.0f;
             for (int step = 0; step < FX_NUM_BLOCKS; step++) {
                 uint8_t blk = ord_arr[step];
                 if (blk < FX_NUM_BLOCKS && lane_arr[blk] == LANE_POST && !block_rests(blk, &fx_arr[blk])) {
@@ -6117,7 +6164,7 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
             g_buf_r[i] = 0.0f;
         }
     }
-    finish_tails();
+    if (cold_code_ready()) finish_tails();
     g_dry_sc = NULL;
 
     float pk_out = g_dsp.out_peak * ((DSP_BLOCK_SIZE <= 12) ? 0.9794f : (DSP_BLOCK_SIZE == 24) ? 0.9592f : 0.92f);
@@ -6205,19 +6252,17 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
         float ar = fast_abs(yr);
         float am = (al > ar) ? al : ar;
         if (lim_en) {
-            float g_tgt = (am > lim_ceil) ? (lim_ceil / am) : 1.0f;
-            if (g_tgt < lim_g) {
-                lim_g += 0.35f * (g_tgt - lim_g); /* ~0.10 ms fast transparent attack */
-                lim_hold = 96u;                   /* 2.0 ms peak hold avoids LF ripple */
-            } else if (lim_hold > 0u) {
-                lim_hold--;
-            } else {
-                lim_g += 0.00032f * (g_tgt - lim_g); /* ~65 ms smooth release */
-            }
-            yl *= lim_g;
-            yr *= lim_g;
-            am *= lim_g;
-            if (lim_g < lim_min) lim_min = lim_g;
+#if OUT_LIM_IN_EXT_ITCM
+            float lg = ext_itcm_ready()
+                ? out_lim_step(am, lim_ceil, &lim_g, &lim_hold)
+                : ((am > lim_ceil && am > 0.0f) ? (lim_ceil / am) : 1.0f);
+#else
+            float lg = out_lim_step(am, lim_ceil, &lim_g, &lim_hold);
+#endif
+            yl *= lg;
+            yr *= lg;
+            am *= lg;
+            if (lg < lim_min) lim_min = lg;
         }
         if (am > pk_out) pk_out = am;
         if (am > blk_out_max) blk_out_max = am;
@@ -6264,6 +6309,7 @@ static void process_48_frames(const float in_mono[DSP_MAX_BLOCK_SIZE], const flo
         fx_reset_state();
         g_time_fx_sig_ok = 0u;
         g_xo_lp1_l = g_xo_lp2_l = g_xo_lp1_r = g_xo_lp2_r = 0.0f;
+        out_lim_reset(&lim_g, &lim_hold);
     }
     g_out_lim_g     = lim_g;
     g_out_lim_hold  = lim_hold;
@@ -6618,6 +6664,7 @@ COLD_TEXT void dsp_on_audio_mode_change(void) {
     g_time_fx_sig_ok = 0u;
     g_usb_primed = 0u;
     fx_on_audio_mode_change();
+    while (fx_background_step()) {}
     (void)dsp_tempo_apply();
     freeze_reset();
     cab_ir_on_audio_mode_change();

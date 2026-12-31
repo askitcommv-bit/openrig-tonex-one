@@ -482,9 +482,9 @@ static void test_freeze_and_spillover_runtime_switch(void) {
             freeze_process(l, r, &fr, 32u);
             spill_begin(&sp, 1.0f, 1.0f);
             if (b < 120) {
-                spill_play(&sp, 0, l, r, &dr, 1, 1);
+                spill_play(&sp, 0, l, r, &dr, 1, 1, 1.0f, 1.0f);
             } else {
-                spill_play(&sp, 0, l, r, &dr, 0, 0);
+                spill_play(&sp, 0, l, r, &dr, 0, 0, 1.0f, 1.0f);
                 if (b == 200) spill_send_out(&sp, 1u, out_blks);
             }
             if (spill_has_tail(0)) saw_tail = 1;

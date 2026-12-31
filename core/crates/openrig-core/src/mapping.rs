@@ -17,16 +17,36 @@ pub struct MappingInfo {
     pub key: Option<String>,
     /// A MIDI controller is connected.
     pub midi_connected: bool,
-    /// The bound MIDI control, short (badge), e.g. "CC 20" or "N 36".
+    /// The bound Global MIDI control, short (badge), e.g. "CC 20" or "N 36".
     pub midi: Option<String>,
     /// The same, spelled out for the menu, e.g. "control 20 (ch 1)".
     pub midi_long: Option<String>,
+    /// Optional active preset label (e.g. "Preset 01") when per-preset MIDI learning is available
+    /// for this control. `None` keeps the classic Global-only menu.
+    pub midi_preset_label: Option<String>,
+    /// Short badge of the per-preset MIDI mapping for this control on the active preset, if any.
+    pub midi_preset: Option<String>,
+    /// Spelled-out per-preset MIDI mapping for the menu, if any.
+    pub midi_preset_long: Option<String>,
+    /// True when the Global mapping (`midi`) is shadowed on the active preset by another control's
+    /// per-preset override on the same MIDI message.
+    pub midi_shadowed: bool,
     /// The MIDI messages that can be assigned by hand ("Assign MIDI manually…", see
     /// [`ManualMidiDialog`]); empty = not offered. It works with no controller connected.
     pub midi_manual: Vec<MidiKind>,
     /// A button (not a knob): it can run on a tap or a 0.6 s hold ([`Press`]), so the menu also
     /// offers "Map Key for Hold…" / "Learn MIDI for Hold…".
     pub press_modes: bool,
+}
+
+impl MappingInfo {
+    /// Short MIDI badge currently active for this control on the active preset: the per-preset
+    /// override when present, else the Global mapping only when it is not shadowed.
+    pub fn effective_midi(&self) -> Option<&str> {
+        self.midi_preset
+            .as_deref()
+            .or_else(|| (!self.midi_shadowed).then_some(self.midi.as_deref()).flatten())
+    }
 }
 
 /// A kind of MIDI message a control can be assigned to by hand.
@@ -90,9 +110,15 @@ pub enum MappingAction {
     LearnKeyHold,
     ForgetKey,
     LearnMidi,
+    /// Learn a MIDI control scoped to the active preset only (overrides Global on that control).
+    LearnMidiForPreset,
     /// Learn a MIDI button that runs this when held 0.6 s.
     LearnMidiHold,
+    /// Learn a MIDI button scoped to the active preset only that runs this when held 0.6 s.
+    LearnMidiHoldForPreset,
     ForgetMidi,
+    /// Remove the per-preset MIDI override on the active preset (leaving Global untouched).
+    ForgetMidiForPreset,
     /// Open the "Assign MIDI manually" dialog.
     AssignMidi,
 }
@@ -127,29 +153,73 @@ pub fn mapping_menu_items(ui: &mut egui::Ui, info: &MappingInfo) -> Option<Mappi
         ui.separator();
     }
     let manual = !info.midi_manual.is_empty();
+    let preset_lbl = info.midi_preset_label.as_deref();
+    let preset_midi = info.midi_preset_long.as_ref().or(info.midi_preset.as_ref());
+    let global_midi = info.midi_long.as_ref().or(info.midi.as_ref());
     if info.midi_connected || manual {
-        if let Some(m) = info.midi_long.as_ref().or(info.midi.as_ref()) {
-            ui.label(RichText::new(format!("MIDI: {m}")).color(theme::CYAN));
+        if let (Some(pl), Some(pm)) = (preset_lbl, preset_midi) {
+            ui.label(RichText::new(format!("MIDI ({pl}): {pm}")).color(theme::CYAN));
+        }
+        if let Some(m) = global_midi {
+            if preset_midi.is_some() {
+                ui.label(RichText::new(format!("MIDI (Global): {m}")).color(theme::MUTED));
+            } else {
+                ui.label(RichText::new(format!("MIDI: {m}")).color(theme::CYAN));
+            }
         }
     }
     if info.midi_connected {
-        if ui
-            .button("Learn MIDI…")
-            .on_hover_text("Then touch a pad, knob or fader on the controller")
-            .clicked()
-        {
+        let learn_label = if preset_lbl.is_some() {
+            "Learn MIDI (Global)…"
+        } else {
+            "Learn MIDI…"
+        };
+        let learn_tip = if preset_lbl.is_some() {
+            "Global: works on every preset unless overridden. Then touch a pad, knob or fader on the controller."
+        } else {
+            "Then touch a pad, knob or fader on the controller"
+        };
+        if ui.button(learn_label).on_hover_text(learn_tip).clicked() {
             picked = Some(MappingAction::LearnMidi);
         }
-        if info.press_modes
-            && ui
-                .button("Learn MIDI for Hold…")
+        if let Some(pl) = preset_lbl {
+            if ui
+                .button(format!("Learn MIDI for {pl}…"))
+                .on_hover_text(format!(
+                    "Per-preset: active only on {pl}. Overrides any Global mapping on the same button or expression pedal; other presets keep Global."
+                ))
+                .clicked()
+            {
+                picked = Some(MappingAction::LearnMidiForPreset);
+            }
+        }
+        if info.press_modes {
+            let hold_label = if preset_lbl.is_some() {
+                "Learn MIDI for Hold (Global)…"
+            } else {
+                "Learn MIDI for Hold…"
+            };
+            if ui
+                .button(hold_label)
                 .on_hover_text(
                     "Then press a button on the controller. Holding it 0.6 s runs this; a tap still runs what the button did before. \
                      Needs a momentary button (it sends a release).",
                 )
                 .clicked()
-        {
-            picked = Some(MappingAction::LearnMidiHold);
+            {
+                picked = Some(MappingAction::LearnMidiHold);
+            }
+            if let Some(pl) = preset_lbl {
+                if ui
+                    .button(format!("Learn MIDI for Hold ({pl})…"))
+                    .on_hover_text(format!(
+                        "Per-preset hold on {pl}: holding the button 0.6 s runs this on {pl} only. Needs a momentary button."
+                    ))
+                    .clicked()
+                {
+                    picked = Some(MappingAction::LearnMidiHoldForPreset);
+                }
+            }
         }
     } else {
         ui.label(RichText::new("No MIDI controller connected").color(theme::MUTED));
@@ -164,9 +234,22 @@ pub fn mapping_menu_items(ui: &mut egui::Ui, info: &MappingInfo) -> Option<Mappi
     {
         picked = Some(MappingAction::AssignMidi);
     }
-    if info.midi.is_some() && (info.midi_connected || manual) && ui.button("Forget MIDI").clicked()
-    {
-        picked = Some(MappingAction::ForgetMidi);
+    if (info.midi_connected || manual) && preset_midi.is_some() {
+        if let Some(pl) = preset_lbl {
+            if ui.button(format!("Forget MIDI ({pl})")).clicked() {
+                picked = Some(MappingAction::ForgetMidiForPreset);
+            }
+        }
+    }
+    if info.midi.is_some() && (info.midi_connected || manual) {
+        let forget_label = if preset_midi.is_some() {
+            "Forget Global MIDI"
+        } else {
+            "Forget MIDI"
+        };
+        if ui.button(forget_label).clicked() {
+            picked = Some(MappingAction::ForgetMidi);
+        }
     }
     if picked.is_some() {
         ui.close_menu();
@@ -278,6 +361,25 @@ pub struct MidiInputActivity {
     pub flash: bool,
 }
 
+/// Scope filter for the Controllers -> MIDI mapping list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MidiScopeKind {
+    #[default]
+    All,
+    Global,
+    PerPreset,
+}
+
+/// Combinable scope + preset filter state shown above the MIDI mappings list in Controllers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MidiFilter {
+    pub scope: MidiScopeKind,
+    /// Selectable preset choices: `(None, "All presets")` followed by `(Some(slot), "Preset XX ...")`.
+    pub preset_options: Vec<(Option<u8>, String)>,
+    /// Selected preset (`None` = all presets, `Some(slot)` = mappings applying to `slot`).
+    pub preset: Option<u8>,
+}
+
 /// Live extras for the MIDI rows of [`mapping_pills_with_lights`].
 #[derive(Debug, Clone, Default)]
 pub struct MidiRows {
@@ -299,6 +401,14 @@ pub struct MidiRows {
     /// For each row: when it runs ([`Press`]: on press, tap or 0.6 s hold), or `None` for rows
     /// where that means nothing (knobs, program changes, follow-the-value). Edited in place.
     pub presses: Vec<Option<Press>>,
+    /// Optional combinable scope + preset filter bar shown above the MIDI rows. Edited in place.
+    pub filter: Option<MidiFilter>,
+    /// Optional per-row scope badge (`None` = Global, `Some("Preset 01")` = per-preset).
+    pub row_scopes: Vec<Option<String>>,
+    /// Optional per-row overridden flag (true when a Global row is shadowed on the selected preset).
+    pub row_overridden: Vec<bool>,
+    /// Optional per-row visibility mask from `filter` (empty = all rows visible).
+    pub row_visible: Vec<bool>,
 }
 
 /// A one-click set of MIDI mappings the MIDI pill offers (e.g. "Map presets to Program Change
@@ -365,8 +475,20 @@ fn rows(
     mut switches: Option<&mut [Option<bool>]>,
     picked: &mut Option<PillAction>,
 ) {
+    let show_scope_badges = extra
+        .as_ref()
+        .is_some_and(|x| x.filter.is_some() || x.row_scopes.iter().any(Option::is_some));
+    let mut shown_any = false;
     for (i, m) in list.iter().enumerate() {
+        if let Some(x) = extra.as_ref() {
+            if !x.row_visible.is_empty() && !x.row_visible.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+        }
+        shown_any = true;
         let pressed = extra.as_ref().is_some_and(|x| x.pressed == Some(i));
+        let overridden = extra.as_ref().is_some_and(|x| x.row_overridden.get(i).copied().unwrap_or(false));
+        let scope_tag = extra.as_ref().and_then(|x| x.row_scopes.get(i).cloned()).flatten();
         let frame = egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(4, 1))
             .corner_radius(4.0)
@@ -385,8 +507,26 @@ fn rows(
             }
         };
         frame.show(ui, |ui| row(ui, &mut |ui: &mut egui::Ui| {
-            ui.label(RichText::new(format!("[{}]", m.trigger)).monospace().strong().size(11.5).color(color));
-            ui.label(RichText::new(format!("→ {}", m.action)).size(11.5));
+            let trig_col = if overridden { theme::MUTED } else { color };
+            let act_col = if overridden { theme::MUTED } else { theme::TEXT };
+            ui.label(RichText::new(format!("[{}]", m.trigger)).monospace().strong().size(11.5).color(trig_col));
+            ui.label(RichText::new(format!("→ {}", m.action)).size(11.5).color(act_col));
+            if show_scope_badges {
+                match scope_tag.as_deref() {
+                    Some(lbl) => {
+                        ui.label(RichText::new(lbl).size(10.5).strong().color(theme::CYAN))
+                            .on_hover_text(format!("Per-preset mapping: active only on {lbl} (overrides Global on the same control)."));
+                    }
+                    None => {
+                        ui.label(RichText::new("Global").size(10.0).color(theme::MUTED))
+                            .on_hover_text("Global mapping: active on every preset unless overridden by a per-preset mapping on the same control.");
+                    }
+                }
+            }
+            if overridden {
+                ui.label(RichText::new("overridden").size(10.0).color(theme::WARN))
+                    .on_hover_text("Shadowed on the selected preset by a per-preset mapping on the same MIDI control.");
+            }
             if let Some(note) = app_only(i) {
                 ui.label(RichText::new("app only").size(10.5).color(theme::WARN)).on_hover_text(note);
             }
@@ -438,6 +578,13 @@ Off: every press flips it.",
                 *picked = Some(forget(i));
             }
         }));
+    }
+    if !shown_any && !list.is_empty() {
+        ui.label(
+            RichText::new("No mappings match this filter.")
+                .size(11.0)
+                .color(theme::MUTED),
+        );
     }
 }
 
@@ -687,6 +834,36 @@ pub(crate) fn midi_body(
         }
         if !s.midi.is_empty() {
             ui.separator();
+            if let Some(f) = extra.as_deref_mut().and_then(|x| x.filter.as_mut()) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(RichText::new("Show:").size(11.0).color(theme::MUTED));
+                    for (kind, lbl) in [
+                        (MidiScopeKind::All, "All"),
+                        (MidiScopeKind::Global, "Global"),
+                        (MidiScopeKind::PerPreset, "Per-preset"),
+                    ] {
+                        ui.selectable_value(&mut f.scope, kind, RichText::new(lbl).size(11.0));
+                    }
+                    if f.preset_options.len() > 1 {
+                        let cur_label = f
+                            .preset_options
+                            .iter()
+                            .find(|(slot, _)| *slot == f.preset)
+                            .map(|(_, s)| s.as_str())
+                            .unwrap_or("All presets");
+                        egui::ComboBox::from_id_salt("openrig-midi-preset-filter")
+                            .selected_text(RichText::new(cur_label).size(11.0))
+                            .width(128.0)
+                            .show_ui(ui, |ui| {
+                                for (slot, lbl) in &f.preset_options {
+                                    ui.selectable_value(&mut f.preset, *slot, lbl);
+                                }
+                            });
+                    }
+                });
+                ui.add_space(3.0);
+            }
             let app_only = |i: usize| {
                 let m = mem?;
                 (!m.stored.get(i).copied().unwrap_or(true)).then(|| {
@@ -1029,6 +1206,10 @@ pub struct ManualMidiDialog {
     pub kinds: Vec<MidiKind>,
     /// What is typed in so far: the current mapping, or a suggestion.
     pub value: ManualMidi,
+    /// Optional active preset label (e.g. "Preset 01") enabling the Global vs Per-preset Scope row.
+    pub preset_label: Option<String>,
+    /// When `preset_label` is `Some`: `true` = assign to this preset only, `false` = Global.
+    pub for_preset: bool,
 }
 
 /// What the app says about the assignment typed in so far (recomputed every frame).
@@ -1154,6 +1335,16 @@ pub fn manual_midi_dialog(
             grid = grid.max_col_width(ui.available_width() - 110.0);
         }
         grid.show(ui, |ui| {
+            if let Some(pl) = &d.preset_label {
+                ui.label("Scope");
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut d.for_preset, false, "Global (all presets)")
+                        .on_hover_text("Applies on every preset unless overridden by a per-preset mapping on the same control.");
+                    ui.selectable_value(&mut d.for_preset, true, format!("This preset ({pl})"))
+                        .on_hover_text(format!("Active only on {pl}. Overrides any Global mapping on the same control while {pl} is selected."));
+                });
+                ui.end_row();
+            }
             if !compact {
                 ui.label("Message");
                 ui.horizontal(|ui| kinds(ui, d));

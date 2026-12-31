@@ -27,20 +27,27 @@ pub enum Intent {
     /// Open the Controllers panel (MIDI, Bluetooth, keys) and start Bluetooth.
     OpenControllers,
     MidiLearn(Target),
+    /// Learn a MIDI control scoped to the active preset only (overrides Global on that control).
+    MidiLearnForPreset(Target),
     /// "Learn MIDI for Hold…": the button learned runs this when held 0.6 s.
     MidiLearnHold(Target),
+    /// Learn a MIDI hold button scoped to the active preset only.
+    MidiLearnHoldForPreset(Target),
     /// Learn even though the pedal's MIDI memory is full (the mapping then works only with the app).
     MidiLearnAnyway(Target),
     MidiCancelLearn,
     /// The answer to "already assigned: replace, add or tap / hold?" after a learn.
     MidiResolveLearn(pod_midi::router::SharedChoice),
-    MidiForget(Target),
+    MidiForget(Target, Option<u8>),
+    /// Remove the per-preset MIDI override on the active preset (leaving Global untouched).
+    MidiForgetForPreset(Target),
     /// Open "Assign MIDI manually" for this function.
     MidiAssignOpen(Target),
-    /// Map `control` to `target` by hand; `replace`: `control` then runs nothing else.
-    MidiAssign { target: Target, control: Control, by_value: bool, press: Press, replace: bool },
+    /// Map `control` to `target` by hand (`preset_slot`: `None` = Global, `Some(slot)` = per-preset);
+    /// `replace`: `control` then runs nothing else in that scope.
+    MidiAssign { target: Target, control: Control, by_value: bool, press: Press, preset_slot: Option<u8>, replace: bool },
     /// When this function's mapping runs (press, tap or hold).
-    MidiSetPress(Target, Press),
+    MidiSetPress(Target, Option<u8>, Press),
     /// Open the "Send to controller displays" window.
     ControllerDisplays,
     /// One of the MIDI pill's quick setups, on `channel` (0..=15, or `ANY_CHANNEL`).
@@ -49,9 +56,9 @@ pub enum Intent {
     MidiExport,
     MidiImport,
     /// The light values of this function's mapping (`None` = automatic).
-    MidiSetLight(Target, Option<Light>),
+    MidiSetLight(Target, Option<u8>, Option<Light>),
     /// "On/Off by value" for this function's mapping (latching switches).
-    MidiSetByValue(Target, bool),
+    MidiSetByValue(Target, Option<u8>, bool),
     /// The default light of the controller's mappings.
     MidiSetDefaultLight(Option<Light>),
     /// Every mapping back to the default light.

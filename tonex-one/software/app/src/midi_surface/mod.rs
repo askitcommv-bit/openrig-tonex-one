@@ -128,6 +128,8 @@ pub struct MidiSurface {
     pedal: ControllerMap,
     wireless: Vec<Wireless>,
     shown: Shown,
+    /// Currently active 0-based hardware preset slot on the pedal (for per-preset MIDI resolution).
+    active_slot: Option<u8>,
     /// Light value sent last per control, per port key: only changes go out.
     leds: HashMap<String, HashMap<Control, u8>>,
     /// The control last pressed or moved on a controller, and when.
@@ -195,6 +197,7 @@ impl MidiSurface {
             pedal,
             wireless: Vec::new(),
             shown: Shown::Wired,
+            active_slot: None,
             leds: HashMap::new(),
             last_pressed: None,
             last_activity: None,
@@ -235,6 +238,19 @@ impl MidiSurface {
         match i {
             Some(i) => &mut self.wireless[i].map,
             None => &mut self.pedal,
+        }
+    }
+
+    /// Syncs the pedal's currently active 0-based hardware preset slot into every controller's
+    /// router so per-preset MIDI overrides resolve cleanly across wired and Bluetooth controllers.
+    pub fn set_active_slot(&mut self, slot: u8) {
+        if self.active_slot == Some(slot) {
+            return;
+        }
+        self.active_slot = Some(slot);
+        self.pedal.set_active_slot(Some(slot));
+        for w in &mut self.wireless {
+            w.map.set_active_slot(Some(slot));
         }
     }
 
@@ -486,8 +502,8 @@ impl MidiSurface {
     }
 
     pub fn take_learn_notice(&mut self) -> Option<String> {
-        let (control, target) = self.shown_map_mut().router.take_learned()?;
-        learn_notice(self.router().map(), control, &target)
+        let (control, target, scope) = self.shown_map_mut().router.take_learned_scoped()?;
+        learn_notice(self.router().map(), control, &target, scope)
     }
 
     pub fn take_notice(&mut self) -> Option<String> {
@@ -617,7 +633,8 @@ impl MidiSurface {
         let start_from = || read_map(&pod_store::midi_map_path(&data_dir, last.as_deref().unwrap_or(NO_CONTROLLER_YET)));
         if bluetooth {
             self.wireless.retain(|w| w.device.key() != device.key());
-            let map = ControllerMap::load(&self.data_dir, &name, start_from);
+            let mut map = ControllerMap::load(&self.data_dir, &name, start_from);
+            map.router.set_active_slot(self.active_slot);
             self.shown = Shown::Bluetooth(device.key().to_string());
             self.wireless.push(Wireless { device, map });
         } else {
@@ -630,6 +647,7 @@ impl MidiSurface {
                 }
             }
             self.pedal = ControllerMap::load(&self.data_dir, &name, start_from);
+            self.pedal.router.set_active_slot(self.active_slot);
             if last.as_deref() != Some(name.as_str()) {
                 let _ = pod_store::write_atomic(&last_controller_path(&self.data_dir), name.as_bytes());
             }
@@ -702,23 +720,38 @@ impl MidiSurface {
             self.last_pressed = Some((msg.control(), now));
             if from != self.shown {
                 let learning = self.router().learning().cloned().zip(self.router().learning_press());
+                let scope = self.router().learning_scope();
                 if let Some((target, press)) = learning {
                     self.shown_map_mut().edit(|r| r.cancel_learn());
                     self.shown = from.clone();
-                    self.shown_map_mut().edit(|r| if press == pod_midi::map::Press::Hold { r.learn_hold(target) } else { r.learn(target) });
+                    self.shown_map_mut().edit(|r| {
+                        if press == pod_midi::map::Press::Hold {
+                            r.learn_hold_in(target, scope)
+                        } else {
+                            r.learn_in(target, scope)
+                        }
+                    });
                 } else {
                     self.shown = from.clone();
                 }
             }
         }
-        let map = match &from {
-            Shown::Wired => &mut self.pedal,
+        let actions = match &from {
+            Shown::Wired => self.pedal.handle(msg, now),
             Shown::Bluetooth(k) => match self.wireless.iter_mut().find(|w| w.device.key() == k) {
-                Some(w) => &mut w.map,
+                Some(w) => w.map.handle(msg, now),
                 None => return Vec::new(),
             },
         };
-        map.handle(msg, now)
+        for act in &actions {
+            match *act {
+                TonexAction::SelectSlot(slot) | TonexAction::SelectSlotScene { slot, .. } => {
+                    self.set_active_slot(slot);
+                }
+                _ => {}
+            }
+        }
+        actions
     }
 
     /// Runs the shown map's message handling (tests: a controller with no port).
@@ -769,14 +802,35 @@ impl MidiSurface {
         self.router().tonex_leds(state, self.lit_velocity()).into_iter().filter_map(|(c, v)| c.light_message(v)).collect()
     }
 
-    /// Lights every connected controller's buttons from its own map; only changes go out.
+    /// Lights every connected controller's buttons from its own map; only changes go out, and
+    /// any previously lit control whose mapping became inactive (e.g. after switching presets) is
+    /// turned off (`0`) so pad LEDs never stay stuck lit.
     fn show_lights(&mut self, state: &pod_midi::tonex::TonexLedState) {
         let Some(svc) = self.service.as_ref() else { return };
         let maps = self.wired.iter().map(|d| (d, &self.pedal)).chain(self.wireless.iter().map(|w| (&w.device, &w.map)));
         for (device, map) in maps {
             let lit = pod_midi::map::lit_velocity(device.name());
             let sent = self.leds.entry(device.key().to_string()).or_default();
+            let mut active: HashMap<Control, u8> = HashMap::new();
             for (control, value) in map.router.tonex_leds(state, lit) {
+                let phys = control.with_channel(control.send_channel());
+                if phys.light_message(0).is_some() {
+                    active.insert(phys, value);
+                }
+            }
+            // Turn off previously lit pads that no longer have an active stateful mapping.
+            let stale: Vec<Control> = sent
+                .iter()
+                .filter(|(c, &v)| v != 0 && !active.contains_key(c))
+                .map(|(&c, _)| c)
+                .collect();
+            for control in stale {
+                if let Some(msg) = control.light_message(0) {
+                    svc.send(device, &msg);
+                    sent.insert(control, 0);
+                }
+            }
+            for (control, value) in active {
                 if sent.get(&control) == Some(&value) {
                     continue;
                 }
@@ -883,25 +937,58 @@ impl MidiSurface {
     }
 }
 
-fn learn_notice(map: &MidiMap, control: Control, target: &Target) -> Option<String> {
+fn learn_notice(map: &MidiMap, control: Control, target: &Target, scope: Option<u8>) -> Option<String> {
     use pod_midi::map::Press;
     let place = crate::views::midi_menu::describe(control);
-    if map.mapping_for_target(target).is_some_and(|m| m.press == Press::Hold) {
-        let taps: Vec<String> = map.others_on(control, target).into_iter().filter(|m| m.press == Press::Tap).map(|m| m.target.label()).collect();
+    let scope_suffix = scope.map(|s| format!(" (Preset {:02})", s + 1)).unwrap_or_default();
+    if map.mapping_for_target_exact(target, scope).is_some_and(|m| m.press == Press::Hold) {
+        let taps: Vec<String> = map
+            .others_on_in(control, target, scope)
+            .into_iter()
+            .filter(|m| m.press == Press::Tap)
+            .map(|m| m.target.label())
+            .collect();
         return Some(match taps.as_slice() {
-            [] => format!("{place} hold → {}. Hold the button 0.6 s; a tap does nothing yet (map one to it).", target.label()),
-            t => format!("{place} hold → {}. A tap runs {}.", target.label(), t.join(", ")),
+            [] => format!("{place} hold → {}{scope_suffix}. Hold the button 0.6 s; a tap does nothing yet (map one to it).", target.label()),
+            t => format!("{place} hold → {}{scope_suffix}. A tap runs {}.", target.label(), t.join(", ")),
         });
     }
-    if map.mapping_for_target(target).is_some_and(|m| m.press == Press::Tap) {
-        let holds: Vec<String> = map.others_on(control, target).into_iter().filter(|m| m.press == Press::Hold).map(|m| m.target.label()).collect();
+    if map.mapping_for_target_exact(target, scope).is_some_and(|m| m.press == Press::Tap) {
+        let holds: Vec<String> = map
+            .others_on_in(control, target, scope)
+            .into_iter()
+            .filter(|m| m.press == Press::Hold)
+            .map(|m| m.target.label())
+            .collect();
         if !holds.is_empty() {
-            return Some(format!("{place} tap → {}. Holding it 0.6 s runs {}.", target.label(), holds.join(", ")));
+            return Some(format!("{place} tap → {}{scope_suffix}. Holding it 0.6 s runs {}.", target.label(), holds.join(", ")));
         }
     }
-    let others: Vec<String> = map.others_on(control, target).into_iter().map(|m| format!("{}{}", m.target.label(), m.press.suffix())).collect();
-    let also = openrig_core::mapping::also_runs_text(&others)?;
-    Some(format!("{place} → {}. {also}", target.label()))
+    let others: Vec<String> = map
+        .others_on_in(control, target, scope)
+        .into_iter()
+        .map(|m| format!("{}{}", m.target.label(), m.press.suffix()))
+        .collect();
+    if let Some(also) = openrig_core::mapping::also_runs_text(&others) {
+        return Some(format!("{place} → {}{scope_suffix}. {also}", target.label()));
+    }
+    if let Some(slot) = scope {
+        let shadowed: Vec<String> = map
+            .global_overridden_by(control, Some(slot))
+            .into_iter()
+            .map(|m| m.target.label())
+            .collect();
+        if !shadowed.is_empty() {
+            return Some(format!(
+                "{place} → {} (Preset {:02} only; overrides Global {} on this preset).",
+                target.label(),
+                slot + 1,
+                shadowed.join(", ")
+            ));
+        }
+        return Some(format!("{place} → {} (Preset {:02} only).", target.label(), slot + 1));
+    }
+    None
 }
 
 #[cfg(test)]

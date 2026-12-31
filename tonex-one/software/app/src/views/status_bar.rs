@@ -15,7 +15,7 @@ pub fn show(
     layout: Layout,
     shell: &mut CoreShell,
     tonex: &TonexManager,
-    learning: Option<&Target>,
+    learning: Option<(&Target, Option<u8>)>,
     key_learning: Option<&Target>,
     out: &mut Vec<Intent>,
 ) {
@@ -78,15 +78,18 @@ pub fn show(
                 });
                 ui.add_space(4.0);
             }
-            if let Some(t) = learning {
+            if let Some((t, scope)) = learning {
+                let scope_note = scope
+                    .map(|s| format!(" (Preset {:02} only)", s + 1))
+                    .unwrap_or_default();
                 row(ui, layout.compact(), |ui| {
                     ui.label(
                         RichText::new(format!(
-                            "Learning MIDI for {}: touch a pad, knob or fader on the controller",
+                            "Learning MIDI for {}{scope_note}: touch a pad, knob or fader on the controller",
                             t.label()
                         ))
                         .size(13.0)
-                        .color(theme::WARN),
+                        .color(if scope.is_some() { theme::CYAN } else { theme::WARN }),
                     );
                     if ui.add(cancel_button(layout)).clicked() {
                         out.push(Intent::MidiCancelLearn);
