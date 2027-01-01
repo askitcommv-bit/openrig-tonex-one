@@ -83,6 +83,7 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_FEAT_PEDAL_FS      0x200u /* v1.4.39: TONEX Pedal per-preset Stomp Mode FS A/B/C (0x6B 0x0D) */
 #define PROTO_FEAT_SCENES        0x400u /* v1.4.40: per-preset gapless Scenes 1..4 (0x6B 0x0E) */
 #define PROTO_FEAT_OUT_BAL_MONO  0x800u /* v1.4.43 (#202): global TRS balanced mono output (PARAM 48) */
+#define PROTO_FEAT_MIDI_MAP_V2   0x1000u /* v1.4.44 (#178): 256-entry scoped standalone MIDI map (0x6B 0x0F) + Bank actions */
 
 /* ERROR codes. */
 #define PROTO_ERR_UNKNOWN 1u /* unknown command */

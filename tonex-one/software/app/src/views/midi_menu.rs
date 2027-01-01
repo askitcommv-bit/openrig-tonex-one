@@ -11,7 +11,10 @@ use openrig_core::mapping::{
 };
 use pod_midi::map::{press_for, Control, Light, MidiMap, Press, Target, ANY_CHANNEL};
 use pod_midi::quick_setup::QuickSetup;
-use pod_midi::tonex::{pedal_map_entry, PedalFw, pedal_map_full_for, pedal_reserved, pedal_stored, target_has_state, PEDAL_MIDI_MAP_MAX};
+use pod_midi::tonex::{
+    pedal_map_entry, pedal_map_full_for_in, pedal_midi_map_cap, pedal_reserved,
+    pedal_stored, target_has_state, PedalFw,
+};
 use pod_midi::router::Router;
 use std::sync::Arc;
 
@@ -232,7 +235,15 @@ pub fn manual_notes(
         .filter(|m| press.is_any() || m.press != press.partner())
         .map(|m| format!("{}{}", m.target.label(), m.press.suffix()))
         .collect();
-    let warning = if let Some(slot) = scope {
+    let cap = pedal_midi_map_cap(fw);
+    let is_bank_target = matches!(
+        target,
+        Target::TonexNextBank | Target::TonexPreviousBank | Target::TonexBank { .. }
+    );
+    let warning = if pedal_map_entry(target).is_none() {
+        Some("The pedal can't run this function by itself: it works while OpenRig runs, with the controller on the computer.".to_string())
+    } else if scope.is_some() && !fw.midi_map_v2() {
+        let slot = scope.unwrap();
         let shadowed: Vec<String> = map
             .global_overridden_by(control, Some(slot))
             .into_iter()
@@ -240,30 +251,51 @@ pub fn manual_notes(
             .collect();
         let pl = preset_label(slot);
         if shadowed.is_empty() {
-            Some(format!("Per-preset mapping for {pl} only: works while OpenRig runs (not stored in the pedal's standalone global table)."))
+            Some(format!(
+                "Per-preset mapping for {pl} only: the pedal's firmware is older than v1.4.44, so this works only while OpenRig runs. Update the firmware for standalone support."
+            ))
         } else {
             Some(format!(
-                "Per-preset mapping for {pl}: overrides Global ({}) on {pl} while other presets keep Global. Works while OpenRig runs.",
+                "Per-preset mapping for {pl}: overrides Global ({}) on {pl} while other presets keep Global. Update firmware to v1.4.44+ for standalone support.",
                 shadowed.join(", ")
             ))
         }
-    } else if pedal_map_entry(target).is_none() {
-        Some("The pedal can't run this function by itself: it works while OpenRig runs, with the controller on the computer.".to_string())
+    } else if is_bank_target && !fw.midi_map_v2() {
+        Some(
+            "The pedal's firmware is older than v1.4.44, which can't run bank switching by itself: this one works only while \
+             OpenRig runs. Update the firmware to have the pedal run it on its own."
+                .to_string(),
+        )
     } else if matches!(control, Control::Mmc { .. }) && !fw.runs_mmc() {
         Some("The pedal's firmware is older than v1.3.47, which can't run MMC commands by itself: this one works only while \
              OpenRig runs. Update the firmware to have the pedal run it on its own."
             .to_string())
     } else if pedal_reserved(control, fw) {
         Some(match control {
-            Control::Pc { .. } => "The pedal's firmware is older than v1.3.46, which picks presets with program changes 0–15 on channel 1 \
-                 itself, so this one isn't stored on the pedal (it works only while OpenRig runs). Update the firmware, or use channel 2–16."
+            Control::Pc { .. } => "The pedal's firmware is older than v1.3.46, which picks presets with program changes 0-15 on channel 1 \
+                 itself, so this one isn't stored on the pedal (it works only while OpenRig runs). Update the firmware, or use channel 2-16."
                 .to_string(),
-            _ => "The pedal's firmware is older than v1.3.46, which OpenRig sets with CC 14–36 on channel 1, so this one isn't stored on \
-                 the pedal (it works only while OpenRig runs). Update the firmware, or use another number or channel 2–16."
+            _ => "The pedal's firmware is older than v1.3.46, which OpenRig sets with CC 14-36 on channel 1, so this one isn't stored on \
+                 the pedal (it works only while OpenRig runs). Update the firmware, or use another number or channel 2-16."
                 .to_string(),
         })
-    } else if pedal_map_full_for(map, target, fw) {
-        Some(format!("The pedal's MIDI memory is full ({PEDAL_MIDI_MAP_MAX} mappings): this one works only while OpenRig runs."))
+    } else if pedal_map_full_for_in(map, target, scope, fw) {
+        Some(format!("The pedal's MIDI memory is full ({cap} mappings): this one works only while OpenRig runs."))
+    } else if let Some(slot) = scope {
+        let shadowed: Vec<String> = map
+            .global_overridden_by(control, Some(slot))
+            .into_iter()
+            .map(|m| m.target.label())
+            .collect();
+        if shadowed.is_empty() {
+            None
+        } else {
+            let pl = preset_label(slot);
+            Some(format!(
+                "Per-preset mapping for {pl}: overrides Global ({}) on {pl} while other presets keep Global (stored on the pedal).",
+                shadowed.join(", ")
+            ))
+        }
     } else {
         None
     };
@@ -493,23 +525,28 @@ fn light_hint(device: &str) -> String {
 
 /// The pedal's own MIDI mapping table: which of `map`'s mappings it holds and runs by itself.
 pub fn pedal_memory(map: &MidiMap, fw: PedalFw) -> DeviceMidiMemory {
-    DeviceMidiMemory { device: "pedal".into(), capacity: PEDAL_MIDI_MAP_MAX, stored: pedal_stored(map, fw) }
+    DeviceMidiMemory { device: "pedal".into(), capacity: pedal_midi_map_cap(fw), stored: pedal_stored(map, fw) }
 }
 
-/// Would learning `target` now find the pedal's MIDI memory full?
-pub fn pedal_full_for(midi: Midi, target: &Target, fw: PedalFw) -> bool {
-    midi.is_some_and(|r| pedal_map_full_for(r.map(), target, fw))
+/// Would learning `(target, scope)` now find the pedal's MIDI memory full?
+pub fn pedal_full_for_in(midi: Midi, target: &Target, scope: Option<u8>, fw: PedalFw) -> bool {
+    midi.is_some_and(|r| pedal_map_full_for_in(r.map(), target, scope, fw))
 }
 
 /// "The pedal's MIDI memory is full" for a learn waiting in `pending`.
-pub fn memory_full_prompt(ctx: &egui::Context, pending: &mut Option<Target>, midi: Midi, out: &mut Vec<Intent>) {
-    let (Some(target), Some(r)) = (pending.as_ref(), midi) else {
+pub fn memory_full_prompt(
+    ctx: &egui::Context,
+    pending: &mut Option<(Target, Option<u8>, bool)>,
+    midi: Midi,
+    out: &mut Vec<Intent>,
+) {
+    let (Some((target, scope, hold)), Some(r)) = (pending.as_ref(), midi) else {
         *pending = None;
         return;
     };
     match device_memory_full_prompt(ctx, &pedal_memory(r.map(), pedal_fw(ctx))) {
         Some(true) => {
-            out.push(Intent::MidiLearnAnyway(target.clone()));
+            out.push(Intent::MidiLearnAnyway { target: target.clone(), scope: *scope, hold: *hold });
             *pending = None;
         }
         Some(false) => *pending = None,
@@ -907,7 +944,21 @@ mod tests {
         // Per-preset scope does not conflict with Global on the same CC; instead notes override.
         let pn = manual_notes(&map, &Target::TonexBypass, cc20, Press::Any, Some(0), PedalFw::CURRENT);
         assert!(pn.also_runs.is_empty());
-        assert!(pn.warning.as_deref().is_some_and(|w| w.contains("Preset 01") && w.contains("overrides Global")));
+        assert!(pn.warning.as_deref().is_some_and(|w| w.contains("Preset 01") && w.contains("overrides Global") && w.contains("stored on the pedal")));
+        // Non-shadowing per-preset mapping on v1.4.44+ has no app-only warning; older firmware warns.
+        assert_eq!(
+            manual_notes(&map, &Target::TonexBypass, Control::Cc { channel: 0, cc: 21 }, Press::Any, Some(0), PedalFw::CURRENT).warning,
+            None
+        );
+        let old_pp = manual_notes(&map, &Target::TonexBypass, Control::Cc { channel: 0, cc: 21 }, Press::Any, Some(0), PedalFw(Some((1, 4, 43))));
+        assert!(old_pp.warning.as_deref().is_some_and(|w| w.contains("older than v1.4.44")));
+        // Bank targets are standalone on v1.4.44+ and warn on older firmware.
+        assert_eq!(
+            manual_notes(&map, &Target::TonexNextBank, Control::Cc { channel: 0, cc: 22 }, Press::Any, None, PedalFw::CURRENT).warning,
+            None
+        );
+        let old_bk = manual_notes(&map, &Target::TonexNextBank, Control::Cc { channel: 0, cc: 22 }, Press::Any, None, PedalFw(Some((1, 4, 43))));
+        assert!(old_bk.warning.as_deref().is_some_and(|w| w.contains("older than v1.4.44")));
         // From v1.3.46, channel 1's CC 14–36 and PC 0–15 are the user's: no warning, stored on the pedal.
         assert_eq!(manual_notes(&map, &Target::TonexBypass, Control::Pc { channel: 0, program: 0 }, Press::Any, None, PedalFw::CURRENT).warning, None);
         let old = manual_notes(&map, &Target::TonexBypass, Control::Pc { channel: 0, program: 0 }, Press::Any, None, PedalFw(Some((1, 3, 40))));

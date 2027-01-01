@@ -2,6 +2,18 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.4-rc.6] - 2027-01-01
+
+Test build with bundled firmware **v1.4.44** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added & Improved
+- **Standalone on-pedal Per-Preset MIDI overrides & 256-entry MIDI table (`#178`, firmware `v1.4.44`):**
+  - Per-preset MIDI overrides now sync to and run directly on the pedal with no computer or phone connected across all 3 boards (ToneX One, full-size TONEX Pedal, and TONEX ONE+).
+  - Expanded onboard standalone MIDI capacity from 64 Global-only entries to **256 Global + Per-Preset entries** (stored in SDRAM to free 640 B DTCM, persisted in a dedicated CRC32-protected QSPI flash sector `OMM2`, synced via `0x6B 0x0F` / `PROTO_FEAT_MIDI_MAP_V2`, and mirrored back to the legacy 64-entry Global table for seamless downgrade compatibility).
+  - Full standalone parity on the pedal: active-preset mappings automatically shadow Global mappings on the same control (including Tap/Hold with preset-switch safety guard, On/Off by value, and USB-host controller pad LED feedback with automatic orphaned-pad turn-off on preset switch), and pulling mappings back from the pedal preserves per-preset scopes.
+- **Standalone Bank MIDI switching (`Previous bank`, `Next bank`, `Bank 1..10`, firmware `v1.4.44`):**
+  - Added onboard firmware actions `MM_ACT_NEXT_BANK` (34), `MM_ACT_PREV_BANK` (35), and `MM_ACT_SELECT_BANK` (36) with active-bank controller LED feedback, aligned with in-app MIDI/keyboard bank switching (`pick_bank_slot`) so stepping or jumping across 15-slot banks selects the matching valid preset slot identically both with and without OpenRig running.
+
 ## [v1.6.4-rc.5] - 2027-01-01
 
 Test build with bundled firmware **v1.4.43** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).

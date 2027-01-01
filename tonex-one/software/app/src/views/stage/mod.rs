@@ -112,6 +112,65 @@ pub fn step_all_presets(tonex: &TonexManager, forward: bool) -> Option<u8> {
         .map(|s| s as u8)
 }
 
+/// Picks the target bank + active preset slot for a MIDI/keyboard Bank step or direct Bank jump,
+/// matching the pedal firmware's standalone `select_bank_valid_slot` (`MM_ACT_NEXT_BANK` /
+/// `MM_ACT_PREV_BANK` / `MM_ACT_SELECT_BANK`): prefers the same offset within the target 15-slot
+/// bank if populated, else the first populated slot in that bank. Returns `(bank, Option<slot>)`.
+pub fn pick_bank_slot(tonex: &TonexManager, target_bank: Option<usize>, forward: bool) -> (usize, Option<u8>) {
+    let total = tonex.slot_count().min(tonex.presets().len());
+    let nb = crate::tonex::num_banks_for_slots(total);
+    if nb == 0 {
+        return (0, None);
+    }
+    let bank_slots = crate::tonex::BANK_SIZE;
+    let cur_slot = tonex.active_slot as usize;
+    let cur_bank = (cur_slot / bank_slots).min(nb - 1);
+    let offset = cur_slot % bank_slots;
+    let browsing_other = tonex.is_browsing_other_setlist();
+    let connected = tonex.is_connected();
+    let usable = |s: usize| {
+        if s >= total {
+            false
+        } else if browsing_other {
+            tonex.presets().get(s).is_some_and(|p| !p.name.trim().is_empty())
+        } else {
+            slot_usable(tonex, connected, s)
+        }
+    };
+    let pick_in_bank = |b: usize| -> Option<u8> {
+        let base = b * bank_slots;
+        if usable(base + offset) {
+            return Some((base + offset) as u8);
+        }
+        (0..bank_slots)
+            .map(|k| base + k)
+            .find(|&s| usable(s))
+            .map(|s| s as u8)
+    };
+    if let Some(b) = target_bank {
+        let b = b.min(nb - 1);
+        return (b, pick_in_bank(b));
+    }
+    for step in 0..nb {
+        let b = if forward {
+            (cur_bank + 1 + step) % nb
+        } else {
+            (cur_bank + nb - 1 - step) % nb
+        };
+        if let Some(slot) = pick_in_bank(b) {
+            return (b, Some(slot));
+        }
+    }
+    let fallback_bank = if forward {
+        (tonex.preset_bank.min(nb - 1) + 1) % nb
+    } else if tonex.preset_bank.min(nb - 1) == 0 {
+        nb - 1
+    } else {
+        tonex.preset_bank.min(nb - 1) - 1
+    };
+    (fallback_bank, None)
+}
+
 pub(super) fn map_step_button(resp: &egui::Response, forward: bool, out: &mut Vec<Intent>) {
     let target = if forward {
         Target::TonexNextPreset
@@ -4220,5 +4279,31 @@ mod tests {
         m.preset_bank = 0;
         m.apply(TonexIntent::SelectSlot(30));
         assert_eq!(m.preset_bank, 2);
+    }
+
+    #[test]
+    fn pick_bank_slot_matches_firmware_select_bank_valid_slot() {
+        let ctx = egui::Context::default();
+        let mut m = TonexManager::new(ctx);
+        m.pedal_total_slots = 150;
+        m.setlists[m.active_setlist].slots = vec![crate::tonex::TonexPreset::default(); 150];
+        // Bank 0: slot 3; Bank 1: slots 15, 18 (same offset 3!); Bank 3: slot 46 (offset 1 only).
+        for s in [3usize, 15, 18, 46] {
+            m.setlists[m.active_setlist].slots[s].name = format!("P{}", s + 1);
+        }
+        m.active_slot = 3; // bank 0, offset 3
+        // Next bank -> bank 1 keeping offset 3 (slot 18)
+        assert_eq!(super::pick_bank_slot(&m, None, true), (1, Some(18)));
+        // From bank 1 (slot 18) next bank skips empty bank 2 -> bank 3 first valid slot (46)
+        m.active_slot = 18;
+        assert_eq!(super::pick_bank_slot(&m, None, true), (3, Some(46)));
+        // Direct jump to bank 0 from slot 46 (offset 1): falls back to first valid slot 3
+        m.active_slot = 46;
+        assert_eq!(super::pick_bank_slot(&m, Some(0), true), (0, Some(3)));
+        // Direct jump to empty bank 2: switches viewed bank to 2 with no slot change
+        assert_eq!(super::pick_bank_slot(&m, Some(2), true), (2, None));
+        // Prev bank from bank 0 wraps backward to bank 3
+        m.active_slot = 3;
+        assert_eq!(super::pick_bank_slot(&m, None, false), (3, Some(46)));
     }
 }

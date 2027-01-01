@@ -36,6 +36,13 @@ typedef struct {
     int  (*select_scene_and_notify)(uint8_t idx); /* v1.4.40: switch scene + notify editor */
 } pedal_ui_host_t;
 
+#ifdef TONEX_PEDAL_IK129
+/* Full-size TONEX Pedal (ik129) uses ik125_panel_ik129.c instead of ToneX One's 4-LED/ALT UI. */
+static inline void pedal_ui_flash_led(int led, uint8_t ticks) { (void)led; (void)ticks; }
+static inline void pedal_ui_flash_all(uint8_t ticks) { (void)ticks; }
+static inline int  pedal_ui_alt_held(void) { return 0; }
+static inline void pedal_ui_mark_alt_learned(void) {}
+#else
 void pedal_ui_init(const pedal_ui_host_t *host, const board_controls_t *initial_ctrl);
 
 /* 100 Hz control & LED tick. Set skip_leds != 0 while a backup rainbow or LED_SET override owns the LEDs. */
@@ -48,5 +55,6 @@ void pedal_ui_flash_all(uint8_t ticks);
 /* ALT-hold controller-learn coordination with main.c's USB-host MIDI callback. */
 int  pedal_ui_alt_held(void);
 void pedal_ui_mark_alt_learned(void);
+#endif
 
 #endif /* TONEX_PEDAL_UI_H */

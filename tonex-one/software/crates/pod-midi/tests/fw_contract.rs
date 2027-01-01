@@ -524,6 +524,7 @@ fn the_twin_echo_is_offered_from_a_firmware_that_exists() {
     assert_eq!(c_u8(&env, "FXGATE_SOFT"), tonex::FXGATE_SOFT, "this firmware has Soft Gate");
     assert!(tonex::SOFT_GATE_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::SOFT_GATE_FW);
     assert!(tonex_out::OUT_BAL_MONO_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex_out::OUT_BAL_MONO_FW);
+    assert!(tonex::MIDI_MAP_V2_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::MIDI_MAP_V2_FW);
 }
 
 #[test]
@@ -629,6 +630,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PROTO_FEAT_PEDAL_FS", tonex_proto::FEATURE_PEDAL_FS),
         ("PROTO_FEAT_SCENES", tonex_proto::FEATURE_SCENES),
         ("PROTO_FEAT_OUT_BAL_MONO", tonex_proto::FEATURE_OUT_BAL_MONO),
+        ("PROTO_FEAT_MIDI_MAP_V2", tonex_proto::FEATURE_MIDI_MAP_V2),
     ];
     let c_feats: BTreeSet<&str> = env
         .keys()
@@ -789,6 +791,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
 
     // 4. MIDI map actions and flags (midi_map.h).
     assert_eq!(c_usize(&env, "MIDI_MAP_MAX"), tonex::PEDAL_MIDI_MAP_MAX);
+    assert_eq!(c_usize(&env, "MIDI_MAP_V2_MAX"), tonex::PEDAL_MIDI_MAP_V2_MAX);
     assert_eq!(c_u8(&env, "MM_ARG1_BY_VALUE"), tonex::PEDAL_MAP_BY_VALUE);
     assert_eq!(c_u8(&env, "MM_ARG1_PRESS_SHIFT"), tonex::PEDAL_MAP_PRESS_SHIFT);
     assert_eq!(c_u8(&env, "MM_ARG1_PRESS_MASK"), tonex::PEDAL_MAP_PRESS_MASK);
@@ -856,6 +859,9 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("MM_ACT_NEXT_SCENE", tonex::pedal_map_entry(&Target::TonexNextScene).map(|e| e.0)),
         ("MM_ACT_PREV_SCENE", tonex::pedal_map_entry(&Target::TonexPrevScene).map(|e| e.0)),
         ("MM_ACT_SELECT_SLOT_SCENE", tonex::pedal_map_entry(&Target::TonexSlotScene { slot: 0, scene: 0 }).map(|e| e.0)),
+        ("MM_ACT_NEXT_BANK", tonex::pedal_map_entry(&Target::TonexNextBank).map(|e| e.0)),
+        ("MM_ACT_PREV_BANK", tonex::pedal_map_entry(&Target::TonexPreviousBank).map(|e| e.0)),
+        ("MM_ACT_SELECT_BANK", tonex::pedal_map_entry(&Target::TonexBank { bank: 0 }).map(|e| e.0)),
     ];
     let c_acts: BTreeSet<&str> = env
         .keys()

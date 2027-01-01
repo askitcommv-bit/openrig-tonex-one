@@ -34,7 +34,7 @@ pub enum Intent {
     /// Learn a MIDI hold button scoped to the active preset only.
     MidiLearnHoldForPreset(Target),
     /// Learn even though the pedal's MIDI memory is full (the mapping then works only with the app).
-    MidiLearnAnyway(Target),
+    MidiLearnAnyway { target: Target, scope: Option<u8>, hold: bool },
     MidiCancelLearn,
     /// The answer to "already assigned: replace, add or tap / hold?" after a learn.
     MidiResolveLearn(pod_midi::router::SharedChoice),
@@ -110,8 +110,8 @@ pub enum PickedFile {
 pub struct UiState {
     pub tone3000: openrig_tone3000::BrowserUi,
     pub starter_pack: crate::views::starter_pack::Draft,
-    /// A MIDI learn waiting on "the pedal's MIDI memory is full".
-    pub midi_full_prompt: Option<Target>,
+    /// A MIDI learn waiting on "the pedal's MIDI memory is full" `(target, scope, hold)`.
+    pub midi_full_prompt: Option<(Target, Option<u8>, bool)>,
     /// The "Assign MIDI manually" dialog, while open.
     pub manual_midi: Option<crate::views::midi_menu::ManualAssign>,
     /// The "Send to controller displays" window is open.

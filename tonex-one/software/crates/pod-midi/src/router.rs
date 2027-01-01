@@ -541,19 +541,19 @@ impl Router {
         }
     }
 
-    /// Takes in mappings made on the pedal itself (ALT + controller button = select this preset).
-    /// Always imports into Global scope (matching the pedal's standalone table).
+    /// Takes in mappings pulled or learned from the pedal itself, preserving their scope
+    /// (`None` = Global, `Some(slot)` = per-preset override on FW v1.4.44+).
     pub fn import(&mut self, mappings: &[Mapping]) {
         for m in mappings {
             if matches!(m.target, Target::TonexPreset { .. }) {
                 self.map.mappings.retain(|o| {
-                    o.preset_slot.is_some()
+                    o.preset_slot != m.preset_slot
                         || o.control != m.control
                         || !matches!(o.target, Target::TonexPreset { .. })
                 });
             }
-            self.map.assign_with_scope(m.control, m.target.clone(), m.by_value, m.press, None);
-            self.map.set_light_in(&m.target, None, m.light);
+            self.map.assign_with_scope(m.control, m.target.clone(), m.by_value, m.press, m.preset_slot);
+            self.map.set_light_in(&m.target, m.preset_slot, m.light);
             self.changed = true;
         }
     }
@@ -1075,11 +1075,13 @@ mod tests {
         assert!(r.pending_learn().is_some(), "same-preset conflict must prompt");
         r.resolve_learn(SharedChoice::Cancel);
 
-        // Pedal standalone table never stores per-preset mappings.
-        let stored = crate::tonex::pedal_stored(r.map(), crate::tonex::PedalFw::CURRENT);
-        for (m, &ok) in r.map().mappings.iter().zip(&stored) {
+        // Pedal standalone table stores per-preset mappings on v1.4.44+, never on older firmware.
+        let stored_v2 = crate::tonex::pedal_stored(r.map(), crate::tonex::PedalFw::CURRENT);
+        let stored_old = crate::tonex::pedal_stored(r.map(), crate::tonex::PedalFw(Some((1, 4, 43))));
+        for ((m, &ok_v2), &ok_old) in r.map().mappings.iter().zip(&stored_v2).zip(&stored_old) {
             if m.preset_slot.is_some() {
-                assert!(!ok, "per-preset mapping must not be stored in global pedal table");
+                assert!(ok_v2, "v1.4.44+ stores per-preset mapping in scoped pedal table");
+                assert!(!ok_old, "pre-v1.4.44 firmware must not store per-preset mapping in legacy global table");
             }
         }
 
@@ -1147,6 +1149,21 @@ mod tests {
         assert!(s.take_changed());
         let moved = s.map().mapping_for_target_exact(&Target::TonexScene { scene: 1 }, Some(4)).unwrap();
         assert_eq!(moved.press, Press::Hold);
-        assert!(!crate::tonex::pedal_can_store(moved, crate::tonex::PedalFw::CURRENT));
+        assert!(crate::tonex::pedal_can_store(moved, crate::tonex::PedalFw::CURRENT));
+        assert!(!crate::tonex::pedal_can_store(moved, crate::tonex::PedalFw(Some((1, 4, 43)))));
+
+        // Router::import preserves per-preset scope and Global scope independently.
+        let mut r2 = Router::new(MidiMap::default());
+        let mut g_m = Mapping::new(Control::Cc { channel: 0, cc: 20 }, Target::TonexBypass);
+        g_m.light = Some(Light { on: 10, off: 2 });
+        let mut p_m = Mapping::new(Control::Cc { channel: 0, cc: 20 }, Target::TonexTuner);
+        p_m.preset_slot = Some(7);
+        p_m.light = Some(Light { on: 21, off: 0 });
+        r2.import(&[g_m, p_m]);
+        let g_got = r2.map().mapping_for_target_exact(&Target::TonexBypass, None).unwrap();
+        let p_got = r2.map().mapping_for_target_exact(&Target::TonexTuner, Some(7)).unwrap();
+        assert_eq!(g_got.light, Some(Light { on: 10, off: 2 }));
+        assert_eq!(p_got.preset_slot, Some(7));
+        assert_eq!(p_got.light, Some(Light { on: 21, off: 0 }));
     }
 }

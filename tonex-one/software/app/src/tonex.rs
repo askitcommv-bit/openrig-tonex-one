@@ -2135,8 +2135,8 @@ pub struct AbCompareState {
 
 /// Progress of reading the pedal's MIDI table back (see [`TonexManager::check_pedal_map`]).
 struct MapReadback {
-    next: u8,
-    count: Option<u8>,
+    next: u16,
+    count: Option<u16>,
     learned: Vec<tonex::PedalMapEntry>,
     all: Vec<tonex::PedalMapEntry>,
     asked: Instant,
@@ -8406,7 +8406,7 @@ impl TonexManager {
         self.map_readback.as_ref().is_some_and(|rb| rb.done && rb.count == Some(0))
     }
 
-    fn on_pedal_map_entry(&mut self, index: u8, count: u8, entry: Option<tonex::PedalMapEntry>) {
+    fn on_pedal_map_entry(&mut self, index: u16, count: u16, entry: Option<tonex::PedalMapEntry>) {
         let Some(rb) = self.map_readback.as_mut().filter(|rb| !rb.done && rb.next == index) else { return };
         rb.count = Some(count);
         if let Some(e) = entry {
@@ -8415,7 +8415,7 @@ impl TonexManager {
             }
             rb.all.push(e);
         }
-        rb.next = index + 1;
+        rb.next = index.saturating_add(1);
         if rb.next < count {
             rb.asked = Instant::now();
             if let Some(dev) = self.device.as_mut() {

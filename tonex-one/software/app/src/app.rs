@@ -921,19 +921,25 @@ impl TonexOneRig {
                 match m.import(&path) {
                     Ok(()) => {
                         let map = m.router().map();
-                        let per_preset = map
-                            .mappings
-                            .iter()
-                            .filter(|mp| mp.target.is_tonex() && mp.preset_slot.is_some())
-                            .count();
+                        let fw = self.tonex.pedal_fw();
+                        let cap = pod_midi::tonex::pedal_midi_map_cap(fw);
+                        let stored = pod_midi::tonex::pedal_stored(map, fw);
+                        let app_only_per_preset = if fw.midi_map_v2() {
+                            0
+                        } else {
+                            map.mappings
+                                .iter()
+                                .filter(|mp| mp.target.is_tonex() && mp.preset_slot.is_some())
+                                .count()
+                        };
                         let overflow = map
                             .mappings
                             .iter()
-                            .zip(pod_midi::tonex::pedal_stored(map, self.tonex.pedal_fw()))
-                            .filter(|(mp, stored)| {
-                                mp.preset_slot.is_none()
-                                    && !stored
-                                    && pod_midi::tonex::pedal_map_entry(&mp.target).is_some()
+                            .zip(stored)
+                            .filter(|(mp, is_stored)| {
+                                (mp.preset_slot.is_none() || fw.midi_map_v2())
+                                    && !is_stored
+                                    && pod_midi::tonex::pedal_can_store(mp, fw)
                             })
                             .count();
                         let ovr_phrase = |n: usize| {
@@ -943,30 +949,30 @@ impl TonexOneRig {
                                 format!("{n} per-preset overrides work")
                             }
                         };
-                        let global_phrase = |o: usize| {
+                        let ovf_phrase = |o: usize| {
                             if o == 1 {
-                                "1 global mapping doesn't".to_string()
+                                "1 mapping doesn't".to_string()
                             } else {
-                                format!("{o} global mappings don't")
+                                format!("{o} mappings don't")
                             }
                         };
-                        let global_works = |o: usize| if o == 1 { "works" } else { "work" };
-                        shell.notice = Some(match (overflow, per_preset) {
+                        let ovf_works = |o: usize| if o == 1 { "works" } else { "work" };
+                        shell.notice = Some(match (overflow, app_only_per_preset) {
                             (0, 0) => "MIDI mappings loaded.".into(),
                             (0, n) => format!(
-                                "MIDI mappings loaded ({} while OpenRig is running).",
+                                "MIDI mappings loaded ({} while OpenRig is running; update firmware to v1.4.44+ for standalone).",
                                 ovr_phrase(n)
                             ),
                             (o, 0) => format!(
                                 "MIDI mappings loaded. {} fit in the pedal's memory ({} mappings) and {} only while OpenRig is running.",
-                                global_phrase(o),
-                                pod_midi::tonex::PEDAL_MIDI_MAP_MAX,
-                                global_works(o)
+                                ovf_phrase(o),
+                                cap,
+                                ovf_works(o)
                             ),
                             (o, n) => format!(
                                 "MIDI mappings loaded. {} fit in the pedal's memory ({} mappings) and {} while OpenRig is running.",
-                                global_phrase(o),
-                                pod_midi::tonex::PEDAL_MIDI_MAP_MAX,
+                                ovf_phrase(o),
+                                cap,
                                 ovr_phrase(n)
                             ),
                         });
@@ -1139,30 +1145,46 @@ impl TonexOneRig {
             Intent::MidiLearn(t) => {
                 // Only the pedal's map (the wired controller's) has to fit the pedal's table.
                 let router = self.midi.as_ref().filter(|m| m.shows_pedal_map()).map(MidiSurface::router);
-                if self.tonex.is_connected() && views::midi_menu::pedal_full_for(router, &t, self.tonex.pedal_fw()) {
-                    self.ui.midi_full_prompt = Some(t);
+                if self.tonex.is_connected() && views::midi_menu::pedal_full_for_in(router, &t, None, self.tonex.pedal_fw()) {
+                    self.ui.midi_full_prompt = Some((t, None, false));
                 } else {
                     self.edit_midi(|r| r.learn(t));
                 }
             }
             Intent::MidiLearnForPreset(t) => {
                 let slot = self.tonex.active_slot;
-                self.edit_midi(|r| r.learn_in(t, Some(slot)));
+                let router = self.midi.as_ref().filter(|m| m.shows_pedal_map()).map(MidiSurface::router);
+                if self.tonex.is_connected() && views::midi_menu::pedal_full_for_in(router, &t, Some(slot), self.tonex.pedal_fw()) {
+                    self.ui.midi_full_prompt = Some((t, Some(slot), false));
+                } else {
+                    self.edit_midi(|r| r.learn_in(t, Some(slot)));
+                }
             }
             Intent::MidiLearnHold(t) => {
                 // Only the pedal's map (the wired controller's) has to fit the pedal's table.
                 let router = self.midi.as_ref().filter(|m| m.shows_pedal_map()).map(MidiSurface::router);
-                if self.tonex.is_connected() && views::midi_menu::pedal_full_for(router, &t, self.tonex.pedal_fw()) {
-                    self.ui.midi_full_prompt = Some(t);
+                if self.tonex.is_connected() && views::midi_menu::pedal_full_for_in(router, &t, None, self.tonex.pedal_fw()) {
+                    self.ui.midi_full_prompt = Some((t, None, true));
                 } else {
                     self.edit_midi(|r| r.learn_hold(t));
                 }
             }
             Intent::MidiLearnHoldForPreset(t) => {
                 let slot = self.tonex.active_slot;
-                self.edit_midi(|r| r.learn_hold_in(t, Some(slot)));
+                let router = self.midi.as_ref().filter(|m| m.shows_pedal_map()).map(MidiSurface::router);
+                if self.tonex.is_connected() && views::midi_menu::pedal_full_for_in(router, &t, Some(slot), self.tonex.pedal_fw()) {
+                    self.ui.midi_full_prompt = Some((t, Some(slot), true));
+                } else {
+                    self.edit_midi(|r| r.learn_hold_in(t, Some(slot)));
+                }
             }
-            Intent::MidiLearnAnyway(t) => self.edit_midi(|r| r.learn(t)),
+            Intent::MidiLearnAnyway { target, scope, hold } => self.edit_midi(|r| {
+                if hold {
+                    r.learn_hold_in(target, scope);
+                } else {
+                    r.learn_in(target, scope);
+                }
+            }),
             Intent::MidiCancelLearn => self.edit_midi(|r| r.cancel_learn()),
             Intent::MidiResolveLearn(c) => {
                 self.edit_midi(|r| r.resolve_learn(c));
@@ -1443,10 +1465,18 @@ fn run_control_action(tonex: &mut crate::tonex::TonexManager, action: pod_midi::
             }
         }
         pod_midi::router::TonexAction::StepBank { forward } => {
-            tonex.apply(crate::tonex::TonexIntent::StepBank { forward });
+            let (bank, slot) = views::stage::pick_bank_slot(tonex, None, forward);
+            tonex.apply(crate::tonex::TonexIntent::SelectBank(bank));
+            if let Some(slot) = slot {
+                tonex.apply(crate::tonex::TonexIntent::SelectSlot(slot));
+            }
         }
         pod_midi::router::TonexAction::SelectBank { bank } => {
-            tonex.apply(crate::tonex::TonexIntent::SelectBank(bank as usize));
+            let (b, slot) = views::stage::pick_bank_slot(tonex, Some(bank as usize), true);
+            tonex.apply(crate::tonex::TonexIntent::SelectBank(b));
+            if let Some(slot) = slot {
+                tonex.apply(crate::tonex::TonexIntent::SelectSlot(slot));
+            }
         }
         a => tonex.apply_midi_action(a),
     }

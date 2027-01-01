@@ -68,6 +68,7 @@ pub const FEATURE_OUT_PHASE_INV: u16 = 1 << 8;
 pub const FEATURE_PEDAL_FS: u16 = 1 << 9;
 pub const FEATURE_SCENES: u16 = 1 << 10;
 pub const FEATURE_OUT_BAL_MONO: u16 = 1 << 11;
+pub const FEATURE_MIDI_MAP_V2: u16 = 1 << 12;
 
 /// Maximum entries returned in one `PRESETS_PAGE` (`0x0F`) reply.
 pub const PRESETS_PAGE_MAX: usize = 16;
