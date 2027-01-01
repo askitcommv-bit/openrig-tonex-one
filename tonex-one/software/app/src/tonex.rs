@@ -3653,6 +3653,8 @@ impl TonexManager {
         if total > 16 {
             let num_banks = num_banks_for_slots(total);
             self.preset_bank = ((slot as usize) / BANK_SIZE).min(num_banks.saturating_sub(1));
+        } else {
+            self.preset_bank = 0;
         }
     }
 
@@ -3672,6 +3674,17 @@ impl TonexManager {
     pub fn ensure_active_setlist_len(&mut self, count: usize) {
         if let Some(sl) = self.setlists.get_mut(self.active_setlist) {
             sl.ensure_slot_count(count);
+        }
+    }
+
+    /// A connected pedal with 150 slots shows them in whichever setlist is open: the pedal says
+    /// its slot count once, when it connects, and a setlist made or opened after that (a starter
+    /// pack of 18, "+", another setlist, Showcase, or a restored backup) would otherwise stay at
+    /// its own length, with no way to reach the pedal's other banks from it. Its presets stay;
+    /// the new slots are empty.
+    pub(super) fn fit_active_setlist_to_pedal(&mut self) {
+        if self.is_connected() && self.pedal_slot_count() >= MAX_NUM_SLOTS {
+            self.ensure_active_setlist_len(MAX_NUM_SLOTS);
         }
     }
 
@@ -3713,6 +3726,7 @@ impl TonexManager {
             self.scene_rx_parts.clear();
         }
         self.active_setlist = idx;
+        self.fit_active_setlist_to_pedal();
         let target_len = self
             .setlists
             .get(idx)
@@ -3727,6 +3741,7 @@ impl TonexManager {
             self.active_slot = self.active_slot.min(max_slot);
             self.selected_slot = self.selected_slot.min(max_slot);
         }
+        self.follow_bank_for_slot(self.active_slot);
         self.undo = (0..MAX_NUM_SLOTS).map(|_| UndoHistory::default()).collect();
         self.undo_setlist = idx;
         self.clear_pending_slot_sends();
@@ -7017,14 +7032,61 @@ impl TonexManager {
             _ => {}
         }
         self.save_midi_map_if_due();
+
+        // Once per connection: resolve the pedal's setlist BEFORE expanding any setlist so
+        // `infer_pedal_setlist` is never polluted by synthetic empty slots and an unrelated
+        // setlist is never mutated/persisted when reconnect jumps to the pedal's own setlist.
+        // Never overwrite ToneX One RAM automatically on connect (#21); the user clicks
+        // "Push to Pedal" whenever they explicitly want to send a PC setlist to hardware.
+        let mut initial_connect_sync = false;
+        let mut jumped_setlist_on_connect = false;
+        if !self.synced_after_connect {
+            self.synced_after_connect = true;
+            initial_connect_sync = true;
+            // Unsaved edits stay (kept from the last session, or from before an unplug / power
+            // cycle): the pedal gets them again when it plays that preset (v1.5.14). The undo
+            // history starts over.
+            self.had_unsaved_before_reconnect = self.has_unsaved_changes();
+            self.undo = (0..MAX_NUM_SLOTS).map(|_| UndoHistory::default()).collect();
+            self.push_setlist_prompt = None;
+            // A replaced setlist isn't looked for: its new presets could match the old ones the
+            // pedal plays, and taking them for the same would let edits go live without a Push.
+            let known_on_pedal = match self.pedal_setlist {
+                PedalSetlist::Known(i) if i < self.setlists.len() => Some(i),
+                PedalSetlist::Replaced => None,
+                PedalSetlist::Unknown | PedalSetlist::Known(_) => self.infer_pedal_setlist(&t),
+            };
+            if let Some(p_idx) = known_on_pedal {
+                self.pedal_setlist = PedalSetlist::Known(p_idx);
+                if p_idx != self.active_setlist {
+                    self.active_setlist = p_idx;
+                    self.fit_active_setlist_to_pedal();
+                    let p_slot = self.clamp_slot(t.active_slot);
+                    self.pull_prompt = None; // it asked about the setlist shown before
+                    self.active_slot = p_slot;
+                    self.selected_slot = p_slot;
+                    self.follow_bank_for_slot(p_slot);
+                    self.baseline = None;
+                    self.draft_replayed_slot = None;
+                    self.pending_jump_scene = None;
+                    self.scenes_hydrated_slot = None;
+                    self.save_bank();
+                    jumped_setlist_on_connect = true;
+                }
+            }
+        }
+        self.fit_active_setlist_to_pedal();
+
         let new_slot = self.clamp_slot(t.active_slot);
         let suppressed = self.suppress_hw_readback();
         let browsing_other = self.is_browsing_other_setlist();
+        let mut slot_requested = false;
         if !browsing_other && new_slot != self.active_slot && !suppressed {
             self.stash_active_if_dirty();
             self.clear_pending_slot_sends();
             self.active_slot = new_slot;
             self.selected_slot = new_slot;
+            self.follow_bank_for_slot(new_slot);
             self.baseline = None;
             self.draft_replayed_slot = None;
             self.pending_jump_scene = None;
@@ -7041,6 +7103,7 @@ impl TonexManager {
                     let _ = dev.get_scenes_meta(Some(new_slot));
                 }
             }
+            slot_requested = true;
         }
         self.cpu_pct = t.cpu_pct;
         self.temp_c = t.temp_c;
@@ -7086,58 +7149,24 @@ impl TonexManager {
             self.fx[FX_EQ].p[2] = t.treble;
         }
 
-        // Once per connection: read-only alignment with the pedal's active setlist.
-        // Never overwrite ToneX One RAM automatically on connect (#21); the user clicks
-        // "Push to Pedal" whenever they explicitly want to send a PC setlist to hardware.
-        if !self.synced_after_connect {
-            self.synced_after_connect = true;
-            // Unsaved edits stay (kept from the last session, or from before an unplug / power
-            // cycle): the pedal gets them again when it plays that preset (v1.5.14). The undo
-            // history starts over.
-            self.had_unsaved_before_reconnect = self.has_unsaved_changes();
-            self.undo = (0..MAX_NUM_SLOTS).map(|_| UndoHistory::default()).collect();
-            self.push_setlist_prompt = None;
-            if let Some(dev) = self.device.as_mut() {
-                let _ = dev.request_slot_state(new_slot);
-                if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::PEDAL_FS_FW) {
-                    let _ = dev.get_pedal_fs(Some(new_slot));
-                }
-                if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW) {
-                    let _ = dev.get_scenes_meta(Some(new_slot));
+        if initial_connect_sync {
+            if !slot_requested {
+                if let Some(dev) = self.device.as_mut() {
+                    if jumped_setlist_on_connect {
+                        let _ = dev.request_fx_state();
+                    }
+                    let _ = dev.request_slot_state(new_slot);
+                    if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::PEDAL_FS_FW) {
+                        let _ = dev.get_pedal_fs(Some(new_slot));
+                    }
+                    if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW) {
+                        let _ = dev.get_scenes_meta(Some(new_slot));
+                    }
                 }
             }
-            // A replaced setlist isn't looked for: its new presets could match the old ones the
-            // pedal plays, and taking them for the same would let edits go live without a Push.
-            let known_on_pedal = match self.pedal_setlist {
-                PedalSetlist::Known(i) if i < self.setlists.len() => Some(i),
-                PedalSetlist::Replaced => None,
-                PedalSetlist::Unknown | PedalSetlist::Known(_) => self.infer_pedal_setlist(&t),
-            };
-            if let Some(p_idx) = known_on_pedal {
-                self.pedal_setlist = PedalSetlist::Known(p_idx);
-                if p_idx != self.active_setlist {
-                    self.active_setlist = p_idx;
-                    self.pull_prompt = None; // it asked about the setlist shown before
-                    self.active_slot = new_slot;
-                    self.selected_slot = new_slot;
-                    self.baseline = None;
-                    self.draft_replayed_slot = None;
-                    self.pending_jump_scene = None;
-                    self.scenes_hydrated_slot = None;
-                    self.save_bank();
-                    if let Some(dev) = self.device.as_mut() {
-                        let _ = dev.request_fx_state();
-                        let _ = dev.request_slot_state(new_slot);
-                        if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex::PEDAL_FS_FW) {
-                            let _ = dev.get_pedal_fs(Some(new_slot));
-                        }
-                        if self.fw_ver.is_some_and(|v| v.0 != 2 && v >= pod_midi::tonex_scenes::SCENES_FW) {
-                            let _ = dev.get_scenes_meta(Some(new_slot));
-                        }
-                    }
-                    let name = &self.setlists[self.active_setlist].name;
-                    self.status = Some(format!("Connected - loaded live pedal state (\"{name}\")"));
-                }
+            if jumped_setlist_on_connect {
+                let name = &self.setlists[self.active_setlist].name;
+                self.status = Some(format!("Connected - loaded live pedal state (\"{name}\")"));
             }
             if t.booted_from_flash == Some(false) && self.status.is_none() {
                 self.status = Some(if !t.board.can_install(t.board_build) {
@@ -12021,28 +12050,27 @@ impl TonexManager {
                     .position(|s| s.name.eq_ignore_ascii_case(crate::tonex_artists::SHOWCASE_SETLIST_NAME))
                 {
                     self.setlists[existing] = fresh;
+                    if self.pedal_setlist == PedalSetlist::Known(existing) {
+                        self.pedal_setlist = PedalSetlist::Replaced;
+                    }
                     existing
                 } else {
                     self.setlists.push(fresh);
                     self.setlists.len() - 1
                 };
-                self.active_setlist = target_idx;
-                self.unsaved_drafts = vec![None; MAX_NUM_SLOTS];
-                self.save_bank();
+                self.setlist_drafts.remove(&target_idx);
+                if self.active_setlist == target_idx {
+                    self.unsaved_drafts = vec![None; MAX_NUM_SLOTS];
+                    self.baseline = None;
+                }
+                self.switch_setlist_to(target_idx, Some(0));
                 if self.device.is_some() {
                     self.apply(TonexIntent::PushAllSaved);
-                    let slot = self.active_slot;
-                    if let Some(dev) = self.device.as_mut() {
-                        let _ = dev.select_slot(slot);
-                        let _ = dev.ping();
-                        let _ = dev.request_fx_state();
-                    }
-                    self.baseline = None;
-                    self.pending_jump_scene = None;
-                    self.scenes_hydrated_slot = None;
                 }
-                self.error = None;
-                self.status = Some("Loaded 16-slot \"Showcase\" preset setlist!".into());
+                if self.push_setlist_prompt.is_none() {
+                    self.error = None;
+                    self.status = Some("Loaded 16-slot \"Showcase\" preset setlist!".into());
+                }
             }
             TonexIntent::CopyFxBlock(block) => {
                 if let Some(copied) = self.snapshot_copied_block(block) {
@@ -13438,7 +13466,7 @@ impl TonexManager {
                         let name = setlist.name.clone();
                         self.setlists.push(setlist);
                         let new_idx = self.setlists.len() - 1;
-                        self.switch_setlist(new_idx);
+                        self.switch_setlist_to(new_idx, Some(0));
                         self.error = None;
                         self.status = Some(format!(
                             "Imported setlist \"{name}\" ({n} asset(s) unpacked) - click \"Push to Pedal\" to load onto {pedal}"
@@ -15938,6 +15966,88 @@ mod undo_tests {
         assert_eq!(m.setlists.len(), n + 1, "edited meanwhile: a setlist of its own instead");
         assert_eq!((m.setlists[idx].slots[0].name.as_str(), m.setlists[idx].slots[1].name.as_str()), ("Mine 1", "Edited"));
         assert_eq!(m.setlists[n].slots[0].name, "Pack 1");
+    }
+
+    /// A pedal with 150 slots shows them in every setlist opened while it is connected: also in
+    /// one made after it connected (a starter pack of 18, "+", Showcase, imported setlist, or
+    /// telemetry switch), not only the one open then.
+    #[test]
+    fn a_setlist_opened_on_a_150_slot_pedal_has_its_150_slots() {
+        let mut m = mgr();
+        m.demo_connected = true;
+        m.fw_ver = Some(pod_midi::tonex_proto::SLOTS_150_FW);
+        m.ensure_active_setlist_len(MAX_NUM_SLOTS);
+        m.active_slot = 105;
+        m.selected_slot = 105;
+        m.preset_bank = 7;
+
+        let mut p = TonexSetlist::empty(crate::starter_pack::SETLIST_NAME);
+        p.slots = (0..18).map(|i| TonexPreset { name: format!("Pack {}", i + 1), ..TonexPreset::default() }).collect();
+        m.commit_starter_pack(p, None);
+        assert_eq!(m.presets().len(), MAX_NUM_SLOTS, "the pack's setlist");
+        assert_eq!((m.active_slot, m.selected_slot, m.preset_bank), (0, 0, 0), "Starter Pack opens on Bank 1 / Slot 1");
+        assert_eq!((m.presets()[17].name.as_str(), m.presets()[18].name.as_str()), ("Pack 18", ""), "its presets stay, the rest is empty");
+
+        m.apply(TonexIntent::NewSetlist);
+        assert_eq!(m.presets().len(), MAX_NUM_SLOTS, "a new setlist");
+        m.switch_setlist(0);
+        assert_eq!(m.presets().len(), MAX_NUM_SLOTS, "one that was there before");
+
+        // Showcase loaded while on Bank 8 / Slot 105 expands to 150 and jumps back to Bank 1 / Slot 1.
+        m.active_slot = 105;
+        m.selected_slot = 105;
+        m.preset_bank = 7;
+        m.apply(TonexIntent::LoadArtistSetlist);
+        assert_eq!(m.presets().len(), MAX_NUM_SLOTS, "the Showcase setlist");
+        assert_eq!((m.active_slot, m.selected_slot, m.preset_bank), (0, 0, 0), "Showcase opens on Bank 1 / Slot 1");
+
+        // Reconnect telemetry jumping to a 16-slot pedal setlist on slot 40 grows ONLY the pedal's
+        // setlist (leaving the unrelated setlist 0 at 16 slots), avoids clamping slot 40, and follows bank 3.
+        let mut m2 = mgr();
+        m2.demo_connected = true;
+        m2.setlists.push(TonexSetlist::empty("Gig16"));
+        let gig_idx = m2.setlists.len() - 1;
+        m2.active_setlist = 0;
+        m2.pedal_setlist = PedalSetlist::Known(gig_idx);
+        m2.synced_after_connect = false;
+        m2.apply_telemetry(tonex::TonexTelemetry {
+            fw_major: 1,
+            fw_minor: 4,
+            fw_patch: 44,
+            num_slots: 16,
+            active_slot: 40,
+            cpu_pct: 20,
+            valid_mask: 0xFFFF,
+            gain: 64,
+            bass: 64,
+            mid: 64,
+            treble: 64,
+            volume: 64,
+            bypass: false,
+            route_mode: 0,
+            color_idx: 0,
+            booted_from_flash: Some(true),
+            board: tonex::Board::ToneXPedal,
+            board_build: 0,
+            board_variant: 0,
+            chip_uid: None,
+            temp_c: None,
+        });
+        assert_eq!(m2.active_setlist, gig_idx);
+        assert_eq!(m2.setlists[0].slots.len(), LEGACY_NUM_SLOTS, "unrelated setlist 0 is not mutated before jump");
+        assert_eq!(m2.presets().len(), MAX_NUM_SLOTS, "telemetry jump expands pedal setlist");
+        assert_eq!(m2.active_slot, 40, "active_slot is not clamped to 15 before expansion");
+        assert_eq!(m2.selected_slot, 40);
+        assert_eq!(m2.preset_bank, 2, "sidebar bank follows slot 40 (Bank 3)");
+
+        // 16-slot firmware, and no pedal: a setlist keeps its own length.
+        for (connected, fw) in [(true, Some((1, 3, 0))), (false, None)] {
+            let mut m = mgr();
+            m.demo_connected = connected;
+            m.fw_ver = fw;
+            m.apply(TonexIntent::NewSetlist);
+            assert_eq!(m.presets().len(), LEGACY_NUM_SLOTS, "connected {connected}, firmware {fw:?}");
+        }
     }
 
     /// Slots read as TONEX Pedal banks while it is connected and after, not on a ToneX One.

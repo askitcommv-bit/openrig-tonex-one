@@ -2,6 +2,16 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.4-rc.8] - 2027-01-01
+
+Test build with bundled firmware **v1.4.44** (unchanged from `v1.6.4-rc.6`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Fixed
+- **Setlists opened on a connected 150-slot pedal now get all 150 slots (`PR #204` by `@FatherYamal`):**
+  - Installing the Starter Pack as its own setlist (18 slots), creating a new setlist via `+` (16 slots), switching to an older shorter setlist, loading Showcase, restoring a 16-slot backup, or jumping to the pedal's setlist on reconnect now automatically expands the opened setlist to 150 slots (keeping existing presets intact with empty trailing slots) so all banks 01-10 are immediately reachable without restarting the app.
+  - Also expands the active setlist before clamping `t.active_slot` on 150-slot telemetry so slots > 16 are never clamped down to slot 16 if telemetry arrives before `HelloReply` or switches setlists.
+  - Legacy 16-slot firmware and offline editing keep each setlist's original length unchanged.
+
 ## [v1.6.4-rc.7] - 2027-01-01
 
 Test build with bundled firmware **v1.4.44** (unchanged from `v1.6.4-rc.6`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
