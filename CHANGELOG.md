@@ -2,6 +2,16 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.4-rc.9] - 2027-01-01
+
+Test build with bundled firmware **v1.4.44** (unchanged from `v1.6.4-rc.6`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added & Improved
+- **150-slot Quick MIDI Setup (`Program Change 0-127` + Bank Select `CC 32`) & host-router `CC 32` parity:**
+  - Added **Map presets to Program Change 0-127 (+ CC 32)** under **Controllers -> MIDI -> Quick setup** (available offline and on 150-slot pedals; hidden on legacy 16-slot firmware), mapping `PC 0-127` to presets `1-128` in one click while preserving any existing custom preset mappings (and fitting all 128 standalone on the pedal with `FW v1.4.44`'s 256-slot MIDI memory).
+  - Brought the host app MIDI router (`pod-midi`) into full parity with standalone firmware for per-channel MIDI Bank Select (`CC 32 = 1` + `PC 0-21` selects presets `129-150`, respecting per-preset overrides and shared non-preset PC targets).
+  - Keyed Quick setup channel and detail fold-out UI state by item label in `openrig-core` so conditional Quick setup rows never shift channel selections, and kept bulk quick-setup notices concise when many presets already have custom mappings.
+
 ## [v1.6.4-rc.8] - 2027-01-01
 
 Test build with bundled firmware **v1.4.44** (unchanged from `v1.6.4-rc.6`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).

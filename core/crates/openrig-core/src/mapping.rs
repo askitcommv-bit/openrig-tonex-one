@@ -849,7 +849,7 @@ fn rows(
 fn quick_maps(ui: &mut egui::Ui, q: &mut QuickMaps) {
     ui.label(RichText::new("Quick setup").size(11.5).strong());
     for (i, item) in q.items.iter().enumerate() {
-        let ch_id = ui.id().with(("openrig-quick-map-ch", i));
+        let ch_id = ui.id().with(("openrig-quick-map-ch", &item.label));
         let mut ch: Option<u8> = ui.data(|d| d.get_temp(ch_id)).unwrap_or(Some(0));
         let button_h = ui.text_style_height(&egui::TextStyle::Button)
             + 2.0 * ui.spacing().button_padding.y;
@@ -890,7 +890,7 @@ fn quick_maps(ui: &mut egui::Ui, q: &mut QuickMaps) {
         }
         ui.data_mut(|d| d.insert_temp(ch_id, ch));
         egui::CollapsingHeader::new(RichText::new("What it maps").size(10.5).color(theme::MUTED))
-            .id_salt(("openrig-quick-map-detail", i))
+            .id_salt(("openrig-quick-map-detail", &item.label))
             .show(ui, |ui| {
                 for line in &item.detail {
                     ui.label(RichText::new(line).monospace().size(10.5));

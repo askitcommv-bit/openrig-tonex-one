@@ -197,6 +197,9 @@ enum LearnState {
 pub struct Router {
     map: MidiMap,
     active_slot: Option<u8>,
+    /// Per-channel MIDI Bank Select LSB (`CC 32`, `0..=127`) for Program Change slots `128..150`,
+    /// matching firmware `midi_bank_on_cc` / `midi_bank_pc_slot` in `fw/midi_map.h` and `fw/main.c`.
+    midi_bank_lsb: [u8; 16],
     learn_state: LearnState,
     changed: bool,
     /// The mapping a learn just made `(control, target, scope)`, until [`Router::take_learned`].
@@ -205,7 +208,14 @@ pub struct Router {
 
 impl Router {
     pub fn new(map: MidiMap) -> Self {
-        Router { map, active_slot: None, learn_state: LearnState::Idle, changed: false, learned: None }
+        Router {
+            map,
+            active_slot: None,
+            midi_bank_lsb: [0; 16],
+            learn_state: LearnState::Idle,
+            changed: false,
+            learned: None,
+        }
     }
 
     /// Sets the pedal's currently active 0-based hardware preset slot so per-preset overrides
@@ -413,11 +423,13 @@ impl Router {
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.midi_bank_lsb = [0; 16];
         self.changed = true;
     }
 
     pub fn replace(&mut self, map: MidiMap) {
         self.map = map;
+        self.midi_bank_lsb = [0; 16];
         self.learn_state = LearnState::Idle;
         self.changed = true;
     }
@@ -459,11 +471,35 @@ impl Router {
             }
             return Vec::new();
         }
-        self.map
-            .mappings_for_in(msg.control(), self.active_slot)
-            .into_iter()
-            .filter_map(|m| action_for(m, msg))
-            .collect()
+        if let Message::Cc { channel, cc: 32, value } = msg {
+            self.midi_bank_lsb[(channel & 0x0F) as usize] = value & 0x7F;
+        }
+        let resolved = self.map.mappings_for_in(msg.control(), self.active_slot);
+        let mut out = Vec::new();
+        let mut bank_fired = false;
+        if let Message::Pc { channel, program } = msg {
+            let lsb = self.midi_bank_lsb[(channel & 0x0F) as usize];
+            if lsb > 0 {
+                let bank_slot = ((lsb as u16) << 7) | ((program & 0x7F) as u16);
+                if bank_slot < crate::tonex::MAX_NUM_SLOTS as u16
+                    && resolved
+                        .iter()
+                        .any(|m| m.press.is_any() && matches!(m.target, Target::TonexPreset { .. }))
+                {
+                    out.push(TonexAction::SelectSlot(bank_slot as u8));
+                    bank_fired = true;
+                }
+            }
+        }
+        for m in resolved {
+            if bank_fired && matches!(m.target, Target::TonexPreset { .. }) {
+                continue;
+            }
+            if let Some(a) = action_for(m, msg) {
+                out.push(a);
+            }
+        }
+        out
     }
 
     /// Light value for every active mapping whose function has an on/off state. Per-preset
@@ -1165,5 +1201,59 @@ mod tests {
         assert_eq!(g_got.light, Some(Light { on: 10, off: 2 }));
         assert_eq!(p_got.preset_slot, Some(7));
         assert_eq!(p_got.light, Some(Light { on: 21, off: 0 }));
+    }
+
+    #[test]
+    fn midi_bank_select_cc32_addresses_slots_128_to_149_in_parity_with_firmware() {
+        let mut r = Router::new(MidiMap::default());
+        for pc in 0..128u8 {
+            r.assign(Control::Pc { channel: 0, program: pc }, Target::TonexPreset { slot: pc }, false, Press::Any);
+        }
+        // Bank 0 (default): PC 0 -> slot 0, PC 21 -> slot 21.
+        assert_eq!(r.handle_tonex(Message::Pc { channel: 0, program: 0 }, false), vec![TonexAction::SelectSlot(0)]);
+        assert_eq!(r.handle_tonex(Message::Pc { channel: 0, program: 21 }, false), vec![TonexAction::SelectSlot(21)]);
+
+        // Bank Select LSB (CC 32 = 1) on ch 1: PC 0..21 -> slots 128..149.
+        assert_eq!(r.handle_tonex(Message::Cc { channel: 0, cc: 32, value: 1 }, false), vec![]);
+        assert_eq!(r.handle_tonex(Message::Pc { channel: 0, program: 0 }, false), vec![TonexAction::SelectSlot(128)]);
+        assert_eq!(r.handle_tonex(Message::Pc { channel: 0, program: 21 }, false), vec![TonexAction::SelectSlot(149)]);
+
+        // Out-of-range bank slot (128 + 22 = 150 >= MAX_NUM_SLOTS) falls through to PC 22 (matches fw/main.c).
+        assert_eq!(r.handle_tonex(Message::Pc { channel: 0, program: 22 }, false), vec![TonexAction::SelectSlot(22)]);
+
+        // Channel isolation: CC 32 = 0 on ch 2 does not clear ch 1's bank LSB.
+        assert_eq!(r.handle_tonex(Message::Cc { channel: 1, cc: 32, value: 0 }, false), vec![]);
+        assert_eq!(r.handle_tonex(Message::Pc { channel: 0, program: 5 }, false), vec![TonexAction::SelectSlot(133)]);
+
+        // Shared non-preset target on the same PC still fires alongside SelectSlot(128) without duplicating SelectSlot.
+        r.assign(Control::Pc { channel: 0, program: 0 }, Target::TonexTuner, false, Press::Any);
+        assert_eq!(
+            r.handle_tonex(Message::Pc { channel: 0, program: 0 }, false),
+            vec![TonexAction::SelectSlot(128), TonexAction::ToggleTuner]
+        );
+
+        // Per-preset override shadowing PC 0 to a non-preset action prevents bank jump (matches fw/main.c).
+        r.assign_in(Control::Pc { channel: 0, program: 0 }, Target::TonexBypass, false, Press::Any, Some(4));
+        r.set_active_slot(Some(4));
+        assert_eq!(
+            r.handle_tonex(Message::Pc { channel: 0, program: 0 }, false),
+            vec![TonexAction::ToggleBypass]
+        );
+
+        // Resetting CC 32 = 0 on ch 1 returns to Bank 0 (slots 0..127).
+        r.set_active_slot(Some(0));
+        assert_eq!(r.handle_tonex(Message::Cc { channel: 0, cc: 32, value: 0 }, false), vec![]);
+        assert_eq!(
+            r.handle_tonex(Message::Pc { channel: 0, program: 0 }, false),
+            vec![TonexAction::SelectSlot(0), TonexAction::ToggleTuner]
+        );
+
+        // Learning CC 32 does not latch midi_bank_lsb.
+        r.learn(Target::TonexBypass);
+        assert_eq!(r.handle_tonex(Message::Cc { channel: 0, cc: 32, value: 1 }, true), vec![]);
+        assert_eq!(
+            r.handle_tonex(Message::Pc { channel: 0, program: 0 }, false),
+            vec![TonexAction::SelectSlot(0), TonexAction::ToggleTuner]
+        );
     }
 }

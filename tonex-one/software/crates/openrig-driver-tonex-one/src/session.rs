@@ -732,18 +732,25 @@ impl TonexSession {
                 })
                 .collect()
         };
-        let quick_setups = vec![
+        let mut quick_setups = vec![
             OnDeviceMidiQuickSetup {
                 id: "pc_0_15".into(),
                 label: "Map presets to Program Change 0-15".into(),
                 detail: QuickSetup::PresetsOnProgramChange.detail().join("\n"),
             },
-            OnDeviceMidiQuickSetup {
-                id: "classic_cc".into(),
-                label: "Restore classic CC chart (CC 14-36)".into(),
-                detail: QuickSetup::ClassicCcChart.detail().join("\n"),
-            },
         ];
+        if cap.max_entries >= 128 {
+            quick_setups.push(OnDeviceMidiQuickSetup {
+                id: "pc_0_127".into(),
+                label: QuickSetup::PresetsOnProgramChange128.label().into(),
+                detail: QuickSetup::PresetsOnProgramChange128.detail().join("\n"),
+            });
+        }
+        quick_setups.push(OnDeviceMidiQuickSetup {
+            id: "classic_cc".into(),
+            label: "Restore classic CC chart (CC 14-36)".into(),
+            detail: QuickSetup::ClassicCcChart.detail().join("\n"),
+        });
         Some(OnDeviceMidiState {
             used: rows.len(),
             max: cap.max_entries as usize,
@@ -3690,6 +3697,7 @@ impl Session for TonexSession {
             DeviceCommand::OnDeviceMidiQuickSetup { id, channel } => {
                 let setup = match id.as_str() {
                     "pc_0_15" => Some(QuickSetup::PresetsOnProgramChange),
+                    "pc_0_127" => Some(QuickSetup::PresetsOnProgramChange128),
                     "classic_cc" => Some(QuickSetup::ClassicCcChart),
                     _ => None,
                 };
@@ -3698,7 +3706,12 @@ impl Session for TonexSession {
                     self.pedal_midi_hw_rows = None;
                     let mut added = 0usize;
                     for (ctrl, target) in s.mappings(ch) {
-                        if !self.pedal_midi_map.mappings.iter().any(|m| m.target == target) {
+                        if !self
+                            .pedal_midi_map
+                            .mappings
+                            .iter()
+                            .any(|m| m.target == target && m.preset_slot.is_none())
+                        {
                             self.pedal_midi_map.assign(ctrl, target);
                             added += 1;
                         }

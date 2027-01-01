@@ -843,8 +843,9 @@ pub fn panel(
     };
     let by_value: Vec<Option<bool>> = mine.iter().map(|m| m.target.is_switch().then_some(m.by_value)).collect();
     let mut by_value_edit = by_value.clone();
+    let visible_quick = QuickSetup::for_slot_count(if pedal { total_slots } else { 150 });
     let mut quick = QuickMaps {
-        items: QuickSetup::ALL
+        items: visible_quick
             .iter()
             .map(|s| QuickMap { label: s.label().into(), detail: s.detail(), note: s.note().into() })
             .collect(),
@@ -869,7 +870,9 @@ pub fn panel(
     }
     let picked = shown_panel.picked;
     if let Some((i, channel)) = quick.picked {
-        out.push(Intent::MidiQuickSetup { setup: QuickSetup::ALL[i], channel: channel.unwrap_or(ANY_CHANNEL) });
+        if let Some(&setup) = visible_quick.get(i) {
+            out.push(Intent::MidiQuickSetup { setup, channel: channel.unwrap_or(ANY_CHANNEL) });
+        }
     }
     for ((m, before), after) in mine.iter().zip(&row_scope_edit).zip(&extra.row_scope_edit) {
         if let (Some(b), Some(a)) = (before, after) {
