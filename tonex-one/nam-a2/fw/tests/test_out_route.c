@@ -1,5 +1,7 @@
-/* Output modes (out_route.h): Global / Per preset per output, old presets, legacy PARAM_ROUTE. */
+/* Output modes (out_route.h): Global / Per preset per output, old presets, legacy PARAM_ROUTE,
+ * and Balanced Mono output stage (v1.4.43, #202). */
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include "../out_route.h"
 
@@ -73,11 +75,130 @@ static void legacy_route_param_and_wire(void) {
     out_mode_wet(OUT_DRY, &wl, &wr);       assert(wl == 0.0f && wr == 0.0f);
 }
 
+static void balanced_mono_output_stage(void) {
+    float bal_g = 0.0f;
+
+    /* 1. Stereo steady-state: bit-exact pass-through, bal_g stays 0. */
+    float l[48], r[48];
+    for (int i = 0; i < 48; i++) {
+        l[i] = 0.6f;
+        r[i] = -0.2f;
+    }
+    out_bal_mono_apply(l, r, 48, 0u, &bal_g);
+    assert(bal_g == 0.0f);
+    for (int i = 0; i < 48; i++) {
+        assert(l[i] == 0.6f && r[i] == -0.2f);
+    }
+
+    /* 2. Ramp 0 -> 1 over 240 samples (5.0 ms @ 48 kHz) in both 48-sample and 12-sample blocks:
+     *    stays strictly bounded in [-1, 1], monotonic, no step jump > 2/240. */
+    float prev_l = 0.8f, prev_r = -0.4f;
+    for (int blk = 0; blk < 20; blk++) {
+        float bl[12], br[12];
+        for (int i = 0; i < 12; i++) {
+            bl[i] = 0.8f;
+            br[i] = -0.4f;
+        }
+        out_bal_mono_apply(bl, br, 12, 1u, &bal_g);
+        for (int i = 0; i < 12; i++) {
+            assert(fabsf(bl[i]) <= 1.0f && fabsf(br[i]) <= 1.0f);
+            assert(fabsf(bl[i] - prev_l) <= 0.01f);
+            assert(fabsf(br[i] - prev_r) <= 0.01f);
+            prev_l = bl[i];
+            prev_r = br[i];
+        }
+    }
+    assert(bal_g == 1.0f);
+    /* End of ramp: m = 0.5 * (0.8 - 0.4) = 0.2 -> L = +0.2, R = -0.2 */
+    assert(fabsf(prev_l - 0.2f) < 1e-6f && fabsf(prev_r + 0.2f) < 1e-6f);
+
+    /* 3. Balanced mono steady-state: exact differential output L = +m, R = -m, L+R = 0, L-R = l+r. */
+    for (int i = 0; i < 48; i++) {
+        l[i] = 0.7f * sinf(0.13f * (float)i);
+        r[i] = 0.5f * cosf(0.21f * (float)i);
+    }
+    float sum_ref[48];
+    for (int i = 0; i < 48; i++) sum_ref[i] = l[i] + r[i];
+    out_bal_mono_apply(l, r, 48, 1u, &bal_g);
+    assert(bal_g == 1.0f);
+    for (int i = 0; i < 48; i++) {
+        assert(fabsf(l[i] + r[i]) < 1e-6f);
+        assert(fabsf((l[i] - r[i]) - sum_ref[i]) < 1e-5f);
+        assert(fabsf(l[i]) <= 1.0f && fabsf(r[i]) <= 1.0f);
+    }
+
+    /* 4. Silence (OUT_OFF / tuner mute) stays exact zero. */
+    for (int i = 0; i < 48; i++) {
+        l[i] = 0.0f;
+        r[i] = 0.0f;
+    }
+    out_bal_mono_apply(l, r, 48, 1u, &bal_g);
+    for (int i = 0; i < 48; i++) {
+        assert(l[i] == 0.0f && r[i] == 0.0f);
+    }
+
+    /* 5. Mid-ramp reversal (1.0 -> ~0.8 -> back to 1.0), then full ramp back to 0 (stereo),
+     *    then 48-sample up-ramp with mid-ramp reversal back to 0. */
+    for (int i = 0; i < 48; i++) {
+        l[i] = 0.9f;
+        r[i] = 0.3f;
+    }
+    out_bal_mono_apply(l, r, 48, 0u, &bal_g); /* 48 samples down: bal_g ~ 0.8 */
+    assert(bal_g > 0.75f && bal_g < 0.85f);
+    float rev_prev_l = l[47], rev_prev_r = r[47];
+    for (int i = 0; i < 48; i++) {
+        l[i] = 0.9f;
+        r[i] = 0.3f;
+    }
+    out_bal_mono_apply(l, r, 48, 1u, &bal_g); /* reverse back up to 1.0 without step jump */
+    assert(fabsf(l[0] - rev_prev_l) <= 0.01f && fabsf(r[0] - rev_prev_r) <= 0.01f);
+    assert(bal_g == 1.0f);
+
+    /* Ramp all the way down to 0.0 over 5 x 48 = 240 samples. */
+    for (int blk = 0; blk < 5; blk++) {
+        for (int i = 0; i < 48; i++) {
+            l[i] = 0.9f;
+            r[i] = 0.3f;
+        }
+        out_bal_mono_apply(l, r, 48, 0u, &bal_g);
+    }
+    assert(bal_g == 0.0f);
+    assert(l[47] == 0.9f && r[47] == 0.3f);
+
+    /* 48-sample up-ramp (0 -> ~0.2 -> reverse back to 0, then full 5 x 48 up-ramp to 1.0). */
+    for (int i = 0; i < 48; i++) {
+        l[i] = 0.5f;
+        r[i] = -0.1f;
+    }
+    out_bal_mono_apply(l, r, 48, 1u, &bal_g);
+    assert(bal_g > 0.15f && bal_g < 0.25f);
+    rev_prev_l = l[47];
+    rev_prev_r = r[47];
+    for (int i = 0; i < 48; i++) {
+        l[i] = 0.5f;
+        r[i] = -0.1f;
+    }
+    out_bal_mono_apply(l, r, 48, 0u, &bal_g);
+    assert(fabsf(l[0] - rev_prev_l) <= 0.01f && fabsf(r[0] - rev_prev_r) <= 0.01f);
+    assert(bal_g == 0.0f);
+
+    for (int blk = 0; blk < 5; blk++) {
+        for (int i = 0; i < 48; i++) {
+            l[i] = 0.5f;
+            r[i] = -0.1f;
+        }
+        out_bal_mono_apply(l, r, 48, 1u, &bal_g);
+    }
+    assert(bal_g == 1.0f);
+    assert(fabsf(l[47] - 0.2f) < 1e-6f && fabsf(r[47] + 0.2f) < 1e-6f);
+}
+
 int main(void) {
     old_presets_sound_as_before();
     the_three_preset_example();
     per_preset_starts_from_what_plays_and_usb_can_be_off();
     legacy_route_param_and_wire();
+    balanced_mono_output_stage();
     printf("test_out_route: OK\n");
     return 0;
 }

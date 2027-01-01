@@ -107,7 +107,8 @@ static void the_app_messages_carry_the_old_numbers(void) {
     CHECK(PARAM_TUNER == 30 && PARAM_FREEZE == 33 && PARAM_PB_FOCUS == 35 && PARAM_KILL_DRY == 36, "setting ids");
     CHECK(PARAM_OUT_USB == 37 && PARAM_OUT_HP == 38 && PARAM_HP_MIX == 41, "output mode ids (v1.3.51)");
     CHECK(PARAM_OUT_PHASE == 47, "output phase invert id (v1.4.37)");
-    CHECK(PARAM_LAST - PARAM_FIRST + 1 == 34, "34 parameters, 14..47");
+    CHECK(PARAM_OUT_BAL_MONO == 48, "output balanced mono id (v1.4.43)");
+    CHECK(PARAM_LAST - PARAM_FIRST + 1 == 35, "35 parameters, 14..48");
 
     uint8_t p[PARAM_REPORT_LEN];
     param_report_sysex(p, PARAM_BYPASS, 127u);

@@ -1130,6 +1130,11 @@ impl PedalFw {
         self.0.is_none_or(|v| v >= crate::tonex_out::OUT_PHASE_FW)
     }
 
+    /// Has global TRS Balanced Mono output ([`crate::tonex_out::OUT_BAL_MONO_FW`]).
+    pub fn out_bal_mono(self) -> bool {
+        self.0.is_none_or(|v| v >= crate::tonex_out::OUT_BAL_MONO_FW)
+    }
+
     /// Has per-preset gapless Scenes / Snapshots ([`crate::tonex_scenes::SCENES_FW`]).
     pub fn scenes(self) -> bool {
         self.0.is_none_or(|v| v >= crate::tonex_scenes::SCENES_FW)
@@ -11801,5 +11806,7 @@ mod master_volume_tests {
         assert!(PedalFw(Some((1, 4, 37))).ac200_ir());
         assert!(!PedalFw(Some((1, 4, 36))).out_phase());
         assert!(!PedalFw(Some((1, 4, 36))).ac200_ir());
+        assert!(PedalFw(Some((1, 4, 43))).out_bal_mono());
+        assert!(!PedalFw(Some((1, 4, 42))).out_bal_mono());
     }
 }

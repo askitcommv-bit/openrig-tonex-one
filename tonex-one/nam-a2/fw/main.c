@@ -1804,7 +1804,8 @@ static uint8_t persist_ext_flags(const dsp_state_t *st) {
     return (uint8_t)((st->stomp_hold_action & 1u) |
                      ((st->pedal_lock & 3u) << 1) |
                      ((st->knob_pickup ? 1u : 0u) << 3) |
-                     ((st->input_pad ? 1u : 0u) << 4));
+                     ((st->input_pad ? 1u : 0u) << 4) |
+                     ((st->out_bal_mono ? 1u : 0u) << 5));
 }
 
 COLD_TEXT static void persist_ext_fill(openrig_persist_ext_t *x, uint8_t mc) {
@@ -2020,6 +2021,7 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
         st->pedal_lock = (uint8_t)(((ext->reserved[0] >> 1) & 3u) != 0u); /* v1.3.70-73 level 2: locked */
         st->knob_pickup = (uint8_t)((ext->reserved[0] >> 3) & 1u);
         st->input_pad   = (uint8_t)((ext->reserved[0] >> 4) & 1u);
+        st->out_bal_mono = (uint8_t)((ext->reserved[0] >> 5) & 1u);
         st->stomp_lock_mask   = (uint16_t)(ext->reserved[1] | ((uint16_t)ext->reserved[2] << 8));
     }
 
@@ -2628,6 +2630,7 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
     h.features    = (uint16_t)(PROTO_FEAT_TUNER | PROTO_FEAT_METERS | PROTO_FEAT_NAMES | PROTO_FEAT_BLOCKS |
                                PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT |
                                PROTO_FEAT_OUT_PHASE_INV | PROTO_FEAT_PEDAL_FS | PROTO_FEAT_SCENES |
+                               PROTO_FEAT_OUT_BAL_MONO |
                                (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
     h.installed   = g_booted_from_flash;
     uint8_t msg[PROTO_HELLO_REPLY_LEN];
@@ -2749,6 +2752,7 @@ COLD_TEXT static void proto_send_params(void) {
     PV(PARAM_KNOB_PICKUP)      = ONOFF(st->knob_pickup);
     PV(PARAM_INPUT_PAD)        = ONOFF(st->input_pad);
     PV(PARAM_OUT_PHASE)        = ONOFF((st->preset_flags & PRESET_V2_FLAG_PHASE_INV) != 0u);
+    PV(PARAM_OUT_BAL_MONO)     = ONOFF(st->out_bal_mono);
 #undef PV
 #undef ONOFF
     uint8_t msg[PROTO_PARAMS_LEN + 1u];
@@ -5679,6 +5683,14 @@ COLD_TEXT static void apply_param(uint8_t param, uint8_t val) {
         if (next != flags) {
             dsp_set_preset_flags(-1, next);
             pedal_ui_flash_led(LED_ALT, 8u);
+        }
+        break;
+    }
+    case PARAM_OUT_BAL_MONO: {
+        uint8_t bm = (val >= 64u) ? 1u : 0u;
+        if (bm != st->out_bal_mono) {
+            st->out_bal_mono = bm;
+            persist_ext_flags_request_save();
         }
         break;
     }

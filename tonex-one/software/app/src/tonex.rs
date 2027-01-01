@@ -2794,6 +2794,8 @@ pub struct TonexManager {
     pub out_usb_g: OutMode,
     pub out_hp_g: OutMode,
     pub hp_mix_usb: bool,
+    /// Global TRS balanced mono output (firmware v1.4.43+, #202): Tip = +S, Ring = -S.
+    pub out_bal_mono: bool,
     /// Global Output Limiter (firmware v1.3.60+, #46): protects all 16 presets globally.
     pub out_lim_en: bool,
     /// 0..=127 -> -12.7..=0.0 dBFS in 0.1 dB steps (default 117 = -1.0 dBFS).
@@ -3277,6 +3279,7 @@ impl TonexManager {
             out_usb_g: OutMode::StereoAmp,
             out_hp_g: OutMode::StereoAmp,
             hp_mix_usb: true,
+            out_bal_mono: false,
             out_lim_en: false,
             out_lim_ceil_cc: tonex_out::DEFAULT_OUT_LIM_CEIL_CC,
             out_lim_gr_db: 0.0,
@@ -6911,6 +6914,7 @@ impl TonexManager {
         self.env_trig_meter_cc = 0;
         self.knob_pickup = false;
         self.input_pad = false;
+        self.out_bal_mono = false;
         self.ac200_slots = Default::default();
         self.waits_for_fw = None;
         self.presets_page_discovery.reset();
@@ -8228,6 +8232,7 @@ impl TonexManager {
                 self.v16_extras.set_out_phase_inv(p >= 64);
             }
         }
+        self.out_bal_mono = get(tonex_out::PARAM_OUT_BAL_MONO).is_some_and(|bm| bm >= 64);
     }
 
     /// What an output plays for the live preset.
@@ -8291,6 +8296,7 @@ impl TonexManager {
             }
             tonex_out::PARAM_OUT_LIM_CEIL => self.out_lim_ceil_cc = value.min(127),
             tonex_out::PARAM_OUT_PHASE => self.v16_extras.set_out_phase_inv(value >= 64),
+            tonex_out::PARAM_OUT_BAL_MONO => self.out_bal_mono = value >= 64,
             CC_COLOR => self.color_idx = value & 7,
             CC_VOL_FOLLOW => self.vol_follow_knob = value >= 64,
             CC_HP_BOOST => self.hp_boost_cc = value.min(127),
@@ -10136,6 +10142,7 @@ impl TonexManager {
             TonexIntent::SetCc { cc, value } => {
                 if (cc == tonex::CC_KNOB_PICKUP && !self.has_knob_pickup())
                     || (cc == tonex::CC_INPUT_PAD && !self.has_input_pad())
+                    || (cc == tonex_out::PARAM_OUT_BAL_MONO && !self.pedal_fw().out_bal_mono())
                 {
                     return;
                 }
@@ -20284,5 +20291,47 @@ mod undo_tests {
         mgr.live_cab1_ac200_slot = None;
         mgr.apply(TonexIntent::RevertSlot(slot));
         assert_eq!(mgr.live_cab1_ac200_slot, Some(4));
+    }
+
+    #[test]
+    fn balanced_mono_global_setting_syncs_without_dirtying_preset() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.fw_ver = Some((1, 4, 43));
+        mgr.baseline = Some(mgr.live_snapshot());
+        assert!(!mgr.out_bal_mono);
+        assert!(mgr.pedal_fw().out_bal_mono());
+
+        // Toggling Balanced Mono updates live state without marking the active preset dirty.
+        mgr.apply(TonexIntent::SetCc { cc: tonex_out::PARAM_OUT_BAL_MONO, value: 127 });
+        assert!(mgr.out_bal_mono);
+        assert!(!mgr.has_unsaved_changes(), "Balanced Mono is global and must not dirty the active preset");
+
+        // Pedal PARAMS (0x77) report covering 14..=48 (35 values) syncs out_bal_mono cleanly.
+        let mut vals = vec![0u8; 35];
+        vals[(tonex_out::PARAM_HP_MIX - 14) as usize] = 127;
+        vals[(tonex_out::PARAM_OUT_BAL_MONO - 14) as usize] = 0;
+        mgr.apply_params_report(14, &vals, 0);
+        assert!(!mgr.out_bal_mono);
+
+        vals[(tonex_out::PARAM_OUT_BAL_MONO - 14) as usize] = 127;
+        mgr.apply_params_report(14, &vals, 0);
+        assert!(mgr.out_bal_mono);
+
+        // Older firmware (< v1.4.43) reports out_bal_mono() == false, ignores SetCc,
+        // clears stale out_bal_mono on 34-param PARAMS readback, and resets on disconnect.
+        mgr.fw_ver = Some((1, 4, 42));
+        assert!(!mgr.pedal_fw().out_bal_mono());
+        let mut old_vals = vec![0u8; 34];
+        old_vals[(tonex_out::PARAM_HP_MIX - 14) as usize] = 127;
+        mgr.apply_params_report(14, &old_vals, 0);
+        assert!(!mgr.out_bal_mono, "34-param older-FW PARAMS must clear stale out_bal_mono");
+        mgr.apply(TonexIntent::SetCc { cc: tonex_out::PARAM_OUT_BAL_MONO, value: 127 });
+        assert!(!mgr.out_bal_mono, "SetCc must ignore PARAM_OUT_BAL_MONO on older FW");
+
+        mgr.fw_ver = Some((1, 4, 43));
+        mgr.apply(TonexIntent::SetCc { cc: tonex_out::PARAM_OUT_BAL_MONO, value: 127 });
+        assert!(mgr.out_bal_mono);
+        mgr.clear_fw_status();
+        assert!(!mgr.out_bal_mono, "clear_fw_status must reset out_bal_mono on disconnect");
     }
 }

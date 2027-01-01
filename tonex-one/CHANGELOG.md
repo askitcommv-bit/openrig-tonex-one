@@ -2,6 +2,27 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.4-rc.5] - 2027-01-01
+
+Test build with bundled firmware **v1.4.43** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added
+- **Global Balanced Mono output (`TRS to XLR`, `#202`, firmware `v1.4.43`):**
+  - Added a clickless (5 ms crossfade) differential balanced mono output mode on the physical 1/4" TRS jack (`Tip = +S, Ring = -S`, where `S = 0.5 * (L + R)`), letting you run a direct TRS-to-XLR cable straight into a mixer or PA without a DI box.
+  - Applied strictly to the physical analog output stage (after USB computer playback mixing and before mute hold), so USB recording to your DAW stays true stereo and any USB backing tracks mixed into the 1/4" jack do not phase-cancel at a balanced XLR input.
+  - Persisted globally on the pedal (zero flash layout migration, advertised via `PROTO_FEAT_OUT_BAL_MONO` / `PARAM_OUT_BAL_MONO = 48`) and toggled from the **Output** card under **Headphones / line out** (`Balanced mono (TRS to XLR)`) with an inline `+48V phantom power OFF` safety reminder and a `Bal` indicator on the OUTPUT signal-flow tile.
+
+## [v1.6.4-rc.4] - 2026-12-31
+
+Test build with bundled firmware **v1.4.42** (unchanged from `v1.6.4-rc.1`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added & Improved
+- **Sidebar Previous / Next Preset buttons (`<` `>`) & standalone pedal MIDI stepping (`#200`):**
+  - Added compact square `<` and `>` preset-stepping buttons directly to the left of `Filter slots...` in the main preset sidebar (matching the Bank row buttons, available on both 16-slot and 150-slot setlists, with `Filter slots...` and its `×` clear button sized cleanly across desktop and touch widths).
+  - Right-click either `<` or `>` to map **Previous preset** / **Next preset** to any keyboard shortcut or MIDI control (CC, Note, Program Change, or MMC, including Tap/Hold).
+  - Wired **Previous preset** (`MM_ACT_PREV_SLOT = 10`) and **Next preset** (`MM_ACT_NEXT_SLOT = 9`) into the pedal's 64-entry standalone MIDI map so external MIDI foot controllers step presets directly on the pedal with no computer or phone connected (no firmware reflash required).
+  - Aligned in-app stepping (`step_all_presets`, sidebar `<` / `>`, Stage View Prev/Next action tiles) with the pedal firmware's full-setlist stepping, respected non-pedal browsed setlists while connected, and auto-followed the active 15-slot sidebar bank page on successful slot changes.
+
 ## [v1.6.4-rc.3] - 2026-12-31
 
 Test build with bundled firmware **v1.4.42** (unchanged from `v1.6.4-rc.1`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).

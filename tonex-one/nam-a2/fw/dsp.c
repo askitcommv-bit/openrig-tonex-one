@@ -569,6 +569,8 @@ static uint16_t g_out_lim_hold    = 0u;
 static float    g_meter_lim_min_g = 1.0f;
 /* Per-preset OUTPUT block 180 deg phase invert crossfade state (v1.4.37: +1.0 <-> -1.0 over 5 ms). */
 static float    g_out_phase_g     = 1.0f;
+/* Global TRS balanced mono crossfade state (v1.4.43, #202: 0.0 stereo <-> 1.0 balanced mono over 5 ms). */
+static float    g_out_bal_g       = 0.0f;
 
 /* DSP -> USB Audio IN: 24-bit samples (right-justified in int32), 256 stereo frames (5.3 ms; UAC1
  * keeps at most 192, UAC2 about 1 ms). Single producer (the DSP) and single consumer (the UAC1
@@ -5087,11 +5089,13 @@ void dsp_init(void) {
     g_dsp.hp_mix_usb         = 1u;
     g_dsp.out_lim_en         = 0u;
     g_dsp.out_lim_ceil_cc    = 117u; /* -1.0 dBFS */
+    g_dsp.out_bal_mono       = 0u;
     g_out_lim_ceil           = 0.89125f;
     g_out_lim_g              = 1.0f;
     g_out_lim_hold           = 0u;
     g_meter_lim_min_g        = 1.0f;
     g_out_phase_g            = 1.0f;
+    g_out_bal_g              = 0.0f;
     g_dsp.trails_en          = 1u; /* Default ON: true Delay & Reverb spillover + gapless switching! */
     g_dsp.tuner_hold_en      = 1u; /* Default ON: hold Stomp 3.0s runs stomp_hold_action */
     g_dsp.tuner_mute         = 1u; /* Default ON: silent tuning (CC 32 = 0 to hear guitar while tuning) */
@@ -6486,6 +6490,8 @@ void dsp_process_hw_block(const float hw_l[DSP_MAX_BLOCK_SIZE], const float hw_r
             out_r[i] = limit_clean(out_r[i] + usb_r_blk[i]);
         }
     }
+    /* Balanced mono output (v1.4.43, #202): differential L=+S, R=-S on physical 1/4" TRS jack only. */
+    out_bal_mono_apply(out_l, out_r, DSP_BLOCK_SIZE, g_dsp.out_bal_mono, &g_out_bal_g);
     if (!hold_unity) {
         for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
             out_l[i] *= hold_env[i];

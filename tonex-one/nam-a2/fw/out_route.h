@@ -113,4 +113,38 @@ OR_FN void out_mode_wet(uint8_t mode, float *wl, float *wr) {
     *wr = (mode == OUT_AMP) ? 1.0f : 0.0f;
 }
 
+/* Balanced mono output for direct TRS-to-XLR feeds (v1.4.43, GitHub #202):
+ * Smoothly crossfades between normal stereo (b = 0: L = l, R = r) and differential balanced mono
+ * (b = 1: m = 0.5*(l + r), L = +m, R = -m) over 5.0 ms (240 samples @ 48 kHz). Applied ONLY to the
+ * physical analog DAC output (after hp_mix_usb, before hold_env) so USB recording stays stereo and
+ * any USB backing tracks mixed into the 1/4" out do not phase-cancel at a balanced XLR input. */
+OR_FN void out_bal_mono_apply(float *l, float *r, int n, uint8_t enable, float *bal_g) {
+    const float tgt = enable ? 1.0f : 0.0f;
+    float b = *bal_g;
+    if (b == 0.0f && tgt == 0.0f) return;
+    if (b == 1.0f && tgt == 1.0f) {
+        for (int i = 0; i < n; i++) {
+            float m = 0.5f * (l[i] + r[i]);
+            l[i] = m;
+            r[i] = -m;
+        }
+        return;
+    }
+    const float step = 1.0f / 240.0f; /* 5.0 ms @ 48 kHz */
+    for (int i = 0; i < n; i++) {
+        if (b < tgt) {
+            b += step;
+            if (b >= tgt - 1e-5f) b = tgt;
+        } else if (b > tgt) {
+            b -= step;
+            if (b <= tgt + 1e-5f) b = tgt;
+        }
+        float li = l[i], ri = r[i];
+        float m = 0.5f * (li + ri);
+        l[i] = li + b * (m - li);
+        r[i] = ri + b * (-m - ri);
+    }
+    *bal_g = b;
+}
+
 #endif

@@ -3302,15 +3302,24 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
         active: in_active,
         hover: "Click to adjust Guitar Input Trim, Test Riff, or record your own Dry DI Riff Loop".into(),
     };
+    let bal_active = tonex.out_bal_mono && tonex.pedal_fw().out_bal_mono();
     let output = IoTile {
         tag: "OUTPUT".into(),
-        title: format!("Out · {}", out_short(tonex.out_mode(Output::Headphones))),
+        title: if bal_active {
+            format!("Bal · {}", out_short(tonex.out_mode(Output::Headphones)))
+        } else {
+            format!("Out · {}", out_short(tonex.out_mode(Output::Headphones)))
+        },
         badge: pod_midi::tonex::master_volume_label(tonex.volume),
         color: Color32::from_rgb(75, 215, 130),
         fill: Color32::from_rgb(24, 34, 30),
         peak: out_peak,
         active: out_active,
-        hover: "Click to adjust Master Output Volume, Stereo Wet / L=Wet R=Dry routing, and Headphone Boost".into(),
+        hover: if bal_active {
+            "Balanced mono ON (Tip = +S, Ring = -S; keep +48V phantom power OFF). Click to adjust output settings".into()
+        } else {
+            "Click to adjust Master Output Volume, Stereo Wet / L=Wet R=Dry routing, Balanced Mono, and Headphone Boost".into()
+        },
     };
 
     let layout = if tonex.split.enabled {
@@ -5936,6 +5945,56 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
                         out.push(Intent::Tonex(TonexIntent::SetCc { cc: tonex_out::PARAM_HP_MIX, value: if mix { 127 } else { 0 } }));
                     }
                 });
+                let bal_supported = tonex.pedal_fw().out_bal_mono();
+                let bal_active = tonex.out_bal_mono && bal_supported;
+                let mut bal = bal_active;
+                let bal_tip = if tonex.is_tonex_pedal() {
+                    "Sums output to mono with inverted Right (Tip = +S, Ring = -S) for a direct TRS-to-XLR feed from the stereo Headphones jack. Note: TONEX Pedal's rear Main Out L/R already have dedicated balanced 1/4\" jacks, and this also sums Main Out L/R to mono with Main Out R inverted. USB recording stays stereo. Keep +48V phantom power OFF on your mixer. A global pedal setting"
+                } else {
+                    "Sums the 1/4\" output to mono with inverted Right (Tip = +S, Ring = -S) for a direct TRS-to-XLR feed into a mixer or PA without a DI box. USB recording stays stereo. Keep +48V phantom power OFF on your mixer. A global pedal setting"
+                };
+                ui.add_enabled_ui(bal_supported, |ui| {
+                    openrig_core::widgets::form_row(ui, label_w, "", |ui| {
+                        if ui
+                            .checkbox(&mut bal, "Balanced mono (TRS to XLR)")
+                            .on_hover_text(bal_tip)
+                            .changed()
+                        {
+                            out.push(Intent::Tonex(TonexIntent::SetCc {
+                                cc: tonex_out::PARAM_OUT_BAL_MONO,
+                                value: if bal { 127 } else { 0 },
+                            }));
+                        }
+                    });
+                });
+                if !bal_supported && supported {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Needs pedal firmware v1.4.43 for Balanced mono (TRS to XLR).")
+                                .size(11.0)
+                                .color(theme::WARN),
+                        )
+                        .wrap(),
+                    );
+                } else if bal_active {
+                    let mut note = if tonex.is_tonex_pedal() {
+                        String::from(
+                            "Balanced mono ON: Headphones TRS Tip = +S, Ring = -S (also sums Main Out L/R to mono with Main Out R inverted; USB recording stays stereo). Keep +48V phantom power OFF on your mixer.",
+                        )
+                    } else {
+                        String::from(
+                            "Balanced mono ON: Tip = +S, Ring = -S (USB recording stays stereo). Keep +48V phantom power OFF on your mixer.",
+                        )
+                    };
+                    if cur == OutMode::AmpLeftDryRight {
+                        note.push_str(
+                            " Note: L wet / R dry is currently summed to mono on the 1/4\" jack; switch to Stereo wet (or Stereo dry) to send one signal.",
+                        );
+                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(note).size(10.5).color(theme::WARN)).wrap(),
+                    );
+                }
             }
         }
     });
@@ -11561,6 +11620,106 @@ mod tests {
             pedal_sw2_fs.iter().any(|t| t == "Ext FS 1 (Tip) -> Scene 1")
                 && pedal_sw2_fs.iter().any(|t| t == "Ext FS 2 (Ring) -> Scene 1"),
             "TONEX Pedal in SW2 mode must offer both Ext FS 1 and Ext FS 2, got: {pedal_sw2_fs:?}"
+        );
+    }
+
+    #[test]
+    fn output_card_balanced_mono_renders_warning_and_gates_old_fw() {
+        let collect_texts = |fw: (u8, u8, u8), bal_on: bool, hp_mode: OutMode, width: f32| -> Vec<String> {
+            let ctx = egui::Context::default();
+            let mut tonex = TonexManager::new(ctx.clone());
+            tonex.fw_ver = Some(fw);
+            tonex.out_bal_mono = bal_on;
+            tonex.out_hp_g = hp_mode;
+            let mut intents = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 900.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                openrig_core::layout::set(
+                    ctx,
+                    openrig_core::layout::Layout::classify(egui::vec2(width, 900.0), width < 600.0),
+                );
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_output_modes(ui, &tonex, &mut intents);
+                });
+            });
+            let mut texts = Vec::new();
+            for shape in out.shapes {
+                if let egui::epaint::Shape::Text(ts) = shape.shape {
+                    texts.push(ts.galley.text().to_string());
+                }
+            }
+            texts
+        };
+
+        // FW v1.4.43 with Balanced Mono ON on desktop & compact 360dp phone shows +48V warning.
+        for width in [960.0_f32, 360.0_f32] {
+            let texts = collect_texts((1, 4, 43), true, OutMode::StereoAmp, width);
+            assert!(
+                texts.iter().any(|t| t.contains("Balanced mono (TRS to XLR)")),
+                "width={width}: missing Balanced mono checkbox, got: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("+48V phantom power OFF")),
+                "width={width}: missing +48V phantom power warning, got: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains("L wet / R dry is currently summed")),
+                "width={width}: unexpected L wet / R dry warning in StereoAmp mode"
+            );
+        }
+
+        // AmpLeftDryRight + Balanced Mono ON shows the extra mono-sum note.
+        let wd = collect_texts((1, 4, 43), true, OutMode::AmpLeftDryRight, 960.0);
+        assert!(
+            wd.iter().any(|t| t.contains("L wet / R dry is currently summed")),
+            "expected AmpLeftDryRight mono-sum note, got: {wd:?}"
+        );
+
+        // Older FW v1.4.42 shows the firmware-update hint and hides active warning.
+        let old = collect_texts((1, 4, 42), true, OutMode::StereoAmp, 960.0);
+        assert!(
+            old.iter().any(|t| t.contains("Needs pedal firmware v1.4.43")),
+            "older FW must show v1.4.43 requirement, got: {old:?}"
+        );
+        assert!(
+            !old.iter().any(|t| t.contains("+48V phantom power OFF")),
+            "older FW must not claim Balanced mono is active"
+        );
+
+        // TONEX Pedal (ik129) clarifies Main Out L/R inversion caveat in active warning.
+        let ctx = egui::Context::default();
+        let mut pedal = TonexManager::new(ctx.clone());
+        pedal.fw_ver = Some((1, 4, 43));
+        pedal.board = Some(pod_midi::tonex::Board::ToneXPedal);
+        pedal.out_bal_mono = true;
+        pedal.out_hp_g = OutMode::StereoAmp;
+        let mut intents = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                openrig_core::layout::set(ctx, openrig_core::layout::Layout::classify(egui::vec2(960.0, 900.0), false));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_output_modes(ui, &pedal, &mut intents);
+                });
+            },
+        );
+        let pedal_texts: Vec<String> = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::epaint::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            pedal_texts.iter().any(|t| t.contains("Main Out R inverted")),
+            "TONEX Pedal must clarify Main Out R inversion caveat, got: {pedal_texts:?}"
         );
     }
 }
