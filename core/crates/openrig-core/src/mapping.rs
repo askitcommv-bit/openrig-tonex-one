@@ -1141,7 +1141,7 @@ pub(crate) fn midi_body(
                         .find(|(slot, _)| *slot == f.preset)
                         .map(|(_, s)| s.as_str())
                         .unwrap_or("All presets");
-                    egui::ComboBox::from_id_salt("openrig-midi-preset-filter")
+                    crate::widgets::dynamic_combo_box(ui, "openrig-midi-preset-filter", f.preset_options.len())
                         .selected_text(RichText::new(cur_label).size(11.0))
                         .fit_width(ui, 136.0)
                         .show_ui(ui, |ui| {

@@ -2,6 +2,15 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.4-rc.7] - 2027-01-01
+
+Test build with bundled firmware **v1.4.44** (unchanged from `v1.6.4-rc.6`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Fixed
+- **Setlist & dynamic dropdown menus clipping newly added items (`PR #203` by `@FatherYamal`):**
+  - Added shared `openrig_core::widgets::dynamic_combo_box` so dynamic dropdown menus resize cleanly when items are added or removed (e.g. creating a new setlist via `+` or installing the Starter Pack as its own setlist) instead of clamping to a previously cached shorter height, and safely migrate open popup state without leaking `any_popup_open()` if counts change while open.
+  - Applied across the Setlist picker, Duplicate-to-Slot setlist picker, Stage View setlist & layout pickers, Bank selector, Firmware Auto-Push setlist picker, Controllers MIDI preset filter, and wired MIDI input selector.
+
 ## [v1.6.4-rc.6] - 2027-01-01
 
 Test build with bundled firmware **v1.4.44** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).

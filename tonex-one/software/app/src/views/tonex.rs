@@ -866,7 +866,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.set_max_width(combo_w);
-                                egui::ComboBox::from_id_salt("tonex_setlist_pick")
+                                openrig_core::widgets::dynamic_combo_box(ui, "tonex_setlist_pick", tonex.setlists.len())
                                     .selected_text(&cur_name)
                                     .truncate()
                                     .width(combo_w)
@@ -1102,7 +1102,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                             ui.set_min_width(bank_combo_w);
                                             ui.set_max_width(bank_combo_w);
                                             ui.set_clip_rect(ui.max_rect().expand(1.0).intersect(ui.clip_rect()));
-                                            egui::ComboBox::from_id_salt("tonex_bank_select")
+                                            openrig_core::widgets::dynamic_combo_box(ui, "tonex_bank_select", num_banks)
                                                 .selected_text(&cur_bank_label)
                                                 .truncate()
                                                 .width(bank_combo_w)
@@ -9772,6 +9772,82 @@ mod swap_tests;
 
 #[cfg(test)]
 mod tests {
+    /// The setlist menu opened with `first` setlists, closed, and opened again with `then`: how
+    /// many of its rows are inside its visible part (the app's spacing, where a row more doesn't
+    /// fit into the slack of the old size).
+    fn setlist_rows_shown_after(first: usize, then: usize) -> usize {
+        use eframe::egui::{self, pos2, vec2, Event, PointerButton, Rect};
+        let ctx = egui::Context::default();
+        let mut button = Rect::NOTHING;
+        let mut shown = 0usize;
+        let frame = |n: usize, events: Vec<Event>, button: &mut Rect, shown: &mut usize| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                ctx.style_mut(|s| {
+                    s.spacing.item_spacing = vec2(8.0, 8.0);
+                    s.spacing.button_padding = vec2(10.0, 5.0);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = openrig_core::widgets::dynamic_combo_box(ui, "tonex_setlist_pick", n)
+                        .selected_text("x")
+                        .show_ui(ui, |ui| {
+                            let clip = ui.clip_rect();
+                            (0..n)
+                                .filter(|i| {
+                                    clip.contains_rect(ui.selectable_label(false, format!("Setlist {i}")).rect)
+                                })
+                                .count()
+                        });
+                    *button = r.response.rect;
+                    *shown = r.inner.unwrap_or(0);
+                });
+            });
+        };
+        let click = |at: egui::Pos2| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        frame(first, vec![], &mut button, &mut shown);
+        let at = button.center();
+        frame(first, click(at), &mut button, &mut shown);
+        for _ in 0..3 {
+            frame(first, vec![], &mut button, &mut shown);
+        }
+        assert_eq!(shown, first, "the menu opens with all its rows");
+        frame(first, click(at), &mut button, &mut shown); // closes
+        frame(then, vec![], &mut button, &mut shown);
+        frame(then, click(at), &mut button, &mut shown);
+        for _ in 0..3 {
+            frame(then, vec![], &mut button, &mut shown);
+        }
+        shown
+    }
+
+    /// A setlist added after the menu was first opened (a starter pack, "+") shows in it: the
+    /// menu is not held to the height it had with fewer setlists.
+    #[test]
+    fn the_setlist_menu_shows_a_setlist_added_since_it_was_last_open() {
+        assert_eq!(setlist_rows_shown_after(2, 3), 3);
+        assert_eq!(setlist_rows_shown_after(3, 5), 5);
+        assert_eq!(setlist_rows_shown_after(3, 2), 2);
+    }
     #[test]
     fn add_block_disables_at_max_16_and_remove_block_menu_frees_slot() {
         use super::*;

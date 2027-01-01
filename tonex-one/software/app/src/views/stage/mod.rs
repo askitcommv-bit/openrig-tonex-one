@@ -724,7 +724,7 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
                     .map(|s| s.name.as_str())
                     .or_else(|| tonex.setlists.get(setlist).map(|s| s.name.as_str()))
                     .unwrap_or("Setlist");
-                egui::ComboBox::from_id_salt("stage_setlist_pick")
+                openrig_core::widgets::dynamic_combo_box(ui, "stage_setlist_pick", tonex.setlists.len())
                     .width(max_w.max(96.0))
                     .truncate()
                     .selected_text(RichText::new(cur_name).size(font_sz).strong().color(theme::TEXT))
@@ -782,7 +782,7 @@ pub fn show(ctx: &egui::Context, tonex: &TonexManager, out: &mut Vec<Intent>) {
                 } else {
                     active_layout_name.clone()
                 };
-                egui::ComboBox::from_id_salt("stage_layout_preset_pick")
+                openrig_core::widgets::dynamic_combo_box(ui, "stage_layout_preset_pick", (layouts.len(), edit_mode))
                     .width(max_w.max(96.0))
                     .truncate()
                     .selected_text(

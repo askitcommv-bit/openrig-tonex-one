@@ -826,9 +826,114 @@ pub fn apply_wheel_u8_distinct(
     }
 }
 
+/// A `ComboBox` whose popup height resizes cleanly whenever `dynamic_key` (e.g. row count or
+/// mode flag) changes, without ever orphaning `egui::Memory::popup` if `dynamic_key` changes
+/// while the popup is open (which would otherwise leave `any_popup_open()` stuck `true` and
+/// disable keyboard shortcuts and Modal `Escape`).
+pub fn dynamic_combo_box<B: std::hash::Hash + Copy, K: std::hash::Hash + Copy>(
+    ui: &egui::Ui,
+    base_salt: B,
+    dynamic_key: K,
+) -> egui::ComboBox {
+    let salt = (base_salt, dynamic_key);
+    let cur_popup_id = ui.make_persistent_id(egui::Id::new(salt)).with("popup");
+    let track_id = ui.make_persistent_id(("openrig_dyn_combo_popup", base_salt));
+    if let Some(prev) = ui.ctx().data(|d| d.get_temp::<egui::Id>(track_id)) {
+        if prev != cur_popup_id && ui.memory(|m| m.is_popup_open(prev)) {
+            ui.memory_mut(|m| m.open_popup(cur_popup_id));
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(track_id, cur_popup_id));
+    egui::ComboBox::from_id_salt(salt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `dynamic_combo_box` resizes cleanly when rows are added/removed while closed AND when the
+    /// dynamic key changes while the popup is open (never leaking `any_popup_open()`).
+    #[test]
+    fn dynamic_combo_box_resizes_closed_and_open_without_leaking_popup_state() {
+        use egui::{pos2, vec2, Event, PointerButton, Rect};
+        let ctx = egui::Context::default();
+        let mut button = Rect::NOTHING;
+        let mut shown = 0usize;
+        let run = |n: usize, events: Vec<Event>, button: &mut Rect, shown: &mut usize| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                ctx.style_mut(|s| {
+                    s.spacing.item_spacing = vec2(8.0, 8.0);
+                    s.spacing.button_padding = vec2(10.0, 5.0);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = super::dynamic_combo_box(ui, "dyn_combo_test", n)
+                        .selected_text("x")
+                        .show_ui(ui, |ui| {
+                            let clip = ui.clip_rect();
+                            (0..n)
+                                .filter(|i| {
+                                    clip.contains_rect(ui.selectable_label(false, format!("Row {i}")).rect)
+                                })
+                                .count()
+                        });
+                    *button = r.response.rect;
+                    *shown = r.inner.unwrap_or(0);
+                });
+            });
+        };
+        let click = |at: egui::Pos2| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+
+        // 1. Open with 2 rows -> both visible.
+        run(2, vec![], &mut button, &mut shown);
+        let at = button.center();
+        run(2, click(at), &mut button, &mut shown);
+        for _ in 0..3 {
+            run(2, vec![], &mut button, &mut shown);
+        }
+        assert_eq!(shown, 2);
+        assert!(ctx.memory(|m| m.any_popup_open()));
+
+        // 2. While STILL OPEN, row count grows 2 -> 4: popup migrates, stays open, shows all 4 rows.
+        for _ in 0..4 {
+            run(4, vec![], &mut button, &mut shown);
+        }
+        assert!(ctx.memory(|m| m.any_popup_open()), "popup must stay open across live key change");
+        assert_eq!(shown, 4, "migrated popup must show all 4 rows");
+
+        // 3. Clicking the button closes the migrated popup cleanly with zero leaked popup state.
+        run(4, click(at), &mut button, &mut shown);
+        run(4, vec![], &mut button, &mut shown);
+        assert!(!ctx.memory(|m| m.any_popup_open()), "closing migrated popup must clear Memory::popup");
+
+        // 4. Reopening after growing 4 -> 6 while closed also shows all 6 rows.
+        run(6, vec![], &mut button, &mut shown);
+        run(6, click(at), &mut button, &mut shown);
+        for _ in 0..3 {
+            run(6, vec![], &mut button, &mut shown);
+        }
+        assert_eq!(shown, 6);
+    }
 
     /// A form row's label, checkbox, chip and dropdown share one centre line with the shipped theme.
     /// egui places a dropdown as if it were `interact_size.y` tall: this caught it 3 px low.
