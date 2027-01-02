@@ -9,8 +9,8 @@ use openrig_device::{
     LooperCaps, OnDeviceMidiCaps, PresetCaps, PresetSlots,
 };
 use pod_midi::tonex::{
-    CLEAR_SLOT_FW, LOOP_MODES_FW, MMC_MAP_FW, NUM_SLOTS, SPECTRUM_FW, SYSEX_PARAMS_FW, TYPE_FW,
-    USB_AUDIO_FW,
+    CLEAR_SLOT_FW, LOOP_MODES_FW, MIDI_MAP_V2_FW, MMC_MAP_FW, NUM_SLOTS, PEDAL_MIDI_MAP_MAX,
+    PEDAL_MIDI_MAP_V2_MAX, SPECTRUM_FW, SYSEX_PARAMS_FW, TYPE_FW, USB_AUDIO_FW,
 };
 use pod_midi::tonex_out::OUT_MODES_FW;
 use pod_midi::tonex_tempo::TEMPO_FW;
@@ -87,7 +87,11 @@ pub fn tonex_capabilities(fw: Option<(u8, u8, u8)>, sdp_only: bool) -> Capabilit
             host_keys: true,
             host_midi: true,
             on_device_midi_map: has_on_device_map.then_some(OnDeviceMidiCaps {
-                max_entries: 64,
+                max_entries: if fw_at_least(fw, MIDI_MAP_V2_FW) {
+                    PEDAL_MIDI_MAP_V2_MAX as u16
+                } else {
+                    PEDAL_MIDI_MAP_MAX as u16
+                },
                 tap_hold: true,
                 mmc: fw_at_least(fw, MMC_MAP_FW),
                 multi_action: has_sysex_v2,

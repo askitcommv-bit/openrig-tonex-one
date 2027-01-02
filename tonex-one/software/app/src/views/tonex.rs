@@ -394,8 +394,8 @@ fn mapping_hint(info: &openrig_core::mapping::MappingInfo) -> Option<String> {
     if let Some(k) = &info.key {
         parts.push(k.clone());
     }
-    if let Some(m) = &info.midi {
-        parts.push(m.clone());
+    if let Some(m) = info.effective_midi() {
+        parts.push(m.to_string());
     }
     (!parts.is_empty()).then(|| parts.join(" / "))
 }
@@ -866,7 +866,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.set_max_width(combo_w);
-                                egui::ComboBox::from_id_salt("tonex_setlist_pick")
+                                openrig_core::widgets::dynamic_combo_box(ui, "tonex_setlist_pick", tonex.setlists.len())
                                     .selected_text(&cur_name)
                                     .truncate()
                                     .width(combo_w)
@@ -1102,7 +1102,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                                             ui.set_min_width(bank_combo_w);
                                             ui.set_max_width(bank_combo_w);
                                             ui.set_clip_rect(ui.max_rect().expand(1.0).intersect(ui.clip_rect()));
-                                            egui::ComboBox::from_id_salt("tonex_bank_select")
+                                            openrig_core::widgets::dynamic_combo_box(ui, "tonex_bank_select", num_banks)
                                                 .selected_text(&cur_bank_label)
                                                 .truncate()
                                                 .width(bank_combo_w)
@@ -1208,7 +1208,51 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                         },
                     );
                     ui.add_space(4.0);
-                    rig::preset_filter(ui, &mut tonex.preset_search, "Filter slots...", bank_row_w);
+                }
+                {
+                    let filter_row_w = (panel_w - row_right_pad).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(filter_row_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(filter_row_w);
+                            ui.spacing_mut().item_spacing.x = row_gap;
+                            let saved_pad = ui.spacing().button_padding;
+                            ui.spacing_mut().button_padding = vec2(4.0, 2.0);
+
+                            let prev_p_target = Target::TonexPreviousPreset;
+                            let prev_p_info = midi_menu::info_published(ui.ctx(), &prev_p_target);
+                            let prev_p_tip = match mapping_hint(&prev_p_info) {
+                                Some(k) => format!("Previous preset ({k})"),
+                                None => "Previous preset (right-click to map Key / MIDI)".to_string(),
+                            };
+                            let prev_p_btn = ui
+                                .add_sized(vec2(btn_sq, row_h), egui::Button::new("<"))
+                                .on_hover_text(prev_p_tip);
+                            midi_menu::attach_with_published(&prev_p_btn, prev_p_target, out, |_, _| {});
+                            if prev_p_btn.clicked() {
+                                out.push(Intent::ControlAction(pod_midi::router::TonexAction::StepPreset { forward: false }));
+                            }
+
+                            let next_p_target = Target::TonexNextPreset;
+                            let next_p_info = midi_menu::info_published(ui.ctx(), &next_p_target);
+                            let next_p_tip = match mapping_hint(&next_p_info) {
+                                Some(k) => format!("Next preset ({k})"),
+                                None => "Next preset (right-click to map Key / MIDI)".to_string(),
+                            };
+                            let next_p_btn = ui
+                                .add_sized(vec2(btn_sq, row_h), egui::Button::new(">"))
+                                .on_hover_text(next_p_tip);
+                            midi_menu::attach_with_published(&next_p_btn, next_p_target, out, |_, _| {});
+                            if next_p_btn.clicked() {
+                                out.push(Intent::ControlAction(pod_midi::router::TonexAction::StepPreset { forward: true }));
+                            }
+
+                            ui.spacing_mut().button_padding = saved_pad;
+                            let filter_w = (filter_row_w - 2.0 * btn_sq - 2.0 * row_gap).max(56.0);
+                            rig::preset_filter(ui, &mut tonex.preset_search, "Filter slots...", filter_w);
+                        },
+                    );
                     ui.add_space(4.0);
                 }
                 let query = tonex.preset_search.trim().to_ascii_lowercase();
@@ -1438,7 +1482,7 @@ pub fn library_body(ui: &mut egui::Ui, shell: &mut CoreShell, layout: Layout, to
                             let mut title_right = rect.right() - if touch { 78.0 } else { 8.0 };
                             // Key and MIDI badges, the same shared widget every OpenRig app uses.
                             let map = midi_menu::info(ui.ctx(), &Target::TonexPreset { slot: s_u8 }, midi);
-                            let used = openrig_core::widgets::paint_mapping_badges(painter, pos2(title_right, top_cy), true, map.key.as_deref(), map.midi.as_deref());
+                            let used = openrig_core::widgets::paint_mapping_badges(painter, pos2(title_right, top_cy), true, map.key.as_deref(), map.effective_midi());
                             if used > 0.0 {
                                 title_right = (title_right - used - 3.0).max(title_left);
                             }
@@ -2734,9 +2778,9 @@ pub fn show_workspace(
                             badges.push(k.clone());
                         }
                     }
-                    if let Some(m) = &info.midi {
-                        if !badges.contains(m) {
-                            badges.push(m.clone());
+                    if let Some(m) = info.effective_midi() {
+                        if !badges.iter().any(|b| b == m) {
+                            badges.push(m.to_string());
                         }
                     }
                 }
@@ -3258,15 +3302,24 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
         active: in_active,
         hover: "Click to adjust Guitar Input Trim, Test Riff, or record your own Dry DI Riff Loop".into(),
     };
+    let bal_active = tonex.out_bal_mono && tonex.pedal_fw().out_bal_mono();
     let output = IoTile {
         tag: "OUTPUT".into(),
-        title: format!("Out · {}", out_short(tonex.out_mode(Output::Headphones))),
+        title: if bal_active {
+            format!("Bal · {}", out_short(tonex.out_mode(Output::Headphones)))
+        } else {
+            format!("Out · {}", out_short(tonex.out_mode(Output::Headphones)))
+        },
         badge: pod_midi::tonex::master_volume_label(tonex.volume),
         color: Color32::from_rgb(75, 215, 130),
         fill: Color32::from_rgb(24, 34, 30),
         peak: out_peak,
         active: out_active,
-        hover: "Click to adjust Master Output Volume, Stereo Wet / L=Wet R=Dry routing, and Headphone Boost".into(),
+        hover: if bal_active {
+            "Balanced mono ON (Tip = +S, Ring = -S; keep +48V phantom power OFF). Click to adjust output settings".into()
+        } else {
+            "Click to adjust Master Output Volume, Stereo Wet / L=Wet R=Dry routing, Balanced Mono, and Headphone Boost".into()
+        },
     };
 
     let layout = if tonex.split.enabled {
@@ -5892,6 +5945,56 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
                         out.push(Intent::Tonex(TonexIntent::SetCc { cc: tonex_out::PARAM_HP_MIX, value: if mix { 127 } else { 0 } }));
                     }
                 });
+                let bal_supported = tonex.pedal_fw().out_bal_mono();
+                let bal_active = tonex.out_bal_mono && bal_supported;
+                let mut bal = bal_active;
+                let bal_tip = if tonex.is_tonex_pedal() {
+                    "Sums output to mono with inverted Right (Tip = +S, Ring = -S) for a direct TRS-to-XLR feed from the stereo Headphones jack. Note: TONEX Pedal's rear Main Out L/R already have dedicated balanced 1/4\" jacks, and this also sums Main Out L/R to mono with Main Out R inverted. USB recording stays stereo. Keep +48V phantom power OFF on your mixer. A global pedal setting"
+                } else {
+                    "Sums the 1/4\" output to mono with inverted Right (Tip = +S, Ring = -S) for a direct TRS-to-XLR feed into a mixer or PA without a DI box. USB recording stays stereo. Keep +48V phantom power OFF on your mixer. A global pedal setting"
+                };
+                ui.add_enabled_ui(bal_supported, |ui| {
+                    openrig_core::widgets::form_row(ui, label_w, "", |ui| {
+                        if ui
+                            .checkbox(&mut bal, "Balanced mono (TRS to XLR)")
+                            .on_hover_text(bal_tip)
+                            .changed()
+                        {
+                            out.push(Intent::Tonex(TonexIntent::SetCc {
+                                cc: tonex_out::PARAM_OUT_BAL_MONO,
+                                value: if bal { 127 } else { 0 },
+                            }));
+                        }
+                    });
+                });
+                if !bal_supported && supported {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Needs pedal firmware v1.4.43 for Balanced mono (TRS to XLR).")
+                                .size(11.0)
+                                .color(theme::WARN),
+                        )
+                        .wrap(),
+                    );
+                } else if bal_active {
+                    let mut note = if tonex.is_tonex_pedal() {
+                        String::from(
+                            "Balanced mono ON: Headphones TRS Tip = +S, Ring = -S (also sums Main Out L/R to mono with Main Out R inverted; USB recording stays stereo). Keep +48V phantom power OFF on your mixer.",
+                        )
+                    } else {
+                        String::from(
+                            "Balanced mono ON: Tip = +S, Ring = -S (USB recording stays stereo). Keep +48V phantom power OFF on your mixer.",
+                        )
+                    };
+                    if cur == OutMode::AmpLeftDryRight {
+                        note.push_str(
+                            " Note: L wet / R dry is currently summed to mono on the 1/4\" jack; switch to Stereo wet (or Stereo dry) to send one signal.",
+                        );
+                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(note).size(10.5).color(theme::WARN)).wrap(),
+                    );
+                }
             }
         }
     });
@@ -9669,6 +9772,82 @@ mod swap_tests;
 
 #[cfg(test)]
 mod tests {
+    /// The setlist menu opened with `first` setlists, closed, and opened again with `then`: how
+    /// many of its rows are inside its visible part (the app's spacing, where a row more doesn't
+    /// fit into the slack of the old size).
+    fn setlist_rows_shown_after(first: usize, then: usize) -> usize {
+        use eframe::egui::{self, pos2, vec2, Event, PointerButton, Rect};
+        let ctx = egui::Context::default();
+        let mut button = Rect::NOTHING;
+        let mut shown = 0usize;
+        let frame = |n: usize, events: Vec<Event>, button: &mut Rect, shown: &mut usize| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                ctx.style_mut(|s| {
+                    s.spacing.item_spacing = vec2(8.0, 8.0);
+                    s.spacing.button_padding = vec2(10.0, 5.0);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = openrig_core::widgets::dynamic_combo_box(ui, "tonex_setlist_pick", n)
+                        .selected_text("x")
+                        .show_ui(ui, |ui| {
+                            let clip = ui.clip_rect();
+                            (0..n)
+                                .filter(|i| {
+                                    clip.contains_rect(ui.selectable_label(false, format!("Setlist {i}")).rect)
+                                })
+                                .count()
+                        });
+                    *button = r.response.rect;
+                    *shown = r.inner.unwrap_or(0);
+                });
+            });
+        };
+        let click = |at: egui::Pos2| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        frame(first, vec![], &mut button, &mut shown);
+        let at = button.center();
+        frame(first, click(at), &mut button, &mut shown);
+        for _ in 0..3 {
+            frame(first, vec![], &mut button, &mut shown);
+        }
+        assert_eq!(shown, first, "the menu opens with all its rows");
+        frame(first, click(at), &mut button, &mut shown); // closes
+        frame(then, vec![], &mut button, &mut shown);
+        frame(then, click(at), &mut button, &mut shown);
+        for _ in 0..3 {
+            frame(then, vec![], &mut button, &mut shown);
+        }
+        shown
+    }
+
+    /// A setlist added after the menu was first opened (a starter pack, "+") shows in it: the
+    /// menu is not held to the height it had with fewer setlists.
+    #[test]
+    fn the_setlist_menu_shows_a_setlist_added_since_it_was_last_open() {
+        assert_eq!(setlist_rows_shown_after(2, 3), 3);
+        assert_eq!(setlist_rows_shown_after(3, 5), 5);
+        assert_eq!(setlist_rows_shown_after(3, 2), 2);
+    }
     #[test]
     fn add_block_disables_at_max_16_and_remove_block_menu_frees_slot() {
         use super::*;
@@ -10757,17 +10936,27 @@ mod tests {
 
     #[test]
     fn sidebar_150_slot_heading_and_bank_rows_fit_without_clipping() {
-        for (sidebar_w, bank_names) in [(240.0_f32, vec!["Clean".to_string()]), (176.0_f32, vec![])] {
+        for (sidebar_w, total_slots, bank_names, touch, filter_text) in [
+            (240.0_f32, 150usize, vec!["Clean".to_string()], false, ""),
+            (240.0_f32, 150usize, vec!["Clean".to_string()], false, "Clean"),
+            (176.0_f32, 150usize, vec![], false, ""),
+            (176.0_f32, 150usize, vec![], false, "Clean"),
+            (176.0_f32, 16usize, vec![], false, "Clean"),
+            (280.0_f32, 150usize, vec!["Clean".to_string()], true, "Clean"),
+            (220.0_f32, 16usize, vec![], true, "Clean"),
+        ] {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sidebar_w + 24.0, 720.0));
             let ctx = egui::Context::default();
             openrig_core::theme::apply(&ctx);
-            let lay = openrig_core::layout::Layout::classify(egui::vec2(1280.0, 720.0), false);
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("openrig_layout"), lay));
+            let lay = openrig_core::layout::Layout::classify(egui::vec2(if touch { 400.0 } else { 1280.0 }, 720.0), touch);
+            openrig_core::layout::set(&ctx, lay);
 
             let mut tonex = crate::tonex::TonexManager::new(ctx.clone());
             tonex.fw_ver = Some((1, 4, 1));
-            tonex.setlists[0].slots.resize_with(150, Default::default);
+            tonex.pedal_total_slots = total_slots;
+            tonex.setlists[0].slots.resize_with(total_slots, Default::default);
             tonex.setlists[0].bank_names = bank_names.clone();
+            tonex.preset_search = filter_text.to_string();
             let mut shell = openrig_core::CoreShell::new(openrig_core::AppMeta::generic(
                 env!("CARGO_PKG_VERSION"),
             ));
@@ -10775,12 +10964,16 @@ mod tests {
             let mut out = Vec::new();
             let mut max_text_right = 0.0_f32;
             let mut min_prev_left = f32::INFINITY;
-            let mut saw_150_heading = false;
+            let mut saw_heading = false;
             let mut saw_bank_label = false;
+            let mut prev_count = 0usize;
+            let mut next_count = 0usize;
+            let mut saw_clear = false;
 
             let panel_left = 12.0_f32;
             let panel_right = 12.0 + sidebar_w;
             let expect_lbl = if bank_names.is_empty() { "Bank 01" } else { "01 Clean" };
+            let expect_heading = format!("{total_slots} hardware preset slots");
             for _ in 0..2 {
                 let output = ctx.run(
                     egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -10793,37 +10986,63 @@ mod tests {
                             });
                     },
                 );
-                saw_150_heading = false;
+                saw_heading = false;
                 saw_bank_label = false;
                 max_text_right = 0.0;
                 min_prev_left = f32::INFINITY;
+                prev_count = 0;
+                next_count = 0;
+                saw_clear = false;
+                let mut preset_arrow_y = 0.0_f32;
+                let mut clear_ys: Vec<(f32, f32)> = Vec::new();
                 for shape in &output.shapes {
                     if let egui::Shape::Text(t) = &shape.shape {
                         let s = t.galley.job.text.as_str();
-                        if s.to_ascii_lowercase().contains("150 hardware preset slots") {
-                            saw_150_heading = true;
+                        let rect = t.visual_bounding_rect();
+                        if s.to_ascii_lowercase().contains(&expect_heading) {
+                            saw_heading = true;
                         }
                         if s.contains(expect_lbl) {
                             saw_bank_label = true;
                         }
                         if s == "<" {
-                            min_prev_left = min_prev_left.min(t.visual_bounding_rect().left());
+                            prev_count += 1;
+                            min_prev_left = min_prev_left.min(rect.left());
+                            preset_arrow_y = preset_arrow_y.max(rect.center().y);
+                        }
+                        if s == ">" {
+                            next_count += 1;
+                        }
+                        if s == "×" {
+                            clear_ys.push((rect.center().y, rect.right()));
                         }
                         if s.contains("Main Setlist") || s == "+" || s == "<" || s == ">" || s.contains(expect_lbl) {
-                            max_text_right = max_text_right.max(t.visual_bounding_rect().right());
+                            max_text_right = max_text_right.max(rect.right());
                         }
                     }
                 }
+                for (cy, cr) in clear_ys {
+                    if (cy - preset_arrow_y).abs() <= 12.0 {
+                        saw_clear = true;
+                        max_text_right = max_text_right.max(cr);
+                    }
+                }
             }
-            assert!(saw_150_heading, "sidebar_w={sidebar_w}: missing '150 Hardware Preset Slots' heading");
-            assert!(saw_bank_label, "sidebar_w={sidebar_w}: missing bank label {expect_lbl:?}");
+            let want_arrows = if total_slots > 16 { 2 } else { 1 };
+            assert!(saw_heading, "sidebar_w={sidebar_w} slots={total_slots}: missing heading {expect_heading:?}");
+            if total_slots > 16 {
+                assert!(saw_bank_label, "sidebar_w={sidebar_w}: missing bank label {expect_lbl:?}");
+            }
+            assert_eq!(prev_count, want_arrows, "sidebar_w={sidebar_w} slots={total_slots}: expected {want_arrows} '<' buttons");
+            assert_eq!(next_count, want_arrows, "sidebar_w={sidebar_w} slots={total_slots}: expected {want_arrows} '>' buttons");
+            assert_eq!(saw_clear, !filter_text.is_empty(), "sidebar_w={sidebar_w} filter={filter_text:?}: clear button visibility");
             assert!(
                 min_prev_left >= panel_left - 1.5,
-                "sidebar_w={sidebar_w}: '<' button clipped past left edge: min_prev_left={min_prev_left:.1} < panel_left={panel_left:.1}"
+                "sidebar_w={sidebar_w} touch={touch}: '<' button clipped past left edge: min_prev_left={min_prev_left:.1} < panel_left={panel_left:.1}"
             );
             assert!(
                 max_text_right <= panel_right + 1.0,
-                "sidebar_w={sidebar_w}: sidebar row widget clipped past right edge: max_text_right={max_text_right:.1} > panel_right={panel_right:.1}"
+                "sidebar_w={sidebar_w} touch={touch} filter={filter_text:?}: sidebar row widget clipped past right edge: max_text_right={max_text_right:.1} > panel_right={panel_right:.1}"
             );
         }
     }
@@ -11477,6 +11696,106 @@ mod tests {
             pedal_sw2_fs.iter().any(|t| t == "Ext FS 1 (Tip) -> Scene 1")
                 && pedal_sw2_fs.iter().any(|t| t == "Ext FS 2 (Ring) -> Scene 1"),
             "TONEX Pedal in SW2 mode must offer both Ext FS 1 and Ext FS 2, got: {pedal_sw2_fs:?}"
+        );
+    }
+
+    #[test]
+    fn output_card_balanced_mono_renders_warning_and_gates_old_fw() {
+        let collect_texts = |fw: (u8, u8, u8), bal_on: bool, hp_mode: OutMode, width: f32| -> Vec<String> {
+            let ctx = egui::Context::default();
+            let mut tonex = TonexManager::new(ctx.clone());
+            tonex.fw_ver = Some(fw);
+            tonex.out_bal_mono = bal_on;
+            tonex.out_hp_g = hp_mode;
+            let mut intents = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 900.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                openrig_core::layout::set(
+                    ctx,
+                    openrig_core::layout::Layout::classify(egui::vec2(width, 900.0), width < 600.0),
+                );
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_output_modes(ui, &tonex, &mut intents);
+                });
+            });
+            let mut texts = Vec::new();
+            for shape in out.shapes {
+                if let egui::epaint::Shape::Text(ts) = shape.shape {
+                    texts.push(ts.galley.text().to_string());
+                }
+            }
+            texts
+        };
+
+        // FW v1.4.43 with Balanced Mono ON on desktop & compact 360dp phone shows +48V warning.
+        for width in [960.0_f32, 360.0_f32] {
+            let texts = collect_texts((1, 4, 43), true, OutMode::StereoAmp, width);
+            assert!(
+                texts.iter().any(|t| t.contains("Balanced mono (TRS to XLR)")),
+                "width={width}: missing Balanced mono checkbox, got: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("+48V phantom power OFF")),
+                "width={width}: missing +48V phantom power warning, got: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains("L wet / R dry is currently summed")),
+                "width={width}: unexpected L wet / R dry warning in StereoAmp mode"
+            );
+        }
+
+        // AmpLeftDryRight + Balanced Mono ON shows the extra mono-sum note.
+        let wd = collect_texts((1, 4, 43), true, OutMode::AmpLeftDryRight, 960.0);
+        assert!(
+            wd.iter().any(|t| t.contains("L wet / R dry is currently summed")),
+            "expected AmpLeftDryRight mono-sum note, got: {wd:?}"
+        );
+
+        // Older FW v1.4.42 shows the firmware-update hint and hides active warning.
+        let old = collect_texts((1, 4, 42), true, OutMode::StereoAmp, 960.0);
+        assert!(
+            old.iter().any(|t| t.contains("Needs pedal firmware v1.4.43")),
+            "older FW must show v1.4.43 requirement, got: {old:?}"
+        );
+        assert!(
+            !old.iter().any(|t| t.contains("+48V phantom power OFF")),
+            "older FW must not claim Balanced mono is active"
+        );
+
+        // TONEX Pedal (ik129) clarifies Main Out L/R inversion caveat in active warning.
+        let ctx = egui::Context::default();
+        let mut pedal = TonexManager::new(ctx.clone());
+        pedal.fw_ver = Some((1, 4, 43));
+        pedal.board = Some(pod_midi::tonex::Board::ToneXPedal);
+        pedal.out_bal_mono = true;
+        pedal.out_hp_g = OutMode::StereoAmp;
+        let mut intents = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 900.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                openrig_core::layout::set(ctx, openrig_core::layout::Layout::classify(egui::vec2(960.0, 900.0), false));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_output_modes(ui, &pedal, &mut intents);
+                });
+            },
+        );
+        let pedal_texts: Vec<String> = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::epaint::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            pedal_texts.iter().any(|t| t.contains("Main Out R inverted")),
+            "TONEX Pedal must clarify Main Out R inversion caveat, got: {pedal_texts:?}"
         );
     }
 }

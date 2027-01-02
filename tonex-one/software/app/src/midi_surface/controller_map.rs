@@ -102,6 +102,13 @@ impl ControllerMap {
         ControllerMap::load(data_dir, name, || None)
     }
 
+    pub fn set_active_slot(&mut self, slot: Option<u8>) {
+        if self.router.active_slot() != slot {
+            self.router.set_active_slot(slot);
+            self.presses.clear();
+        }
+    }
+
     pub fn edit(&mut self, f: impl FnOnce(&mut Router)) {
         f(&mut self.router);
         self.presses.clear();
@@ -117,6 +124,9 @@ impl ControllerMap {
             } else if let Some(Timed::Tap(c)) = self.presses.release(&control, now) {
                 actions.extend(self.router.timed_actions(c, Press::Tap));
             }
+        } else if !msg.is_press() {
+            // Clear any in-flight press if a preset switch replaced a timed button mid-hold.
+            let _ = self.presses.release(&control, now);
         }
         actions
     }

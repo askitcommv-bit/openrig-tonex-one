@@ -240,7 +240,7 @@ LOOPER_COLD_OS static void press_selected(void);
 /* Leaving a loop that is still recording closes it first, exactly as a stomp press would (it
  * starts playing on the cycle grid), so a loop never keeps recording once it isn't selected.
  * A double tap (stop all) only counts on the same loop, and Volume picks the new loop up. */
-COLD_TEXT static void select_loop(uint8_t i) {
+LOOPER_COLD_OS static void select_loop(uint8_t i) {
     if (i > SEL_ALL || i == g_sel) return;
     if (g_sel < LOOP_N && g_loop[g_sel].state == LOOP_REC && g_loop[g_sel].close_at == 0u) press_selected();
     g_defer = 0;
@@ -252,13 +252,13 @@ COLD_TEXT static void select_loop(uint8_t i) {
     g_sel = i;
 }
 
-COLD_TEXT void looper_select_next(void) {
+LOOPER_COLD_OS void looper_select_next(void) {
     select_loop((uint8_t)((g_sel + 1u) % (SEL_ALL + 1u))); /* loop 1, 2, 3, all, loop 1 ... */
 }
 
-COLD_TEXT uint8_t looper_selected(void) { return g_sel; }
+LOOPER_COLD_OS uint8_t looper_selected(void) { return g_sel; }
 
-COLD_TEXT void looper_select(uint8_t i) { select_loop(i); }
+LOOPER_COLD_OS void looper_select(uint8_t i) { select_loop(i); }
 
 /* Loop i's tone band set to t (0..1). The filters are designed outside the audio interrupt and
  * swapped in whole; one that was bypassed (flat) starts from silence, not from old state. */
@@ -281,7 +281,7 @@ LOOPER_COLD_OS static void put_tone(int i, int band, float t) {
 }
 
 /* Like set_level_cmd, for a tone band: its knob picks the selected loop up again. */
-COLD_TEXT static void set_tone_cmd(int i, int band, uint8_t cc) {
+LOOPER_COLD_OS static void set_tone_cmd(int i, int band, uint8_t cc) {
     if (i == SEL_ALL) {
         for (int k = 0; k < LOOP_N; k++) set_tone_cmd(k, band, cc);
         return;
@@ -367,7 +367,7 @@ static inline float smoothstep_u(uint32_t k, uint32_t n) {
 
 /* Fallback 4 ms C1 edge fade-in/fade-out baked directly into SDRAM when a loop is
  * stopped into Muted before its 8 ms live continuation tail could be crossfaded in. */
-COLD_TEXT static void looper_fade_edges(loop_t *L) {
+LOOPER_COLD_OS static void looper_fade_edges(loop_t *L) {
     if (!g_pool || L->length < 16u) return;
     uint32_t n = L->length / 4u;
     if (n > EDGE_N) n = EDGE_N;
@@ -396,7 +396,7 @@ static int synced(const loop_t *L) {
 /* Moves a synced loop's read head to where its mode plays in time on the next frame, as near
  * as it can to what it reads now (was_rev / was_half = how it read until now). fade: while
  * heard, the old head fades out over 8 ms so the jump can't click. Interrupts masked. */
-COLD_TEXT static void loop_align(loop_t *L, uint8_t was_rev, uint8_t was_half, int fade) {
+LOOPER_COLD_OS static void loop_align(loop_t *L, uint8_t was_rev, uint8_t was_half, int fade) {
     if (!synced(L)) return;
     int32_t c = (int32_t)g_cycle, n = (int32_t)L->length, n2 = 2 * n;
     int32_t ph = (int32_t)((g_cph + 1u) % g_cycle);
@@ -422,7 +422,7 @@ COLD_TEXT static void loop_align(loop_t *L, uint8_t was_rev, uint8_t was_half, i
 }
 
 /* Stopped before its seam was baked: fade its edges instead, and line up its modes now. */
-COLD_TEXT static void seam_cut(loop_t *L) {
+LOOPER_COLD_OS static void seam_cut(loop_t *L) {
     looper_fade_edges(L);
     uint32_t pm = irq_save();
     L->tail_xfd_len = 0;
@@ -595,13 +595,13 @@ static void finish_rec(int i, uint32_t length) {
     }
 }
 
-COLD_TEXT static void stop_all(void);
+LOOPER_COLD_OS static void stop_all(void);
 LOOPER_COLD_OS static void restart_all(void);
 LOOPER_COLD_OS static void set_mode(int i, int which, uint8_t b);
 LOOPER_COLD_OS static void stop_one(int i);
 
 /* Stops every loop; one still recording (closing on the cycle grid) stops where it is. */
-COLD_TEXT static void stop_everything(void) {
+LOOPER_COLD_OS static void stop_everything(void) {
     for (int i = 0; i < LOOP_N; i++) {
         if (g_loop[i].state == LOOP_REC) stop_one(i);
     }
@@ -609,7 +609,7 @@ COLD_TEXT static void stop_everything(void) {
 }
 
 /* Starts every loop that holds audio, together from the top. */
-COLD_TEXT static void play_all(void) {
+LOOPER_COLD_OS static void play_all(void) {
     for (int i = 0; i < LOOP_N; i++) g_loop[i].was_on = 1u;
     restart_all();
 }
@@ -675,7 +675,7 @@ static void undo_press(void) {
     }
 }
 
-COLD_TEXT static void clear_loop(int i) {
+LOOPER_COLD_OS static void clear_loop(int i) {
     if (i == SEL_ALL) {
         for (int k = 0; k < LOOP_N; k++) clear_loop(k);
         return;
@@ -706,7 +706,7 @@ COLD_TEXT static void clear_loop(int i) {
 
 static void clear_selected(void) { clear_loop((int)g_sel); }
 
-COLD_TEXT static void stop_all(void) {
+LOOPER_COLD_OS static void stop_all(void) {
     for (int i = 0; i < LOOP_N; i++) {
         g_loop[i].was_on = (g_loop[i].state == LOOP_PLAY) ? 1u : 0u;
         if (g_loop[i].state == LOOP_PLAY || g_loop[i].state == LOOP_MUTE) {
@@ -869,7 +869,7 @@ void looper_stomp_release(uint32_t ticks) {
 
 /* A key or MIDI button for one loop: selects it and taps the stomp on it (empty: record,
  * recording: play, playing: mute, muted: play; tapped twice quickly: stop all). */
-COLD_TEXT static void tap_loop(int i, uint32_t now) {
+LOOPER_COLD_OS static void tap_loop(int i, uint32_t now) {
     if (i < 0 || i > SEL_ALL) return;
     select_loop((uint8_t)i);
     looper_stomp_press(now);
@@ -877,7 +877,7 @@ COLD_TEXT static void tap_loop(int i, uint32_t now) {
 }
 
 /* Clearing the selected loop also drops a hold that was about to clear it. */
-COLD_TEXT static void clear_one(int i) {
+LOOPER_COLD_OS static void clear_one(int i) {
     if (i < 0 || i > SEL_ALL) i = (int)g_sel;
     if (i == (int)g_sel || i == SEL_ALL) g_defer = g_clear_arm = g_took_back = 0;
     clear_loop(i);
@@ -942,7 +942,7 @@ LOOPER_COLD_OS static void set_mode(int i, int which, uint8_t b) {
 
 /* 1 if loop i plays with mode `which` on; i = SEL_ALL: 2 if every loop holding audio has it,
  * 1 if some do, 0 if none (or none holds audio). */
-COLD_TEXT int looper_mode_on(int i, int which) {
+LOOPER_COLD_OS int looper_mode_on(int i, int which) {
     if (which < 0 || which > 1) return 0;
     if (i == SEL_ALL) {
         int with = 0, n = 0;
@@ -963,12 +963,12 @@ COLD_TEXT int looper_mode_on(int i, int which) {
  * The knob's own job (tone) only learns where the knob went, so nothing jumps after ALT. */
 static float g_alt_anchor[2] = { -1.0f, -1.0f };
 
-COLD_TEXT void looper_alt_begin(float bass, float mid) {
+LOOPER_COLD_OS void looper_alt_begin(float bass, float mid) {
     g_alt_anchor[0] = bass;
     g_alt_anchor[1] = mid;
 }
 
-COLD_TEXT int looper_alt_turn(int knob, float pos) {
+LOOPER_COLD_OS int looper_alt_turn(int knob, float pos) {
     if (knob < 0 || knob > 1 || g_alt_anchor[knob] < 0.0f) return 0;
     g_pick[knob].last = pos;
     g_pick[knob].caught = 0;
@@ -1162,7 +1162,7 @@ int looper_stutter_active(void) {
     return (g_stut_on != 0u || g_stut_fade > 0.001f) ? 1 : 0;
 }
 
-COLD_TEXT void looper_stutter_set(int active, uint16_t bpm_x10) {
+LOOPER_COLD_OS void looper_stutter_set(int active, uint16_t bpm_x10) {
     uint32_t pm = irq_save();
     if (active && !g_stut_on && g_stut_buf) {
         /* 1/2-beat slice synced to BPM (fallback 120 BPM = 250 ms), clamped to 100..500 ms. */

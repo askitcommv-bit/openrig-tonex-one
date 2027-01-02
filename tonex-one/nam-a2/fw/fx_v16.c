@@ -552,9 +552,9 @@ V16_INLINE float v16_san(float x) {
     return x;
 }
 
-V16_INLINE float v16_tanh(float x) {
-    if (x > 2.5f) return 1.0f;
-    if (x < -2.5f) return -1.0f;
+V16_HELPER float v16_tanh(float x) {
+    if (x > 2.98f) return 1.0f;
+    if (x < -2.98f) return -1.0f;
     float x2 = x * x;
     return x * (27.0f + x2) / (27.0f + 9.0f * x2);
 }

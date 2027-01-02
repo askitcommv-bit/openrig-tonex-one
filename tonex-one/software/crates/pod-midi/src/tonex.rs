@@ -874,6 +874,9 @@ pub const ALT_MID_COMP_FW: (u8, u8, u8) = (1, 3, 43);
 pub const EXT_CTRL_FW: (u8, u8, u8) = (1, 4, 32);
 /// First firmware with TONEX Pedal per-preset Stomp Mode FS A/B/C assignments (`0x6B 0x0D`).
 pub const PEDAL_FS_FW: (u8, u8, u8) = (1, 4, 39);
+/// First firmware with 256-entry scoped (Global + Per-Preset) standalone MIDI map (`0x6B 0x0F`)
+/// and standalone Bank MIDI actions (`MM_ACT_NEXT_BANK` / `PREV_BANK` / `SELECT_BANK`, #178).
+pub const MIDI_MAP_V2_FW: (u8, u8, u8) = (1, 4, 44);
 
 /// First firmware whose Pedalboard mode lights show where the focused block is in the chain
 /// (older firmware showed the previous, focused and next block on or off).
@@ -1128,6 +1131,17 @@ impl PedalFw {
     /// Has per-preset OUTPUT block 180 deg Phase Invert ([`crate::tonex_out::OUT_PHASE_FW`]).
     pub fn out_phase(self) -> bool {
         self.0.is_none_or(|v| v >= crate::tonex_out::OUT_PHASE_FW)
+    }
+
+    /// Has global TRS Balanced Mono output ([`crate::tonex_out::OUT_BAL_MONO_FW`]).
+    pub fn out_bal_mono(self) -> bool {
+        self.0.is_none_or(|v| v >= crate::tonex_out::OUT_BAL_MONO_FW)
+    }
+
+    /// Has 256-entry scoped (Global + Per-Preset) standalone MIDI map (`0x6B 0x0F`) and standalone
+    /// Bank MIDI actions ([`MIDI_MAP_V2_FW`]).
+    pub fn midi_map_v2(self) -> bool {
+        self.0.is_none_or(|v| v >= MIDI_MAP_V2_FW)
     }
 
     /// Has per-preset gapless Scenes / Snapshots ([`crate::tonex_scenes::SCENES_FW`]).
@@ -2902,6 +2916,7 @@ pub const V16_SUB_AUDIO_MODE: u8 = 0x0A;
 pub const V16_SUB_EXT_CTRL: u8 = 0x0B;
 pub const V16_SUB_AC200_IR: u8 = 0x0C;
 pub const V16_SUB_PEDAL_FS: u8 = 0x0D;
+pub const V16_SUB_MIDI_MAP: u8 = 0x0F;
 
 pub const PEDAL_FS_COUNT: usize = 3;
 pub const PEDAL_FS_WIRE_LEN: usize = PEDAL_FS_COUNT * 2;
@@ -3639,9 +3654,10 @@ pub enum TonexEvent {
     },
     /// Answer to [`TonexMidi::save_midi_map`] (Firmware v1.2.15+).
     MidiMapSaved(MidiMapSave),
-    /// Answer to [`TonexMidi::request_midi_map_entry`] (Firmware v1.3.0+): the pedal's table has
-    /// `count` mappings; `entry` is `None` when `index` is past the end.
-    MidiMapEntry { index: u8, count: u8, entry: Option<PedalMapEntry> },
+    /// Answer to [`TonexMidi::request_midi_map_entry`] (Firmware v1.3.0+ legacy `0x76 5`, or
+    /// v1.4.44+ scoped 256-entry `0x53 0x0F 4`): the pedal's table has `count` mappings; `entry`
+    /// is `None` when `index` is past the end.
+    MidiMapEntry { index: u16, count: u16, entry: Option<PedalMapEntry> },
     /// The pedal's auto-save setting (Firmware v1.3.6+): answer to [`TonexMidi::request_autosave_state`],
     /// [`TonexMidi::set_autosave`] and [`TonexMidi::autosave_taken`], and sent when it is switched on
     /// the pedal (5 taps on ALT) or a write changed the auto-saved list.
@@ -3694,7 +3710,8 @@ pub struct StoredPreset {
     pub fx: TonexFxState,
 }
 
-/// One mapping of the pedal's own table, as the pedal reports it (Firmware v1.3.0+).
+/// One mapping of the pedal's own table, as the pedal reports it (Firmware v1.3.0+; `scope`
+/// populated on v1.4.44+ via `0x53 0x0F 4`, `None` = Global).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PedalMapEntry {
     /// 1 note, 2 CC, 3 program change, 4 MMC command ([`MMC_MAP_FW`])
@@ -3705,6 +3722,8 @@ pub struct PedalMapEntry {
     pub action: u8,
     pub arg0: u8,
     pub arg1: u8,
+    /// `None` = Global mapping; `Some(slot)` = per-preset override for 0-based `slot` (0..149).
+    pub scope: Option<u8>,
     /// bit 0: sends its light value to the controller; bit 1: made on the pedal (ALT + button)
     pub flags: u8,
     pub on: u8,
@@ -5368,12 +5387,41 @@ impl TonexMidi {
     /// Uploads all ToneX One MIDI mappings into the ToneX One's onboard 64-entry standalone table
     /// (`cmd 0x36`) so a plugged-in USB-MIDI controller controls the pedal without a PC!
     /// Replaces the pedal's MIDI mapping table with the mappings of `map` it can run itself
-    /// ([`pedal_map_entry`]), the first [`PEDAL_MIDI_MAP_MAX`] of them. Returns how many were sent.
+    /// ([`pedal_map_entry`]), up to [`pedal_midi_map_cap`] (256 scoped on v1.4.44+, 64 Global on
+    /// older firmware). Returns how many were sent.
     ///
     /// `lights` (Firmware v1.3.0+): also send each mapping's light values, so a controller plugged
     /// into the pedal lights its pads like it does on the computer; `lit` = the value for mappings
     /// without their own (the controller's usual "lit" value).
     pub fn sync_midi_map(&mut self, map: &crate::map::MidiMap, lights: bool, lit: u8) -> Result<usize> {
+        if self.fw.midi_map_v2() {
+            self.output
+                .send(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_MIDI_MAP, 0x00, 0xF7])
+                .map_err(|e| anyhow!("{e}"))?;
+            let mut count = 0usize;
+            for (m, stored) in map.mappings.iter().zip(pedal_stored(map, self.fw)) {
+                let Some((action, arg0, arg1)) = stored.then(|| pedal_map_entry(&m.target)).flatten() else { continue };
+                let arg1 = pedal_map_arg1(m, arg1);
+                let (msg_type, ch, num) = pedal_control(m.control);
+                let (slo, shi) = encode_midi_scope(m.preset_slot);
+                let (fb_flags, fb_on, fb_off) = if lights && target_has_state(&m.target) {
+                    let l = map.light_for(m, lit);
+                    (1u8, l.on & 0x7F, l.off & 0x7F)
+                } else {
+                    (0u8, 0u8, 0u8)
+                };
+                let pkt = [
+                    0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_MIDI_MAP, 0x01,
+                    msg_type, ch, num, action, arg0, arg1, slo, shi, fb_flags, fb_on, fb_off, 0xF7,
+                ];
+                self.output.send(&pkt).map_err(|e| anyhow!("{e}"))?;
+                count += 1;
+                if count % 32 == 0 {
+                    self.output.barrier().map_err(|e| anyhow!("{e}"))?;
+                }
+            }
+            return Ok(count);
+        }
         self.output
             .send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x00, 0xF7])
             .map_err(|e| anyhow!("{e}"))?;
@@ -5394,17 +5442,35 @@ impl TonexMidi {
         Ok(count)
     }
 
-    /// Asks for entry `index` of the pedal's MIDI mapping table (Firmware v1.3.0+; answered by
-    /// [`TonexEvent::MidiMapEntry`]).
-    pub fn request_midi_map_entry(&mut self, index: u8) -> Result<()> {
-        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x05, index & 0x7F, 0xF7]).map_err(|e| anyhow!("{e}"))
+    /// Asks for entry `index` of the pedal's MIDI mapping table (Firmware v1.3.0+ legacy `0x36 5`,
+    /// or v1.4.44+ scoped `0x6B 0x0F 4`; answered by [`TonexEvent::MidiMapEntry`]).
+    pub fn request_midi_map_entry(&mut self, index: u16) -> Result<()> {
+        if self.fw.midi_map_v2() {
+            let lo = (index & 0x7F) as u8;
+            let hi = ((index >> 7) & 0x7F) as u8;
+            self.output
+                .send(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_MIDI_MAP, 0x04, lo, hi, 0xF7])
+                .map_err(|e| anyhow!("{e}"))
+        } else {
+            self.output
+                .send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x05, (index & 0x7F) as u8, 0xF7])
+                .map_err(|e| anyhow!("{e}"))
+        }
     }
 
-    /// Saves the pedal's MIDI mapping table to flash, presets untouched (Firmware v1.2.15+;
-    /// answered by [`TonexEvent::MidiMapSaved`]). The pedal only does it when it was started from
-    /// flash, and only writes when the table changed.
+    /// Saves the pedal's MIDI mapping table to flash, presets untouched (Firmware v1.2.15+ legacy
+    /// `0x36 3`, or v1.4.44+ `0x6B 0x0F 3`; answered by [`TonexEvent::MidiMapSaved`]). The pedal
+    /// only does it when it was started from flash, and only writes when the table changed.
     pub fn save_midi_map(&mut self) -> Result<()> {
-        self.output.send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x03, 0xF7]).map_err(|e| anyhow!("{e}"))
+        if self.fw.midi_map_v2() {
+            self.output
+                .send(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_CMD, V16_SUB_MIDI_MAP, 0x03, 0xF7])
+                .map_err(|e| anyhow!("{e}"))
+        } else {
+            self.output
+                .send(&[0xF0, 0x7D, 0x4E, 0x32, 0x36, 0x03, 0xF7])
+                .map_err(|e| anyhow!("{e}"))
+        }
     }
 
     /// Asks for the auto-save setting (Firmware v1.3.6+; answered by [`TonexEvent::AutosaveState`],
@@ -6653,11 +6719,16 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     action: bytes[11],
                     arg0: bytes[12],
                     arg1: bytes[13],
+                    scope: None,
                     flags: bytes[14],
                     on: bytes[15],
                     off: bytes[16],
                 });
-                return Some(TonexEvent::MidiMapEntry { index: bytes[6], count: bytes[7], entry });
+                return Some(TonexEvent::MidiMapEntry {
+                    index: bytes[6] as u16,
+                    count: bytes[7] as u16,
+                    entry,
+                });
             }
             0x76 if bytes.len() >= 9 && bytes[5] == 3 => {
                 return Some(TonexEvent::MidiMapSaved(match bytes[7] {
@@ -7105,6 +7176,37 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                     crate::tonex_scenes::V16_SUB_SCENES => {
                         return crate::tonex_scenes::parse_v16_scenes_reply(p);
                     }
+                    V16_SUB_MIDI_MAP if p.len() >= 2 => {
+                        let op = p[1] & 0x7F;
+                        match op {
+                            3 if p.len() >= 5 => {
+                                return Some(TonexEvent::MidiMapSaved(match p[4] {
+                                    0 => MidiMapSave::Saved,
+                                    1 => MidiMapSave::Unchanged,
+                                    2 => MidiMapSave::NotHere,
+                                    _ => MidiMapSave::Failed,
+                                }));
+                            }
+                            4 if p.len() >= 6 => {
+                                let index = ((p[2] & 0x7F) as u16) | (((p[3] & 0x7F) as u16) << 7);
+                                let count = ((p[4] & 0x7F) as u16) | (((p[5] & 0x7F) as u16) << 7);
+                                let entry = (p.len() >= 17).then(|| PedalMapEntry {
+                                    msg_type: p[6] & 0x07,
+                                    channel: p[7] & 0x7F,
+                                    number: p[8] & 0x7F,
+                                    action: p[9] & 0x7F,
+                                    arg0: p[10] & 0x7F,
+                                    arg1: p[11] & 0x7F,
+                                    scope: decode_midi_scope(p[12], p[13]),
+                                    flags: p[14] & 0x7F,
+                                    on: p[15] & 0x7F,
+                                    off: p[16] & 0x7F,
+                                });
+                                return Some(TonexEvent::MidiMapEntry { index, count, entry });
+                            }
+                            _ => return None,
+                        }
+                    }
                     V16_SUB_AC200_IR if p.len() >= 4 => {
                         let op = p[1] & 0x7F;
                         match op {
@@ -7461,6 +7563,10 @@ pub const PEDAL_MAP_PRESS_MASK: u8 = 0x06;
 /// Set Block Type (fw midi_map.h MM_ACT_SET_BLOCK_TYPE, [`TYPE_FW`]): `arg0` the model byte,
 /// `arg1` the block in bits 3..6 above the press bits.
 pub const PEDAL_ACT_SET_BLOCK_TYPE: u8 = 25;
+/// The pedal's table actions that step to the next / previous valid preset slot standalone
+/// (fw `MM_ACT_NEXT_SLOT = 9`, `MM_ACT_PREV_SLOT = 10`).
+pub const PEDAL_ACT_NEXT_SLOT: u8 = 9;
+pub const PEDAL_ACT_PREV_SLOT: u8 = 10;
 /// The pedal's table action that flips the knob lock (Firmware v1.3.74, `MM_ACT_TOGGLE_KNOB_LOCK`).
 pub const PEDAL_ACT_KNOB_LOCK: u8 = 26;
 /// Follow a value on a setting besides the four knobs (fw `MM_ACT_SET_FX_EXTRA`, [`FX_EXTRA_MAP_FW`]):
@@ -7477,8 +7583,34 @@ pub const PEDAL_ACT_PREV_SCENE: u8 = 32;
 /// Jump directly to preset `slot` on `scene` (Firmware v1.4.41+, `MM_ACT_SELECT_SLOT_SCENE`).
 /// `arg0 = slot lo7`, `arg1 bit 0 = slot hi1`, `arg1 bits 3..4 = scene 0..3`.
 pub const PEDAL_ACT_SELECT_SLOT_SCENE: u8 = 33;
+/// Step forward / backward across 15-slot preset banks standalone (Firmware v1.4.44+, `MM_ACT_NEXT_BANK` / `PREV_BANK`).
+pub const PEDAL_ACT_NEXT_BANK: u8 = 34;
+pub const PEDAL_ACT_PREV_BANK: u8 = 35;
+/// Jump directly to 0-based 15-slot preset bank `arg0` (`0..9`, Firmware v1.4.44+, `MM_ACT_SELECT_BANK`).
+pub const PEDAL_ACT_SELECT_BANK: u8 = 36;
 pub const PEDAL_MAP_BLOCK_SHIFT: u8 = 3;
 pub const PEDAL_MAP_SCENE_SHIFT: u8 = 3;
+
+/// Encodes a mapping's optional preset scope (`None` = Global, `Some(0..149)` = per-preset) as two
+/// 7-bit MIDI bytes `(lo7, hi7)` matching `fw/midi_map.h` `midi_map_scope_encode`.
+pub const fn encode_midi_scope(scope: Option<u8>) -> (u8, u8) {
+    match scope {
+        Some(slot) if slot < 150 => (slot & 0x7F, (slot >> 7) & 0x01),
+        _ => (0x7F, 0x7F),
+    }
+}
+
+/// Decodes a 14-bit scope pair `(lo7, hi7)` from `0x53 0x0F 4` matching `fw/midi_map.h`
+/// `midi_map_scope_decode` (`(0x7F, 0x7F)` or `>= 150` -> `None` = Global).
+pub const fn decode_midi_scope(lo7: u8, hi7: u8) -> Option<u8> {
+    let lo = lo7 & 0x7F;
+    let hi = hi7 & 0x7F;
+    if lo == 0x7F && hi == 0x7F {
+        return None;
+    }
+    let slot = ((hi as u16) << 7) | (lo as u16);
+    if slot < 150 { Some(slot as u8) } else { None }
+}
 
 /// The arg1 the pedal stores for `m`: its entry's own arg1 plus "by value" and tap / hold.
 pub fn pedal_map_arg1(m: &crate::map::Mapping, base: u8) -> u8 {
@@ -7498,8 +7630,15 @@ pub fn pedal_map_arg1(m: &crate::map::Mapping, base: u8) -> u8 {
     arg1
 }
 
-/// How many MIDI mappings the pedal holds and runs without the app.
+/// Legacy (pre-v1.4.44) onboard MIDI mapping table capacity (Global only).
 pub const PEDAL_MIDI_MAP_MAX: usize = 64;
+/// Scoped (Global + Per-Preset) onboard MIDI mapping table capacity (Firmware v1.4.44+, `MIDI_MAP_V2_MAX`).
+pub const PEDAL_MIDI_MAP_V2_MAX: usize = 256;
+
+/// Onboard MIDI mapping capacity for firmware `fw`: `256` on v1.4.44+, `64` on older firmware.
+pub fn pedal_midi_map_cap(fw: PedalFw) -> usize {
+    if fw.midi_map_v2() { PEDAL_MIDI_MAP_V2_MAX } else { PEDAL_MIDI_MAP_MAX }
+}
 
 /// The pedal's table entry (action, arg0, arg1) for a mapping to `target`, or `None` when only the
 /// app can do it.
@@ -7515,6 +7654,11 @@ pub fn pedal_map_entry(target: &crate::map::Target) -> Option<(u8, u8, u8)> {
         Target::TonexFxExtra { block, idx } => Some((PEDAL_ACT_SET_FX_EXTRA, (*block as u8) & 0x0F, idx & 0x7F)),
         Target::TonexParam { cc } => Some((7, cc & 0x7F, 0)),
         Target::TonexStompMode { mode } => Some((8, (*mode).min(4), 0)),
+        Target::TonexNextPreset => Some((PEDAL_ACT_NEXT_SLOT, 0, 0)),
+        Target::TonexPreviousPreset => Some((PEDAL_ACT_PREV_SLOT, 0, 0)),
+        Target::TonexNextBank => Some((PEDAL_ACT_NEXT_BANK, 0, 0)),
+        Target::TonexPreviousBank => Some((PEDAL_ACT_PREV_BANK, 0, 0)),
+        Target::TonexBank { bank } if *bank < 10 => Some((PEDAL_ACT_SELECT_BANK, *bank, 0)),
         Target::TonexSave => Some((11, 0, 0)),
         Target::TonexSplitBlend => Some((12, 0, 0)),
         Target::TonexSplitToggle => Some((13, 0, 0)),
@@ -7584,6 +7728,11 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         PEDAL_ACT_SET_FX_EXTRA if (e.arg0 as usize) < FX_NUM_BLOCKS => Target::TonexFxExtra { block: e.arg0 as usize, idx: e.arg1 },
         7 => Target::TonexParam { cc: e.arg0 & 0x7F },
         8 => Target::TonexStompMode { mode: e.arg0.min(4) },
+        PEDAL_ACT_NEXT_SLOT => Target::TonexNextPreset,
+        PEDAL_ACT_PREV_SLOT => Target::TonexPreviousPreset,
+        PEDAL_ACT_NEXT_BANK => Target::TonexNextBank,
+        PEDAL_ACT_PREV_BANK => Target::TonexPreviousBank,
+        PEDAL_ACT_SELECT_BANK if e.arg0 < 10 => Target::TonexBank { bank: e.arg0 },
         11 => Target::TonexSave,
         12 => Target::TonexSplitBlend,
         13 => Target::TonexSplitToggle,
@@ -7621,7 +7770,8 @@ pub fn pedal_entry_mapping(e: &PedalMapEntry) -> Option<crate::map::Mapping> {
         _ => crate::map::Press::Any,
     };
     let press = crate::map::press_for(control, &target, by_value, press);
-    Some(Mapping { control, target, light, by_value, press })
+    let preset_slot = e.scope.filter(|&s| s < 150);
+    Some(Mapping { control, target, light, by_value, press, preset_slot })
 }
 
 /// What a controller's light shows for a mapped function.
@@ -7693,6 +7843,7 @@ pub fn target_is_on(target: &crate::map::Target, s: &TonexLedState) -> Option<bo
         Target::TonexOutPhase => s.out_phase_inv,
         Target::TonexScene { scene } => *scene == s.active_scene,
         Target::TonexSlotScene { slot, scene } => *slot == s.active_slot && *scene == s.active_scene,
+        Target::TonexBank { bank } => (s.active_slot / 15) == *bank,
         Target::TonexSetBlockType { block, model } => type_key(*block, *s.fx_models.get(*block)?) == type_key(*block, *model),
         _ => return None,
     })
@@ -7736,7 +7887,15 @@ pub fn pedal_reserved(control: crate::map::Control, fw: PedalFw) -> bool {
 /// [`crate::tonex_tempo::TEMPO_FW`] and a block's Output Level or other extra setting
 /// [`FX_EXTRA_MAP_FW`] (older firmware stores them and does nothing).
 pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
-    pedal_map_entry(&m.target).is_some()
+    (m.preset_slot.is_none() || fw.midi_map_v2())
+        && pedal_map_entry(&m.target).is_some()
+        && (fw.midi_map_v2()
+            || !matches!(
+                m.target,
+                crate::map::Target::TonexNextBank
+                    | crate::map::Target::TonexPreviousBank
+                    | crate::map::Target::TonexBank { .. }
+            ))
         && (fw.tempo() || m.target != crate::map::Target::TonexTapTempo)
         && (fw.beat_clock() || m.target != crate::map::Target::TonexBeatOne)
         && (fw.type_switch() || !matches!(m.target, crate::map::Target::TonexSetBlockType { .. }))
@@ -7756,24 +7915,52 @@ pub fn pedal_can_store(m: &crate::map::Mapping, fw: PedalFw) -> bool {
         && (fw.runs_mmc() || !matches!(m.control, crate::map::Control::Mmc { .. }))
 }
 
-/// [`PEDAL_MIDI_MAP_MAX`] mappings the pedal can run are; the rest work only while the app runs.
+/// Up to [`pedal_midi_map_cap`] mappings the pedal can run are stored onboard; the rest work only
+/// while the app runs.
 pub fn pedal_stored(map: &crate::map::MidiMap, fw: PedalFw) -> Vec<bool> {
+    let cap = pedal_midi_map_cap(fw);
     let mut n = 0usize;
     map.mappings
         .iter()
         .map(|m| {
-            let fits = pedal_can_store(m, fw) && n < PEDAL_MIDI_MAP_MAX;
+            let fits = pedal_can_store(m, fw) && n < cap;
             n += fits as usize;
             fits
         })
         .collect()
 }
 
-/// Would learning a mapping for `target` find the pedal's table full? (Re-learning a target that
-/// already has a mapping replaces it, so that never counts.)
+/// Would learning a mapping for `(target, scope)` find the pedal's table full? (Re-learning a
+/// target that already has a mapping in `scope` replaces it, so that never counts; targets that
+/// `fw` cannot store onboard never report memory full.)
+pub fn pedal_map_full_for_in(
+    map: &crate::map::MidiMap,
+    target: &crate::map::Target,
+    scope: Option<u8>,
+    fw: PedalFw,
+) -> bool {
+    let probe = crate::map::Mapping {
+        control: crate::map::Control::Note { channel: 0, note: 0 },
+        target: target.clone(),
+        light: None,
+        by_value: false,
+        press: crate::map::Press::Any,
+        preset_slot: scope,
+    };
+    if !pedal_can_store(&probe, fw) {
+        return false;
+    }
+    let cap = pedal_midi_map_cap(fw);
+    map.mappings
+        .iter()
+        .filter(|m| (&m.target != target || m.preset_slot != scope) && pedal_can_store(m, fw))
+        .count()
+        >= cap
+}
+
+/// Would learning a Global mapping for `target` find the pedal's table full?
 pub fn pedal_map_full_for(map: &crate::map::MidiMap, target: &crate::map::Target, fw: PedalFw) -> bool {
-    pedal_map_entry(target).is_some()
-        && map.mappings.iter().filter(|m| &m.target != target && pedal_can_store(m, fw)).count() >= PEDAL_MIDI_MAP_MAX
+    pedal_map_full_for_in(map, target, None, fw)
 }
 
 /// Long cab IR length (Firmware v1.2.11+: CAB 1 only, using CAB 2's memory).
@@ -8327,7 +8514,7 @@ mod tests {
         assert_eq!(pedal_control(play), (4, 127, 0x02), "type 4, any channel, the command");
         let m = Mapping::new(play, Target::TonexPreset { slot: 2 });
         let (action, arg0, arg1) = pedal_map_entry(&m.target).unwrap();
-        let e = PedalMapEntry { msg_type: 4, channel: 127, number: 0x02, action, arg0, arg1, flags: 0, on: 0, off: 0 };
+        let e = PedalMapEntry { msg_type: 4, channel: 127, number: 0x02, action, arg0, arg1, scope: None, flags: 0, on: 0, off: 0 };
         assert_eq!(pedal_entry_mapping(&e), Some(m.clone()), "a mapping made on the pedal reads back the same");
 
         let mut map = MidiMap::default();
@@ -8348,7 +8535,7 @@ mod tests {
         for (t, action) in [(Target::TonexLoopReverse { index: 1 }, 22u8), (Target::TonexLoopHalf { index: ALL_LOOPS }, 23)] {
             let (a, arg0, arg1) = pedal_map_entry(&t).unwrap();
             assert_eq!(a, action);
-            let e = PedalMapEntry { msg_type: 2, channel: 0, number: 70, action: a, arg0, arg1: arg1 | PEDAL_MAP_BY_VALUE, flags: 0, on: 0, off: 0 };
+            let e = PedalMapEntry { msg_type: 2, channel: 0, number: 70, action: a, arg0, arg1: arg1 | PEDAL_MAP_BY_VALUE, scope: None, flags: 0, on: 0, off: 0 };
             let m = pedal_entry_mapping(&e).unwrap();
             assert_eq!(m.target, t);
             assert!(m.by_value, "latching switches work on them too");
@@ -8908,7 +9095,7 @@ mod tests {
         assert_eq!(pedal_stored(&map, PedalFw(Some((1, 3, 51)))), vec![false], "older firmware would store it and do nothing");
         let (action, arg0, arg1) = pedal_map_entry(&Target::TonexTapTempo).unwrap();
         assert_eq!((action, arg0, arg1), (24, 0, 0), "fw midi_map.h MM_ACT_TAP_TEMPO");
-        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 64, action, arg0, arg1, flags: 0, on: 0, off: 0 };
+        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 64, action, arg0, arg1, scope: None, flags: 0, on: 0, off: 0 };
         assert_eq!(pedal_entry_mapping(&e), Some(Mapping::new(Control::Cc { channel: 0, cc: 64 }, Target::TonexTapTempo)));
     }
 
@@ -8928,7 +9115,7 @@ mod tests {
 
         let (action, arg0, arg1) = pedal_map_entry(&Target::TonexBeatOne).unwrap();
         assert_eq!((action, arg0, arg1), (crate::tonex_tempo::PEDAL_ACT_BEAT_ONE, 0, 0));
-        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 65, action, arg0, arg1, flags: 0, on: 0, off: 0 };
+        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 65, action, arg0, arg1, scope: None, flags: 0, on: 0, off: 0 };
         assert_eq!(pedal_entry_mapping(&e), Some(Mapping::new(Control::Cc { channel: 0, cc: 65 }, Target::TonexBeatOne)));
         assert_eq!(crate::router::press_action(&Target::TonexBeatOne), Some(crate::router::TonexAction::BeatOne));
     }
@@ -8943,7 +9130,7 @@ mod tests {
         assert_eq!(pedal_stored(&map, PedalFw(Some((1, 3, 55)))), vec![true]);
         assert_eq!(pedal_stored(&map, PedalFw(Some((1, 3, 54)))), vec![false], "older firmware has no such action");
         assert_eq!(pedal_map_entry(&plate), Some((25, 1, (FX_REVERB as u8) << 3)), "fw midi_map.h MM_ACT_SET_BLOCK_TYPE");
-        let mut e = PedalMapEntry { msg_type: 2, channel: 0, number: 30, action: 25, arg0: 1, arg1: (FX_REVERB as u8) << 3, flags: 0, on: 0, off: 0 };
+        let mut e = PedalMapEntry { msg_type: 2, channel: 0, number: 30, action: 25, arg0: 1, arg1: (FX_REVERB as u8) << 3, scope: None, flags: 0, on: 0, off: 0 };
         assert_eq!(pedal_entry_mapping(&e), Some(Mapping::new(Control::Cc { channel: 0, cc: 30 }, plate.clone())));
         e.arg1 |= 2 << PEDAL_MAP_PRESS_SHIFT;
         assert_eq!(pedal_entry_mapping(&e).unwrap().press, Press::Hold, "the block sits above the tap/hold bits");
@@ -8988,27 +9175,47 @@ mod tests {
     }
 
     #[test]
-    fn pedal_midi_map_holds_the_first_64_pedal_mappings() {
+    fn pedal_midi_map_holds_the_first_64_on_legacy_and_256_on_v1_4_44() {
         use crate::map::{Control, MidiMap, Target};
+        let legacy = PedalFw(Some((1, 4, 43)));
         let mut map = MidiMap::default();
         map.assign(Control::Cc { channel: 0, cc: 1 }, Target::TonexAbCompare); // app only
         for i in 0..70u8 {
             map.assign(Control::Cc { channel: 1, cc: i }, Target::TonexParam { cc: i });
         }
-        let stored = pedal_stored(&map, PedalFw::CURRENT);
+        let stored = pedal_stored(&map, legacy);
         assert!(!stored[0], "A/B compare is not something the pedal does");
         assert_eq!(stored.iter().filter(|&&b| b).count(), PEDAL_MIDI_MAP_MAX);
         assert!(stored[1..65].iter().all(|&b| b) && stored[65..].iter().all(|&b| !b));
-        assert!(pedal_map_full_for(&map, &Target::TonexBypass, PedalFw::CURRENT));
-        assert!(!pedal_map_full_for(&map, &Target::TonexAbCompare, PedalFw::CURRENT), "app-only targets never fill it");
-        assert!(pedal_map_full_for(&map, &Target::TonexParam { cc: 69 }, PedalFw::CURRENT), "#70 was already past the limit");
+        assert!(pedal_map_full_for(&map, &Target::TonexBypass, legacy));
+        assert!(!pedal_map_full_for(&map, &Target::TonexAbCompare, legacy), "app-only targets never fill it");
+        assert!(pedal_map_full_for(&map, &Target::TonexParam { cc: 69 }, legacy), "#70 was already past the limit");
         // Re-learning a stored target replaces it.
         let mut small = MidiMap::default();
         for i in 0..64u8 {
             small.assign(Control::Cc { channel: 1, cc: i }, Target::TonexParam { cc: i });
         }
-        assert!(!pedal_map_full_for(&small, &Target::TonexParam { cc: 5 }, PedalFw::CURRENT));
-        assert!(pedal_map_full_for(&small, &Target::TonexBypass, PedalFw::CURRENT));
+        assert!(!pedal_map_full_for(&small, &Target::TonexParam { cc: 5 }, legacy));
+        assert!(pedal_map_full_for(&small, &Target::TonexBypass, legacy));
+        assert!(!pedal_map_full_for(&small, &Target::TonexNextBank, legacy), "app-only bank target on legacy FW never triggers memory-full");
+        // v1.4.44+ holds 256 scoped (Global + Per-Preset) mappings standalone.
+        assert!(!pedal_map_full_for(&map, &Target::TonexBypass, PedalFw::CURRENT));
+        let mut big = MidiMap::default();
+        for slot in 0..260u16 {
+            let s = (slot / 2) as u8;
+            let cc = (slot % 120) as u8;
+            big.assign_with_scope(
+                Control::Cc { channel: 0, cc },
+                Target::TonexParam { cc: (slot % 2) as u8 + 14 },
+                false,
+                crate::map::Press::Any,
+                Some(s),
+            );
+        }
+        let stored_v2 = pedal_stored(&big, PedalFw::CURRENT);
+        assert_eq!(stored_v2.iter().filter(|&&b| b).count(), PEDAL_MIDI_MAP_V2_MAX);
+        assert!(pedal_map_full_for_in(&big, &Target::TonexBypass, Some(149), PedalFw::CURRENT));
+        assert!(!pedal_map_full_for_in(&big, &Target::TonexBypass, Some(149), legacy));
     }
 
     /// Firmware v1.3.41 appends each loop's Bass / Mid / Treble to the looper state; older
@@ -9418,7 +9625,7 @@ mod tests {
             Some(TonexEvent::MidiMapEntry {
                 index: 3,
                 count: 4,
-                entry: Some(PedalMapEntry { msg_type: 1, channel: 0, number: 62, action: 1, arg0: 2, arg1: 0, flags: 3, on: 127, off: 0 })
+                entry: Some(PedalMapEntry { msg_type: 1, channel: 0, number: 62, action: 1, arg0: 2, arg1: 0, scope: None, flags: 3, on: 127, off: 0 })
             })
         );
         assert!(matches!(&r, Some(TonexEvent::MidiMapEntry { entry: Some(e), .. }) if e.learned_on_pedal()));
@@ -9460,13 +9667,13 @@ mod tests {
         ];
         for (i, t) in targets.iter().enumerate() {
             let (action, arg0, arg1) = pedal_map_entry(t).expect("the pedal can store it");
-            let e = PedalMapEntry { msg_type: 2, channel: 4, number: i as u8, action, arg0, arg1, flags: 1, on: 5, off: 3 };
+            let e = PedalMapEntry { msg_type: 2, channel: 4, number: i as u8, action, arg0, arg1, scope: None, flags: 1, on: 5, off: 3 };
             let m = pedal_entry_mapping(&e).expect("back to an app mapping");
             assert_eq!(&m.target, t);
             assert_eq!(m.control, Control::Cc { channel: 4, cc: i as u8 });
             assert_eq!(m.light, Some(Light { on: 5, off: 3 }));
         }
-        let pc = PedalMapEntry { msg_type: 3, channel: 127, number: 1, action: 1, arg0: 0, arg1: 0, flags: 0, on: 0, off: 0 };
+        let pc = PedalMapEntry { msg_type: 3, channel: 127, number: 1, action: 1, arg0: 0, arg1: 0, scope: None, flags: 0, on: 0, off: 0 };
         let m = pedal_entry_mapping(&pc).expect("program changes come back too");
         assert_eq!(m.control, Control::Pc { channel: crate::map::ANY_CHANNEL, program: 1 }, "127 = any channel");
         assert_eq!(pedal_control(m.control), (3, 127, 1), "and go back to the pedal the same");
@@ -9498,7 +9705,7 @@ mod tests {
                 let (action, arg0, arg1) = pedal_map_entry(&m.target).unwrap();
                 let arg1 = pedal_map_arg1(m, arg1);
                 assert_eq!(arg1, if m.press == Press::Tap { 0x02 } else { 0x04 });
-                let e = PedalMapEntry { msg_type: 2, channel: 0, number: 80, action, arg0, arg1, flags: 0, on: 0, off: 0 };
+                let e = PedalMapEntry { msg_type: 2, channel: 0, number: 80, action, arg0, arg1, scope: None, flags: 0, on: 0, off: 0 };
                 assert_eq!(pedal_entry_mapping(&e).unwrap(), *m, "back the same");
             }
             let mut knob = Mapping::new(Control::Cc { channel: 0, cc: 7 }, Target::TonexFxParam { block: 2, pidx: 3 });
@@ -9521,18 +9728,18 @@ mod tests {
         level.press = crate::map::Press::Hold;
         assert_eq!(pedal_map_arg1(&level, crate::tonex_extras::EXTRA_HIGH_CUT), crate::tonex_extras::EXTRA_HIGH_CUT);
         for idx in 0..=crate::tonex_extras::EXTRA_INTERVAL {
-            let e = PedalMapEntry { msg_type: 2, channel: 0, number: 11, action: PEDAL_ACT_SET_FX_EXTRA, arg0: 8, arg1: idx, flags: 0, on: 0, off: 0 };
+            let e = PedalMapEntry { msg_type: 2, channel: 0, number: 11, action: PEDAL_ACT_SET_FX_EXTRA, arg0: 8, arg1: idx, scope: None, flags: 0, on: 0, off: 0 };
             let m = pedal_entry_mapping(&e).unwrap();
             assert_eq!((m.target, m.press, m.by_value), (Target::TonexFxExtra { block: 8, idx }, crate::map::Press::Any, false));
         }
-        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 11, action: PEDAL_ACT_SET_FX_EXTRA, arg0: 99, arg1: 4, flags: 0, on: 0, off: 0 };
+        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 11, action: PEDAL_ACT_SET_FX_EXTRA, arg0: 99, arg1: 4, scope: None, flags: 0, on: 0, off: 0 };
         assert_eq!(pedal_entry_mapping(&e), None, "no such block");
         // "On/Off by value" travels in arg1 for on/off targets only.
         let (action, arg0, arg1) = pedal_map_entry(&Target::TonexToggleBlock { block: FX_DELAY }).unwrap();
-        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 80, action, arg0, arg1: arg1 | PEDAL_MAP_BY_VALUE, flags: 0, on: 0, off: 0 };
+        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 80, action, arg0, arg1: arg1 | PEDAL_MAP_BY_VALUE, scope: None, flags: 0, on: 0, off: 0 };
         assert!(pedal_entry_mapping(&e).unwrap().by_value);
         let fx = pedal_map_entry(&Target::TonexFxParam { block: FX_DELAY, pidx: 1 }).unwrap();
-        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 81, action: fx.0, arg0: fx.1, arg1: fx.2, flags: 0, on: 0, off: 0 };
+        let e = PedalMapEntry { msg_type: 2, channel: 0, number: 81, action: fx.0, arg0: fx.1, arg1: fx.2, scope: None, flags: 0, on: 0, off: 0 };
         assert!(!pedal_entry_mapping(&e).unwrap().by_value, "a setting's pidx is not the flag");
     }
 
@@ -9785,6 +9992,40 @@ mod tests {
     fn a_knob_lock_mapping_runs_on_the_pedal_and_shows_its_state() {
         use crate::map::Target;
         assert_eq!(pedal_map_entry(&Target::TonexKnobLock), Some((PEDAL_ACT_KNOB_LOCK, 0, 0)));
+        assert_eq!(pedal_map_entry(&Target::TonexNextPreset), Some((PEDAL_ACT_NEXT_SLOT, 0, 0)));
+        assert_eq!(pedal_map_entry(&Target::TonexPreviousPreset), Some((PEDAL_ACT_PREV_SLOT, 0, 0)));
+        for (act, want) in [
+            (PEDAL_ACT_NEXT_SLOT, Target::TonexNextPreset),
+            (PEDAL_ACT_PREV_SLOT, Target::TonexPreviousPreset),
+        ] {
+            for (msg_type, number, press_bits, want_press) in [
+                (2u8, 21u8, 0u8, crate::map::Press::Any),
+                (2u8, 21u8, 1u8 << PEDAL_MAP_PRESS_SHIFT, crate::map::Press::Tap),
+                (2u8, 21u8, 2u8 << PEDAL_MAP_PRESS_SHIFT, crate::map::Press::Hold),
+                (3u8, 5u8, 0u8, crate::map::Press::Any),
+                (4u8, 2u8, 0u8, crate::map::Press::Any),
+            ] {
+                let channel = if msg_type == 4 { 127 } else { 0 };
+                let e = PedalMapEntry {
+                    msg_type,
+                    channel,
+                    number,
+                    action: act,
+                    arg0: 0,
+                    arg1: press_bits,
+                    scope: None,
+                    flags: 0,
+                    on: 0,
+                    off: 0,
+                };
+                let m = pedal_entry_mapping(&e).expect("round-trip preset step");
+                assert_eq!(m.target, want);
+                assert_eq!(m.press, want_press);
+                assert!(pedal_can_store(&m, PedalFw::CURRENT));
+                let packed = pedal_map_arg1(&m, 0);
+                assert_eq!(packed, press_bits);
+            }
+        }
         let mut s = TonexLedState::default();
         assert_eq!(target_is_on(&Target::TonexKnobLock, &s), Some(false));
         s.knob_lock = true;
@@ -10679,6 +10920,7 @@ mod master_volume_tests {
                 action: act,
                 arg0,
                 arg1,
+                scope: None,
                 flags: 0,
                 on: 0,
                 off: 0,
@@ -11759,5 +12001,99 @@ mod master_volume_tests {
         assert!(PedalFw(Some((1, 4, 37))).ac200_ir());
         assert!(!PedalFw(Some((1, 4, 36))).out_phase());
         assert!(!PedalFw(Some((1, 4, 36))).ac200_ir());
+        assert!(PedalFw(Some((1, 4, 43))).out_bal_mono());
+        assert!(!PedalFw(Some((1, 4, 42))).out_bal_mono());
+    }
+
+    #[test]
+    fn midi_map_v2_scoped_wire_roundtrip_and_bank_actions() {
+        use crate::map::{Control, Light, Mapping, Press, Target};
+        let legacy = PedalFw(Some((1, 4, 43)));
+        let v2 = PedalFw(Some((1, 4, 44)));
+        assert!(!legacy.midi_map_v2());
+        assert!(v2.midi_map_v2());
+        assert!(PedalFw::CURRENT.midi_map_v2());
+        assert_eq!(pedal_midi_map_cap(legacy), 64);
+        assert_eq!(pedal_midi_map_cap(v2), 256);
+
+        // Scope wire encoding/decoding (Global + 150 preset slots + out-of-range fallback).
+        assert_eq!(encode_midi_scope(None), (0x7F, 0x7F));
+        assert_eq!(decode_midi_scope(0x7F, 0x7F), None);
+        for slot in [0u8, 1, 127, 128, 149] {
+            let (lo, hi) = encode_midi_scope(Some(slot));
+            assert_eq!(decode_midi_scope(lo, hi), Some(slot));
+        }
+        assert_eq!(encode_midi_scope(Some(150)), (0x7F, 0x7F));
+        assert_eq!(decode_midi_scope(22, 1), None); // 150 -> Global
+
+        // Standalone Bank MIDI actions (34..36): roundtrip, LED state, and v1.4.44 gating.
+        for (target, act, a0) in [
+            (Target::TonexNextBank, PEDAL_ACT_NEXT_BANK, 0u8),
+            (Target::TonexPreviousBank, PEDAL_ACT_PREV_BANK, 0u8),
+            (Target::TonexBank { bank: 0 }, PEDAL_ACT_SELECT_BANK, 0u8),
+            (Target::TonexBank { bank: 9 }, PEDAL_ACT_SELECT_BANK, 9u8),
+        ] {
+            assert_eq!(pedal_map_entry(&target), Some((act, a0, 0)));
+            let m = Mapping::new(Control::Cc { channel: 0, cc: 50 }, target.clone());
+            assert!(pedal_can_store(&m, v2));
+            assert!(!pedal_can_store(&m, legacy));
+            let e = PedalMapEntry {
+                msg_type: 2, channel: 0, number: 50, action: act, arg0: a0, arg1: 0,
+                scope: None, flags: 1, on: 127, off: 0,
+            };
+            let back = pedal_entry_mapping(&e).expect("bank action roundtrip");
+            assert_eq!(back.target, target);
+            assert_eq!(back.preset_slot, None);
+        }
+        assert_eq!(pedal_map_entry(&Target::TonexBank { bank: 10 }), None);
+        let mut led = TonexLedState::default();
+        led.active_slot = 34; // bank 2 (slots 30..44)
+        assert_eq!(target_is_on(&Target::TonexBank { bank: 2 }, &led), Some(true));
+        assert_eq!(target_is_on(&Target::TonexBank { bank: 1 }, &led), Some(false));
+        assert_eq!(target_is_on(&Target::TonexNextBank, &led), None);
+
+        // Per-preset override storable on v1.4.44+, app-only on v1.4.43.
+        let mut ovr = Mapping::new(Control::Cc { channel: 0, cc: 11 }, Target::TonexFxParam { block: 10, pidx: 0 });
+        ovr.preset_slot = Some(149);
+        assert!(pedal_can_store(&ovr, v2));
+        assert!(!pedal_can_store(&ovr, legacy));
+
+        // 0x53 0x0F op 3 (save ack) & op 4 (read entry at high index 200 / count 256 / slot 149).
+        assert_eq!(
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_MIDI_MAP, 3, 0, 2, 0, 0xF7]),
+            Some(TonexEvent::MidiMapSaved(MidiMapSave::Saved))
+        );
+        assert_eq!(
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_MIDI_MAP, 3, 0, 2, 1, 0xF7]),
+            Some(TonexEvent::MidiMapSaved(MidiMapSave::Unchanged))
+        );
+        let (slo, shi) = encode_midi_scope(Some(149));
+        let idx = 200u16;
+        let cnt = 256u16;
+        let read_pkt = [
+            0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_MIDI_MAP, 4,
+            (idx & 0x7F) as u8, ((idx >> 7) & 0x7F) as u8,
+            (cnt & 0x7F) as u8, ((cnt >> 7) & 0x7F) as u8,
+            2, 3, 80, 5, FX_DELAY as u8, (1 << PEDAL_MAP_PRESS_SHIFT) | PEDAL_MAP_BY_VALUE,
+            slo, shi, 1, 42, 7, 0xF7,
+        ];
+        let Some(TonexEvent::MidiMapEntry { index, count, entry: Some(e) }) = parse_incoming(&read_pkt) else {
+            panic!("expected MidiMapEntry");
+        };
+        assert_eq!((index, count), (200, 256));
+        assert_eq!(e.scope, Some(149));
+        let decoded = pedal_entry_mapping(&e).expect("decode scoped entry");
+        assert_eq!(decoded.preset_slot, Some(149));
+        assert_eq!(decoded.target, Target::TonexToggleBlock { block: FX_DELAY });
+        assert_eq!(decoded.light, Some(Light { on: 42, off: 7 }));
+        assert!(decoded.by_value);
+        assert_eq!(decoded.press, Press::Any); // by_value suppresses Tap/Hold
+
+        // Past-end 0x53 0x0F op 4 reply -> entry: None.
+        let past_end = [0xF0, 0x7D, 0x4E, 0x32, SYSEX_V16_REP, V16_SUB_MIDI_MAP, 4, 0, 2, 0, 2, 0xF7];
+        assert_eq!(
+            parse_incoming(&past_end),
+            Some(TonexEvent::MidiMapEntry { index: 256, count: 256, entry: None })
+        );
     }
 }

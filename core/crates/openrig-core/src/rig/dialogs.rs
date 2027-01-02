@@ -186,7 +186,7 @@ impl SlotDialog<'_> {
 
     fn pick_set_list(&self, ui: &mut egui::Ui, set_list: &mut usize) {
         ui.label("Setlist:");
-        egui::ComboBox::from_id_salt("duplicate_set_list")
+        crate::widgets::dynamic_combo_box(ui, "duplicate_set_list", self.set_lists.len())
             .selected_text(self.set_lists.get(*set_list).map_or("", String::as_str))
             .fit_width(ui, 140.0)
             .show_ui(ui, |ui| {

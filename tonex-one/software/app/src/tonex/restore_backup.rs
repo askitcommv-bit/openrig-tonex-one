@@ -117,9 +117,27 @@ impl TonexManager {
         self.setlists = setlists;
         self.waits_for_fw = None; // a pull confirmed for one of the setlists that are gone
         self.active_setlist = active_setlist.min(self.setlists.len() - 1);
-        self.pedal_setlist = PedalSetlist::Unknown;
+        self.fit_active_setlist_to_pedal();
+        self.active_slot = 0;
+        self.selected_slot = 0;
+        self.follow_bank_for_slot(0);
+        self.pedal_setlist = if self.is_connected() {
+            PedalSetlist::Replaced
+        } else {
+            PedalSetlist::Unknown
+        };
         self.unsaved_drafts = vec![None; MAX_NUM_SLOTS];
         self.setlist_drafts.clear(); // they belong to the setlists that are gone
+        self.undo = (0..MAX_NUM_SLOTS).map(|_| UndoHistory::default()).collect();
+        self.undo_setlist = self.active_setlist;
+        self.clear_pending_slot_sends();
+        self.scene_rx_parts.clear();
+        self.draft_replayed_slot = None;
+        self.pending_jump_scene = None;
+        self.scenes_hydrated_slot = None;
+        let base = self.preset_snapshot(0);
+        self.set_from_snapshot(&base);
+        self.baseline = Some(base);
         for fav in fx_favorites {
             self.fx_favorites.add(fav.block, fav.name, fav.model, fav.p, fav.extras);
         }
@@ -202,5 +220,58 @@ mod tests {
         assert!(m.restore_prompt.is_none());
         assert_eq!(m.setlists[0].slots[0].name, "Old Clean");
         let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn restored_backup_active_setlist_expands_on_150_slot_pedal() {
+        let mut src = with_presets(&["Old Clean"]);
+        src.setlists[0].slots[0].gain = 42;
+        let payload = src.build_full_backup_payload(false);
+        let mut m = with_presets(&[]);
+        m.demo_connected = true;
+        m.fw_ver = Some(pod_midi::tonex_proto::SLOTS_150_FW);
+        m.synced_after_connect = true;
+        m.ensure_active_setlist_len(MAX_NUM_SLOTS);
+        m.active_slot = 105;
+        m.selected_slot = 105;
+        m.preset_bank = 7;
+        m.take_over(payload);
+        assert_eq!(m.presets().len(), MAX_NUM_SLOTS);
+        assert_eq!((m.active_slot, m.selected_slot, m.preset_bank), (0, 0, 0));
+        assert_eq!(m.presets()[0].name, "Old Clean");
+        assert!(m.presets()[16].name.is_empty());
+        assert!(!m.is_dirty());
+        assert_eq!(m.gain, 42);
+
+        // Subsequent periodic telemetry from the still-connected pedal (same slot with different
+        // gain, or a different slot 40) must NOT clobber the restored browse view or dirty it.
+        for (slot, gain) in [(0u8, 111u8), (40u8, 99u8)] {
+            m.apply_telemetry(tonex::TonexTelemetry {
+                fw_major: 1,
+                fw_minor: 4,
+                fw_patch: 44,
+                num_slots: 16,
+                active_slot: slot,
+                cpu_pct: 20,
+                valid_mask: 0xFFFF,
+                gain,
+                bass: 64,
+                mid: 64,
+                treble: 64,
+                volume: 64,
+                bypass: false,
+                route_mode: 0,
+                color_idx: 0,
+                booted_from_flash: Some(true),
+                board: tonex::Board::ToneXPedal,
+                board_build: 0,
+                board_variant: 0,
+                chip_uid: None,
+                temp_c: None,
+            });
+            assert_eq!((m.active_slot, m.selected_slot, m.preset_bank), (0, 0, 0), "slot {slot} telemetry stays in browse mode");
+            assert_eq!(m.gain, 42, "restored slot 0 gain untouched by pedal telemetry");
+            assert!(!m.is_dirty(), "restored backup stays clean before Push to Pedal");
+        }
     }
 }

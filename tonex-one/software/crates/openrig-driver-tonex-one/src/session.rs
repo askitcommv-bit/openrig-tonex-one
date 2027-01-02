@@ -40,7 +40,7 @@ use pod_midi::tonex::{
     FX_NAM1, FX_NAM2, FX_NUM_BLOCKS, FX_PITCH, FX_REVERB, KNOB_BLK_EXT, KNOB_EXT_COUNT,
     KNOB_LAYER_NAMES, KNOB_NAMES, LOOPER_CLEAR_LOOP, LOOPER_CLEAR_SELECTED, LOOPER_HALF,
     LOOPER_LEVEL, LOOPER_PRESS, LOOPER_REVERSE, LOOPER_SELECT, LOOPER_STOP_ALL, LOOPER_STOP_ONE,
-    LOOP_MODE_HALF, LOOP_MODE_REVERSE, NUM_SLOTS, PEDAL_MIDI_MAP_MAX, TYPE_FW,
+    LOOP_MODE_HALF, LOOP_MODE_REVERSE, NUM_SLOTS, TYPE_FW,
 };
 use pod_midi::tonex_out::{
     self, OutMode, Output as TonexOutput, PARAM_HP_MIX, PARAM_OUT_HP, PARAM_OUT_HP_OWN,
@@ -732,21 +732,28 @@ impl TonexSession {
                 })
                 .collect()
         };
-        let quick_setups = vec![
+        let mut quick_setups = vec![
             OnDeviceMidiQuickSetup {
                 id: "pc_0_15".into(),
                 label: "Map presets to Program Change 0-15".into(),
                 detail: QuickSetup::PresetsOnProgramChange.detail().join("\n"),
             },
-            OnDeviceMidiQuickSetup {
-                id: "classic_cc".into(),
-                label: "Restore classic CC chart (CC 14-36)".into(),
-                detail: QuickSetup::ClassicCcChart.detail().join("\n"),
-            },
         ];
+        if cap.max_entries >= 128 {
+            quick_setups.push(OnDeviceMidiQuickSetup {
+                id: "pc_0_127".into(),
+                label: QuickSetup::PresetsOnProgramChange128.label().into(),
+                detail: QuickSetup::PresetsOnProgramChange128.detail().join("\n"),
+            });
+        }
+        quick_setups.push(OnDeviceMidiQuickSetup {
+            id: "classic_cc".into(),
+            label: "Restore classic CC chart (CC 14-36)".into(),
+            detail: QuickSetup::ClassicCcChart.detail().join("\n"),
+        });
         Some(OnDeviceMidiState {
             used: rows.len(),
-            max: (cap.max_entries as usize).min(PEDAL_MIDI_MAP_MAX),
+            max: cap.max_entries as usize,
             rows,
             quick_setups,
         })
@@ -1953,8 +1960,13 @@ impl TonexSession {
                     if let Some(e) = entry {
                         list.push(e);
                     }
+                    let max_entries = self
+                        .caps
+                        .control
+                        .on_device_midi_map
+                        .map_or(pod_midi::tonex::PEDAL_MIDI_MAP_MAX, |c| c.max_entries as usize);
                     let next = index.saturating_add(1);
-                    if next < count && (next as usize) < PEDAL_MIDI_MAP_MAX {
+                    if next < count && (next as usize) < max_entries {
                         if let Some(midi) = &mut self.midi {
                             let _ = midi.request_midi_map_entry(next);
                         }
@@ -3685,6 +3697,7 @@ impl Session for TonexSession {
             DeviceCommand::OnDeviceMidiQuickSetup { id, channel } => {
                 let setup = match id.as_str() {
                     "pc_0_15" => Some(QuickSetup::PresetsOnProgramChange),
+                    "pc_0_127" => Some(QuickSetup::PresetsOnProgramChange128),
                     "classic_cc" => Some(QuickSetup::ClassicCcChart),
                     _ => None,
                 };
@@ -3693,7 +3706,12 @@ impl Session for TonexSession {
                     self.pedal_midi_hw_rows = None;
                     let mut added = 0usize;
                     for (ctrl, target) in s.mappings(ch) {
-                        if !self.pedal_midi_map.mappings.iter().any(|m| m.target == target) {
+                        if !self
+                            .pedal_midi_map
+                            .mappings
+                            .iter()
+                            .any(|m| m.target == target && m.preset_slot.is_none())
+                        {
                             self.pedal_midi_map.assign(ctrl, target);
                             added += 1;
                         }

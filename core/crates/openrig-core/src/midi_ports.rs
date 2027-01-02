@@ -101,7 +101,8 @@ pub fn show_wired_port_picker(
         ui.set_max_width(max_w);
         ui.label(RichText::new("Wired MIDI input:").size(11.5).strong().color(theme::MUTED));
         let combo_w = (max_w - 118.0).clamp(110.0, 290.0);
-        egui::ComboBox::from_id_salt("openrig_wired_midi_input_pick")
+        let has_unplugged = preferred.is_some_and(|p| !ports.iter().any(|o| o.name == p));
+        crate::widgets::dynamic_combo_box(ui, "openrig_wired_midi_input_pick", (ports.len(), has_unplugged))
             .width(combo_w)
             .truncate()
             .selected_text(RichText::new(&selected_label).size(12.0).color(theme::TEXT))

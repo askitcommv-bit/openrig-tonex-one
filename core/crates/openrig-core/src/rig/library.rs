@@ -137,16 +137,49 @@ const TOUCH: Sizes =
 
 /// The field over a preset list that filters it, with a button to empty it.
 pub fn preset_filter(ui: &mut egui::Ui, filter: &mut String, hint: &str, width: f32) {
-    ui.horizontal(|ui| {
-        crate::text_field::TextField::singleline(filter)
-            .title("Filter presets")
-            .hint(hint)
-            .with(|te| te.desired_width((width - 28.0).max(80.0)))
-            .show(ui);
-        if !filter.is_empty() && ui.small_button("×").on_hover_text("Show every preset").clicked() {
-            filter.clear();
-        }
-    });
+    let layout = crate::layout::get(ui.ctx());
+    let row_h = if layout.touch { layout.target().max(24.0) } else { 24.0 };
+    let gap = 4.0_f32;
+    let total_w = width.max(48.0);
+    let clear_w = if layout.touch {
+        row_h.min((total_w * 0.4).max(24.0))
+    } else {
+        24.0
+    };
+    let has_text = !filter.is_empty();
+    let field_w = if has_text {
+        (total_w - clear_w - gap).max(0.0)
+    } else {
+        total_w
+    };
+    ui.allocate_ui_with_layout(
+        vec2(total_w, row_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_max_width(total_w);
+            ui.spacing_mut().item_spacing.x = gap;
+            crate::text_field::TextField::singleline(filter)
+                .title("Filter presets")
+                .hint(hint)
+                .with(|te| {
+                    te.desired_width((field_w - 8.0).max(0.0))
+                        .vertical_align(egui::Align::Center)
+                })
+                .show_sized(ui, vec2(field_w, row_h));
+            if has_text {
+                let saved_pad = ui.spacing().button_padding;
+                ui.spacing_mut().button_padding = vec2(4.0, 2.0);
+                let clicked = ui
+                    .add_sized(vec2(clear_w, row_h), egui::Button::new("×"))
+                    .on_hover_text("Show every preset")
+                    .clicked();
+                ui.spacing_mut().button_padding = saved_pad;
+                if clicked {
+                    filter.clear();
+                }
+            }
+        },
+    );
 }
 
 /// Draws one row `width` wide. `rename` = the draft while this row is being renamed.
@@ -545,5 +578,61 @@ mod tests {
         crate::layout::set(&ctx, phone);
         assert!(click(&ctx, 400.0, pos2(r.right() - 130.0, r.bottom() - 24.0))[1].save);
         assert!(click(&ctx, 400.0, pos2(r.right() - 40.0, r.bottom() - 24.0))[1].reset);
+    }
+
+    #[test]
+    fn preset_filter_fits_within_width_when_empty_or_filled_on_desktop_and_touch() {
+        for (touch, width) in [(false, 112.0_f32), (false, 180.0), (true, 160.0), (true, 76.0)] {
+            for initial in ["", "Clean"] {
+                let ctx = egui::Context::default();
+                crate::theme::apply(&ctx);
+                let lay = crate::layout::Layout::classify(vec2(400.0, 800.0), touch);
+                crate::layout::set(&ctx, lay);
+                let mut filter = initial.to_string();
+                let mut outer_rect = egui::Rect::NOTHING;
+                let mut used_rect = egui::Rect::NOTHING;
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0));
+                let out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let start = ui.cursor().min;
+                        let r = ui.horizontal(|ui| {
+                            preset_filter(ui, &mut filter, "Filter slots...", width);
+                        });
+                        used_rect = r.response.rect;
+                        outer_rect = egui::Rect::from_min_size(start, vec2(width, if touch { lay.target().max(24.0) } else { 24.0 }));
+                    });
+                });
+                assert!(
+                    used_rect.right() <= outer_rect.right() + 0.5,
+                    "touch={touch} width={width} initial={initial:?}: used right {:.1} > outer right {:.1}",
+                    used_rect.right(),
+                    outer_rect.right()
+                );
+                let mut saw_clear = false;
+                for clipped in &out.shapes {
+                    if let egui::Shape::Text(t) = &clipped.shape {
+                        let vis = t.visual_bounding_rect().intersect(clipped.clip_rect);
+                        assert!(
+                            vis.right() <= outer_rect.right() + 1.0,
+                            "touch={touch} width={width} initial={initial:?}: painted text right {:.1} > outer right {:.1}",
+                            vis.right(),
+                            outer_rect.right()
+                        );
+                        if t.galley.job.text == "×" {
+                            saw_clear = true;
+                            assert!(
+                                t.visual_bounding_rect().right() <= outer_rect.right() + 1.0
+                                    && t.visual_bounding_rect().right() <= clipped.clip_rect.right() + 1.0,
+                                "touch={touch} width={width}: clear button '×' clipped (glyph right {:.1}, outer {:.1}, clip {:.1})",
+                                t.visual_bounding_rect().right(),
+                                outer_rect.right(),
+                                clipped.clip_rect.right()
+                            );
+                        }
+                    }
+                }
+                assert_eq!(saw_clear, !initial.is_empty(), "touch={touch} width={width}: clear button presence");
+            }
+        }
     }
 }

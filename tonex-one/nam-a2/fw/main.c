@@ -13,6 +13,7 @@
 #include "usb_uac2.h"
 #include "ext_cfg.h"
 #include "fs_opts.h"
+#define MIDI_MAP_V2_IMPL 1
 #include "midi_map.h"
 #include "param_sysex.h"
 #include "controller_proto.h"
@@ -137,22 +138,54 @@ static uint32_t g_qspi_mux11 = 0u, g_qspi_pad11 = 0u;
 static uint8_t  g_qspi_pins_saved = 0u;
 #endif
 
-/* The MIDI map (midi_map.h): the only way a controller reaches the pedal's functions (v1.3.46). */
-
-static midi_map_entry_t g_midi_map[MIDI_MAP_MAX] __attribute__((section(".dtcm")));
-static uint8_t          g_midi_map_count = 0u;
-
-/* Per mapping: LED feedback to a controller plugged into the pedal (v1.3.0). Index-aligned with
- * g_midi_map. When the mapped function is on (the preset is active, the effect is on...), the
- * controller gets the mapping's note / CC back with value `on`, otherwise `off` (pad colours on
- * boards like the APC mini). Stored after the header in the header flash sector (see persist). */
+/* The MIDI map (midi_map.h): the only way a controller reaches the pedal's functions (v1.3.46).
+ * v1.4.44 (#178): 256-entry scoped table (Global + Per-Preset) lives in SDRAM (~2.8 KB, freeing
+ * 640 B of DTCM) and persists in dedicated 4 KB QSPI sector PRESET_V2_MIDIMAP_OFF ("OMM2"). */
 #define MM_FB_SEND    0x01u /* send LED feedback for this mapping */
 #define MM_FB_LEARNED 0x02u /* made on the pedal (ALT + controller button) */
 typedef struct {
     uint8_t flags, on, off;
 } midi_fb_t;
-static midi_fb_t g_midi_fb[MIDI_MAP_MAX];
+
+#define PERSIST_MM2_MAGIC 0x324D4D4Fu /* "OMM2" */
+typedef struct {
+    uint32_t         magic;
+    uint16_t         count;
+    uint16_t         reserved;
+    midi_map_entry_t map[MIDI_MAP_V2_MAX];
+    midi_fb_t        fb[MIDI_MAP_V2_MAX];
+    uint8_t          scope[MIDI_MAP_V2_MAX];
+    uint32_t         crc32;
+} openrig_persist_mm2_t;
+_Static_assert(sizeof(openrig_persist_mm2_t) <= 4096u, "openrig_persist_mm2_t fits 4 KB flash sector");
+
+typedef struct {
+    midi_map_entry_t      map[MIDI_MAP_V2_MAX];
+    midi_fb_t             fb[MIDI_MAP_V2_MAX];
+    uint8_t               scope[MIDI_MAP_V2_MAX];
+    uint8_t               fb_sent[MIDI_MAP_V2_MAX];
+    openrig_persist_mm2_t persist_buf;
+    openrig_persist_mm2_t persist_rd;
+} midi_map_ram_t;
+
+static midi_map_ram_t *g_mm = 0;
+static uint16_t        g_midi_map_count = 0u;
+#ifndef TONEX_PEDAL_IK129
+static uint8_t         g_fb_last_slot = 0xFFu;
+#endif
 static void controller_feedback_invalidate(void);
+
+COLD_TEXT static midi_map_ram_t *midi_map_ram_ensure(void) {
+    if (!g_mm && sdram_ok()) {
+        g_mm = (midi_map_ram_t *)sdram_alloc(sizeof(midi_map_ram_t));
+        if (g_mm) {
+            memset(g_mm, 0, sizeof(*g_mm));
+            memset(g_mm->scope, MM_SCOPE_GLOBAL, sizeof(g_mm->scope));
+            memset(g_mm->fb_sent, 0xFF, sizeof(g_mm->fb_sent));
+        }
+    }
+    return g_mm;
+}
 
 static uint8_t  g_silent_active_dirty = 0u; /* Set if silent upload changed weights on active_slot; applied once on cmd 0x35 */
 
@@ -1202,6 +1235,34 @@ static void select_prev_valid_slot(void) {
     }
 }
 
+/* Steps or jumps to a 15-slot bank (v1.4.44): dir = 0 direct jump to target_bank (0..9),
+ * dir = +1 next populated bank, dir = -1 previous populated bank. Prefers keeping the same
+ * offset within the bank if valid, else selects the first valid slot in that bank. */
+COLD_TEXT static void select_bank_valid_slot(int target_bank, int dir) {
+    dsp_state_t *st = dsp_state();
+    int cur_bank = (int)st->active_slot / (int)MM_BANK_SLOTS;
+    int offset   = (int)st->active_slot % (int)MM_BANK_SLOTS;
+    int attempts = (dir == 0) ? 1 : (int)MM_NUM_BANKS;
+    for (int step = 0; step < attempts; step++) {
+        int b = (dir == 0)
+            ? target_bank
+            : (dir > 0 ? ((cur_bank + 1 + step) % (int)MM_NUM_BANKS)
+                       : ((cur_bank + (int)MM_NUM_BANKS - 1 - step) % (int)MM_NUM_BANKS));
+        if (b < 0 || b >= (int)MM_NUM_BANKS) return;
+        int base = b * (int)MM_BANK_SLOTS;
+        if (base + offset < DSP_NUM_SLOTS && dsp_slot_is_valid(base + offset)) {
+            select_slot_and_notify(base + offset);
+            return;
+        }
+        for (int k = 0; k < (int)MM_BANK_SLOTS && base + k < DSP_NUM_SLOTS; k++) {
+            if (dsp_slot_is_valid(base + k)) {
+                select_slot_and_notify(base + k);
+                return;
+            }
+        }
+    }
+}
+
 COLD_TEXT static int pack7_bytes(const uint8_t *src, int n, uint8_t *dst) {
     int out = 0, i = 0;
     while (i < n) {
@@ -1804,10 +1865,66 @@ static uint8_t persist_ext_flags(const dsp_state_t *st) {
     return (uint8_t)((st->stomp_hold_action & 1u) |
                      ((st->pedal_lock & 3u) << 1) |
                      ((st->knob_pickup ? 1u : 0u) << 3) |
-                     ((st->input_pad ? 1u : 0u) << 4));
+                     ((st->input_pad ? 1u : 0u) << 4) |
+                     ((st->out_bal_mono ? 1u : 0u) << 5));
 }
 
-COLD_TEXT static void persist_ext_fill(openrig_persist_ext_t *x, uint8_t mc) {
+COLD_TEXT static uint8_t persist_mm2_fill_legacy(midi_map_entry_t dst_map[MIDI_MAP_MAX],
+                                                 midi_fb_t dst_fb[MIDI_MAP_MAX]) {
+    memset(dst_map, 0, MIDI_MAP_MAX * sizeof(midi_map_entry_t));
+    memset(dst_fb, 0, MIDI_MAP_MAX * sizeof(midi_fb_t));
+    const midi_map_ram_t *mm = g_mm;
+    if (!mm) return 0u;
+    uint8_t mc = 0u;
+    for (uint16_t i = 0u; i < g_midi_map_count && mc < MIDI_MAP_MAX; i++) {
+        if (mm->scope[i] == MM_SCOPE_GLOBAL) {
+            dst_map[mc] = mm->map[i];
+            dst_fb[mc]  = mm->fb[i];
+            mc++;
+        }
+    }
+    return mc;
+}
+
+COLD_TEXT static void persist_mm2_fill(openrig_persist_mm2_t *m) {
+    memset(m, 0, sizeof(*m));
+    m->magic = PERSIST_MM2_MAGIC;
+    const midi_map_ram_t *mm = g_mm;
+    uint16_t cnt = (mm && g_midi_map_count <= MIDI_MAP_V2_MAX) ? g_midi_map_count : 0u;
+    m->count = cnt;
+    if (cnt > 0u) {
+        memcpy(m->map, mm->map, (size_t)cnt * sizeof(midi_map_entry_t));
+        memcpy(m->fb, mm->fb, (size_t)cnt * sizeof(midi_fb_t));
+        memcpy(m->scope, mm->scope, (size_t)cnt);
+    }
+    m->crc32 = qspi_crc32((const uint8_t *)m, (uint32_t)offsetof(openrig_persist_mm2_t, crc32));
+}
+
+COLD_TEXT static int persist_mm2_valid(const openrig_persist_mm2_t *m) {
+    return m->magic == PERSIST_MM2_MAGIC && m->count <= MIDI_MAP_V2_MAX &&
+           m->crc32 == qspi_crc32((const uint8_t *)m, (uint32_t)offsetof(openrig_persist_mm2_t, crc32));
+}
+
+COLD_TEXT static int persist_mm2_same_on_flash(void) {
+    midi_map_ram_t *mm = midi_map_ram_ensure();
+    if (!mm) return 0;
+    persist_mm2_fill(&mm->persist_buf);
+    if (!qspi_ro_read(PRESET_V2_MIDIMAP_OFF, (uint8_t *)&mm->persist_rd, (uint32_t)sizeof(mm->persist_rd))) {
+        return 0;
+    }
+    return persist_mm2_valid(&mm->persist_rd) &&
+           memcmp(&mm->persist_rd, &mm->persist_buf, sizeof(mm->persist_buf)) == 0;
+}
+
+COLD_TEXT static int persist_mm2_write_now(void) {
+    midi_map_ram_t *mm = midi_map_ram_ensure();
+    if (!mm) return 0;
+    persist_mm2_fill(&mm->persist_buf);
+    return qspi_write_sector_verified(PRESET_V2_MIDIMAP_OFF, (const uint8_t *)&mm->persist_buf,
+                                      (uint32_t)sizeof(mm->persist_buf)) != 0;
+}
+
+COLD_TEXT static void persist_ext_fill(openrig_persist_ext_t *x, uint8_t mc, const midi_fb_t *fb_src) {
     dsp_state_t *st = dsp_state();
     memset(x, 0, sizeof(*x));
     x->magic = PERSIST_EXT_MAGIC;
@@ -1815,7 +1932,9 @@ COLD_TEXT static void persist_ext_fill(openrig_persist_ext_t *x, uint8_t mc) {
     x->reserved[0] = persist_ext_flags(st);
     x->reserved[1] = (uint8_t)(st->stomp_lock_mask & 0xFFu);
     x->reserved[2] = (uint8_t)((st->stomp_lock_mask >> 8) & 0xFFu);
-    memcpy(x->fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t));
+    if (mc > 0u && fb_src) {
+        memcpy(x->fb, fb_src, (size_t)mc * sizeof(midi_fb_t));
+    }
     x->crc32 = qspi_crc32((const uint8_t *)x, (uint32_t)offsetof(openrig_persist_ext_t, crc32));
 }
 
@@ -2007,20 +2126,47 @@ COLD_TEXT static void persist_restore_presets(int from_flash) {
 
     uint8_t mc = hdr->midi_map_count;
     if (mc > MIDI_MAP_MAX) mc = (uint8_t)MIDI_MAP_MAX;
-    g_midi_map_count = mc;
-    if (mc > 0u) {
-        memcpy(g_midi_map, hdr->midi_map, (size_t)mc * sizeof(midi_map_entry_t));
-    }
-    memset(g_midi_fb, 0, sizeof(g_midi_fb));
-    if (persist_ext_valid(ext, mc)) {
-        memcpy(g_midi_fb, ext->fb, (size_t)mc * sizeof(midi_fb_t));
+    midi_map_ram_t *mm = midi_map_ram_ensure();
+    g_midi_map_count = 0u;
+    int ext_ok = persist_ext_valid(ext, mc);
+    if (ext_ok) {
         if (!persist_v16b_valid(&g_persist_sec.v16b)) {
             st->stomp_hold_action = ext->reserved[0] & 1u;
         }
         st->pedal_lock = (uint8_t)(((ext->reserved[0] >> 1) & 3u) != 0u); /* v1.3.70-73 level 2: locked */
         st->knob_pickup = (uint8_t)((ext->reserved[0] >> 3) & 1u);
         st->input_pad   = (uint8_t)((ext->reserved[0] >> 4) & 1u);
+        st->out_bal_mono = (uint8_t)((ext->reserved[0] >> 5) & 1u);
         st->stomp_lock_mask   = (uint16_t)(ext->reserved[1] | ((uint16_t)ext->reserved[2] << 8));
+    }
+    if (mm) {
+        int mm2_read = 0;
+        if (from_flash) {
+            /* Cold QSPI boot reads via FlexSPI1 AHB before qspi_ro_init() runs (same as hdr/tail). */
+            memcpy(&mm->persist_rd, (const void *)(0x60000000u + PRESET_V2_MIDIMAP_OFF), sizeof(mm->persist_rd));
+            mm2_read = 1;
+        } else {
+            mm2_read = qspi_ro_read(PRESET_V2_MIDIMAP_OFF, (uint8_t *)&mm->persist_rd, (uint32_t)sizeof(mm->persist_rd));
+        }
+        int mm2_ok = mm2_read && persist_mm2_valid(&mm->persist_rd);
+        if (mm2_ok) {
+            g_midi_map_count = mm->persist_rd.count;
+            if (g_midi_map_count > 0u) {
+                memcpy(mm->map, mm->persist_rd.map, (size_t)g_midi_map_count * sizeof(midi_map_entry_t));
+                memcpy(mm->fb, mm->persist_rd.fb, (size_t)g_midi_map_count * sizeof(midi_fb_t));
+                for (uint16_t i = 0u; i < g_midi_map_count; i++) {
+                    uint8_t sc = mm->persist_rd.scope[i];
+                    mm->scope[i] = (sc < (uint8_t)DSP_NUM_SLOTS) ? sc : MM_SCOPE_GLOBAL;
+                }
+            }
+        } else if (mc > 0u) {
+            g_midi_map_count = mc;
+            memcpy(mm->map, hdr->midi_map, (size_t)mc * sizeof(midi_map_entry_t));
+            memset(mm->fb, 0, sizeof(mm->fb));
+            if (ext_ok) memcpy(mm->fb, ext->fb, (size_t)mc * sizeof(midi_fb_t));
+            memset(mm->scope, MM_SCOPE_GLOBAL, (size_t)mc);
+        }
+        memset(mm->fb_sent, 0xFF, sizeof(mm->fb_sent));
     }
 
     uint8_t target = hdr->active_slot & 0x0Fu;
@@ -2196,6 +2342,21 @@ static void mark_live_load_draft(uint8_t slot, int silent) {
     if (!silent && slot == dsp_state()->active_slot) draft_set((int)slot);
 }
 
+COLD_TEXT static void persist_sector_fill_tail(openrig_persist_sector_t *sec, uint8_t mc, const midi_fb_t *leg_fb) {
+    sec->hdr.midi_map_count = mc;
+    sec->hdr.hdr_crc32 = qspi_crc32((const uint8_t *)&sec->hdr,
+                                    (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
+    persist_ext_fill(&sec->ext, mc, leg_fb);
+    persist_out_fill(&sec->out);
+    persist_tmp_fill(&sec->tmp);
+    persist_lim_fill(&sec->lim);
+    persist_led_fill(&sec->led);
+    persist_v16_fill(&sec->v16);
+    persist_v16b_fill(&sec->v16b);
+    persist_v16c_fill(&sec->v16c);
+    persist_amode_fill(&sec->amode);
+}
+
 COLD_TEXT static int persist_save_to_flash_locked(void) {
     if (!g_booted_from_flash && !g_install_finalize_write) return 0; /* RAM test: never write flash */
     if (!flash_owner_allows_persist(&g_flash_owner)) return 0;
@@ -2241,24 +2402,14 @@ COLD_TEXT static int persist_save_to_flash_locked(void) {
             sec->hdr.tuner_hold_en   = st->tuner_hold_en;
             sec->hdr.tuner_mute      = st->tuner_mute;
             persist_hdr_autosave_fill(&sec->hdr);
-            uint8_t mc = (g_midi_map_count <= MIDI_MAP_MAX) ? g_midi_map_count : (uint8_t)MIDI_MAP_MAX;
-            sec->hdr.midi_map_count  = mc;
-            if (mc > 0u) {
-                memcpy(sec->hdr.midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t));
-            }
-            sec->hdr.hdr_crc32 = qspi_crc32((const uint8_t *)&sec->hdr,
-                                       (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
-            persist_ext_fill(&sec->ext, mc);
-            persist_out_fill(&sec->out);
-            persist_tmp_fill(&sec->tmp);
-            persist_lim_fill(&sec->lim);
-            persist_led_fill(&sec->led);
-            persist_v16_fill(&sec->v16);
-            persist_v16b_fill(&sec->v16b);
-            persist_v16c_fill(&sec->v16c);
-            persist_amode_fill(&sec->amode);
+            midi_fb_t leg_fb[MIDI_MAP_MAX];
+            uint8_t mc = persist_mm2_fill_legacy(sec->hdr.midi_map, leg_fb);
+            persist_sector_fill_tail(sec, mc, leg_fb);
             if (qspi_write_sector_verified(PRESET_V2_SETTINGS_OFF, (const uint8_t *)sec,
                                            (uint32_t)sizeof(*sec)) == 0) {
+                ok = 0;
+            }
+            if (ok && !persist_mm2_same_on_flash() && !persist_mm2_write_now()) {
                 ok = 0;
             }
         }
@@ -2300,36 +2451,36 @@ COLD_TEXT static uint8_t persist_save_header_settings(void) {
           hdr->magic == PERSIST_HDR_MAGIC && hdr->version == PERSIST_HDR_VERSION &&
           hdr->pool_size == QSPI_PERSIST_POOL_LEN &&
           hdr->hdr_crc32 == qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32))))) {
-        uint8_t mc = (g_midi_map_count <= MIDI_MAP_MAX) ? g_midi_map_count : (uint8_t)MIDI_MAP_MAX;
-        if (hdr->stomp_mode == dsp_state()->stomp_mode && persist_hdr_autosave_same(hdr) &&
-            hdr->midi_map_count == mc && memcmp(hdr->midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t)) == 0 &&
+        midi_map_entry_t leg_map[MIDI_MAP_MAX];
+        midi_fb_t        leg_fb[MIDI_MAP_MAX];
+        uint8_t mc = persist_mm2_fill_legacy(leg_map, leg_fb);
+        int hdr_same = hdr->stomp_mode == dsp_state()->stomp_mode && persist_hdr_autosave_same(hdr) &&
+            hdr->midi_map_count == mc && memcmp(hdr->midi_map, leg_map, (size_t)mc * sizeof(midi_map_entry_t)) == 0 &&
             persist_ext_valid(&sec->ext, mc) &&
             sec->ext.reserved[0] == persist_ext_flags(dsp_state()) &&
             sec->ext.reserved[1] == (uint8_t)(dsp_state()->stomp_lock_mask & 0xFFu) &&
             sec->ext.reserved[2] == (uint8_t)((dsp_state()->stomp_lock_mask >> 8) & 0xFFu) &&
-            memcmp(sec->ext.fb, g_midi_fb, (size_t)mc * sizeof(midi_fb_t)) == 0 && persist_out_same(&sec->out) &&
+            memcmp(sec->ext.fb, leg_fb, (size_t)mc * sizeof(midi_fb_t)) == 0 && persist_out_same(&sec->out) &&
             persist_tmp_same(&sec->tmp) && persist_lim_same(&sec->lim) && persist_led_same(&sec->led) &&
             persist_v16_same(&sec->v16) && persist_v16b_same(&sec->v16b) && persist_v16c_same(&sec->v16c) &&
-            persist_amode_same(&sec->amode)) {
+            persist_amode_same(&sec->amode);
+        int mm2_same = persist_mm2_same_on_flash();
+        if (hdr_same && mm2_same) {
             res = 1u;
         } else {
             int was_held = flash_audio_hold_enter();
-            hdr->stomp_mode = dsp_state()->stomp_mode;
-            persist_hdr_autosave_fill(hdr);
-            hdr->midi_map_count = mc;
-            memset(hdr->midi_map, 0, sizeof(hdr->midi_map));
-            memcpy(hdr->midi_map, g_midi_map, (size_t)mc * sizeof(midi_map_entry_t));
-            hdr->hdr_crc32 = qspi_crc32((const uint8_t *)hdr, (uint32_t)offsetof(openrig_persist_hdr_t, hdr_crc32));
-            persist_ext_fill(&sec->ext, mc);
-            persist_out_fill(&sec->out);
-            persist_tmp_fill(&sec->tmp);
-            persist_lim_fill(&sec->lim);
-            persist_led_fill(&sec->led);
-            persist_v16_fill(&sec->v16);
-            persist_v16b_fill(&sec->v16b);
-            persist_v16c_fill(&sec->v16c);
-            persist_amode_fill(&sec->amode);
-            res = qspi_write_sector_verified(PRESET_V2_SETTINGS_OFF, (const uint8_t *)sec, (uint32_t)sizeof(*sec)) ? 0u : 3u;
+            int ok = 1;
+            if (!hdr_same) {
+                hdr->stomp_mode = dsp_state()->stomp_mode;
+                persist_hdr_autosave_fill(hdr);
+                memcpy(hdr->midi_map, leg_map, sizeof(hdr->midi_map));
+                persist_sector_fill_tail(sec, mc, leg_fb);
+                ok = qspi_write_sector_verified(PRESET_V2_SETTINGS_OFF, (const uint8_t *)sec, (uint32_t)sizeof(*sec)) != 0;
+            }
+            if (ok && !mm2_same) {
+                ok = persist_mm2_write_now();
+            }
+            res = ok ? 0u : 3u;
             codec_pins_restore(pins);
             flash_audio_hold_leave(was_held);
             (void)flash_owner_release(&g_flash_owner, FLASH_PERSIST);
@@ -2628,6 +2779,7 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
     h.features    = (uint16_t)(PROTO_FEAT_TUNER | PROTO_FEAT_METERS | PROTO_FEAT_NAMES | PROTO_FEAT_BLOCKS |
                                PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT |
                                PROTO_FEAT_OUT_PHASE_INV | PROTO_FEAT_PEDAL_FS | PROTO_FEAT_SCENES |
+                               PROTO_FEAT_OUT_BAL_MONO | PROTO_FEAT_MIDI_MAP_V2 |
                                (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
     h.installed   = g_booted_from_flash;
     uint8_t msg[PROTO_HELLO_REPLY_LEN];
@@ -2749,6 +2901,7 @@ COLD_TEXT static void proto_send_params(void) {
     PV(PARAM_KNOB_PICKUP)      = ONOFF(st->knob_pickup);
     PV(PARAM_INPUT_PAD)        = ONOFF(st->input_pad);
     PV(PARAM_OUT_PHASE)        = ONOFF((st->preset_flags & PRESET_V2_FLAG_PHASE_INV) != 0u);
+    PV(PARAM_OUT_BAL_MONO)     = ONOFF(st->out_bal_mono);
 #undef PV
 #undef ONOFF
     uint8_t msg[PROTO_PARAMS_LEN + 1u];
@@ -3353,6 +3506,104 @@ fail:
     proto_send_error(SYSEX_V16_CMD, err);
 }
 
+/* v1.4.44 (#178): 256-entry scoped (Global + Per-Preset) standalone MIDI map (0x6B 0x0F -> 0x53 0x0F).
+ *   op 0: clear all -> <0> <cnt_lo7> <cnt_hi7>
+ *   op 1: put <type> <ch> <num> <action> <arg0> <arg1> <scope_lo7> <scope_hi7> <fb_flags> <fb_on> <fb_off>
+ *         -> <1> <cnt_lo7> <cnt_hi7> <status: 0=ok 1=full>
+ *   op 2: query -> <2> <cnt_lo7> <cnt_hi7> <max_lo7> <max_hi7>
+ *   op 3: save to flash -> <3> <cnt_lo7> <cnt_hi7> <res>
+ *   op 4: read <idx_lo7> <idx_hi7> -> <4> <idx_lo7> <idx_hi7> <cnt_lo7> <cnt_hi7>
+ *         [<type> <ch> <num> <action> <arg0> <arg1> <scope_lo7> <scope_hi7> <fb_flags> <fb_on> <fb_off>] */
+COLD_TEXT static void midi_map_clear_all(midi_map_ram_t *mm) {
+    g_midi_map_count = 0u;
+    if (mm) {
+        memset(mm->fb, 0, sizeof(mm->fb));
+        memset(mm->scope, MM_SCOPE_GLOBAL, sizeof(mm->scope));
+    }
+    controller_feedback_invalidate();
+}
+
+COLD_TEXT static void midi_map_unpack_entry(midi_map_entry_t *e, const uint8_t *b) {
+    e->msg_type = b[0] & 0x07u;
+    e->channel  = b[1] & 0x7Fu;
+    e->number   = b[2] & 0x7Fu;
+    e->action   = b[3] & 0x7Fu;
+    e->arg0     = b[4] & 0x7Fu;
+    e->arg1     = b[5] & 0x7Fu;
+}
+
+COLD_TEXT static void handle_v16_midi_map(const uint8_t *p, int plen) {
+    uint8_t op = p[1] & 0x7Fu;
+    if ((op == 0u || op == 1u || op == 3u) && g_proto.role != PROTO_ROLE_EDITOR) {
+        proto_send_error(SYSEX_V16_CMD, PROTO_ERR_ROLE);
+        return;
+    }
+    midi_map_ram_t *mm = midi_map_ram_ensure();
+    uint8_t r[28] = { 0xF0u, 0x7Du, 0x4Eu, 0x32u, SYSEX_V16_REP, 0x0Fu, op };
+    int n = 7;
+    if (op == 0u) {
+        midi_map_clear_all(mm);
+        r[n++] = 0u; r[n++] = 0u;
+    } else if (op == 1u) {
+        if (plen < 13) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+        uint8_t status = 1u;
+        if (mm) {
+            midi_map_entry_t e;
+            midi_map_unpack_entry(&e, p + 2);
+            int idx = midi_map_put_scoped(mm->map, mm->scope, &g_midi_map_count, (uint16_t)MIDI_MAP_V2_MAX,
+                                          &e, midi_map_scope_decode(p[8], p[9]));
+            if (idx >= 0) {
+                mm->fb[idx].flags = (uint8_t)(p[10] & (MM_FB_SEND | MM_FB_LEARNED));
+                mm->fb[idx].on    = p[11] & 0x7Fu;
+                mm->fb[idx].off   = p[12] & 0x7Fu;
+                controller_feedback_invalidate();
+                status = 0u;
+            }
+        }
+        r[n++] = (uint8_t)(g_midi_map_count & 0x7Fu);
+        r[n++] = (uint8_t)((g_midi_map_count >> 7) & 0x7Fu);
+        r[n++] = status;
+    } else if (op == 2u) {
+        r[n++] = (uint8_t)(g_midi_map_count & 0x7Fu);
+        r[n++] = (uint8_t)((g_midi_map_count >> 7) & 0x7Fu);
+        r[n++] = (uint8_t)(MIDI_MAP_V2_MAX & 0x7Fu);
+        r[n++] = (uint8_t)((MIDI_MAP_V2_MAX >> 7) & 0x7Fu);
+    } else if (op == 3u) {
+        uint8_t res = persist_save_header_settings();
+        r[n++] = (uint8_t)(g_midi_map_count & 0x7Fu);
+        r[n++] = (uint8_t)((g_midi_map_count >> 7) & 0x7Fu);
+        r[n++] = res & 0x7Fu;
+    } else if (op == 4u) {
+        if (plen < 4) { proto_send_error(SYSEX_V16_CMD, PROTO_ERR_SHORT); return; }
+        uint16_t idx = (uint16_t)((p[2] & 0x7Fu) | ((uint16_t)(p[3] & 0x7Fu) << 7));
+        r[n++] = (uint8_t)(idx & 0x7Fu);
+        r[n++] = (uint8_t)((idx >> 7) & 0x7Fu);
+        r[n++] = (uint8_t)(g_midi_map_count & 0x7Fu);
+        r[n++] = (uint8_t)((g_midi_map_count >> 7) & 0x7Fu);
+        if (mm && idx < g_midi_map_count) {
+            const midi_map_entry_t *e = &mm->map[idx];
+            uint8_t slo, shi;
+            midi_map_scope_encode(mm->scope[idx], &slo, &shi);
+            r[n++] = e->msg_type & 0x07u;
+            r[n++] = e->channel & 0x7Fu;
+            r[n++] = e->number & 0x7Fu;
+            r[n++] = e->action & 0x7Fu;
+            r[n++] = e->arg0 & 0x7Fu;
+            r[n++] = e->arg1 & 0x7Fu;
+            r[n++] = slo;
+            r[n++] = shi;
+            r[n++] = mm->fb[idx].flags & 0x7Fu;
+            r[n++] = mm->fb[idx].on & 0x7Fu;
+            r[n++] = mm->fb[idx].off & 0x7Fu;
+        }
+    } else {
+        proto_send_error(SYSEX_V16_CMD, PROTO_ERR_UNKNOWN);
+        return;
+    }
+    r[n++] = 0xF7u;
+    usb_midi_send_sysex(r, (uint32_t)n);
+}
+
 /* v1.6 Multiplexed SysEx Channel (0x6B -> reply 0x53). Runs from SDRAM (COLD_TEXT). */
 COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
     if (plen < 2) {
@@ -3362,6 +3613,10 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
     uint8_t sub = p[0] & 0x7Fu;
     if (sub == 0x0Eu) {
         handle_v16_scenes(p, plen);
+        return;
+    }
+    if (sub == 0x0Fu) {
+        handle_v16_midi_map(p, plen);
         return;
     }
     dsp_state_t *st = dsp_state();
@@ -4326,72 +4581,64 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         ack[an++] = 0xF7;
         usb_midi_send_sysex(ack, (uint32_t)an);
     } else if (cmd == 0x36u && plen >= 1) {
-        /* MIDI_MAP_SET: onboard 64-entry standalone MIDI mapping table!
-         *   subcmd 0: clear all
-         *   subcmd 1: add <type 1..3> <ch 0..15|127> <num> <action> <arg0> <arg1> (midi_map_put: several
- *             functions per control since v1.3.46; the same control and function again updates it)
-         *   subcmd 2: query count
-         *   subcmd 3: save the table to flash (v1.2.15) -> ack carries a 4th byte, see persist_save_midi_map
-         *   subcmd 4: LED feedback (v1.3.0) <type> <ch> <num> <flags> <on> <off> for that mapping
-         *             -> ack carries a 4th byte: 1 = mapping found
-         *   subcmd 5: read entry (v1.3.0) <index> -> 0x76 5 <index> <count> [<type> <ch> <num> <action>
-         *             <arg0> <arg1> <flags> <on> <off>] (no entry bytes when index >= count) */
+        /* Legacy MIDI_MAP_SET (0x36): operates on the Global entries (up to 64) in g_mm so older
+         * apps keep working identically alongside the v1.4.44 256-entry scoped table (0x6B 0x0F). */
+        midi_map_ram_t *mm = midi_map_ram_ensure();
         uint8_t sub = p[0] & 0x07u;
+        uint8_t cnt7 = (g_midi_map_count > 127u) ? 127u : (uint8_t)g_midi_map_count;
         if (sub == 3u) {
             uint8_t res = persist_save_header_settings();
-            uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, g_midi_map_count & 0x7Fu, res, 0xF7 };
+            uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, cnt7, res, 0xF7 };
             usb_midi_send_sysex(ack, sizeof(ack));
             return;
         }
         if (sub == 4u && plen >= 7) {
             uint8_t found = 0u;
-            for (uint8_t i = 0; i < g_midi_map_count; i++) {
-                if (g_midi_map[i].msg_type == (p[1] & 0x07u) && g_midi_map[i].channel == (p[2] & 0x7Fu) &&
-                    g_midi_map[i].number == (p[3] & 0x7Fu)) {
-                    g_midi_fb[i].flags = (uint8_t)((g_midi_fb[i].flags & MM_FB_LEARNED) | (p[4] & MM_FB_SEND));
-                    g_midi_fb[i].on = p[5] & 0x7Fu;
-                    g_midi_fb[i].off = p[6] & 0x7Fu;
-                    found = 1u;
-                    break;
+            if (mm) {
+                for (uint16_t i = 0u; i < g_midi_map_count; i++) {
+                    if (mm->scope[i] == MM_SCOPE_GLOBAL &&
+                        mm->map[i].msg_type == (p[1] & 0x07u) && mm->map[i].channel == (p[2] & 0x7Fu) &&
+                        mm->map[i].number == (p[3] & 0x7Fu)) {
+                        mm->fb[i].flags = (uint8_t)((mm->fb[i].flags & MM_FB_LEARNED) | (p[4] & MM_FB_SEND));
+                        mm->fb[i].on = p[5] & 0x7Fu;
+                        mm->fb[i].off = p[6] & 0x7Fu;
+                        found = 1u;
+                        break;
+                    }
                 }
             }
             controller_feedback_invalidate();
-            uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, g_midi_map_count & 0x7Fu, found, 0xF7 };
+            uint8_t ack[9] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, cnt7, found, 0xF7 };
             usb_midi_send_sysex(ack, sizeof(ack));
             return;
         }
         if (sub == 5u && plen >= 2) {
             uint8_t i = p[1] & 0x7Fu;
-            uint8_t r[18] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, i, g_midi_map_count & 0x7Fu };
+            uint8_t r[18] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, i, cnt7 };
             int n = 8;
-            if (i < g_midi_map_count) {
-                const midi_map_entry_t *e = &g_midi_map[i];
+            /* Legacy 0x36 sub 5 reads only entries 0..63; indices >= 100 are host flow-control barriers. */
+            if (mm && i < MIDI_MAP_MAX && i < g_midi_map_count) {
+                const midi_map_entry_t *e = &mm->map[i];
                 r[n++] = e->msg_type; r[n++] = e->channel; r[n++] = e->number;
                 r[n++] = e->action; r[n++] = e->arg0; r[n++] = e->arg1;
-                r[n++] = g_midi_fb[i].flags & 0x7Fu; r[n++] = g_midi_fb[i].on; r[n++] = g_midi_fb[i].off;
+                r[n++] = mm->fb[i].flags & 0x7Fu; r[n++] = mm->fb[i].on; r[n++] = mm->fb[i].off;
             }
             r[n++] = 0xF7;
             usb_midi_send_sysex(r, n);
             return;
         }
         if (sub == 0u) {
-            g_midi_map_count = 0u;
-            memset(g_midi_fb, 0, sizeof(g_midi_fb));
-            controller_feedback_invalidate();
-        } else if (sub == 1u && plen >= 7) {
+            midi_map_clear_all(mm);
+        } else if (sub == 1u && plen >= 7 && mm) {
             midi_map_entry_t e;
-            e.msg_type = p[1] & 0x07u;
-            e.channel  = p[2] & 0x7Fu;
-            e.number   = p[3] & 0x7Fu;
-            e.action   = p[4] & 0x7Fu;
-            e.arg0     = p[5] & 0x7Fu;
-            e.arg1     = p[6] & 0x7Fu;
-            uint8_t before = g_midi_map_count;
-            int idx = midi_map_put(g_midi_map, &g_midi_map_count, (uint8_t)MIDI_MAP_MAX, &e);
-            if (idx >= (int)before) memset(&g_midi_fb[idx], 0, sizeof(midi_fb_t)); /* new: no LED feedback yet */
+            midi_map_unpack_entry(&e, p + 1);
+            uint16_t before = g_midi_map_count;
+            int idx = midi_map_put_scoped(mm->map, mm->scope, &g_midi_map_count, (uint16_t)MIDI_MAP_MAX, &e, MM_SCOPE_GLOBAL);
+            if (idx >= (int)before) memset(&mm->fb[idx], 0, sizeof(midi_fb_t));
             controller_feedback_invalidate();
         }
-        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, g_midi_map_count & 0x7Fu, 0xF7 };
+        cnt7 = (g_midi_map_count > 127u) ? 127u : (uint8_t)g_midi_map_count;
+        uint8_t ack[8] = { 0xF0, 0x7D, 0x4E, 0x32, 0x76, sub, cnt7, 0xF7 };
         usb_midi_send_sysex(ack, sizeof(ack));
     } else if (cmd == 0x3Au) {
         /* USB_HOST_INFO (v1.3.0) -> 0x7A <7-bit packed usb_host_info_t>: what the pedal saw on its
@@ -5682,6 +5929,14 @@ COLD_TEXT static void apply_param(uint8_t param, uint8_t val) {
         }
         break;
     }
+    case PARAM_OUT_BAL_MONO: {
+        uint8_t bm = (val >= 64u) ? 1u : 0u;
+        if (bm != st->out_bal_mono) {
+            st->out_bal_mono = bm;
+            persist_ext_flags_request_save();
+        }
+        break;
+    }
     default: break;
     }
 }
@@ -5945,6 +6200,17 @@ COLD_TEXT static void run_midi_mapping(const midi_map_entry_t *e, uint8_t val, i
         }
         return;
     }
+    case MM_ACT_NEXT_BANK:
+        select_bank_valid_slot(0, 1);
+        return;
+    case MM_ACT_PREV_BANK:
+        select_bank_valid_slot(0, -1);
+        return;
+    case MM_ACT_SELECT_BANK:
+        if (e->arg0 < (uint8_t)MM_NUM_BANKS) {
+            select_bank_valid_slot((int)e->arg0, 0);
+        }
+        return;
     default:
         return;
     }
@@ -5966,6 +6232,9 @@ COLD_TEXT static void run_midi_mapping_cb(const midi_map_entry_t *e, uint8_t val
  * isn't mapped: the pedal has no built-in CC or Program Change behaviour. Tap and hold mappings
  * are timed: a tap runs on the release, a hold once the button has been down 0.6 s (midi_map_dispatch). */
 COLD_TEXT static void dispatch_midi_map(const midi_map_msg_t *m) {
+    midi_map_ram_t *mm = g_mm;
+    if (!mm || g_midi_map_count == 0u) return;
+    uint8_t active_slot = dsp_state()->active_slot;
     if (m->type == MM_TYPE_CC && (m->number == 0u || m->number == 32u)) {
         midi_bank_on_cc(&g_midi_bank, m->channel, m->number, m->value);
     }
@@ -5973,12 +6242,12 @@ COLD_TEXT static void dispatch_midi_map(const midi_map_msg_t *m) {
     if (m->type == MM_TYPE_PC && g_midi_bank.lsb[m->channel & 0x0Fu] > 0u) {
         uint16_t bank_slot = midi_bank_pc_slot(&g_midi_bank, m->channel, m->number);
         if (bank_slot < (uint16_t)DSP_NUM_SLOTS) {
-            /* If a PC or slot-select mapping exists on this channel/omni for this PC, select the bank-addressed slot. */
             int matched = 0;
-            for (int i = midi_map_next_match(g_midi_map, g_midi_map_count, m, 0);
-                 i >= 0;
-                 i = midi_map_next_match(g_midi_map, g_midi_map_count, m, i + 1)) {
-                if (g_midi_map[i].action == MM_ACT_SELECT_SLOT) {
+            uint8_t want = midi_map_has_slot_override(mm->map, mm->scope, g_midi_map_count, m, active_slot)
+                               ? active_slot : MM_SCOPE_GLOBAL;
+            for (uint16_t i = 0u; i < g_midi_map_count; i++) {
+                if (mm->scope[i] == want && midi_map_matches(&mm->map[i], m)
+                    && mm->map[i].action == MM_ACT_SELECT_SLOT) {
                     matched = 1;
                     break;
                 }
@@ -5992,18 +6261,22 @@ COLD_TEXT static void dispatch_midi_map(const midi_map_msg_t *m) {
             }
         }
     }
-    midi_map_dispatch(g_midi_map, g_midi_map_count, g_midi_presses, m, g_ui_tick, g_midi_from_controller,
-                      run_midi_mapping_cb, bank_fired ? (void *)1 : 0);
+    midi_map_dispatch_scoped(mm->map, mm->scope, g_midi_map_count, active_slot, g_midi_presses, m, g_ui_tick,
+                             g_midi_from_controller, run_midi_mapping_cb, bank_fired ? (void *)1 : 0);
 }
 
 COLD_TEXT static void midi_press_fire(uint32_t now) {
-    midi_map_tick(g_midi_map, g_midi_map_count, g_midi_presses, now, run_midi_mapping_cb, 0);
+    midi_map_ram_t *mm = g_mm;
+    if (!mm || g_midi_map_count == 0u) return;
+    midi_map_tick_scoped(mm->map, mm->scope, g_midi_map_count, dsp_state()->active_slot, g_midi_presses, now,
+                         run_midi_mapping_cb, 0);
 }
 
-/* 100 Hz: hold mappings of a button down for 0.6 s (v1.3.46). Only a check while nothing is held. */
+/* 100 Hz: hold mappings of a button down for 0.6 s (v1.3.46), plus stale-slot cleanup. */
 static void midi_press_tick(uint32_t now) {
+    uint8_t active_slot = dsp_state()->active_slot;
     for (uint8_t k = 0; k < MIDI_PRESS_MAX; k++) {
-        if (g_midi_presses[k].used && !g_midi_presses[k].held) {
+        if (g_midi_presses[k].used && (!g_midi_presses[k].held || g_midi_presses[k].active_slot != active_slot)) {
             midi_press_fire(now);
             return;
         }
@@ -6034,16 +6307,23 @@ static void on_midi_rx(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
 
 /* ── Controller plugged into the pedal (USB host mode, v1.3.0) ── */
 
-static uint8_t  g_fb_sent[MIDI_MAP_MAX]; /* LED value last sent per mapping, 0xFF = send again */
+#ifndef TONEX_PEDAL_IK129
 static uint32_t g_fb_generation;
+#endif
 
-static void controller_feedback_invalidate(void) { memset(g_fb_sent, 0xFF, sizeof(g_fb_sent)); }
+static void controller_feedback_invalidate(void) {
+#ifndef TONEX_PEDAL_IK129
+    if (g_mm) memset(g_mm->fb_sent, 0xFF, sizeof(g_mm->fb_sent));
+#endif
+}
 
+#ifndef TONEX_PEDAL_IK129
 static void led_confirm(uint8_t color_idx) {
     g_led_override_color  = color_idx;
     g_led_override_ticks  = 50u; /* 500 ms */
     g_led_override_active = 1u;
 }
+#endif
 
 /* 1 while a controller plugged into the pedal is ready. */
 static int controller_ready(void) {
@@ -6139,46 +6419,121 @@ COLD_TEXT static int mapping_state(const midi_map_entry_t *e) {
     case MM_ACT_SELECT_SCENE:  return (st->active_scene == e->arg0) ? 1 : 0;
     case MM_ACT_SELECT_SLOT_SCENE:
         return (st->active_slot == midi_map_slot_arg(e) && st->active_scene == MM_ARG1_SCENE(e->arg1)) ? 1 : 0;
+    case MM_ACT_SELECT_BANK:
+        return ((st->active_slot / (uint8_t)MM_BANK_SLOTS) == e->arg0) ? 1 : 0;
     default:                   return -1;
     }
 }
 
+#ifndef TONEX_PEDAL_IK129
+COLD_TEXT static int fb_find_active_pad(const midi_map_ram_t *mm, const uint8_t *active_bits,
+                                        uint16_t start, uint16_t end,
+                                        uint8_t type, uint8_t ch, uint8_t num, int need_on) {
+    for (uint16_t j = start; j < end; j++) {
+        if (!((active_bits[j >> 3] >> (j & 7u)) & 1u)) continue;
+        if (mm->map[j].msg_type != type || mm->map[j].number != num
+            || midi_map_led_phys_ch(&mm->map[j]) != ch) continue;
+        int st = mapping_state(&mm->map[j]);
+        if (need_on ? (st > 0) : (st >= 0)) return (int)j;
+    }
+    return -1;
+}
+
+COLD_TEXT static int fb_send_pad(uint8_t type, uint8_t ch, uint8_t num, uint8_t v) {
+    return (type == MM_TYPE_NOTE) ? usb_host_midi_send(0x09u, (uint8_t)(0x90u | ch), num, v)
+                                  : usb_host_midi_send(0x0Bu, (uint8_t)(0xB0u | ch), num, v);
+}
+#endif
+
 /* 100 Hz: sends a mapping's LED value (its note / CC back, value = colour) whenever it changes,
- * and everything again when a controller is (re)connected. */
+ * respecting per-preset shadowing, physical-pad deduplication (preferring lit over dark), and
+ * turning off orphaned per-preset or newly shadowed Global pads when switching presets. */
 COLD_TEXT static void controller_feedback_tick(void) {
+#ifdef TONEX_PEDAL_IK129
+    return; /* ik129 is USB-B device-only (5-pin DIN MIDI; no USB host controller LED feedback) */
+#else
     if (!usb_role_is_host()) return;
+    midi_map_ram_t *mm = g_mm;
+    if (!mm) return;
     uint32_t gen = usb_host_midi_generation();
     if (gen != g_fb_generation) {
         g_fb_generation = gen;
+        g_fb_last_slot = dsp_state()->active_slot;
         controller_feedback_invalidate();
     }
-    for (uint8_t i = 0; i < g_midi_map_count; i++) {
-        const midi_map_entry_t *e = &g_midi_map[i];
-        if (!(g_midi_fb[i].flags & MM_FB_SEND) || (e->msg_type != MM_TYPE_NOTE && e->msg_type != MM_TYPE_CC)) continue;
+    uint8_t active_slot = dsp_state()->active_slot;
+    uint16_t count = g_midi_map_count;
+    uint8_t active_bits[MIDI_MAP_V2_MAX / 8u];
+    memset(active_bits, 0, sizeof(active_bits));
+    int has_slot_ovr = 0;
+    for (uint16_t i = 0u; i < count; i++) {
+        if (mm->scope[i] == active_slot) { has_slot_ovr = 1; break; }
+    }
+    for (uint16_t i = 0u; i < count; i++) {
+        if (!(mm->fb[i].flags & MM_FB_SEND)) continue;
+        const midi_map_entry_t *e = &mm->map[i];
+        if (e->msg_type != MM_TYPE_NOTE && e->msg_type != MM_TYPE_CC) continue;
+        int act = (mm->scope[i] == active_slot)
+            || (mm->scope[i] == MM_SCOPE_GLOBAL
+                && (!has_slot_ovr
+                    || !midi_map_led_overridden(mm->map, mm->scope, count, e->msg_type,
+                                                midi_map_led_phys_ch(e), e->number, active_slot)));
+        if (act) active_bits[i >> 3] |= (uint8_t)(1u << (i & 7u));
+    }
+    if (g_fb_last_slot != active_slot) {
+        if (g_fb_last_slot < (uint8_t)DSP_NUM_SLOTS) {
+            for (uint16_t i = 0u; i < count; i++) {
+                if ((mm->scope[i] != g_fb_last_slot && mm->scope[i] != MM_SCOPE_GLOBAL)
+                    || !(mm->fb[i].flags & MM_FB_SEND)) continue;
+                const midi_map_entry_t *e = &mm->map[i];
+                if (e->msg_type != MM_TYPE_NOTE && e->msg_type != MM_TYPE_CC) continue;
+                if (mm->fb_sent[i] == 0xFFu || mm->fb_sent[i] == mm->fb[i].off) continue;
+                uint8_t ch = midi_map_led_phys_ch(e);
+                if (fb_find_active_pad(mm, active_bits, 0u, count, e->msg_type, ch, e->number, 0) >= 0) {
+                    mm->fb_sent[i] = 0xFFu;
+                    continue;
+                }
+                if (!fb_send_pad(e->msg_type, ch, e->number, mm->fb[i].off)) return;
+                mm->fb_sent[i] = mm->fb[i].off;
+            }
+        }
+        g_fb_last_slot = active_slot;
+        controller_feedback_invalidate();
+    }
+    for (uint16_t i = 0u; i < count; i++) {
+        if (!((active_bits[i >> 3] >> (i & 7u)) & 1u)) continue;
+        const midi_map_entry_t *e = &mm->map[i];
         int on = mapping_state(e);
         if (on < 0) continue;
-        uint8_t v = on ? g_midi_fb[i].on : g_midi_fb[i].off;
-        if (g_fb_sent[i] == v) continue;
-        uint8_t ch = (e->channel == MM_CHANNEL_ANY) ? 0u : (e->channel & 0x0Fu);
-        int ok = (e->msg_type == MM_TYPE_NOTE) ? usb_host_midi_send(0x09u, (uint8_t)(0x90u | ch), e->number, v)
-                                               : usb_host_midi_send(0x0Bu, (uint8_t)(0xB0u | ch), e->number, v);
-        if (!ok) return; /* no controller with LEDs, or its queue is full: next tick */
-        g_fb_sent[i] = v;
+        uint8_t ch = midi_map_led_phys_ch(e);
+        if (fb_find_active_pad(mm, active_bits, 0u, i, e->msg_type, ch, e->number, 0) >= 0) continue;
+        uint8_t v = on ? mm->fb[i].on : mm->fb[i].off;
+        if (!on) {
+            int lit_j = fb_find_active_pad(mm, active_bits, (uint16_t)(i + 1u), count, e->msg_type, ch, e->number, 1);
+            if (lit_j >= 0) v = mm->fb[lit_j].on;
+        }
+        if (mm->fb_sent[i] == v) continue;
+        if (!fb_send_pad(e->msg_type, ch, e->number, v)) return;
+        mm->fb_sent[i] = v;
     }
+#endif
 }
 
 /* ALT held + a controller button: that button now selects the current preset (stored on the pedal,
  * with LED feedback). A button already selecting a preset is moved to the current one; anything else
  * mapped to it stays and keeps running too. */
+#ifndef TONEX_PEDAL_IK129
 COLD_TEXT static void controller_learn_button(uint8_t type, uint8_t ch, uint8_t num) {
+    midi_map_ram_t *mm = midi_map_ram_ensure();
+    if (!mm) { led_confirm(2u); return; }
     int added;
     pedal_ui_mark_alt_learned();
-    int idx = midi_map_learn_slot(g_midi_map, &g_midi_map_count, (uint8_t)MIDI_MAP_MAX, type, ch, num,
-                                  dsp_state()->active_slot, &added);
+    int idx = midi_map_learn_slot_scoped(mm->map, mm->scope, &g_midi_map_count, (uint16_t)MIDI_MAP_V2_MAX,
+                                         type, ch, num, dsp_state()->active_slot, &added);
     if (idx < 0) { led_confirm(2u /* red: memory full */); return; }
-    if (added) memset(&g_midi_fb[idx], 0, sizeof(midi_fb_t));
-    if (!(g_midi_fb[idx].flags & MM_FB_SEND)) { g_midi_fb[idx].on = 127u; g_midi_fb[idx].off = 0u; }
-    g_midi_fb[idx].flags |= (uint8_t)(MM_FB_SEND | MM_FB_LEARNED);
+    if (added) memset(&mm->fb[idx], 0, sizeof(midi_fb_t));
+    if (!(mm->fb[idx].flags & MM_FB_SEND)) { mm->fb[idx].on = 127u; mm->fb[idx].off = 0u; }
+    mm->fb[idx].flags |= (uint8_t)(MM_FB_SEND | MM_FB_LEARNED);
     (void)persist_save_header_settings(); /* only firmware started from flash writes */
     controller_feedback_invalidate();
     led_confirm(0u /* green */);
@@ -6196,6 +6551,7 @@ static int controller_learn(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) {
     controller_learn_button(type, b0 & 0x0Fu, b1 & 0x7Fu);
     return 1;
 }
+#endif
 
 static midi_mmc_rx_t g_controller_mmc; /* MMC commands from a controller plugged into the pedal */
 
@@ -6207,10 +6563,12 @@ static void on_controller_midi(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) 
     if (cin >= 0x04u && cin <= 0x07u) { /* SysEx: only MMC transport commands (v1.3.47) */
         uint8_t cmd = midi_mmc_feed(&g_controller_mmc, cin, b0, b1, b2);
         if (!cmd) return;
+#ifndef TONEX_PEDAL_IK129
         if (pedal_ui_alt_held()) {
             controller_learn_button(MM_TYPE_MMC, MM_CHANNEL_ANY, cmd);
             return;
         }
+#endif
         midi_map_msg_t m;
         midi_map_mmc_msg(cmd, &m);
         g_midi_from_controller = 1u;
@@ -6219,7 +6577,9 @@ static void on_controller_midi(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2) 
         return;
     }
     if (cin < 0x08u || cin > 0x0Eu) return;
+#ifndef TONEX_PEDAL_IK129
     if (controller_learn(cin, b0, b1, b2)) return;
+#endif
     g_midi_from_controller = 1u;
     on_midi_rx(cin, b0, b1, b2);
     g_midi_from_controller = 0u;
@@ -6322,6 +6682,7 @@ void fw_main(void) {
     if (cold_code_ready()) {
         qspi_ro_alloc_buffers();
         (void)flash_bk_alloc();
+        (void)midi_map_ram_ensure();
     }
     looper_init();
 

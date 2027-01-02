@@ -22,7 +22,8 @@
  *   0x00390000..0x0042FFFF: 160 x 4 KB = 640 KB (160 Cab IRs + crc32, 1 sector each)
  *   0x00430000..0x00430FFF: 4 KB global settings sector (openrig_persist_sector_t)
  *   0x00431000..0x00434FFF: 16 KB (4 sectors) per-type memory (ptype)
- *   0x00440000..0x0045DFFF: 6 x 20 KB = 120 KB (6 x 200 ms Acoustic IR slots, 5 sectors each) */
+ *   0x00440000..0x0045DFFF: 6 x 20 KB = 120 KB (6 x 200 ms Acoustic IR slots, 5 sectors each)
+ *   0x0045E000..0x0045EFFF: 4 KB scoped 256-entry MIDI map v2 sector (openrig_persist_mm2_t, "OMM2") */
 #define PRESET_V2_FLASH_BASE    0x00200000u
 #define PRESET_V2_HDR_A_OFF     0x00200000u
 #define PRESET_V2_HDR_B_OFF     0x00201000u
@@ -39,6 +40,7 @@
 #define PRESET_V2_AC200_OFF     0x00440000u
 #define PRESET_V2_AC200_SECS    5u
 #define PRESET_V2_AC200_STRIDE  (PRESET_V2_AC200_SECS * PRESET_V2_SECTOR_BYTES)
+#define PRESET_V2_MIDIMAP_OFF   0x0045E000u /* v1.4.44 (#178): 4 KB 256-entry scoped MIDI map ("OMM2") */
 
 #define PRESET_V2_SLOT_BYTES    2048u
 #define PRESET_V2_SECTOR_BYTES  4096u
@@ -191,6 +193,8 @@ _Static_assert(PRESET_V2_PTYPE_OFF + PRESET_V2_PTYPE_BYTES <= PRESET_V2_AC200_OF
                "v2 ptype overlaps ac200");
 _Static_assert(sizeof(cab_ac200_slot_t) <= PRESET_V2_AC200_STRIDE,
                "ac200 IR slot fits 20 KB");
+_Static_assert(PRESET_V2_AC200_OFF + 6u * PRESET_V2_AC200_STRIDE <= PRESET_V2_MIDIMAP_OFF,
+               "v2 ac200 overlaps midimap");
 
 /* Injectable IO backend (defaults to SDRAM + QSPI flash; overridable for host unit tests). */
 typedef struct {

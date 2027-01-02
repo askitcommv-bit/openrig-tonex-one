@@ -1059,15 +1059,16 @@ impl Delay {
 
             lp_l += lp_c * (tap_l - lp_l);
             lp_r += lp_c * (tap_r - lp_r);
+
+            // Unity-slope tape / BBD saturation on wet/feedback path only (keeps LPF state unity-gain)
+            let mut wl = lp_l;
+            let mut wrs = lp_r;
             if mode == 0 || mode == 3 {
-                // Gentle tape / BBD saturation inside the feedback loop
-                lp_l = fast_tanh(lp_l * (1.15 * tl_inv)) * (0.90 * tl);
-                lp_r = fast_tanh(lp_r * (1.15 * tl_inv)) * (0.90 * tl);
+                wl = fast_tanh(wl * tl_inv) * tl;
+                wrs = fast_tanh(wrs * tl_inv) * tl;
             }
 
             // Optional Low Cut (HPF) + High Cut (LPF) on the wet repeats
-            let mut wl = lp_l;
-            let mut wrs = lp_r;
             if lo_c > 0.0 {
                 hp_l += lo_c * (wl - hp_l);
                 wl -= hp_l;
@@ -1473,5 +1474,114 @@ mod tests {
         assert!((u.tap_share(0, 400.0) - 0.5).abs() < 1e-3);
         u.set_tap_ms(2, 1000.0, 400.0);
         assert!((u.tap_share(2, 400.0) - 2.0).abs() < 1e-3, "a share tops out at 2x Time");
+    }
+
+    #[test]
+    fn dark_tape_and_bbd_keep_unity_dc_gain_and_decay_cleanly() {
+        for mode in [0u8, 3u8] {
+            // Single-repeat DC/LF gain check: fb=0, mix=100%, p3=0 (darkest tone).
+            let b = FxBlock::new(mode, [10, 0, 127, 0]);
+            let mut d = Delay::new();
+            let tone = ToneCfg::default();
+            let mut wet_peak = 0.0f32;
+            for k in 0..400usize {
+                let x = if k < 150 { 0.05f32 } else { 0.0 };
+                let (mut l, mut r) = ([x; 48], [x; 48]);
+                let dry = l;
+                let ctx = BlockCtx::new(&dry);
+                d.process(&mut l, &mut r, &b, &tone, None, &ctx);
+                if k >= 200 {
+                    for i in 0..48 {
+                        wet_peak = wet_peak.max((l[i] - dry[i]).abs());
+                    }
+                }
+            }
+            assert!(
+                wet_peak <= 0.052,
+                "mode {mode} dark LPF boosted repeat above unity: wet_peak={wet_peak:.5} (in=0.05)"
+            );
+            assert!(wet_peak >= 0.035, "mode {mode} wet repeat missing: wet_peak={wet_peak:.5}");
+
+            // Moderate feedback (60%) on dark BBD/Tape must produce a distinct second repeat and decay cleanly.
+            let b_fb = FxBlock::new(mode, [10, 76, 127, 0]);
+            let mut d_fb = Delay::new();
+            let mut rep1_pk = 0.0f32;
+            let mut rep2_pk = 0.0f32;
+            let mut late_pk = 0.0f32;
+            for k in 0..2000usize {
+                let x = if k < 20 { 0.05f32 } else { 0.0 };
+                let (mut l, mut r) = ([x; 48], [x; 48]);
+                let dry = l;
+                let ctx = BlockCtx::new(&dry);
+                d_fb.process(&mut l, &mut r, &b_fb, &tone, None, &ctx);
+                for i in 0..48 {
+                    let w = (l[i] - dry[i]).abs();
+                    if (50..110).contains(&k) {
+                        rep1_pk = rep1_pk.max(w);
+                    } else if (115..190).contains(&k) {
+                        rep2_pk = rep2_pk.max(w);
+                    } else if k >= 1600 {
+                        late_pk = late_pk.max(w);
+                    }
+                }
+            }
+            assert!(rep1_pk > 0.015, "mode {mode} first repeat missing: rep1={rep1_pk:.5}");
+            assert!(
+                rep2_pk > rep1_pk * 0.20 && rep2_pk < rep1_pk * 0.85,
+                "mode {mode} second repeat out of expected feedback range: rep1={rep1_pk:.5} rep2={rep2_pk:.5}"
+            );
+            assert!(
+                late_pk < rep1_pk * 0.10,
+                "mode {mode} dark feedback failed to decay: rep1={rep1_pk:.5} late={late_pk:.5}"
+            );
+
+            // Max feedback (127) across dark/bright tones and non-unity time_lvl must stay bounded
+            // and quarter-level scaling must match normalized unity-level repeats.
+            let (mut dark_unity_r1, mut dark_unity_r2) = (0.0f32, 0.0f32);
+            for (ci, (tone_cc, tl)) in [(0u8, 1.0f32), (127u8, 1.0f32), (0u8, 0.25f32)].into_iter().enumerate() {
+                let b_max = FxBlock::new(mode, [10, 127, 127, tone_cc]);
+                let mut d_max = Delay::new();
+                let (mut r1_pk, mut r2_pk) = (0.0f32, 0.0f32);
+                let mut max_early = 0.0f32;
+                let mut max_late = 0.0f32;
+                for k in 0..6000usize {
+                    let x = if k < 20 { 0.08 * tl } else { 0.0 };
+                    let (mut l, mut r) = ([x; 48], [x; 48]);
+                    let dry = l;
+                    let mut ctx = BlockCtx::new(&dry);
+                    ctx.time_lvl = tl;
+                    ctx.time_lvl_inv = 1.0 / tl;
+                    d_max.process(&mut l, &mut r, &b_max, &tone, None, &ctx);
+                    for i in 0..48 {
+                        let w = (l[i] - dry[i]).abs();
+                        if (50..110).contains(&k) {
+                            r1_pk = r1_pk.max(w);
+                        } else if (115..190).contains(&k) {
+                            r2_pk = r2_pk.max(w);
+                        }
+                        if (50..300).contains(&k) {
+                            max_early = max_early.max(w);
+                        } else if k >= 5500 {
+                            max_late = max_late.max(w);
+                        }
+                    }
+                }
+                assert!(
+                    max_early > 0.01 * tl && max_late < max_early * 0.5,
+                    "mode {mode} tone={tone_cc} tl={tl} max feedback runaway: early={max_early:.5} late={max_late:.5}"
+                );
+                if ci == 0 {
+                    dark_unity_r1 = r1_pk;
+                    dark_unity_r2 = r2_pk;
+                } else if ci == 2 {
+                    let norm_r1 = r1_pk / tl;
+                    let norm_r2 = r2_pk / tl;
+                    assert!(
+                        (norm_r1 - dark_unity_r1).abs() < 0.002 && (norm_r2 - dark_unity_r2).abs() < 0.002,
+                        "mode {mode} quarter-level scaling mismatch: r1={norm_r1:.5} vs {dark_unity_r1:.5}, r2={norm_r2:.5} vs {dark_unity_r2:.5}"
+                    );
+                }
+            }
+        }
     }
 }

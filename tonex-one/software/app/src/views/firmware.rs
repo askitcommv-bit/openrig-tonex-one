@@ -994,7 +994,7 @@ pub fn show(
                             Some(crate::sdp::AutoPushTarget::Named(name)) => name.clone(),
                         };
                         let prev = fw.prefs.auto_push_setlist.clone();
-                        egui::ComboBox::from_id_salt("fw_auto_push_setlist")
+                        openrig_core::widgets::dynamic_combo_box(ui, "fw_auto_push_setlist", tonex.setlists.len())
                             .selected_text(selected_label)
                             .width(170.0)
                             .show_ui(ui, |ui| {

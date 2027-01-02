@@ -14,16 +14,34 @@ use crate::tonex::{param_name, PARAM_IDS};
 pub enum QuickSetup {
     /// Program Change 0..15 selects presets 1..16 (what every firmware before v1.3.46 did on any channel).
     PresetsOnProgramChange,
+    /// Program Change 0..127 selects presets 1..128 (and Bank Select CC 32 = 1 + PC 0..21 selects
+    /// presets 129..150 on 150-slot setups, both in-app and standalone on FW v1.4.44+).
+    PresetsOnProgramChange128,
     /// CC 14..36 sets the pedal's controls and settings (the built-in chart before v1.3.46).
     ClassicCcChart,
 }
 
 impl QuickSetup {
-    pub const ALL: [QuickSetup; 2] = [QuickSetup::PresetsOnProgramChange, QuickSetup::ClassicCcChart];
+    pub const ALL: &'static [QuickSetup] = &[
+        QuickSetup::PresetsOnProgramChange,
+        QuickSetup::PresetsOnProgramChange128,
+        QuickSetup::ClassicCcChart,
+    ];
+
+    pub const LEGACY: &'static [QuickSetup] = &[
+        QuickSetup::PresetsOnProgramChange,
+        QuickSetup::ClassicCcChart,
+    ];
+
+    /// Quick setups appropriate for a pedal/setlist with `slot_count` slots.
+    pub fn for_slot_count(slot_count: usize) -> &'static [QuickSetup] {
+        if slot_count > 16 { Self::ALL } else { Self::LEGACY }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             QuickSetup::PresetsOnProgramChange => "Map presets to Program Change 0–15",
+            QuickSetup::PresetsOnProgramChange128 => "Map presets to Program Change 0-127 (+ CC 32)",
             QuickSetup::ClassicCcChart => "Restore the classic CC chart (CC 14–36)",
         }
     }
@@ -34,14 +52,22 @@ impl QuickSetup {
             QuickSetup::PresetsOnProgramChange => {
                 (0..16u8).map(|n| (Control::Pc { channel, program: n }, Target::TonexPreset { slot: n })).collect()
             }
+            QuickSetup::PresetsOnProgramChange128 => {
+                (0..128u8).map(|n| (Control::Pc { channel, program: n }, Target::TonexPreset { slot: n })).collect()
+            }
             QuickSetup::ClassicCcChart => PARAM_IDS.map(|cc| (Control::Cc { channel, cc }, Target::TonexParam { cc })).collect()
         }
     }
 
-    /// One line per mapping, channel aside: "PC 0 → preset 1", "CC 19 → Bypass (64-127 bypassed, 0-63 playing)".
+    /// One line per mapping (or concise summary for 128-preset setups).
     pub fn detail(self) -> Vec<String> {
         match self {
             QuickSetup::PresetsOnProgramChange => (0..16u8).map(|n| format!("PC {n} → preset {}", n + 1)).collect(),
+            QuickSetup::PresetsOnProgramChange128 => vec![
+                "PC 0 -> preset 1 ... PC 127 -> preset 128 (128 mappings)".into(),
+                "Bank Select CC 32 = 1 + PC 0..21 -> presets 129..150".into(),
+                "Firmware v1.4.44+ (256-slot MIDI memory) stores all 128 standalone on the pedal".into(),
+            ],
             QuickSetup::ClassicCcChart => PARAM_IDS
                 .filter_map(|cc| param_name(cc).map(|(name, values)| format!("CC {cc} → {name} ({values})")))
                 .collect(),
@@ -57,6 +83,9 @@ impl QuickSetup {
         let on = if channel == ANY_CHANNEL { "on any channel".to_string() } else { format!("on channel {}", channel + 1) };
         match self {
             QuickSetup::PresetsOnProgramChange => format!("Program Change 0–15 {on} now select presets 1–16."),
+            QuickSetup::PresetsOnProgramChange128 => {
+                format!("Program Change 0-127 {on} now select presets 1-128 (Bank Select CC 32 = 1 + PC 0-21 selects 129-150).")
+            }
             QuickSetup::ClassicCcChart => format!("CC 14–36 {on} now set the pedal's controls, as in the classic chart."),
         }
     }
@@ -90,7 +119,16 @@ pub fn apply(router: &mut Router, setup: QuickSetup, channel: u8, describe: impl
     }
     let mut message = setup.done_text(channel);
     if !kept.is_empty() {
-        message.push_str(&format!(" Kept as they were: {}.", kept.join(", ")));
+        const MAX_SHOWN: usize = 6;
+        if kept.len() <= MAX_SHOWN {
+            message.push_str(&format!(" Kept as they were: {}.", kept.join(", ")));
+        } else {
+            message.push_str(&format!(
+                " Kept {} existing mapping(s) as they were (including: {}).",
+                kept.len(),
+                kept[..MAX_SHOWN].join(", "),
+            ));
+        }
     }
     QuickResult { added, kept, message }
 }
@@ -145,5 +183,36 @@ mod tests {
         // Applying it again adds nothing and keeps nothing new to say.
         let again = apply(&mut r, QuickSetup::PresetsOnProgramChange, 0, |_| "Note 60 ch 1".into());
         assert_eq!((again.added, again.kept.len()), (0, 1));
+    }
+
+    #[test]
+    fn presets_on_program_change_128_maps_0_to_127_and_supports_cc32_bank_select() {
+        assert_eq!(QuickSetup::for_slot_count(16), QuickSetup::LEGACY);
+        assert_eq!(QuickSetup::for_slot_count(150), QuickSetup::ALL);
+
+        let mut r = Router::new(MidiMap::default());
+        // Applying 0..15 first then 0..127 adds only the remaining 112 with zero kept warnings.
+        let first = apply(&mut r, QuickSetup::PresetsOnProgramChange, 0, |_| String::new());
+        assert_eq!(first.added, 16);
+        let res = apply(&mut r, QuickSetup::PresetsOnProgramChange128, 0, |_| String::new());
+        assert_eq!(res.added, 112);
+        assert!(res.kept.is_empty());
+        assert_eq!(r.map().mappings.len(), 128);
+
+        assert_eq!(r.handle_tonex(Message::Pc { channel: 0, program: 0 }, false), vec![TonexAction::SelectSlot(0)]);
+        assert_eq!(r.handle_tonex(Message::Pc { channel: 0, program: 127 }, false), vec![TonexAction::SelectSlot(127)]);
+        // Bank Select CC 32 = 1 + PC 0..21 selects slots 128..149 (presets 129..150).
+        assert_eq!(r.handle_tonex(Message::Cc { channel: 0, cc: 32, value: 1 }, false), vec![]);
+        assert_eq!(r.handle_tonex(Message::Pc { channel: 0, program: 0 }, false), vec![TonexAction::SelectSlot(128)]);
+        assert_eq!(r.handle_tonex(Message::Pc { channel: 0, program: 21 }, false), vec![TonexAction::SelectSlot(149)]);
+
+        // Kept notice stays compact when more than 6 presets already have custom controls.
+        let mut r2 = Router::new(MidiMap::default());
+        for s in 0..8u8 {
+            r2.assign(Control::Note { channel: 0, note: 36 + s }, Target::TonexPreset { slot: s }, false, crate::map::Press::Any);
+        }
+        let res2 = apply(&mut r2, QuickSetup::PresetsOnProgramChange128, 0, |_| "Note ch 1".into());
+        assert_eq!((res2.added, res2.kept.len()), (120, 8));
+        assert!(res2.message.contains("Kept 8 existing mapping(s)"));
     }
 }

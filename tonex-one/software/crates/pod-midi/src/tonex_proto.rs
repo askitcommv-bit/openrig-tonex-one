@@ -67,6 +67,8 @@ pub const FEATURE_BEAT: u16 = 1 << 7;
 pub const FEATURE_OUT_PHASE_INV: u16 = 1 << 8;
 pub const FEATURE_PEDAL_FS: u16 = 1 << 9;
 pub const FEATURE_SCENES: u16 = 1 << 10;
+pub const FEATURE_OUT_BAL_MONO: u16 = 1 << 11;
+pub const FEATURE_MIDI_MAP_V2: u16 = 1 << 12;
 
 /// Maximum entries returned in one `PRESETS_PAGE` (`0x0F`) reply.
 pub const PRESETS_PAGE_MAX: usize = 16;
@@ -624,6 +626,16 @@ mod tests {
         params_ext.push(0x03); // bit 0 = ab_slot_a >> 7, bit 1 = ab_slot_b >> 7
         params_ext.push(0xF7);
         assert!(matches!(parse_reply(&params_ext), Some(TonexEvent::Params { first: 14, values, ab_hi_bits: 0x03 }) if values.len() == PROTO_PARAMS_LEN));
+        // v1.4.43 PARAMS (35 values: 14..=48 including PARAM_OUT_BAL_MONO) + trailing <ab_hi_bits>.
+        let mut params_v1443 = vec![0xF0, 0x7D, 0x4E, 0x32, 0x77, 14, 35];
+        params_v1443.extend((0..35).map(|i| if i == 34 { 127 } else { i as u8 }));
+        params_v1443.push(0x03);
+        params_v1443.push(0xF7);
+        assert!(matches!(
+            parse_reply(&params_v1443),
+            Some(TonexEvent::Params { first: 14, values, ab_hi_bits: 0x03 })
+                if values.len() == 35 && values[34] == 127
+        ));
         params.truncate(20);
         params.push(0xF7);
         assert_eq!(parse_reply(&params), None);

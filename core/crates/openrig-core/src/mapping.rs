@@ -4,6 +4,7 @@
 //! Apps keep their own target and MIDI types; they describe a target as [`MappingInfo`] and map
 //! the returned [`MappingAction`] / [`PillAction`] onto their own intents.
 
+use crate::adaptive::FitWidth;
 use crate::press::Press;
 use crate::theme;
 use eframe::egui::{self, Color32, RichText};
@@ -17,16 +18,36 @@ pub struct MappingInfo {
     pub key: Option<String>,
     /// A MIDI controller is connected.
     pub midi_connected: bool,
-    /// The bound MIDI control, short (badge), e.g. "CC 20" or "N 36".
+    /// The bound Global MIDI control, short (badge), e.g. "CC 20" or "N 36".
     pub midi: Option<String>,
     /// The same, spelled out for the menu, e.g. "control 20 (ch 1)".
     pub midi_long: Option<String>,
+    /// Optional active preset label (e.g. "Preset 01") when per-preset MIDI learning is available
+    /// for this control. `None` keeps the classic Global-only menu.
+    pub midi_preset_label: Option<String>,
+    /// Short badge of the per-preset MIDI mapping for this control on the active preset, if any.
+    pub midi_preset: Option<String>,
+    /// Spelled-out per-preset MIDI mapping for the menu, if any.
+    pub midi_preset_long: Option<String>,
+    /// True when the Global mapping (`midi`) is shadowed on the active preset by another control's
+    /// per-preset override on the same MIDI message.
+    pub midi_shadowed: bool,
     /// The MIDI messages that can be assigned by hand ("Assign MIDI manually…", see
     /// [`ManualMidiDialog`]); empty = not offered. It works with no controller connected.
     pub midi_manual: Vec<MidiKind>,
     /// A button (not a knob): it can run on a tap or a 0.6 s hold ([`Press`]), so the menu also
     /// offers "Map Key for Hold…" / "Learn MIDI for Hold…".
     pub press_modes: bool,
+}
+
+impl MappingInfo {
+    /// Short MIDI badge currently active for this control on the active preset: the per-preset
+    /// override when present, else the Global mapping only when it is not shadowed.
+    pub fn effective_midi(&self) -> Option<&str> {
+        self.midi_preset
+            .as_deref()
+            .or_else(|| (!self.midi_shadowed).then_some(self.midi.as_deref()).flatten())
+    }
 }
 
 /// A kind of MIDI message a control can be assigned to by hand.
@@ -90,9 +111,15 @@ pub enum MappingAction {
     LearnKeyHold,
     ForgetKey,
     LearnMidi,
+    /// Learn a MIDI control scoped to the active preset only (overrides Global on that control).
+    LearnMidiForPreset,
     /// Learn a MIDI button that runs this when held 0.6 s.
     LearnMidiHold,
+    /// Learn a MIDI button scoped to the active preset only that runs this when held 0.6 s.
+    LearnMidiHoldForPreset,
     ForgetMidi,
+    /// Remove the per-preset MIDI override on the active preset (leaving Global untouched).
+    ForgetMidiForPreset,
     /// Open the "Assign MIDI manually" dialog.
     AssignMidi,
 }
@@ -127,29 +154,73 @@ pub fn mapping_menu_items(ui: &mut egui::Ui, info: &MappingInfo) -> Option<Mappi
         ui.separator();
     }
     let manual = !info.midi_manual.is_empty();
+    let preset_lbl = info.midi_preset_label.as_deref();
+    let preset_midi = info.midi_preset_long.as_ref().or(info.midi_preset.as_ref());
+    let global_midi = info.midi_long.as_ref().or(info.midi.as_ref());
     if info.midi_connected || manual {
-        if let Some(m) = info.midi_long.as_ref().or(info.midi.as_ref()) {
-            ui.label(RichText::new(format!("MIDI: {m}")).color(theme::CYAN));
+        if let (Some(pl), Some(pm)) = (preset_lbl, preset_midi) {
+            ui.label(RichText::new(format!("MIDI ({pl}): {pm}")).color(theme::CYAN));
+        }
+        if let Some(m) = global_midi {
+            if preset_midi.is_some() {
+                ui.label(RichText::new(format!("MIDI (Global): {m}")).color(theme::MUTED));
+            } else {
+                ui.label(RichText::new(format!("MIDI: {m}")).color(theme::CYAN));
+            }
         }
     }
     if info.midi_connected {
-        if ui
-            .button("Learn MIDI…")
-            .on_hover_text("Then touch a pad, knob or fader on the controller")
-            .clicked()
-        {
+        let learn_label = if preset_lbl.is_some() {
+            "Learn MIDI (Global)…"
+        } else {
+            "Learn MIDI…"
+        };
+        let learn_tip = if preset_lbl.is_some() {
+            "Global: works on every preset unless overridden. Then touch a pad, knob or fader on the controller."
+        } else {
+            "Then touch a pad, knob or fader on the controller"
+        };
+        if ui.button(learn_label).on_hover_text(learn_tip).clicked() {
             picked = Some(MappingAction::LearnMidi);
         }
-        if info.press_modes
-            && ui
-                .button("Learn MIDI for Hold…")
+        if let Some(pl) = preset_lbl {
+            if ui
+                .button(format!("Learn MIDI for {pl}…"))
+                .on_hover_text(format!(
+                    "Per-preset: active only on {pl}. Overrides any Global mapping on the same button or expression pedal; other presets keep Global."
+                ))
+                .clicked()
+            {
+                picked = Some(MappingAction::LearnMidiForPreset);
+            }
+        }
+        if info.press_modes {
+            let hold_label = if preset_lbl.is_some() {
+                "Learn MIDI for Hold (Global)…"
+            } else {
+                "Learn MIDI for Hold…"
+            };
+            if ui
+                .button(hold_label)
                 .on_hover_text(
                     "Then press a button on the controller. Holding it 0.6 s runs this; a tap still runs what the button did before. \
                      Needs a momentary button (it sends a release).",
                 )
                 .clicked()
-        {
-            picked = Some(MappingAction::LearnMidiHold);
+            {
+                picked = Some(MappingAction::LearnMidiHold);
+            }
+            if let Some(pl) = preset_lbl {
+                if ui
+                    .button(format!("Learn MIDI for Hold ({pl})…"))
+                    .on_hover_text(format!(
+                        "Per-preset hold on {pl}: holding the button 0.6 s runs this on {pl} only. Needs a momentary button."
+                    ))
+                    .clicked()
+                {
+                    picked = Some(MappingAction::LearnMidiHoldForPreset);
+                }
+            }
         }
     } else {
         ui.label(RichText::new("No MIDI controller connected").color(theme::MUTED));
@@ -164,9 +235,22 @@ pub fn mapping_menu_items(ui: &mut egui::Ui, info: &MappingInfo) -> Option<Mappi
     {
         picked = Some(MappingAction::AssignMidi);
     }
-    if info.midi.is_some() && (info.midi_connected || manual) && ui.button("Forget MIDI").clicked()
-    {
-        picked = Some(MappingAction::ForgetMidi);
+    if (info.midi_connected || manual) && preset_midi.is_some() {
+        if let Some(pl) = preset_lbl {
+            if ui.button(format!("Forget MIDI ({pl})")).clicked() {
+                picked = Some(MappingAction::ForgetMidiForPreset);
+            }
+        }
+    }
+    if info.midi.is_some() && (info.midi_connected || manual) {
+        let forget_label = if preset_midi.is_some() {
+            "Forget Global MIDI"
+        } else {
+            "Forget MIDI"
+        };
+        if ui.button(forget_label).clicked() {
+            picked = Some(MappingAction::ForgetMidi);
+        }
     }
     if picked.is_some() {
         ui.close_menu();
@@ -278,6 +362,25 @@ pub struct MidiInputActivity {
     pub flash: bool,
 }
 
+/// Scope filter for the Controllers -> MIDI mapping list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MidiScopeKind {
+    #[default]
+    All,
+    Global,
+    PerPreset,
+}
+
+/// Combinable scope + preset filter state shown above the MIDI mappings list in Controllers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MidiFilter {
+    pub scope: MidiScopeKind,
+    /// Selectable preset choices: `(None, "All presets")` followed by `(Some(slot), "Preset XX ...")`.
+    pub preset_options: Vec<(Option<u8>, String)>,
+    /// Selected preset (`None` = all presets, `Some(slot)` = mappings applying to `slot`).
+    pub preset: Option<u8>,
+}
+
 /// Live extras for the MIDI rows of [`mapping_pills_with_lights`].
 #[derive(Debug, Clone, Default)]
 pub struct MidiRows {
@@ -299,6 +402,20 @@ pub struct MidiRows {
     /// For each row: when it runs ([`Press`]: on press, tap or 0.6 s hold), or `None` for rows
     /// where that means nothing (knobs, program changes, follow-the-value). Edited in place.
     pub presses: Vec<Option<Press>>,
+    /// Optional combinable scope + preset filter bar shown above the MIDI rows. Edited in place.
+    pub filter: Option<MidiFilter>,
+    /// Optional per-row scope badge (`None` = Global, `Some("Preset 01")` = per-preset).
+    pub row_scopes: Vec<Option<String>>,
+    /// Selectable scope options offered in per-row scope dropdowns (`(None, "Global")`,
+    /// `(Some(0), "Preset 01 (current)")`, ...). Empty = read-only scope labels.
+    pub scope_options: Vec<(Option<u8>, String)>,
+    /// Optional per-row editable scope: `None` = read-only (e.g. Global-only navigation targets),
+    /// `Some(slot)` = editable in place (`None` = Global, `Some(s)` = per-preset slot `s`).
+    pub row_scope_edit: Vec<Option<Option<u8>>>,
+    /// Optional per-row overridden flag (true when a Global row is shadowed on the selected preset).
+    pub row_overridden: Vec<bool>,
+    /// Optional per-row visibility mask from `filter` (empty = all rows visible).
+    pub row_visible: Vec<bool>,
 }
 
 /// A one-click set of MIDI mappings the MIDI pill offers (e.g. "Map presets to Program Change
@@ -350,6 +467,19 @@ fn close_on_escape(ui: &mut egui::Ui) {
     }
 }
 
+fn short_scope_label(slot: Option<u8>, options: &[(Option<u8>, String)]) -> String {
+    match slot {
+        None => "Global".to_string(),
+        Some(s) => options
+            .iter()
+            .find(|(opt, _)| *opt == Some(s))
+            .map(|(_, lbl)| lbl.split(" (").next().unwrap_or(lbl).to_string())
+            .unwrap_or_else(|| format!("Preset {:02}", u16::from(s) + 1)),
+    }
+}
+
+/// `grid_salt`: unique per-list salt (`"midi"` / `"keys"`) so MIDI and Keyboard grids never share
+/// egui's persisted column-width state when both appear in the Controllers panel.
 /// `app_only(i)`: a note shown after row `i` when it doesn't run on the hardware by itself.
 /// `extra`: per-row light values (edited in place) and the pressed control (see [`MidiRows`]).
 /// `switches`: per row, "On/Off by value" for mappings to something that is on or off (`None` for
@@ -357,6 +487,7 @@ fn close_on_escape(ui: &mut egui::Ui) {
 #[allow(clippy::too_many_arguments)]
 fn rows(
     ui: &mut egui::Ui,
+    grid_salt: &str,
     list: &[MappingRow],
     color: Color32,
     forget: impl Fn(usize) -> PillAction,
@@ -365,80 +496,352 @@ fn rows(
     mut switches: Option<&mut [Option<bool>]>,
     picked: &mut Option<PillAction>,
 ) {
-    for (i, m) in list.iter().enumerate() {
-        let pressed = extra.as_ref().is_some_and(|x| x.pressed == Some(i));
-        let frame = egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(4, 1))
-            .corner_radius(4.0)
-            .fill(if pressed {
-                color.gamma_multiply(0.28)
-            } else {
-                Color32::TRANSPARENT
+    let visible_indices: Vec<usize> = (0..list.len())
+        .filter(|&i| {
+            extra
+                .as_ref()
+                .is_none_or(|x| x.row_visible.is_empty() || x.row_visible.get(i).copied().unwrap_or(true))
+        })
+        .collect();
+    if visible_indices.is_empty() {
+        if !list.is_empty() {
+            ui.label(
+                RichText::new("No mappings match this filter.")
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
+        }
+        return;
+    }
+
+    let show_scope_col = extra.as_ref().is_some_and(|x| {
+        x.filter.is_some()
+            || !x.row_scope_edit.is_empty()
+            || x.row_scopes.iter().any(Option::is_some)
+    });
+    let has_lights = extra
+        .as_ref()
+        .is_some_and(|x| visible_indices.iter().any(|&i| x.lights.get(i).and_then(|v| *v).is_some()));
+    let has_presses = extra
+        .as_ref()
+        .is_some_and(|x| visible_indices.iter().any(|&i| x.presses.get(i).and_then(|v| *v).is_some()));
+    let has_switches = switches
+        .as_ref()
+        .is_some_and(|sw| visible_indices.iter().any(|&i| sw.get(i).and_then(|v| *v).is_some()));
+    let scope_options: Vec<(Option<u8>, String)> = extra
+        .as_ref()
+        .map(|x| x.scope_options.clone())
+        .unwrap_or_default();
+    let layout = crate::layout::get(ui.ctx());
+    let wrapped = layout.compact() || layout.touch;
+    let short_press = |p: Press| match p {
+        Press::Any => "press",
+        Press::Tap => "tap",
+        Press::Hold => "hold",
+    };
+
+    if wrapped {
+        for &i in &visible_indices {
+            let m = &list[i];
+            let pressed = extra.as_ref().is_some_and(|x| x.pressed == Some(i));
+            let overridden = extra.as_ref().is_some_and(|x| x.row_overridden.get(i).copied().unwrap_or(false));
+            let scope_tag = extra.as_ref().and_then(|x| x.row_scopes.get(i).cloned()).flatten();
+            let frame = egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .corner_radius(4.0)
+                .fill(if pressed {
+                    color.gamma_multiply(0.28)
+                } else {
+                    Color32::TRANSPARENT
+                });
+            frame.show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let trig_col = if overridden { theme::MUTED } else { color };
+                    let act_col = if overridden { theme::MUTED } else { theme::TEXT };
+                    ui.label(RichText::new(format!("[{}]", m.trigger)).monospace().strong().size(11.5).color(trig_col));
+                    ui.label(RichText::new(format!("→ {}", m.action)).size(11.5).color(act_col));
+                    if show_scope_col {
+                        if let Some(Some(slot_ref)) = extra
+                            .as_deref_mut()
+                            .filter(|_| !scope_options.is_empty())
+                            .and_then(|x| x.row_scope_edit.get_mut(i))
+                        {
+                            let min_scope_w = 86.0 + 2.0 * ui.spacing().button_padding.x + ui.spacing().icon_width + 8.0;
+                            if ui.available_size_before_wrap().x < min_scope_w {
+                                ui.end_row();
+                            }
+                            let sel_txt = short_scope_label(*slot_ref, &scope_options);
+                            let sel_col = if slot_ref.is_some() { theme::CYAN } else { theme::TEXT };
+                            egui::ComboBox::from_id_salt(("openrig-pill-scope", grid_salt, i))
+                                .selected_text(RichText::new(sel_txt).size(10.5).color(sel_col))
+                                .fit_width(ui, 86.0)
+                                .show_ui(ui, |ui| {
+                                    for (opt_slot, opt_lbl) in &scope_options {
+                                        ui.selectable_value(slot_ref, *opt_slot, opt_lbl);
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Change whether this mapping runs globally on every preset or only on one specific preset.");
+                        } else {
+                            match scope_tag.as_deref() {
+                                Some(lbl) => {
+                                    ui.label(RichText::new(lbl).size(10.5).strong().color(theme::CYAN))
+                                        .on_hover_text(format!("Per-preset mapping: active only on {lbl} (overrides Global on the same control)."));
+                                }
+                                None => {
+                                    ui.label(RichText::new("Global").size(10.0).color(theme::MUTED))
+                                        .on_hover_text("Global mapping: navigation and panel controls always stay Global so switching presets never strands them.");
+                                }
+                            }
+                        }
+                    }
+                    if overridden {
+                        ui.label(RichText::new("overridden").size(10.0).color(theme::WARN))
+                            .on_hover_text("Shadowed on the selected preset by a per-preset mapping on the same MIDI control.");
+                    }
+                    if let Some(note) = app_only(i) {
+                        ui.label(RichText::new("app only").size(10.5).color(theme::WARN)).on_hover_text(note);
+                    }
+                    if let Some(l) = extra.as_deref_mut() {
+                        let hint = l.hint.clone();
+                        if let Some(Some(light)) = l.lights.get_mut(i) {
+                            ui.label(RichText::new("light").size(10.5).color(theme::MUTED)).on_hover_text(&hint);
+                            ui.add(egui::DragValue::new(&mut light.on).range(0..=127).speed(0.2))
+                                .on_hover_text(format!("Value sent to the control's light while this function is on.\n{hint}"));
+                            ui.add(egui::DragValue::new(&mut light.off).range(0..=127).speed(0.2))
+                                .on_hover_text(format!("Value sent while it is off (0 is usually dark).\n{hint}"));
+                        }
+                    }
+                    if let Some(Some(p)) = extra.as_deref_mut().and_then(|x| x.presses.get_mut(i)) {
+                        if ui.available_size_before_wrap().x < 56.0 + 2.0 * ui.spacing().button_padding.x + ui.spacing().icon_width + 8.0 {
+                            ui.end_row();
+                        }
+                        egui::ComboBox::from_id_salt(("openrig-pill-press", grid_salt, i))
+                            .selected_text(RichText::new(short_press(*p)).size(10.5))
+                            .fit_width(ui, 56.0)
+                            .show_ui(ui, |ui| {
+                                for q in Press::ALL {
+                                    ui.selectable_value(p, q, q.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text("When it runs: on the press, on a tap (let go within 0.6 s) or on a 0.6 s hold.");
+                    }
+                    if let Some(Some(by_value)) = switches.as_deref_mut().and_then(|sw| sw.get_mut(i)) {
+                        let r = ui.selectable_label(*by_value, RichText::new("by value").size(10.5)).on_hover_text(
+                            "On/Off by value: 127 (or a held note) turns it on, 0 turns it off. For latching switches.\nOff: every press flips it.",
+                        );
+                        if r.clicked() {
+                            *by_value = !*by_value;
+                        }
+                    }
+                    if ui.small_button("×").on_hover_text("Remove this mapping").clicked() {
+                        *picked = Some(forget(i));
+                    }
+                });
             });
-        // A phone wraps a row (light, press, by value) rather than running off the screen.
-        let compact = crate::layout::get(ui.ctx()).compact();
-        let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-            if compact {
-                ui.horizontal_wrapped(|ui| add(ui));
-            } else {
-                ui.horizontal(|ui| add(ui));
-            }
-        };
-        frame.show(ui, |ui| row(ui, &mut |ui: &mut egui::Ui| {
-            ui.label(RichText::new(format!("[{}]", m.trigger)).monospace().strong().size(11.5).color(color));
-            ui.label(RichText::new(format!("→ {}", m.action)).size(11.5));
-            if let Some(note) = app_only(i) {
-                ui.label(RichText::new("app only").size(10.5).color(theme::WARN)).on_hover_text(note);
-            }
-            if let Some(l) = extra.as_deref_mut() {
-                let hint = l.hint.clone();
-                if let Some(Some(light)) = l.lights.get_mut(i) {
-                    ui.label(RichText::new("light").size(10.5).color(theme::MUTED)).on_hover_text(&hint);
-                    ui.add(egui::DragValue::new(&mut light.on).range(0..=127).speed(0.2))
-                        .on_hover_text(format!("Value sent to the control's light while this function is on.
-{hint}"));
-                    ui.add(egui::DragValue::new(&mut light.off).range(0..=127).speed(0.2))
-                        .on_hover_text(format!("Value sent while it is off (0 is usually dark).
-{hint}"));
+        }
+        return;
+    }
+
+    let pressed_vis_row = extra
+        .as_ref()
+        .and_then(|x| x.pressed)
+        .and_then(|pi| visible_indices.iter().position(|&i| i == pi));
+    let num_cols = 3
+        + usize::from(show_scope_col)
+        + usize::from(has_lights)
+        + usize::from(has_presses)
+        + usize::from(has_switches);
+
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(5.0, 3.0);
+        let grid_row_h = (ui.text_style_height(&egui::TextStyle::Button)
+            + 2.0 * ui.spacing().button_padding.y)
+            .max(ui.spacing().interact_size.y);
+        ui.spacing_mut().interact_size.y = grid_row_h;
+        let max_trig_chars = visible_indices
+            .iter()
+            .map(|&i| list[i].trigger.chars().count() + 2)
+            .max()
+            .unwrap_or(6);
+        let trig_est_w = ((max_trig_chars as f32) * 7.2 + 4.0).clamp(48.0, 96.0);
+        let reserved_cols_w = trig_est_w
+            + if show_scope_col { 86.0 } else { 0.0 }
+            + if has_lights { 90.0 } else { 0.0 }
+            + if has_presses { 60.0 } else { 0.0 }
+            + if has_switches { 54.0 } else { 0.0 }
+            + 24.0
+            + 6.0 * (num_cols.saturating_sub(1) as f32);
+        let action_max_w = (ui.available_width() - reserved_cols_w).max(80.0);
+
+        egui::Grid::new(ui.id().with(("openrig-mapping-rows-grid", grid_salt)))
+            .num_columns(num_cols)
+            .spacing([6.0, 4.0])
+            .min_row_height(grid_row_h)
+            .with_row_color(move |row, _| {
+                if pressed_vis_row == Some(row) {
+                    Some(color.gamma_multiply(0.28))
+                } else if row % 2 == 1 {
+                    Some(Color32::from_white_alpha(6))
+                } else {
+                    None
                 }
-            }
-            if let Some(Some(p)) = extra.as_deref_mut().and_then(|x| x.presses.get_mut(i)) {
-                let short = |p: Press| match p {
-                    Press::Any => "press",
-                    Press::Tap => "tap",
-                    Press::Hold => "hold",
-                };
-                // A combo box doesn't wrap by itself: on a phone, start a new line when it won't fit.
-                if compact && ui.available_size_before_wrap().x < 54.0 + 2.0 * ui.spacing().button_padding.x + ui.spacing().icon_width + 8.0 {
+            })
+            .show(ui, |ui| {
+                for &i in &visible_indices {
+                    let m = &list[i];
+                    let overridden = extra.as_ref().is_some_and(|x| x.row_overridden.get(i).copied().unwrap_or(false));
+                    let scope_tag = extra.as_ref().and_then(|x| x.row_scopes.get(i).cloned()).flatten();
+                    let trig_col = if overridden { theme::MUTED } else { color };
+                    let act_col = if overridden { theme::MUTED } else { theme::TEXT };
+
+                    ui.label(
+                        RichText::new(format!("[{}]", m.trigger))
+                            .monospace()
+                            .strong()
+                            .size(11.5)
+                            .color(trig_col),
+                    );
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(action_max_w, grid_row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let note = app_only(i);
+                            let tags_w = if overridden { 58.0 } else { 0.0 }
+                                + if note.is_some() { 48.0 } else { 0.0 };
+                            let label_w = (action_max_w - tags_w).max(24.0).min(action_max_w);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(label_w, grid_row_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("→ {}", m.action)).size(11.5).color(act_col),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&m.action);
+                                },
+                            );
+                            if overridden && ui.available_width() >= 48.0 {
+                                ui.label(RichText::new("overridden").size(10.0).color(theme::WARN))
+                                    .on_hover_text("Shadowed on the selected preset by a per-preset mapping on the same MIDI control.");
+                            }
+                            if let Some(note) = note {
+                                if ui.available_width() >= 40.0 {
+                                    ui.label(RichText::new("app only").size(10.0).color(theme::WARN))
+                                        .on_hover_text(note);
+                                }
+                            }
+                        },
+                    );
+
+                    if show_scope_col {
+                        if let Some(Some(slot_ref)) = extra
+                            .as_deref_mut()
+                            .filter(|_| !scope_options.is_empty())
+                            .and_then(|x| x.row_scope_edit.get_mut(i))
+                        {
+                            let sel_txt = short_scope_label(*slot_ref, &scope_options);
+                            let sel_col = if slot_ref.is_some() { theme::CYAN } else { theme::TEXT };
+                            egui::ComboBox::from_id_salt(("openrig-pill-scope", grid_salt, i))
+                                .selected_text(RichText::new(sel_txt).size(10.5).color(sel_col))
+                                .width(78.0)
+                                .show_ui(ui, |ui| {
+                                    for (opt_slot, opt_lbl) in &scope_options {
+                                        ui.selectable_value(slot_ref, *opt_slot, opt_lbl);
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Change whether this mapping runs globally on every preset or only on one specific preset.");
+                        } else {
+                            match scope_tag.as_deref() {
+                                Some(lbl) => {
+                                    ui.label(RichText::new(lbl).size(10.5).strong().color(theme::CYAN))
+                                        .on_hover_text(format!("Per-preset mapping: active only on {lbl} (overrides Global on the same control)."));
+                                }
+                                None => {
+                                    ui.label(RichText::new("Global").size(10.5).color(theme::MUTED))
+                                        .on_hover_text("Global mapping: navigation and panel controls always stay Global so switching presets never strands them.");
+                                }
+                            }
+                        }
+                    }
+
+                    if has_lights {
+                        if let Some(l) = extra.as_deref_mut() {
+                            let hint = l.hint.clone();
+                            if let Some(Some(light)) = l.lights.get_mut(i) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    ui.spacing_mut().interact_size.x = 28.0;
+                                    ui.label(RichText::new("light").size(10.5).color(theme::MUTED)).on_hover_text(&hint);
+                                    ui.add(egui::DragValue::new(&mut light.on).range(0..=127).speed(0.2))
+                                        .on_hover_text(format!("Value sent to the control's light while this function is on.\n{hint}"));
+                                    ui.add(egui::DragValue::new(&mut light.off).range(0..=127).speed(0.2))
+                                        .on_hover_text(format!("Value sent while it is off (0 is usually dark).\n{hint}"));
+                                });
+                            } else {
+                                ui.label("");
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                    }
+
+                    if has_presses {
+                        if let Some(Some(p)) = extra.as_deref_mut().and_then(|x| x.presses.get_mut(i)) {
+                            egui::ComboBox::from_id_salt(("openrig-pill-press", grid_salt, i))
+                                .selected_text(RichText::new(short_press(*p)).size(10.5))
+                                .width(52.0)
+                                .show_ui(ui, |ui| {
+                                    for q in Press::ALL {
+                                        ui.selectable_value(p, q, q.label());
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "When it runs: on the press, on a tap (let go within 0.6 s) or on a 0.6 s hold.\nOne button can tap one function and hold another (e.g. tap tempo / tuner).\nTap and hold need a momentary button (it sends a release).",
+                                );
+                        } else {
+                            ui.label("");
+                        }
+                    }
+
+                    if has_switches {
+                        if let Some(Some(by_value)) = switches.as_deref_mut().and_then(|sw| sw.get_mut(i)) {
+                            let r = ui
+                                .add(
+                                    egui::Button::new(RichText::new("by value").size(10.5))
+                                        .selected(*by_value)
+                                        .min_size(egui::vec2(0.0, grid_row_h)),
+                                )
+                                .on_hover_text(
+                                    "On/Off by value: 127 (or a held note) turns it on, 0 turns it off. For latching switches, which send 127 on one press and 0 on the next.\nOff: every press flips it.",
+                                );
+                            if r.clicked() {
+                                *by_value = !*by_value;
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                    }
+
+                    if ui
+                        .add(egui::Button::new("×").min_size(egui::vec2(20.0, grid_row_h)))
+                        .on_hover_text("Remove this mapping")
+                        .clicked()
+                    {
+                        *picked = Some(forget(i));
+                    }
+
                     ui.end_row();
                 }
-                egui::ComboBox::from_id_salt(("openrig-pill-press", i))
-                    .selected_text(RichText::new(short(*p)).size(10.5))
-                    .width(54.0)
-                    .show_ui(ui, |ui| {
-                        for q in Press::ALL {
-                            ui.selectable_value(p, q, q.label());
-                        }
-                    })
-                    .response
-                    .on_hover_text(
-                        "When it runs: on the press, on a tap (let go within 0.6 s) or on a 0.6 s hold.                          One button can tap one function and hold another (e.g. tap tempo / tuner).                          Tap and hold need a momentary button (it sends a release).",
-                    );
-            }
-            if let Some(Some(by_value)) = switches.as_deref_mut().and_then(|sw| sw.get_mut(i)) {
-                let r = ui.selectable_label(*by_value, RichText::new("by value").size(10.5)).on_hover_text(
-                    "On/Off by value: 127 (or a held note) turns it on, 0 turns it off. For latching switches, which send 127 on one press and 0 on the next.
-Off: every press flips it.",
-                );
-                if r.clicked() {
-                    *by_value = !*by_value;
-                }
-            }
-            if ui.small_button("×").on_hover_text("Remove this mapping").clicked() {
-                *picked = Some(forget(i));
-            }
-        }));
-    }
+            });
+    });
 }
 
 /// The "Quick setup" rows of the MIDI pill: each set with its channel and an Apply button, and a
@@ -446,9 +849,13 @@ Off: every press flips it.",
 fn quick_maps(ui: &mut egui::Ui, q: &mut QuickMaps) {
     ui.label(RichText::new("Quick setup").size(11.5).strong());
     for (i, item) in q.items.iter().enumerate() {
-        let ch_id = ui.id().with(("openrig-quick-map-ch", i));
+        let ch_id = ui.id().with(("openrig-quick-map-ch", &item.label));
         let mut ch: Option<u8> = ui.data(|d| d.get_temp(ch_id)).unwrap_or(Some(0));
+        let button_h = ui.text_style_height(&egui::TextStyle::Button)
+            + 2.0 * ui.spacing().button_padding.y;
+        let row_h = crate::widgets::choice_row_height(ui).max(button_h);
         let mut add = |ui: &mut egui::Ui| {
+            ui.spacing_mut().interact_size.y = row_h;
             ui.label(RichText::new(&item.label).size(11.5));
             let ch_text = |c: Option<u8>| {
                 c.map(|c| format!("ch {}", c + 1))
@@ -463,19 +870,27 @@ fn quick_maps(ui: &mut egui::Ui, q: &mut QuickMaps) {
                         ui.selectable_value(&mut ch, Some(c), ch_text(Some(c)));
                     }
                 });
-            if ui.small_button("Apply").clicked() {
+            if ui
+                .add(egui::Button::new("Apply").min_size(egui::vec2(0.0, row_h)))
+                .clicked()
+            {
                 q.picked = Some((i, ch));
             }
         };
         // A phone wraps the row rather than running off the screen.
-        if crate::layout::get(ui.ctx()).compact() {
+        let layout = crate::layout::get(ui.ctx());
+        if layout.compact() || layout.touch {
             ui.horizontal_wrapped(|ui| add(ui));
         } else {
-            ui.horizontal(|ui| add(ui));
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), row_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| add(ui),
+            );
         }
         ui.data_mut(|d| d.insert_temp(ch_id, ch));
         egui::CollapsingHeader::new(RichText::new("What it maps").size(10.5).color(theme::MUTED))
-            .id_salt(("openrig-quick-map-detail", i))
+            .id_salt(("openrig-quick-map-detail", &item.label))
             .show(ui, |ui| {
                 for line in &item.detail {
                     ui.label(RichText::new(line).monospace().size(10.5));
@@ -659,20 +1074,27 @@ pub(crate) fn midi_body(
             let hint = x.hint.clone();
             if let Some(d) = x.default_light.as_mut() {
                 let mut apply = false;
-                ui.horizontal(|ui| {
+                let row_h = ui.spacing().interact_size.y;
+                let layout = crate::layout::get(ui.ctx());
+                let mut draw_default_light = |ui: &mut egui::Ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new("Default light").size(11.5)).on_hover_text(format!(
-                        "Used by every mapping that has no light values of its own.
-{hint}"
+                        "Used by every mapping that has no light values of its own.\n{hint}"
                     ));
                     ui.label(RichText::new("on").size(10.5).color(theme::MUTED));
                     ui.add(egui::DragValue::new(&mut d.on).range(0..=127).speed(0.2));
                     ui.label(RichText::new("off").size(10.5).color(theme::MUTED));
                     ui.add(egui::DragValue::new(&mut d.off).range(0..=127).speed(0.2));
                     apply = ui
-                        .small_button("Apply to all")
+                        .add(egui::Button::new(RichText::new("Apply to all").size(11.0)).min_size(egui::vec2(0.0, row_h)))
                         .on_hover_text("Every mapping goes back to the default light (removes the values set per mapping).")
                         .clicked();
-                });
+                };
+                if layout.compact() || layout.touch {
+                    ui.horizontal_wrapped(|ui| draw_default_light(ui));
+                } else {
+                    ui.horizontal(|ui| draw_default_light(ui));
+                }
                 x.apply_default_to_all |= apply;
             }
         }
@@ -687,6 +1109,80 @@ pub(crate) fn midi_body(
         }
         if !s.midi.is_empty() {
             ui.separator();
+            if let Some(f) = extra.as_deref_mut().and_then(|x| x.filter.as_mut()) {
+                let layout = crate::layout::get(ui.ctx());
+                let wrapped = layout.compact() || layout.touch;
+                let button_h = ui.text_style_height(&egui::TextStyle::Button)
+                    + 2.0 * ui.spacing().button_padding.y;
+                let row_h = crate::widgets::choice_row_height(ui).max(button_h);
+                let draw_pills = |ui: &mut egui::Ui, scope: &mut MidiScopeKind| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().interact_size.y = row_h;
+                    ui.label(RichText::new("Show:").size(11.0).color(theme::MUTED));
+                    for (kind, lbl) in [
+                        (MidiScopeKind::All, "All"),
+                        (MidiScopeKind::Global, "Global"),
+                        (MidiScopeKind::PerPreset, "Per-preset"),
+                    ] {
+                        let resp = ui.add(
+                            egui::Button::new(RichText::new(lbl).size(11.0))
+                                .selected(*scope == kind)
+                                .min_size(egui::vec2(0.0, row_h)),
+                        );
+                        if resp.clicked() {
+                            *scope = kind;
+                        }
+                    }
+                };
+                let draw_preset = |ui: &mut egui::Ui, f: &mut MidiFilter| {
+                    let cur_label = f
+                        .preset_options
+                        .iter()
+                        .find(|(slot, _)| *slot == f.preset)
+                        .map(|(_, s)| s.as_str())
+                        .unwrap_or("All presets");
+                    crate::widgets::dynamic_combo_box(ui, "openrig-midi-preset-filter", f.preset_options.len())
+                        .selected_text(RichText::new(cur_label).size(11.0))
+                        .fit_width(ui, 136.0)
+                        .show_ui(ui, |ui| {
+                            for (slot, lbl) in &f.preset_options {
+                                ui.selectable_value(&mut f.preset, *slot, lbl);
+                            }
+                        });
+                };
+                if wrapped {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| draw_pills(ui, &mut f.scope),
+                    );
+                    if f.preset_options.len() > 1 {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.spacing_mut().interact_size.y = row_h;
+                                ui.label(RichText::new("Preset:").size(11.0).color(theme::MUTED));
+                                draw_preset(ui, f);
+                            },
+                        );
+                    }
+                } else {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            draw_pills(ui, &mut f.scope);
+                            if f.preset_options.len() > 1 {
+                                ui.add_space(6.0);
+                                draw_preset(ui, f);
+                            }
+                        },
+                    );
+                }
+                ui.add_space(4.0);
+            }
             let app_only = |i: usize| {
                 let m = mem?;
                 (!m.stored.get(i).copied().unwrap_or(true)).then(|| {
@@ -698,6 +1194,7 @@ pub(crate) fn midi_body(
             };
             rows(
                 ui,
+                "midi",
                 &s.midi,
                 theme::CYAN,
                 PillAction::ForgetMidi,
@@ -761,13 +1258,15 @@ fn show_midi_activity_strip(ui: &mut egui::Ui, act: &MidiInputActivity) {
     } else {
         theme::LINE
     };
+    let compact = crate::layout::get(ui.ctx()).compact();
     let resp = egui::Frame::NONE
         .fill(theme::CARD)
         .stroke(egui::Stroke::new(1.0_f32, border_col))
         .corner_radius(6.0)
         .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+            let draw_line = |ui: &mut egui::Ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 4.0, dot_col);
@@ -808,28 +1307,40 @@ fn show_midi_activity_strip(ui: &mut egui::Ui, act: &MidiInputActivity) {
                         }
                         match act.mapped_to.as_deref() {
                             Some(target) => {
-                                ui.label(
-                                    RichText::new(format!("· {target}"))
-                                        .size(11.0)
-                                        .color(theme::CYAN),
+                                let label_txt = match act.source.as_deref() {
+                                    Some(src) => format!("· {target} ({src})"),
+                                    None => format!("· {target}"),
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(label_txt).size(11.0).color(theme::CYAN),
+                                    )
+                                    .truncate(),
                                 );
                             }
                             None => {
-                                ui.label(
-                                    RichText::new("· unmapped")
-                                        .size(11.0)
-                                        .color(theme::WARN),
+                                let label_txt = match act.source.as_deref() {
+                                    Some(src) => format!("· unmapped ({src})"),
+                                    None => "· unmapped".to_string(),
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(label_txt).size(11.0).color(theme::WARN),
+                                    )
+                                    .truncate(),
                                 );
                             }
                         }
-                        if let Some(src) = act.source.as_deref() {
-                            ui.label(RichText::new(format!("({src})")).size(10.5).color(theme::MUTED));
-                        }
                     }
                 }
-            });
+            };
+            if compact {
+                ui.horizontal_wrapped(|ui| draw_line(ui));
+            } else {
+                ui.horizontal(|ui| draw_line(ui));
+            }
             if !act.held.is_empty() {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     ui.label(RichText::new("Held:").size(10.5).strong().color(theme::OK));
                     ui.label(
@@ -858,6 +1369,7 @@ pub(crate) fn keys_body(ui: &mut egui::Ui, s: &MappingSummary, picked: &mut Opti
         ui.separator();
         rows(
             ui,
+            "keys",
             &s.keys,
             theme::OK,
             PillAction::ForgetKey,
@@ -1029,6 +1541,10 @@ pub struct ManualMidiDialog {
     pub kinds: Vec<MidiKind>,
     /// What is typed in so far: the current mapping, or a suggestion.
     pub value: ManualMidi,
+    /// Optional active preset label (e.g. "Preset 01") enabling the Global vs Per-preset Scope row.
+    pub preset_label: Option<String>,
+    /// When `preset_label` is `Some`: `true` = assign to this preset only, `false` = Global.
+    pub for_preset: bool,
 }
 
 /// What the app says about the assignment typed in so far (recomputed every frame).
@@ -1154,6 +1670,16 @@ pub fn manual_midi_dialog(
             grid = grid.max_col_width(ui.available_width() - 110.0);
         }
         grid.show(ui, |ui| {
+            if let Some(pl) = &d.preset_label {
+                ui.label("Scope");
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut d.for_preset, false, "Global (all presets)")
+                        .on_hover_text("Applies on every preset unless overridden by a per-preset mapping on the same control.");
+                    ui.selectable_value(&mut d.for_preset, true, format!("This preset ({pl})"))
+                        .on_hover_text(format!("Active only on {pl}. Overrides any Global mapping on the same control while {pl} is selected."));
+                });
+                ui.end_row();
+            }
             if !compact {
                 ui.label("Message");
                 ui.horizontal(|ui| kinds(ui, d));
@@ -1505,5 +2031,173 @@ mod tests {
         );
         assert!(labels.iter().any(|l| l == "Forget MIDI"), "{labels:?}");
         assert!(!labels.iter().any(|l| l == "Learn MIDI…"), "{labels:?}");
+    }
+
+    #[test]
+    fn controllers_midi_filter_and_rows_align_cleanly_on_desktop_and_phone() {
+        let summary = MappingSummary {
+            midi_device: Some("APC MINI".into()),
+            midi: vec![
+                MappingRow { trigger: "N 56".into(), action: "Slot 1".into() },
+                MappingRow { trigger: "CC 114".into(), action: "Stereo Reverb · High Cut Extra Long Name".into() },
+                MappingRow { trigger: "N 57".into(), action: "Scene 1".into() },
+            ],
+            keys: vec![
+                MappingRow { trigger: "1".into(), action: "Select Preset 01".into() },
+                MappingRow { trigger: "Space".into(), action: "Bypass".into() },
+            ],
+            ..Default::default()
+        };
+        let mem = DeviceMidiMemory {
+            device: "pedal".into(),
+            capacity: 64,
+            stored: vec![true, false, false],
+        };
+        let make_extra = || MidiRows {
+            lights: vec![
+                Some(MidiLight { on: 2, off: 3 }),
+                Some(MidiLight { on: 2, off: 3 }),
+                Some(MidiLight { on: 2, off: 3 }),
+            ],
+            hint: "APC".into(),
+            default_light: Some(MidiLight { on: 2, off: 3 }),
+            presses: vec![Some(Press::Any), Some(Press::Any), Some(Press::Hold)],
+            filter: Some(MidiFilter {
+                scope: MidiScopeKind::All,
+                preset_options: vec![(None, "All presets".into()), (Some(0), "Preset 01 (current)".into())],
+                preset: None,
+            }),
+            row_scopes: vec![None, Some("Preset 01".into()), None],
+            scope_options: vec![
+                (None, "Global".into()),
+                (Some(0), "Preset 01 (current)".into()),
+                (Some(1), "Preset 02".into()),
+            ],
+            row_scope_edit: vec![None, Some(Some(0)), Some(None)],
+            row_overridden: vec![false, true, true],
+            row_visible: vec![true, true, true],
+            ..Default::default()
+        };
+
+        // Desktop with real theme: filter bar shares one midline, MIDI + Keys grids do not clash,
+        // and all 7 columns (with overridden + app only + long labels) stay inside PANEL_WIDTH.
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let desktop = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut last_out = None;
+        for _ in 0..4 {
+            let mut open = true;
+            let mut extra = make_extra();
+            let mut sw = vec![None, Some(true), None];
+            last_out = Some(ctx.run(desktop.clone(), |ctx| {
+                crate::layout::set(ctx, crate::layout::Layout::classify(egui::vec2(1280.0, 800.0), false));
+                let _ = crate::controllers::show_controllers_panel(
+                    ctx,
+                    &mut open,
+                    &summary,
+                    Some(&mem),
+                    Some(&mut extra),
+                    Some(&mut sw),
+                    None,
+                    None,
+                    None,
+                );
+            }));
+        }
+        let panel_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new(("openrig_modal_panel", "controllers")).with("window")))
+            .expect("controllers panel rect");
+        let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+        for shape in last_out.unwrap().shapes {
+            if let egui::epaint::Shape::Text(t) = shape.shape {
+                let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                assert!(
+                    rect.right() <= panel_rect.right() + 2.0,
+                    "desktop text {:?} clipped past panel right ({} > {})",
+                    t.galley.text(),
+                    rect.right(),
+                    panel_rect.right()
+                );
+                texts.push((t.galley.text().to_string(), rect));
+            }
+        }
+        let find_cy = |needle: &str| {
+            texts
+                .iter()
+                .find(|(s, _)| s == needle)
+                .map(|(_, r)| r.center().y)
+                .unwrap_or_else(|| panic!("missing text {needle:?} in {texts:?}"))
+        };
+        let show_cy = find_cy("Show:");
+        for lbl in ["All", "Global", "Per-preset", "All presets"] {
+            let cy = find_cy(lbl);
+            assert!(
+                (cy - show_cy).abs() <= 2.5,
+                "filter item {lbl:?} vertically misaligned: cy={cy} vs Show: cy={show_cy}"
+            );
+        }
+        let midi_arrows_x: Vec<f32> = texts
+            .iter()
+            .filter(|(s, _)| s.starts_with("→ Slot 1") || s.starts_with("→ Stereo") || s.starts_with("→ Scene 1"))
+            .map(|(_, r)| r.min.x)
+            .collect();
+        assert_eq!(midi_arrows_x.len(), 3, "expected 3 MIDI action arrows: {texts:?}");
+        for &x in &midi_arrows_x {
+            assert!((x - midi_arrows_x[0]).abs() <= 1.0, "MIDI action column misaligned: {midi_arrows_x:?}");
+        }
+        // First 3 row remove buttons belong to MIDI rows (excluding window close button at top).
+        let midi_row_xs: Vec<f32> = texts
+            .iter()
+            .filter(|(s, r)| s == "×" && r.center().y > show_cy)
+            .take(3)
+            .map(|(_, r)| r.center().x)
+            .collect();
+        assert_eq!(midi_row_xs.len(), 3, "expected 3 MIDI remove buttons: {midi_row_xs:?}");
+        for &x in &midi_row_xs {
+            assert!((x - midi_row_xs[0]).abs() <= 1.0, "MIDI remove column misaligned: {midi_row_xs:?}");
+        }
+
+        // Compact phone (360dp, real touch theme): zero overflow past 360px right edge.
+        let phone_ctx = egui::Context::default();
+        crate::theme::apply(&phone_ctx);
+        crate::theme::apply_touch(&phone_ctx);
+        let phone = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(360.0, 780.0))),
+            ..Default::default()
+        };
+        let mut phone_out = None;
+        for _ in 0..3 {
+            let mut open = true;
+            let mut extra = make_extra();
+            let mut sw = vec![None, Some(true), None];
+            phone_out = Some(phone_ctx.run(phone.clone(), |ctx| {
+                crate::layout::set(ctx, crate::layout::Layout::classify(egui::vec2(360.0, 780.0), true));
+                let _ = crate::controllers::show_controllers_panel(
+                    ctx,
+                    &mut open,
+                    &summary,
+                    Some(&mem),
+                    Some(&mut extra),
+                    Some(&mut sw),
+                    None,
+                    None,
+                    None,
+                );
+            }));
+        }
+        for shape in phone_out.unwrap().shapes {
+            if let egui::epaint::Shape::Text(t) = shape.shape {
+                let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                assert!(
+                    rect.right() <= 360.5,
+                    "phone text {:?} overflowed 360dp right edge: {}",
+                    t.galley.text(),
+                    rect.right()
+                );
+            }
+        }
     }
 }

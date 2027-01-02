@@ -2,6 +2,121 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.4] - 2027-01-02
+
+Production release with bundled firmware **v1.4.44** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta). Consolidates `v1.6.4-rc.1` through `v1.6.4-rc.9`.
+
+### Added
+- **Standalone On-Pedal Per-Preset MIDI Overrides, Bank MIDI Switching & 256-Slot MIDI Memory (`#178`, FW `v1.4.44`):**
+  - Assign MIDI controls either **Global** or **Per-Preset** (via right-click Learn/Assign or inline scope dropdowns in **Controllers -> MIDI** with combinable `All / Global / Per-preset` + Preset filters and aligned tabular layout). Per-preset mappings automatically shadow Global mappings on the active preset while un-overridden controls fall back to Global.
+  - Expanded onboard standalone pedal MIDI capacity from 64 Global entries to **256 Global + Per-Preset entries** (persisted in a CRC32-protected QSPI sector with legacy 64-entry Global mirroring), running directly on the pedal with no computer or phone connected across ToneX One, TONEX Pedal, and TONEX ONE+ (including Tap/Hold, On/Off by value, and controller pad LED feedback).
+  - Added standalone on-pedal **Bank MIDI switching** (`Previous bank`, `Next bank`, `Bank 1..10`) matching in-app bank switching.
+- **150-Slot Quick MIDI Setup (`Program Change 0-127` + Bank Select `CC 32`) & Host-Router `CC 32` Parity:**
+  - Added **Map presets to Program Change 0-127 (+ CC 32)** under **Controllers -> MIDI -> Quick setup** (available offline and on 150-slot pedals, storing all 128 standalone in `FW v1.4.44`'s 256-slot table) plus host-router per-channel Bank Select `CC 32` (`CC 32 = 1` + `PC 0-21` -> presets `129-150`) matching standalone firmware.
+- **Global Balanced Mono Output (`TRS to XLR`, `#202`, FW `v1.4.43`):**
+  - Added an opt-in, clickless (5 ms crossfade) differential balanced mono output mode on the physical 1/4" TRS jack (`Tip = +Mono`, `Ring = -Mono`) under the **Output** card (`Balanced mono (TRS to XLR)`) with an inline `+48V phantom power OFF` reminder and `Bal` badge, while keeping USB DAW recording true stereo.
+- **Sidebar `<` / `>` Previous & Next Preset Buttons & Standalone Pedal MIDI Stepping (`#200`):**
+  - Added mappable `<` / `>` preset-stepping buttons directly beside `Filter slots...` and synced `Previous Preset` / `Next Preset` into the standalone pedal MIDI map.
+
+### Fixed & Improved
+- **Split A/B Spillover Pops (`#195`, FW `v1.4.42`):** Preserved Split A/B lane gain, pan, and polarity on orphaned Delay/Reverb spillover tails so toggling or switching presets with a lane below 100% level no longer pops.
+- **DSP Audio Polish (`PR #196` by `@AgenticElemental`, FW `v1.4.42`):** Zero-overshoot C1 soft-knee brickwall output limiter, smooth 10 s Reverb trails fadeout with background tank clear, Tape/BBD delay LPF saturation fix (removing dark-BBD LF boost), and smoother Pade `fast_tanh` saturation clamp.
+- **Dynamic Dropdown Menu Resizing (`PR #203` by `@FatherYamal`):** Added shared `openrig_core::widgets::dynamic_combo_box` across Setlist, Bank, Stage Layout, Auto-Push, MIDI preset filter, and wired MIDI port dropdowns so newly added items never clip below an earlier cached popup height.
+- **150-Slot Setlist Auto-Expansion (`PR #204` by `@FatherYamal`):** Any setlist created or opened on a connected 150-slot pedal (Starter Pack, `+`, existing shorter setlist, import, Showcase, backup restore, or reconnect jump) automatically expands to 150 slots and keeps the sidebar bank aligned.
+
+## [v1.6.4-rc.9] - 2027-01-01
+
+Test build with bundled firmware **v1.4.44** (unchanged from `v1.6.4-rc.6`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added & Improved
+- **150-slot Quick MIDI Setup (`Program Change 0-127` + Bank Select `CC 32`) & host-router `CC 32` parity:**
+  - Added **Map presets to Program Change 0-127 (+ CC 32)** under **Controllers -> MIDI -> Quick setup** (available offline and on 150-slot pedals; hidden on legacy 16-slot firmware), mapping `PC 0-127` to presets `1-128` in one click while preserving any existing custom preset mappings (and fitting all 128 standalone on the pedal with `FW v1.4.44`'s 256-slot MIDI memory).
+  - Brought the host app MIDI router (`pod-midi`) into full parity with standalone firmware for per-channel MIDI Bank Select (`CC 32 = 1` + `PC 0-21` selects presets `129-150`, respecting per-preset overrides and shared non-preset PC targets).
+  - Keyed Quick setup channel and detail fold-out UI state by item label in `openrig-core` so conditional Quick setup rows never shift channel selections, and kept bulk quick-setup notices concise when many presets already have custom mappings.
+
+## [v1.6.4-rc.8] - 2027-01-01
+
+Test build with bundled firmware **v1.4.44** (unchanged from `v1.6.4-rc.6`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Fixed
+- **Setlists opened on a connected 150-slot pedal now get all 150 slots (`PR #204` by `@FatherYamal`):**
+  - Installing the Starter Pack as its own setlist (18 slots), creating a new setlist via `+` (16 slots), switching to an older shorter setlist, loading Showcase, restoring a 16-slot backup, or jumping to the pedal's setlist on reconnect now automatically expands the opened setlist to 150 slots (keeping existing presets intact with empty trailing slots) so all banks 01-10 are immediately reachable without restarting the app.
+  - Also expands the active setlist before clamping `t.active_slot` on 150-slot telemetry so slots > 16 are never clamped down to slot 16 if telemetry arrives before `HelloReply` or switches setlists.
+  - Legacy 16-slot firmware and offline editing keep each setlist's original length unchanged.
+
+## [v1.6.4-rc.7] - 2027-01-01
+
+Test build with bundled firmware **v1.4.44** (unchanged from `v1.6.4-rc.6`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Fixed
+- **Setlist & dynamic dropdown menus clipping newly added items (`PR #203` by `@FatherYamal`):**
+  - Added shared `openrig_core::widgets::dynamic_combo_box` so dynamic dropdown menus resize cleanly when items are added or removed (e.g. creating a new setlist via `+` or installing the Starter Pack as its own setlist) instead of clamping to a previously cached shorter height, and safely migrate open popup state without leaking `any_popup_open()` if counts change while open.
+  - Applied across the Setlist picker, Duplicate-to-Slot setlist picker, Stage View setlist & layout pickers, Bank selector, Firmware Auto-Push setlist picker, Controllers MIDI preset filter, and wired MIDI input selector.
+
+## [v1.6.4-rc.6] - 2027-01-01
+
+Test build with bundled firmware **v1.4.44** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added & Improved
+- **Standalone on-pedal Per-Preset MIDI overrides & 256-entry MIDI table (`#178`, firmware `v1.4.44`):**
+  - Per-preset MIDI overrides now sync to and run directly on the pedal with no computer or phone connected across all 3 boards (ToneX One, full-size TONEX Pedal, and TONEX ONE+).
+  - Expanded onboard standalone MIDI capacity from 64 Global-only entries to **256 Global + Per-Preset entries** (stored in SDRAM to free 640 B DTCM, persisted in a dedicated CRC32-protected QSPI flash sector `OMM2`, synced via `0x6B 0x0F` / `PROTO_FEAT_MIDI_MAP_V2`, and mirrored back to the legacy 64-entry Global table for seamless downgrade compatibility).
+  - Full standalone parity on the pedal: active-preset mappings automatically shadow Global mappings on the same control (including Tap/Hold with preset-switch safety guard, On/Off by value, and USB-host controller pad LED feedback with automatic orphaned-pad turn-off on preset switch), and pulling mappings back from the pedal preserves per-preset scopes.
+- **Standalone Bank MIDI switching (`Previous bank`, `Next bank`, `Bank 1..10`, firmware `v1.4.44`):**
+  - Added onboard firmware actions `MM_ACT_NEXT_BANK` (34), `MM_ACT_PREV_BANK` (35), and `MM_ACT_SELECT_BANK` (36) with active-bank controller LED feedback, aligned with in-app MIDI/keyboard bank switching (`pick_bank_slot`) so stepping or jumping across 15-slot banks selects the matching valid preset slot identically both with and without OpenRig running.
+
+## [v1.6.4-rc.5] - 2027-01-01
+
+Test build with bundled firmware **v1.4.43** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added
+- **Global Balanced Mono output (`TRS to XLR`, `#202`, firmware `v1.4.43`):**
+  - Added a clickless (5 ms crossfade) differential balanced mono output mode on the physical 1/4" TRS jack (`Tip = +S, Ring = -S`, where `S = 0.5 * (L + R)`), letting you run a direct TRS-to-XLR cable straight into a mixer or PA without a DI box.
+  - Applied strictly to the physical analog output stage (after USB computer playback mixing and before mute hold), so USB recording to your DAW stays true stereo and any USB backing tracks mixed into the 1/4" jack do not phase-cancel at a balanced XLR input.
+  - Persisted globally on the pedal (zero flash layout migration, advertised via `PROTO_FEAT_OUT_BAL_MONO` / `PARAM_OUT_BAL_MONO = 48`) and toggled from the **Output** card under **Headphones / line out** (`Balanced mono (TRS to XLR)`) with an inline `+48V phantom power OFF` safety reminder and a `Bal` indicator on the OUTPUT signal-flow tile.
+
+## [v1.6.4-rc.4] - 2026-12-31
+
+Test build with bundled firmware **v1.4.42** (unchanged from `v1.6.4-rc.1`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added & Improved
+- **Sidebar Previous / Next Preset buttons (`<` `>`) & standalone pedal MIDI stepping (`#200`):**
+  - Added compact square `<` and `>` preset-stepping buttons directly to the left of `Filter slots...` in the main preset sidebar (matching the Bank row buttons, available on both 16-slot and 150-slot setlists, with `Filter slots...` and its `×` clear button sized cleanly across desktop and touch widths).
+  - Right-click either `<` or `>` to map **Previous preset** / **Next preset** to any keyboard shortcut or MIDI control (CC, Note, Program Change, or MMC, including Tap/Hold).
+  - Wired **Previous preset** (`MM_ACT_PREV_SLOT = 10`) and **Next preset** (`MM_ACT_NEXT_SLOT = 9`) into the pedal's 64-entry standalone MIDI map so external MIDI foot controllers step presets directly on the pedal with no computer or phone connected (no firmware reflash required).
+  - Aligned in-app stepping (`step_all_presets`, sidebar `<` / `>`, Stage View Prev/Next action tiles) with the pedal firmware's full-setlist stepping, respected non-pedal browsed setlists while connected, and auto-followed the active 15-slot sidebar bank page on successful slot changes.
+
+## [v1.6.4-rc.3] - 2026-12-31
+
+Test build with bundled firmware **v1.4.42** (unchanged from `v1.6.4-rc.1`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added & Improved
+- **Controllers -> MIDI inline Global / Per-Preset scope switcher (`#178`):** Every mappable row in **Controllers -> MIDI** now lets you switch its scope in place between **Global** and any preset (with the active preset pinned right under Global for one-click conversion of existing Global mappings). Global-only navigation and panel controls remain read-only `Global`.
+- **Controllers -> MIDI full horizontal & vertical alignment polish:** Replaced loose inline rows with an aligned tabular grid (`Trigger | Action | Scope | Light | Press | by value | Remove`) with subtle zebra shading, left-aligned truncating action labels, full-width live MIDI input strip, and matched vertical centerlines across the `Show:` / `Preset` filter bar, `Default light`, and `Quick setup` controls (touch phones and tablets use a clean wrapped layout).
+
+## [v1.6.4-rc.2] - 2026-12-31
+
+Test build with bundled firmware **v1.4.42** (unchanged from `v1.6.4-rc.1`) for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Added
+- **Per-preset MIDI overrides with Global fallback (`#178`):** Every existing MIDI mapping remains Global by default, and any block bypass, parameter, scene, or rig control can now also be mapped per preset without affecting other presets:
+  - Right-click any supported control for **Learn MIDI for Preset XX...**, **Learn MIDI for Hold (Preset XX)...**, and **Forget MIDI (Preset XX)** alongside the existing Global actions.
+  - **Assign MIDI manually...** adds a **Scope** selector (**Global (all presets)** vs **This preset (Preset XX)**) with live conflict and override notes.
+  - Active preset overrides automatically shadow any Global mapping on the same MIDI control (zero double-triggers, with shadowed Global badges and pad LEDs cleanly suppressed on that preset and restored when switching away).
+  - **Controllers -> MIDI** adds combinable **Show** (`All | Global | Per-preset`) and **Preset** (`All presets | Preset XX (current) | ...`) filters plus inline `Global` / `Preset XX` / `overridden` badges.
+  - Preset/bank switching and panel toggle targets stay Global-only so navigation controls never get stranded. Per-preset overrides work while OpenRig is running and do not consume the pedal's 64-entry standalone MIDI map.
+
+## [v1.6.4-rc.1] - 2026-12-30
+
+Test build with bundled firmware **v1.4.42** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Fixed
+- **Split A/B spillover pop & cross-output bleed at <100% Path Level (`#195`):** Delay and Reverb spillover tails now capture and preserve their split lane's stereo merge gain, pan, 180 deg phase invert, envelope blend, and block output volume (`fw/spillover.h`, `fw/dsp.c`) and render orphaned tails onto zeroed temporary buffers in `spillover_finish_tails()`. Also aligned Reverb `!input_en` dry-cut release (`fw/fx.c`) to the exact 5 ms `FX_ONOFF_STEP` handoff window so Mix > 50% / Kill Dry reverbs toggle off with zero step discontinuity across Serial and Split A/B rigs.
+- **Zero-overshoot brickwall C1 soft-knee output limiter (`PR #196` by `@AgenticElemental`):** Replaced the 1-pole output limiter attack in `fw/dsp.c` with `fw/out_lim.h` (strictly linear below `0.85 * ceil`, C1 soft knee, instant sample-0 attack, 4 ms peak hold reloaded within 0.2% of active gain to prevent >=125 Hz sawtooth pumping, exact unity release snap, and `bad_float` reset).
+- **Reverb 10 s trails smooth fadeout & clean tank clearing (`PR #196` by `@AgenticElemental`):** Added a 200 ms smoothstep fadeout (`9800..10000 ms`) with unfaded peak tracking, exact 10 s cap `clear_req` + cooperative background clear promotion (`fx_background_step()`), and preservation of active reverb tanks across 12 <-> 48 sample audio mode switches in both firmware and `openrig-fx`.
+- **Tape & BBD Analog Delay LPF-state saturation fix (`PR #196` by `@AgenticElemental`):** Moved Tape (`mode 0`) and BBD Analog (`mode 3`) saturation off the 48 kHz 1-pole LPF state onto the wet/feedback path in firmware and `openrig-fx`, eliminating the +5.7 dB dark-BBD low-frequency boost and keeping max 96% feedback clean.
+- **Smooth Pade `[3/2]` `fast_tanh` / `v16_tanh` clamp (`PR #196` by `@AgenticElemental`):** Widened the clamp from `+/-2.5` to `+/-2.98` (exact `+/-1.0f` at the endpoint, strictly inside `[-1, 1]`) and moved `v16_tanh` to `V16_HELPER` (`.coldtext`), reclaiming Cold code headroom across all 3 ARM boards.
+
 ## [v1.6.3] - 2026-12-30
 
 Full release with bundled firmware **v1.4.41** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta BLE + USB).

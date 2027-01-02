@@ -357,6 +357,7 @@ impl UnifiedControls {
             midi_long: ctrl.map(Control::describe),
             midi_manual: target.manual_midi_kinds(),
             press_modes: target.press_modes(),
+            ..Default::default()
         }
     }
 
@@ -378,21 +379,21 @@ impl UnifiedControls {
             MappingAction::ForgetKey => {
                 self.keys.forget_target(&target);
             }
-            MappingAction::LearnMidi => {
+            MappingAction::LearnMidi | MappingAction::LearnMidiForPreset => {
                 self.keys.cancel_learn();
                 self.key_learn_label = None;
                 self.midi_learn_label = Some(label);
                 self.midi_learn_hold = false;
                 self.midi_maps.start_learn(target);
             }
-            MappingAction::LearnMidiHold => {
+            MappingAction::LearnMidiHold | MappingAction::LearnMidiHoldForPreset => {
                 self.keys.cancel_learn();
                 self.key_learn_label = None;
                 self.midi_learn_label = Some(label);
                 self.midi_learn_hold = true;
                 self.midi_maps.start_learn(target);
             }
-            MappingAction::ForgetMidi => {
+            MappingAction::ForgetMidi | MappingAction::ForgetMidiForPreset => {
                 self.midi_maps.forget(&target);
                 self.save_changed_midi();
             }
@@ -445,6 +446,8 @@ impl UnifiedControls {
                     role: target.midi_role(),
                     kinds: target.manual_midi_kinds(),
                     value,
+                    preset_label: None,
+                    for_preset: false,
                 };
                 self.manual_dialog = Some((target, dialog));
             }

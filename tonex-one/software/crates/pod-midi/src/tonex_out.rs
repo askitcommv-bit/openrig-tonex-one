@@ -13,6 +13,8 @@ pub const OUT_MODES_FW: (u8, u8, u8) = (1, 3, 51);
 pub const OUT_LIMITER_FW: (u8, u8, u8) = (1, 3, 60);
 /// First firmware with per-preset OUTPUT block 180 deg Phase Invert (SET_PARAM 47).
 pub const OUT_PHASE_FW: (u8, u8, u8) = (1, 4, 37);
+/// First firmware with global TRS Balanced Mono output (SET_PARAM 48, GitHub #202).
+pub const OUT_BAL_MONO_FW: (u8, u8, u8) = (1, 4, 43);
 
 pub const PARAM_OUT_USB: u8 = 37;
 pub const PARAM_OUT_HP: u8 = 38;
@@ -22,6 +24,7 @@ pub const PARAM_HP_MIX: u8 = 41;
 pub const PARAM_OUT_LIM_EN: u8 = 42;
 pub const PARAM_OUT_LIM_CEIL: u8 = 43;
 pub const PARAM_OUT_PHASE: u8 = 47;
+pub const PARAM_OUT_BAL_MONO: u8 = 48;
 /// Default Output Limiter ceiling: CC 117 = -1.0 dBFS.
 pub const DEFAULT_OUT_LIM_CEIL_CC: u8 = 117;
 

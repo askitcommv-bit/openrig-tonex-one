@@ -4,7 +4,8 @@ use super::layout::{stage_fx_blocks, StageMetrics, StagePanel};
 use super::tuner;
 use super::{
     bold_galley, bold_label, fit_galley, footswitch, map_step_button, neighbour_slot,
-    slot_pedal_led_color, slot_title, slot_usable, Footswitch, CARD_BG, CARD_EDGE,
+    slot_pedal_led_color, slot_title, slot_usable, step_all_presets, Footswitch, CARD_BG,
+    CARD_EDGE,
 };
 use crate::intent::Intent;
 use crate::theme;
@@ -1584,7 +1585,7 @@ pub fn draw_single_control(
         StageControlId::Action(act) => match act {
             StageActionKind::PrevPreset | StageActionKind::NextPreset => {
                 let forward = act == StageActionKind::NextPreset;
-                let target = neighbour_slot(tonex, forward);
+                let target = step_all_presets(tonex, forward);
                 let cap = if !opts.show_label { "" } else if forward { "NEXT >" } else { "< PREV" };
                 let title = if !opts.show_value {
                     String::new()
@@ -1596,10 +1597,8 @@ pub fn draw_single_control(
                 if interactive {
                     map_control(&resp, if forward { Target::TonexNextPreset } else { Target::TonexPreviousPreset }, "", out);
                 }
-                if interactive && resp.clicked() {
-                    if let Some(s) = target {
-                        out.push(Intent::Tonex(TonexIntent::SelectSlot(s)));
-                    }
+                if interactive && resp.clicked() && target.is_some() {
+                    out.push(Intent::ControlAction(TonexAction::StepPreset { forward }));
                 }
             }
             StageActionKind::ToggleBypass => {

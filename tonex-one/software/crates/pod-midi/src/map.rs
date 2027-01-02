@@ -174,8 +174,8 @@ pub enum Target {
     /// Switch `block` to the type `model` (its model byte), with that type's own settings in the
     /// preset; on/off stays as it was (firmware v1.3.55+, pedal MIDI map action 25).
     TonexSetBlockType { block: usize, model: u8 },
-    /// The previous / next preset, in the order the footswitch steps through them (Stage view's
-    /// ◀ / ▶). Run by the app: the pedal's own mapping table has no such function.
+    /// Step to the previous / next valid preset slot (synced to the pedal's standalone MIDI table
+    /// as `MM_ACT_PREV_SLOT` / `MM_ACT_NEXT_SLOT` so it works both in the app and standalone).
     TonexPreviousPreset,
     TonexNextPreset,
     /// Step backward/forward across 15-slot preset banks (150-slot firmware). Run by the app.
@@ -441,11 +441,16 @@ pub struct Mapping {
     /// program change), and not with `by_value`.
     #[serde(default, skip_serializing_if = "Press::is_any")]
     pub press: Press,
+    /// Optional 0-based hardware preset slot (`0..150`) that scopes this mapping to a single
+    /// preset. `None` = Global (applies to every preset unless overridden by a mapping for the
+    /// active preset on the same control). Omitted from JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_slot: Option<u8>,
 }
 
 impl Mapping {
     pub fn new(control: Control, target: Target) -> Mapping {
-        Mapping { control, target, light: None, by_value: false, press: Press::Any }
+        Mapping { control, target, light: None, by_value: false, press: Press::Any, preset_slot: None }
     }
 }
 
@@ -468,41 +473,87 @@ pub struct MidiMap {
 }
 
 impl MidiMap {
-    pub fn assign(&mut self, control: Control, target: Target) {
-        self.assign_with(control, target, false, Press::Any);
+    /// Sorted, deduplicated 0-based preset slots that have at least one per-preset mapping.
+    pub fn preset_slots_with_mappings(&self) -> Vec<u8> {
+        let mut slots: Vec<u8> = self.mappings.iter().filter_map(|m| m.preset_slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
     }
 
-    /// Maps `control` to `target`, with "On/Off by value" (kept only for on/off targets and controls
-    /// that have a release: not program changes or MMC commands). A function lives on one control, so `target`
-    /// moves here from any other; a control may run several functions, so whatever else `control`
-    /// does stays and runs too ([`MidiMap::others_on`] names them, for the warning). The mapping
-    /// keeps its light values when it already was on `control` for `target`. `press`: when it runs
-    /// ([`press_for`] drops it where it means nothing).
+    /// Number of per-preset overrides stored for `slot`.
+    pub fn preset_override_count(&self, slot: u8) -> usize {
+        self.mappings.iter().filter(|m| m.preset_slot == Some(slot)).count()
+    }
+
+    /// True when `slot` has a per-preset mapping overlapping `control`, shadowing any Global
+    /// mapping on that control while `slot` is active.
+    pub fn is_control_overridden_on(&self, control: Control, slot: u8) -> bool {
+        self.mappings.iter().any(|m| m.preset_slot == Some(slot) && m.control.overlaps(control))
+    }
+
+    pub fn assign(&mut self, control: Control, target: Target) {
+        self.assign_with_scope(control, target, false, Press::Any, None);
+    }
+
+    /// Maps `control` to `target` in Global scope (`preset_slot = None`). See [`Self::assign_with_scope`].
     pub fn assign_with(&mut self, control: Control, target: Target, by_value: bool, press: Press) {
-        let light = self.mappings.iter().find(|m| m.control == control && m.target == target).and_then(|m| m.light);
+        self.assign_with_scope(control, target, by_value, press, None);
+    }
+
+    /// Maps `control` to `target` within `scope` (`None` = Global, `Some(slot)` = per-preset
+    /// override for `slot`). Replaces any prior mapping for `(target, scope)` while keeping
+    /// mappings in other scopes untouched.
+    pub fn assign_with_scope(
+        &mut self,
+        control: Control,
+        target: Target,
+        by_value: bool,
+        press: Press,
+        scope: Option<u8>,
+    ) {
+        let light = self
+            .mappings
+            .iter()
+            .find(|m| m.control == control && m.target == target && m.preset_slot == scope)
+            .and_then(|m| m.light);
         let by_value = by_value && target.is_switch() && control.has_release();
         let press = press_for(control, &target, by_value, press);
-        self.mappings.retain(|m| m.target != target);
-        self.mappings.push(Mapping { control, target, light, by_value, press });
+        self.mappings.retain(|m| !(m.target == target && m.preset_slot == scope));
+        self.mappings.push(Mapping { control, target, light, by_value, press, preset_slot: scope });
     }
 
-    /// "Learn MIDI for Hold": `target` runs when `control` is held 0.6 s, and the button functions
-    /// `control` ran on the press now run on a tap, so a hold never also runs them (the user's
-    /// "tap = tap tempo, hold = tuner"). A program change has no hold: it maps as a press.
+    /// "Learn MIDI for Hold" in Global scope. See [`Self::assign_hold_in`].
     pub fn assign_hold(&mut self, control: Control, target: Target) {
-        self.assign_with(control, target.clone(), false, Press::Hold);
-        if self.mapping_for_target(&target).is_some_and(|m| m.press == Press::Hold) {
+        self.assign_hold_in(control, target, None);
+    }
+
+    /// "Learn MIDI for Hold" within `scope`: `target` runs when `control` is held 0.6 s, and
+    /// same-scope button functions `control` ran on the press now run on a tap.
+    pub fn assign_hold_in(&mut self, control: Control, target: Target, scope: Option<u8>) {
+        self.assign_with_scope(control, target.clone(), false, Press::Hold, scope);
+        if self.mapping_for_target_exact(&target, scope).is_some_and(|m| m.press == Press::Hold) {
             for m in self.mappings.iter_mut() {
-                if m.target != target && m.control.overlaps(control) && m.press.is_any() && press_for(m.control, &m.target, m.by_value, Press::Tap) == Press::Tap {
+                if m.preset_slot == scope
+                    && m.target != target
+                    && m.control.overlaps(control)
+                    && m.press.is_any()
+                    && press_for(m.control, &m.target, m.by_value, Press::Tap) == Press::Tap
+                {
                     m.press = Press::Tap;
                 }
             }
         }
     }
 
-    /// Sets when the mapping for `target` runs (dropped to [`Press::Any`] where it means nothing).
+    /// Sets when the Global mapping for `target` runs. See [`Self::set_press_in`].
     pub fn set_press(&mut self, target: &Target, press: Press) -> bool {
-        match self.mappings.iter_mut().find(|m| &m.target == target) {
+        self.set_press_in(target, None, press)
+    }
+
+    /// Sets when the mapping for `(target, scope)` runs (dropped to [`Press::Any`] where it means nothing).
+    pub fn set_press_in(&mut self, target: &Target, scope: Option<u8>, press: Press) -> bool {
+        match self.mappings.iter_mut().find(|m| &m.target == target && m.preset_slot == scope) {
             Some(m) => {
                 let p = press_for(m.control, &m.target, m.by_value, press);
                 let changed = m.press != p;
@@ -513,16 +564,33 @@ impl MidiMap {
         }
     }
 
-    /// True when a press of `control` has tap or hold mappings to time.
+    /// True when a press of `control` has tap or hold mappings to time in Global scope.
     pub fn is_timed(&self, control: Control) -> bool {
-        self.mappings_for(control).any(|m| !m.press.is_any())
+        self.is_timed_in(control, None)
     }
 
-    /// [`MidiMap::assign_with`], and `control` stops doing anything else: every mapping that would
-    /// run along with it (the same control, or the same one on its exact channel / any channel) goes.
+    /// True when a press of `control` has tap or hold mappings to time in `scope` (with Global fallback).
+    pub fn is_timed_in(&self, control: Control, scope: Option<u8>) -> bool {
+        self.mappings_for_in(control, scope).into_iter().any(|m| !m.press.is_any())
+    }
+
+    /// [`MidiMap::assign_with`], removing overlapping Global mappings on `control`.
     pub fn replace_with(&mut self, control: Control, target: Target, by_value: bool, press: Press) {
-        self.mappings.retain(|m| m.target == target || !m.control.overlaps(control));
-        self.assign_with(control, target, by_value, press);
+        self.replace_with_scope(control, target, by_value, press, None);
+    }
+
+    /// [`MidiMap::assign_with_scope`], removing overlapping mappings on `control` inside the same
+    /// `scope` (never deleting Global mappings when replacing inside a per-preset scope).
+    pub fn replace_with_scope(
+        &mut self,
+        control: Control,
+        target: Target,
+        by_value: bool,
+        press: Press,
+        scope: Option<u8>,
+    ) {
+        self.mappings.retain(|m| m.preset_slot != scope || m.target == target || !m.control.overlaps(control));
+        self.assign_with_scope(control, target, by_value, press, scope);
     }
 
     /// The light values `m` uses: its own, else the map's default, else `lit` (the controller's
@@ -531,9 +599,14 @@ impl MidiMap {
         m.light.or(self.default_light).unwrap_or(Light { on: lit, off: 0 })
     }
 
-    /// Sets the light values of the mapping for `target` (`None` = follows the default).
+    /// Sets the light values of the Global mapping for `target`. See [`Self::set_light_in`].
     pub fn set_light(&mut self, target: &Target, light: Option<Light>) -> bool {
-        match self.mappings.iter_mut().find(|m| &m.target == target) {
+        self.set_light_in(target, None, light)
+    }
+
+    /// Sets the light values of the mapping for `(target, scope)` (`None` = follows the default).
+    pub fn set_light_in(&mut self, target: &Target, scope: Option<u8>, light: Option<Light>) -> bool {
+        match self.mappings.iter_mut().find(|m| &m.target == target && m.preset_slot == scope) {
             Some(m) if m.light != light => {
                 m.light = light;
                 true
@@ -542,9 +615,42 @@ impl MidiMap {
         }
     }
 
-    /// Sets "On/Off by value" on the mapping for `target` (only on/off targets take it).
+    /// Sets "On/Off by value" on the Global mapping for `target`. See [`Self::set_by_value_in`].
     pub fn set_by_value(&mut self, target: &Target, on: bool) -> bool {
-        match self.mappings.iter_mut().find(|m| &m.target == target) {
+        self.set_by_value_in(target, None, on)
+    }
+
+    /// Moves the mapping for `(target, old_scope)` to `new_scope` in place (preserving list order
+    /// and removing any pre-existing mapping for `(target, new_scope)` so there are no duplicates).
+    pub fn set_scope_in(
+        &mut self,
+        target: &Target,
+        old_scope: Option<u8>,
+        new_scope: Option<u8>,
+    ) -> bool {
+        if old_scope == new_scope {
+            return false;
+        }
+        let Some(idx) = self
+            .mappings
+            .iter()
+            .position(|m| &m.target == target && m.preset_slot == old_scope)
+        else {
+            return false;
+        };
+        self.mappings[idx].preset_slot = new_scope;
+        let mut cur = 0usize;
+        self.mappings.retain(|m| {
+            let keep = cur == idx || !(&m.target == target && m.preset_slot == new_scope);
+            cur += 1;
+            keep
+        });
+        true
+    }
+
+    /// Sets "On/Off by value" on the mapping for `(target, scope)` (only on/off targets take it).
+    pub fn set_by_value_in(&mut self, target: &Target, scope: Option<u8>, on: bool) -> bool {
+        match self.mappings.iter_mut().find(|m| &m.target == target && m.preset_slot == scope) {
             Some(m) if m.target.is_switch() && m.by_value != on && m.control.has_release() => {
                 m.by_value = on;
                 if on {
@@ -556,26 +662,94 @@ impl MidiMap {
         }
     }
 
-    /// Every mapping a message from `control` runs, in map order: those on its exact channel and
-    /// those set to [`ANY_CHANNEL`] (the pedal runs the same ones).
+    /// Global mappings a message from `control` runs, in map order.
     pub fn mappings_for(&self, control: Control) -> impl Iterator<Item = &Mapping> {
         let any = control.with_channel(ANY_CHANNEL);
-        self.mappings.iter().filter(move |m| m.control == control || m.control == any)
+        self.mappings
+            .iter()
+            .filter(move |m| m.preset_slot.is_none() && (m.control == control || m.control == any))
     }
 
-    /// The mappings other than `target`'s that would run along with `control`: what a new mapping
-    /// on `control` for `target` shares its control with.
+    /// Active mappings a message from `control` runs in `scope`: when `scope == Some(slot)` and
+    /// at least one per-preset mapping for `slot` matches `control`, returns ONLY those per-preset
+    /// overrides (preventing Global double-triggers); otherwise falls back to matching Global
+    /// mappings (`preset_slot.is_none()`).
+    pub fn mappings_for_in(&self, control: Control, scope: Option<u8>) -> Vec<&Mapping> {
+        let any = control.with_channel(ANY_CHANNEL);
+        if let Some(slot) = scope {
+            let scoped: Vec<&Mapping> = self
+                .mappings
+                .iter()
+                .filter(|m| m.preset_slot == Some(slot) && (m.control == control || m.control == any))
+                .collect();
+            if !scoped.is_empty() {
+                return scoped;
+            }
+        }
+        self.mappings
+            .iter()
+            .filter(|m| m.preset_slot.is_none() && (m.control == control || m.control == any))
+            .collect()
+    }
+
+    /// Global mappings other than `target`'s that would run along with `control`.
     pub fn others_on(&self, control: Control, target: &Target) -> Vec<&Mapping> {
-        self.mappings.iter().filter(|m| &m.target != target && m.control.overlaps(control)).collect()
+        self.others_on_in(control, target, None)
     }
 
-    /// The mapping for `target`, if it has one.
+    /// Same-scope mappings other than `target`'s that would run along with `control`.
+    pub fn others_on_in(&self, control: Control, target: &Target, scope: Option<u8>) -> Vec<&Mapping> {
+        self.mappings
+            .iter()
+            .filter(|m| m.preset_slot == scope && &m.target != target && m.control.overlaps(control))
+            .collect()
+    }
+
+    /// Global mappings overridden by assigning `control` in `scope == Some(slot)` (for UI hints).
+    pub fn global_overridden_by(&self, control: Control, scope: Option<u8>) -> Vec<&Mapping> {
+        if scope.is_none() {
+            return Vec::new();
+        }
+        self.mappings
+            .iter()
+            .filter(|m| m.preset_slot.is_none() && m.control.overlaps(control))
+            .collect()
+    }
+
+    /// The Global mapping for `target`, if it has one.
     pub fn mapping_for_target(&self, target: &Target) -> Option<&Mapping> {
-        self.mappings.iter().find(|m| &m.target == target)
+        self.mapping_for_target_exact(target, None)
+    }
+
+    /// Exact mapping for `(target, scope)` without fallback.
+    pub fn mapping_for_target_exact(&self, target: &Target, scope: Option<u8>) -> Option<&Mapping> {
+        self.mappings.iter().find(|m| &m.target == target && m.preset_slot == scope)
+    }
+
+    /// Effective mapping driving `target` in `scope`: exact `(target, Some(slot))` if present,
+    /// else Global `(target, None)` only when its control is not overridden by another mapping on
+    /// `slot`.
+    pub fn mapping_for_target_in(&self, target: &Target, scope: Option<u8>) -> Option<&Mapping> {
+        if let Some(slot) = scope {
+            if let Some(m) = self.mapping_for_target_exact(target, Some(slot)) {
+                return Some(m);
+            }
+            return self
+                .mapping_for_target_exact(target, None)
+                .filter(|m| !self.is_control_overridden_on(m.control, slot));
+        }
+        self.mapping_for_target_exact(target, None)
     }
 
     pub fn forget_target(&mut self, target: &Target) {
-        self.mappings.retain(|m| &m.target != target);
+        self.forget_target_in(target, None);
+    }
+
+    /// Removes the mapping for `(target, scope)` and returns whether one was removed.
+    pub fn forget_target_in(&mut self, target: &Target, scope: Option<u8>) -> bool {
+        let before = self.mappings.len();
+        self.mappings.retain(|m| !(&m.target == target && m.preset_slot == scope));
+        self.mappings.len() != before
     }
 
     pub fn clear(&mut self) {
@@ -583,7 +757,7 @@ impl MidiMap {
     }
 
     pub fn control_of(&self, target: &Target) -> Option<Control> {
-        self.mappings.iter().find(|m| &m.target == target).map(|m| m.control)
+        self.mapping_for_target(target).map(|m| m.control)
     }
 
     pub fn to_json(&self) -> String {

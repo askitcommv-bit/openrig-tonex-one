@@ -181,6 +181,7 @@ typedef struct {
     uint8_t    hp_mix_usb;      /* v1.3.51: 1 = computer playback plays on the headphones (default) */
     uint8_t    out_lim_en;      /* v1.3.60 (#46): 1 = Global stereo-linked Output Limiter enabled */
     uint8_t    out_lim_ceil_cc; /* v1.3.60 (#46): 0..127 -> -12.7..0.0 dBFS (default 117 = -1.0 dB) */
+    uint8_t    out_bal_mono;    /* v1.4.43 (#202): 1 = Global TRS balanced mono on analog out (L=+S, R=-S) */
     uint8_t    test_riff;       /* v1.3.51: live-only internal test riff (was route_mode 2) */
     uint8_t    trails_en;       /* 1 = Delay & Reverb Spillover/Trails + Gapless switching (default ON) */
     uint8_t    tuner_hold_en;     /* 1 = Hold Stomp 3.0s runs stomp_hold_action (CC 31, default ON) */

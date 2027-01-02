@@ -115,6 +115,7 @@ struct RevState {
     hc_l: f32,
     hc_r: f32,
     mix_slew: f32,
+    trail_out: f32,
     drain_blocks: u32,
     trails_age: u32,
     clear_req: bool,
@@ -260,6 +261,10 @@ impl Reverb {
         let (mut rhp_l, mut rhp_r) = (s.hp_l, s.hp_r);
         let (mut rhc_l, mut rhc_r) = (s.hc_l, s.hc_r);
         let (rlo_c, rhi_c) = (self.lo_c, self.hi_c);
+        let mut to = s.trail_out;
+        let fading = !input_en && s.trails_age >= 9_800;
+        let to_tgt = if fading { 1.0f32 } else { 0.0 };
+        let to_step = if fading { 1.0 / (200.0 * 48.0) } else { 1.0 / (6.0 * 48.0) };
         let mut in_pk = 0.0f32;
         let mut wet_pk = 0.0f32;
 
@@ -331,11 +336,17 @@ impl Reverb {
             if ar > wet_pk {
                 wet_pk = ar;
             }
+            let tf = trail_fade_step(&mut to, to_tgt, to_step);
+            if tf < 1.0 {
+                wl *= tf;
+                wr *= tf;
+            }
 
             l[i] += wl;
             r[i] += wr;
         }
         s.mix_slew = mix;
+        s.trail_out = to;
         s.shim_wr = swr;
         s.shim_lp = slp;
         s.shim_dc_x = sdx;
@@ -393,6 +404,10 @@ impl Reverb {
     fn finish(&mut self, l: &mut Buf, r: &mut Buf, wbl: &[f32; 48], wbr: &[f32; 48], in_pk: f32, input_en: bool, tl: f32) {
         let s = &mut self.s;
         let (rlo_c, rhi_c) = (self.lo_c, self.hi_c);
+        let mut to = s.trail_out;
+        let fading = !input_en && s.trails_age >= 9_800;
+        let to_tgt = if fading { 1.0f32 } else { 0.0 };
+        let to_step = if fading { 1.0 / (200.0 * 48.0) } else { 1.0 / (6.0 * 48.0) };
         let mut wet_pk = 0.0f32;
         for i in 0..48 {
             let (mut wl, mut wr) = (wbl[i], wbr[i]);
@@ -409,10 +424,33 @@ impl Reverb {
                 wr = s.hc_r;
             }
             wet_pk = wet_pk.max(f_abs(wl)).max(f_abs(wr));
+            let tf = trail_fade_step(&mut to, to_tgt, to_step);
+            if tf < 1.0 {
+                wl *= tf;
+                wr *= tf;
+            }
             l[i] += wl;
             r[i] += wr;
         }
+        s.trail_out = to;
         s.track_tail(in_pk, wet_pk, input_en, tl);
+    }
+}
+
+#[inline(always)]
+fn trail_fade_step(to: &mut f32, to_tgt: f32, to_step: f32) -> f32 {
+    if *to != to_tgt {
+        if *to < to_tgt {
+            *to = (*to + to_step).min(to_tgt);
+        } else {
+            *to = (*to - to_step).max(to_tgt);
+        }
+    }
+    if *to > 0.0 {
+        let t = 1.0 - *to;
+        t * t * (3.0 - 2.0 * t)
+    } else {
+        1.0
     }
 }
 
@@ -429,12 +467,16 @@ impl RevState {
             }
         } else {
             s.trails_age = s.trails_age.wrapping_add(1);
-            if s.trails_age > 10_000 {
+            if s.trails_age >= 10_000 {
                 s.drain_blocks = 0;
+                s.clear_req = true;
             } else if wet_pk > 0.0003 * tl {
                 s.drain_blocks = 150;
             } else if s.drain_blocks > 0 {
                 s.drain_blocks -= 1;
+                if s.drain_blocks == 0 && s.trail_out > 0.0 {
+                    s.clear_req = true;
+                }
             }
         }
     }
@@ -571,5 +613,206 @@ mod tests {
         let mut v = PitchVoice::default();
         assert_eq!(v.step(&buf, 2047, 0, 1024.0, 1.0), 0.0);
         assert!(v.inited && v.dir_up && v.ph == 0.5);
+    }
+
+    #[test]
+    fn trails_10s_cap_fades_smoothly_to_zero() {
+        // 1. Natural 10 s cap on Cloud (sub 6, exercises `Reverb::finish` path).
+        {
+            let b = FxBlock::new(6, [127, 0, 127, 127]);
+            let tone = ToneCfg::default();
+            let mut rv = Reverb::new();
+            let mut seed = 42u32;
+            for _ in 0..400 {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                for i in 0..48 {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    let x = 0.45 * ((seed >> 16) as f32 / 32_768.0 - 1.0);
+                    l[i] = x;
+                    r[i] = x;
+                }
+                let dry = l;
+                rv.process(&mut l, &mut r, &b, &tone, &BlockCtx::new(&dry));
+            }
+            let dry = [0.0f32; 48];
+            let mut ctx = BlockCtx::new(&dry);
+            ctx.input_en = false;
+            let mut pk_pre_fade = 0.0f32;
+            let mut last_sample_pk = 0.0f32;
+            let mut prev = 0.0f32;
+            let mut max_cutoff_jump = 0.0f32;
+            let mut n = 0usize;
+            while rv.has_tail() && n < 10_500 {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                rv.process(&mut l, &mut r, &b, &tone, &ctx);
+                let blk_pk = l.iter().chain(r.iter()).fold(0.0f32, |m, &x| m.max(x.abs()));
+                if (9750..9800).contains(&n) {
+                    pk_pre_fade = pk_pre_fade.max(blk_pk);
+                }
+                if n >= 9995 {
+                    for &s in &l {
+                        max_cutoff_jump = max_cutoff_jump.max((s - prev).abs());
+                        prev = s;
+                    }
+                } else {
+                    prev = l[47];
+                }
+                last_sample_pk = l[47].abs().max(r[47].abs());
+                n += 1;
+            }
+            assert!(!rv.has_tail(), "Cloud: tail never stopped");
+            assert_eq!(n, 10_000, "Cloud: expected exact 10 s cap at 10000 blocks, got {n}");
+            assert!(pk_pre_fade > 0.005, "Cloud: tail died before 9.8 s (pk={pk_pre_fade})");
+            assert_eq!(last_sample_pk, 0.0, "Cloud: final sample at 10 s cap was not silent ({last_sample_pk})");
+            assert!(max_cutoff_jump < 1e-4, "Cloud: step jump at 10 s cutoff ({max_cutoff_jump})");
+            assert!(rv.s.clear_req, "Cloud: clear_req not armed at 10 s cap");
+
+            // Post-cap re-enable with silent input must wipe the tank (zero ghost tail!).
+            let mut ghost_pk = 0.0f32;
+            for _ in 0..20 {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                rv.process(&mut l, &mut r, &b, &tone, &BlockCtx::new(&dry));
+                ghost_pk = l.iter().chain(r.iter()).fold(ghost_pk, |m, &x| m.max(x.abs()));
+            }
+            assert_eq!(ghost_pk, 0.0, "Cloud: ghost tail leaked on post-cap re-enable ({ghost_pk})");
+            assert_eq!(rv.s.trail_out, 0.0, "Cloud: trail_out not reset after post-cap clear");
+        }
+
+        // 1b. Quiet Cloud tail at Mix=1 must still reach terminal clear and never leak when re-enabled at Mix=127.
+        {
+            let b_quiet = FxBlock::new(6, [127, 0, 1, 127]);
+            let b_loud = FxBlock::new(6, [127, 0, 127, 127]);
+            let tone = ToneCfg::default();
+            let mut rv = Reverb::new();
+            for k in 0..400usize {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                for i in 0..48 {
+                    let t = (k * 48 + i) as f32 * (2.0 * std::f32::consts::PI * 110.0 / 48_000.0);
+                    let x = 0.03 * t.sin();
+                    l[i] = x;
+                    r[i] = x;
+                }
+                let dry = l;
+                rv.process(&mut l, &mut r, &b_quiet, &tone, &BlockCtx::new(&dry));
+            }
+            let dry = [0.0f32; 48];
+            let mut ctx = BlockCtx::new(&dry);
+            ctx.input_en = false;
+            let mut n = 0usize;
+            while rv.has_tail() && n < 10_500 {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                rv.process(&mut l, &mut r, &b_quiet, &tone, &ctx);
+                n += 1;
+            }
+            assert!(!rv.has_tail() && n <= 10_000, "Quiet Cloud tail did not stop by 10 s ({n})");
+            assert!(rv.s.clear_req, "Quiet Cloud tail escaped clear_req (n={n}, to={})", rv.s.trail_out);
+            let mut ghost_pk = 0.0f32;
+            for _ in 0..20 {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                rv.process(&mut l, &mut r, &b_loud, &tone, &BlockCtx::new(&dry));
+                ghost_pk = l.iter().chain(r.iter()).fold(ghost_pk, |m, &x| m.max(x.abs()));
+            }
+            assert_eq!(ghost_pk, 0.0, "Quiet Cloud tail leaked on Mix=127 re-enable ({ghost_pk})");
+        }
+
+        // 2. Freeverb Hall (sub 0, exercises `Reverb::process` path directly at 9.75..10.0 s).
+        {
+            let b = FxBlock::new(0, [127, 0, 127, 127]);
+            let tone = ToneCfg::default();
+            let mut rv = Reverb::new();
+            let mut seed = 99u32;
+            for _ in 0..300 {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                for i in 0..48 {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    let x = 0.45 * ((seed >> 16) as f32 / 32_768.0 - 1.0);
+                    l[i] = x;
+                    r[i] = x;
+                }
+                let dry = l;
+                rv.process(&mut l, &mut r, &b, &tone, &BlockCtx::new(&dry));
+            }
+            rv.s.trails_age = 9_750;
+            let dry = [0.0f32; 48];
+            let mut ctx = BlockCtx::new(&dry);
+            ctx.input_en = false;
+            let mut pk_pre_fade = 0.0f32;
+            let mut pk_last_2ms = 0.0f32;
+            let mut last_sample_pk = 0.0f32;
+            let mut prev = 0.0f32;
+            let mut max_cutoff_jump = 0.0f32;
+            let mut n = 0usize;
+            while rv.has_tail() && n < 400 {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                rv.process(&mut l, &mut r, &b, &tone, &ctx);
+                let blk_pk = l.iter().chain(r.iter()).fold(0.0f32, |m, &x| m.max(x.abs()));
+                if n < 50 {
+                    pk_pre_fade = pk_pre_fade.max(blk_pk);
+                }
+                if n >= 248 {
+                    pk_last_2ms = pk_last_2ms.max(blk_pk);
+                }
+                if n >= 249 {
+                    for &s in &l {
+                        max_cutoff_jump = max_cutoff_jump.max((s - prev).abs());
+                        prev = s;
+                    }
+                } else {
+                    prev = l[47];
+                }
+                last_sample_pk = l[47].abs().max(r[47].abs());
+                n += 1;
+            }
+            assert!(!rv.has_tail(), "Freeverb: tail never stopped");
+            assert_eq!(n, 250, "Freeverb: expected exact cap 250 blocks after age=9750, got {n}");
+            assert!(pk_pre_fade > 0.01, "Freeverb: tail missing before fade (pk={pk_pre_fade})");
+            assert!(
+                pk_last_2ms < pk_pre_fade * 0.01,
+                "Freeverb: tail did not fade cleanly before cap (pre={pk_pre_fade}, last2ms={pk_last_2ms})"
+            );
+            assert_eq!(last_sample_pk, 0.0, "Freeverb: final sample at 10 s cap was not silent ({last_sample_pk})");
+            assert!(max_cutoff_jump < 1e-4, "Freeverb: step jump at 10 s cutoff ({max_cutoff_jump})");
+            assert!(rv.s.clear_req, "Freeverb: clear_req not armed at 10 s cap");
+
+            // Post-cap re-enable with silent input must emit exact silence (no ghost tail).
+            let mut ghost_pk = 0.0f32;
+            for _ in 0..20 {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                rv.process(&mut l, &mut r, &b, &tone, &BlockCtx::new(&dry));
+                ghost_pk = l.iter().chain(r.iter()).fold(ghost_pk, |m, &x| m.max(x.abs()));
+            }
+            assert_eq!(ghost_pk, 0.0, "Freeverb: ghost tail leaked on post-cap re-enable ({ghost_pk})");
+            assert_eq!(rv.s.trail_out, 0.0, "Freeverb: trail_out not reset after post-cap clear");
+
+            // Mid-fade re-enable (~9900 ms, before cap) smoothly recovers live tail without clearing.
+            let mut rv2 = Reverb::new();
+            let mut seed2 = 123u32;
+            for _ in 0..300 {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                for i in 0..48 {
+                    seed2 = seed2.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    let x = 0.45 * ((seed2 >> 16) as f32 / 32_768.0 - 1.0);
+                    l[i] = x;
+                    r[i] = x;
+                }
+                let dry2 = l;
+                rv2.process(&mut l, &mut r, &b, &tone, &BlockCtx::new(&dry2));
+            }
+            rv2.s.trails_age = 9_800;
+            for _ in 0..100 {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                rv2.process(&mut l, &mut r, &b, &tone, &ctx);
+            }
+            assert!(rv2.s.trail_out > 0.45 && rv2.s.trail_out < 0.55);
+            assert!(!rv2.s.clear_req);
+            let mut rec_pk = 0.0f32;
+            for _ in 0..10 {
+                let (mut l, mut r) = ([0.0f32; 48], [0.0f32; 48]);
+                rv2.process(&mut l, &mut r, &b, &tone, &BlockCtx::new(&dry));
+                rec_pk = l.iter().chain(r.iter()).fold(rec_pk, |m, &x| m.max(x.abs()));
+            }
+            assert_eq!(rv2.s.trail_out, 0.0, "Freeverb: mid-fade trail_out did not recover");
+            assert!(rec_pk > 0.01, "Freeverb: live tail lost on mid-fade recovery ({rec_pk})");
+        }
     }
 }

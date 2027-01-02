@@ -21,7 +21,7 @@ use eframe::egui::{self, vec2, Color32, RichText, Sense};
 use openrig_midi::bluetooth::{Adapter, Bluetooth, BluetoothState, LinkState};
 
 /// The panel's width on desktops and tablets (a phone uses its whole width).
-pub const PANEL_WIDTH: f32 = 420.0;
+pub const PANEL_WIDTH: f32 = 560.0;
 
 /// What the Controllers button sums up.
 #[derive(Debug, Clone, Copy, Default)]

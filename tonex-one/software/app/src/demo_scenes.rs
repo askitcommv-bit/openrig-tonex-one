@@ -529,7 +529,7 @@ pub fn apply(
             let mut map = MidiMap::default();
             map.assign(Control::Pc { channel: 1, program: 0 }, Target::TonexPreset { slot: 0 });
             map.assign(Control::Cc { channel: 1, cc: 21 }, Target::TonexFxParam { block: FX_DELAY, pidx: 0 });
-            let mut open = crate::views::midi_menu::manual_dialog_for(Target::TonexToggleBlock { block: FX_DELAY }, &map, pod_midi::tonex::PedalFw::CURRENT);
+            let mut open = crate::views::midi_menu::manual_dialog_for(Target::TonexToggleBlock { block: FX_DELAY }, &map, pod_midi::tonex::PedalFw::CURRENT, Some(tonex.active_slot));
             open.dialog.value.number = 80;
             open.dialog.value.by_value = true;
             ui.demo_midi = Some(Router::new(map));
@@ -542,7 +542,7 @@ pub fn apply(
             map.assign_with(stomp, Target::TonexTapTempo, false, pod_midi::map::Press::Tap);
             map.assign_with(stomp, Target::TonexTuner, false, pod_midi::map::Press::Hold);
             map.assign(Control::Pc { channel: 0, program: 0 }, Target::TonexPreset { slot: 0 });
-            let open = crate::views::midi_menu::manual_dialog_for(Target::TonexTuner, &map, pod_midi::tonex::PedalFw::CURRENT);
+            let open = crate::views::midi_menu::manual_dialog_for(Target::TonexTuner, &map, pod_midi::tonex::PedalFw::CURRENT, Some(tonex.active_slot));
             ui.demo_midi = Some(Router::new(map));
             ui.manual_midi = Some(open);
         }
@@ -564,7 +564,7 @@ pub fn apply(
             tonex.inspector_filter = crate::tonex::InspectorFilter::SelectedOnly;
             let mut map = MidiMap::default();
             map.assign(Control::Cc { channel: 0, cc: 64 }, Target::TonexPreset { slot: 0 });
-            let mut open = crate::views::midi_menu::manual_dialog_for(Target::TonexToggleBlock { block: FX_DELAY }, &map, pod_midi::tonex::PedalFw::CURRENT);
+            let mut open = crate::views::midi_menu::manual_dialog_for(Target::TonexToggleBlock { block: FX_DELAY }, &map, pod_midi::tonex::PedalFw::CURRENT, Some(tonex.active_slot));
             open.dialog.value.number = 64;
             ui.demo_midi = Some(Router::new(map));
             ui.manual_midi = Some(open);

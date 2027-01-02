@@ -12,10 +12,24 @@
 #define MIDI_MAP_H
 
 #include <stdint.h>
+#include "cold.h"
 
-/* On-device 64-entry table (384 bytes in DTCM; synced from OpenRig via SysEx 0x36) */
-#define MIDI_MAP_MAX 64u
-#define MM_CHANNEL_ANY 127u /* entry channel: any channel ("omni") */
+/* Scoped v1.4.44 helpers live in SDRAM (.coldtext) on ARM when MIDI_MAP_V2_IMPL is defined
+ * (main.c and host tests), so other translation units like ptype.c emit zero duplicate code. */
+#if defined(__arm__)
+#define MM_COLD COLD_TEXT static __attribute__((unused))
+#else
+#define MM_COLD static inline
+#endif
+
+/* Legacy on-device 64-entry table (header sector / SysEx 0x36) + v1.4.44 256-entry scoped table
+ * (SDRAM + dedicated 4 KB QSPI sector PRESET_V2_MIDIMAP_OFF / SysEx 0x6B 0x0F). */
+#define MIDI_MAP_MAX    64u
+#define MIDI_MAP_V2_MAX 256u
+#define MM_SCOPE_GLOBAL 0xFFu /* entry applies globally unless shadowed by active_slot */
+#define MM_BANK_SLOTS   15u   /* 150 slots = 10 banks of 15 presets */
+#define MM_NUM_BANKS    10u
+#define MM_CHANNEL_ANY  127u  /* entry channel: any channel ("omni") */
 
 enum {
     MM_TYPE_NOTE = 1,
@@ -58,7 +72,10 @@ enum {
     MM_ACT_SELECT_SCENE     = 30, /* v1.4.40: arg0 = scene 0..3 (selects gapless scene in active preset) */
     MM_ACT_NEXT_SCENE       = 31, /* v1.4.40: cycle to next scene in active preset */
     MM_ACT_PREV_SCENE       = 32, /* v1.4.40: cycle to previous scene in active preset */
-    MM_ACT_SELECT_SLOT_SCENE = 33 /* v1.4.41: arg0 = slot lo7, arg1 bit0 = slot hi1, bits 3..4 = scene 0..3 */
+    MM_ACT_SELECT_SLOT_SCENE = 33, /* v1.4.41: arg0 = slot lo7, arg1 bit0 = slot hi1, bits 3..4 = scene 0..3 */
+    MM_ACT_NEXT_BANK        = 34, /* v1.4.44: step to next populated 15-slot bank */
+    MM_ACT_PREV_BANK        = 35, /* v1.4.44: step to previous populated 15-slot bank */
+    MM_ACT_SELECT_BANK      = 36  /* v1.4.44: arg0 = bank 0..9 (15-slot bank) */
 };
 /* MM_ACT_SET_FX_EXTRA's settings. type_table.h says which types have which, and what 0..127 makes of them. */
 enum {
@@ -283,9 +300,10 @@ static inline uint8_t midi_map_press_mode(const midi_map_entry_t *e) {
 typedef struct {
     uint8_t  used;
     uint8_t  type, channel, number;
-    uint8_t  held;   /* its hold has fired: the release then does nothing */
-    uint8_t  origin; /* where it came from (the caller's tag, e.g. controller on the pedal vs computer) */
-    uint32_t since; /* tick it went down */
+    uint8_t  held;        /* its hold has fired: the release then does nothing */
+    uint8_t  origin;      /* where it came from (the caller's tag, e.g. controller on the pedal vs computer) */
+    uint8_t  active_slot; /* active preset slot when button went down (scoped tap/hold guard, v1.4.44) */
+    uint32_t since;       /* tick it went down */
 } midi_press_t;
 
 /* Runs one mapping; `origin` is the tag the message came in with (also for a hold fired later). */
@@ -308,11 +326,15 @@ static inline void midi_map_dispatch(const midi_map_entry_t *map, uint8_t count,
         if (midi_map_press_mode(&map[i]) == MM_PRESS_ANY) run(&map[i], m->value, m->pressed, origin, ctx);
         else timed = 1;
     }
-    if (!timed) return;
     midi_press_t *slot = 0;
     for (uint8_t k = 0; k < MIDI_PRESS_MAX; k++) {
         midi_press_t *p = &presses[k];
         if (p->used && p->type == m->type && p->channel == m->channel && p->number == m->number) { slot = p; break; }
+    }
+    if (!timed) {
+        /* Clear any tracked press on release even when the new preset overrides this control with a non-timed action. */
+        if (!m->pressed && slot) slot->used = 0u;
+        return;
     }
     if (m->pressed) {
         if (!slot) {
@@ -401,5 +423,197 @@ static inline int midi_map_learn_slot(midi_map_entry_t *map, uint8_t *count, uin
     *added = 1;
     return (int)(*count)++;
 }
+
+/* ---- v1.4.44 Scoped (Global + Per-Preset) 256-entry MIDI map helpers (#178) ----
+ * Wire encoding for scope_slot (two 7-bit bytes):
+ *   (0x7F, 0x7F) -> MM_SCOPE_GLOBAL (0xFF)
+ *   (lo7, hi7)   -> slot = (hi7 << 7) | lo7 in 0..149 (anything >= 150 clamps to MM_SCOPE_GLOBAL) */
+#if defined(MIDI_MAP_V2_IMPL) || !defined(__arm__)
+static inline __attribute__((always_inline)) uint8_t midi_map_scope_decode(uint8_t lo7, uint8_t hi7) {
+    if ((lo7 & 0x7Fu) == 0x7Fu && (hi7 & 0x7Fu) == 0x7Fu) return MM_SCOPE_GLOBAL;
+    uint16_t slot = (uint16_t)(((uint16_t)(hi7 & 0x7Fu) << 7) | (lo7 & 0x7Fu));
+    return (slot < 150u) ? (uint8_t)slot : MM_SCOPE_GLOBAL;
+}
+
+static inline __attribute__((always_inline)) void midi_map_scope_encode(uint8_t scope, uint8_t *lo7, uint8_t *hi7) {
+    if (scope >= 150u) {
+        *lo7 = 0x7Fu;
+        *hi7 = 0x7Fu;
+    } else {
+        *lo7 = (uint8_t)(scope & 0x7Fu);
+        *hi7 = (uint8_t)((scope >> 7) & 0x01u);
+    }
+}
+
+/* 1 when active_slot has at least one per-preset mapping matching incoming message `m`. */
+MM_COLD int midi_map_has_slot_override(const midi_map_entry_t *map, const uint8_t *scope,
+                                       uint16_t count, const midi_map_msg_t *m, uint8_t active_slot) {
+    for (uint16_t i = 0u; i < count; i++) {
+        if (scope[i] == active_slot && midi_map_matches(&map[i], m)) return 1;
+    }
+    return 0;
+}
+
+#ifndef __arm__
+/* Index of the next active mapping from `from` answering `m` on `active_slot`, or -1.
+ * Per-preset mappings on `active_slot` shadow Global mappings on the same incoming control. */
+static inline int midi_map_next_match_scoped(const midi_map_entry_t *map, const uint8_t *scope,
+                                             uint16_t count, const midi_map_msg_t *m, uint8_t active_slot, int from) {
+    uint8_t want = midi_map_has_slot_override(map, scope, count, m, active_slot) ? active_slot : MM_SCOPE_GLOBAL;
+    for (uint16_t i = (from < 0) ? 0u : (uint16_t)from; i < count; i++) {
+        if (scope[i] == want && midi_map_matches(&map[i], m)) return (int)i;
+    }
+    return -1;
+}
+#endif
+
+/* Physical MIDI channel used when sending LED feedback back to a controller (omni -> ch 0). */
+static inline __attribute__((always_inline)) uint8_t midi_map_led_phys_ch(const midi_map_entry_t *e) {
+    return (e->channel == MM_CHANNEL_ANY) ? 0u : (uint8_t)(e->channel & 0x0Fu);
+}
+
+/* 1 when a per-preset mapping on `active_slot` owns the physical LED `(type, phys_ch, num)`. */
+static inline __attribute__((always_inline)) int midi_map_led_overridden(const midi_map_entry_t *map, const uint8_t *scope,
+                                                                         uint16_t count, uint8_t type, uint8_t phys_ch, uint8_t num,
+                                                                         uint8_t active_slot) {
+    for (uint16_t j = 0u; j < count; j++) {
+        if (scope[j] != active_slot) continue;
+        if (map[j].msg_type == type && map[j].number == num
+            && (map[j].channel == MM_CHANNEL_ANY || (map[j].channel & 0x0Fu) == phys_ch)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 1 when entry `idx` is active for LED feedback on `active_slot`. */
+static inline __attribute__((always_inline)) int midi_map_led_entry_active(const midi_map_entry_t *map, const uint8_t *scope,
+                                                                           uint16_t count, uint16_t idx, uint8_t active_slot) {
+    if (idx >= count) return 0;
+    if (scope[idx] == active_slot) return 1;
+    if (scope[idx] != MM_SCOPE_GLOBAL) return 0;
+    const midi_map_entry_t *e = &map[idx];
+    return !midi_map_led_overridden(map, scope, count, e->msg_type, midi_map_led_phys_ch(e), e->number, active_slot);
+}
+
+MM_COLD void midi_map_run_mode_scoped(const midi_map_entry_t *map, const uint8_t *scope, uint16_t count,
+                                      uint8_t active_slot, const midi_map_msg_t *m, uint8_t mode,
+                                      uint8_t val, int pressed, uint8_t origin, midi_map_run_fn run, void *ctx) {
+    uint8_t want = midi_map_has_slot_override(map, scope, count, m, active_slot) ? active_slot : MM_SCOPE_GLOBAL;
+    for (uint16_t i = 0u; i < count; i++) {
+        if (scope[i] == want && midi_map_matches(&map[i], m) && midi_map_press_mode(&map[i]) == mode) {
+            run(&map[i], val, pressed, origin, ctx);
+        }
+    }
+}
+
+/* Scoped dispatch with per-preset shadowing and active-slot-guarded tap/hold timing. */
+MM_COLD void midi_map_dispatch_scoped(const midi_map_entry_t *map, const uint8_t *scope, uint16_t count,
+                                      uint8_t active_slot, midi_press_t *presses, const midi_map_msg_t *m,
+                                      uint32_t now, uint8_t origin, midi_map_run_fn run, void *ctx) {
+    int timed = 0;
+    uint8_t want = midi_map_has_slot_override(map, scope, count, m, active_slot) ? active_slot : MM_SCOPE_GLOBAL;
+    for (uint16_t i = 0u; i < count; i++) {
+        if (scope[i] != want || !midi_map_matches(&map[i], m)) continue;
+        if (midi_map_press_mode(&map[i]) == MM_PRESS_ANY) run(&map[i], m->value, m->pressed, origin, ctx);
+        else timed = 1;
+    }
+    midi_press_t *slot = 0;
+    for (uint8_t k = 0; k < MIDI_PRESS_MAX; k++) {
+        midi_press_t *p = &presses[k];
+        if (p->used && p->type == m->type && p->channel == m->channel && p->number == m->number) { slot = p; break; }
+    }
+    if (!timed) {
+        /* Clear any tracked press on release even when the new preset overrides this control with a non-timed action. */
+        if (!m->pressed && slot) slot->used = 0u;
+        return;
+    }
+    if (m->pressed) {
+        if (!slot) {
+            midi_press_t *oldest = &presses[0];
+            for (uint8_t k = 0; k < MIDI_PRESS_MAX; k++) {
+                if (!presses[k].used) { oldest = &presses[k]; break; }
+                if ((uint32_t)(now - presses[k].since) > (uint32_t)(now - oldest->since)) oldest = &presses[k];
+            }
+            slot = oldest;
+        } else if (slot->held && slot->active_slot == active_slot) {
+            return;
+        }
+        slot->used = 1u; slot->type = m->type; slot->channel = m->channel; slot->number = m->number;
+        slot->held = 0u; slot->since = now; slot->origin = origin; slot->active_slot = active_slot;
+        return;
+    }
+    if (!slot) return;
+    slot->used = 0u;
+    if (!slot->held && slot->active_slot == active_slot && (uint32_t)(now - slot->since) < MIDI_HOLD_TICKS) {
+        midi_map_run_mode_scoped(map, scope, count, active_slot, m, MM_PRESS_TAP, 127u, 1, origin, run, ctx);
+    }
+}
+
+/* Scoped 100 Hz tick: fires hold mappings only if the pedal is still on the preset where the hold began. */
+MM_COLD void midi_map_tick_scoped(const midi_map_entry_t *map, const uint8_t *scope, uint16_t count,
+                                  uint8_t active_slot, midi_press_t *presses, uint32_t now,
+                                  midi_map_run_fn run, void *ctx) {
+    for (uint8_t k = 0; k < MIDI_PRESS_MAX; k++) {
+        midi_press_t *p = &presses[k];
+        if (!p->used) continue;
+        if (p->active_slot != active_slot) {
+            p->used = 0u;
+            continue;
+        }
+        if (p->held || (uint32_t)(now - p->since) < MIDI_HOLD_TICKS) continue;
+        p->held = 1u;
+        midi_map_msg_t m = { p->type, p->channel, p->number, 127u, 1u };
+        midi_map_run_mode_scoped(map, scope, count, active_slot, &m, MM_PRESS_HOLD, 127u, 1, p->origin, run, ctx);
+    }
+}
+
+/* Inserts/updates `e` in `entry_scope` (`MM_SCOPE_GLOBAL` or `0..149`). Returns index, or -1 if full. */
+MM_COLD int midi_map_put_scoped(midi_map_entry_t *map, uint8_t *scope, uint16_t *count, uint16_t max,
+                                const midi_map_entry_t *e, uint8_t entry_scope) {
+    for (uint16_t i = 0u; i < *count; i++) {
+        midi_map_entry_t *o = &map[i];
+        if (scope[i] == entry_scope && o->msg_type == e->msg_type && o->channel == e->channel
+            && o->number == e->number && midi_map_same_function(o, e)) {
+            *o = *e;
+            return (int)i;
+        }
+    }
+    if (*count >= max) return -1;
+    uint16_t idx = *count;
+    map[idx] = *e;
+    scope[idx] = entry_scope;
+    *count = (uint16_t)(idx + 1u);
+    return (int)idx;
+}
+
+/* ALT + button pedal learn in the v2 scoped table: always Global (`MM_SCOPE_GLOBAL`). */
+MM_COLD int midi_map_learn_slot_scoped(midi_map_entry_t *map, uint8_t *scope, uint16_t *count, uint16_t max,
+                                       uint8_t type, uint8_t ch, uint8_t num, uint8_t slot, int *added) {
+    *added = 0;
+    for (uint16_t i = 0u; i < *count; i++) {
+        midi_map_entry_t *e = &map[i];
+        if (scope[i] == MM_SCOPE_GLOBAL && e->msg_type == type && e->number == num
+            && (e->channel == ch || e->channel == MM_CHANNEL_ANY) && e->action == MM_ACT_SELECT_SLOT) {
+            e->arg0 = slot & 0x7Fu;
+            e->arg1 = (uint8_t)((e->arg1 & MM_ARG1_PRESS_MASK) | ((slot >> 7) & 0x01u));
+            return (int)i;
+        }
+    }
+    if (*count >= max) return -1;
+    uint16_t idx = *count;
+    midi_map_entry_t *e = &map[idx];
+    e->msg_type = type;
+    e->channel  = (type == MM_TYPE_MMC) ? MM_CHANNEL_ANY : (uint8_t)(ch & 0x0Fu);
+    e->number   = num & 0x7Fu;
+    e->action   = MM_ACT_SELECT_SLOT;
+    e->arg0     = slot & 0x7Fu;
+    e->arg1     = (uint8_t)((slot >> 7) & 0x01u);
+    scope[idx]  = MM_SCOPE_GLOBAL;
+    *count      = (uint16_t)(idx + 1u);
+    *added      = 1;
+    return (int)idx;
+}
+#endif /* MIDI_MAP_V2_IMPL || !__arm__ */
 
 #endif

@@ -107,7 +107,8 @@ static void the_app_messages_carry_the_old_numbers(void) {
     CHECK(PARAM_TUNER == 30 && PARAM_FREEZE == 33 && PARAM_PB_FOCUS == 35 && PARAM_KILL_DRY == 36, "setting ids");
     CHECK(PARAM_OUT_USB == 37 && PARAM_OUT_HP == 38 && PARAM_HP_MIX == 41, "output mode ids (v1.3.51)");
     CHECK(PARAM_OUT_PHASE == 47, "output phase invert id (v1.4.37)");
-    CHECK(PARAM_LAST - PARAM_FIRST + 1 == 34, "34 parameters, 14..47");
+    CHECK(PARAM_OUT_BAL_MONO == 48, "output balanced mono id (v1.4.43)");
+    CHECK(PARAM_LAST - PARAM_FIRST + 1 == 35, "35 parameters, 14..48");
 
     uint8_t p[PARAM_REPORT_LEN];
     param_report_sysex(p, PARAM_BYPASS, 127u);
@@ -169,11 +170,16 @@ static void alt_learn_moves_only_that_buttons_preset(void) {
 }
 
 /* ---- tap or hold ---- */
-typedef struct { int n; uint8_t action[16]; uint8_t pressed[16]; uint8_t origin[16]; } runlog_t;
+typedef struct { int n; uint8_t action[16]; uint8_t arg0[16]; uint8_t pressed[16]; uint8_t origin[16]; } runlog_t;
 static void log_run(const midi_map_entry_t *e, uint8_t val, int pressed, uint8_t origin, void *ctx) {
     runlog_t *l = (runlog_t *)ctx;
     (void)val;
-    if (l->n < 16) { l->action[l->n] = e->action; l->pressed[l->n] = (uint8_t)pressed; l->origin[l->n] = origin; }
+    if (l->n < 16) {
+        l->action[l->n] = e->action;
+        l->arg0[l->n] = e->arg0;
+        l->pressed[l->n] = (uint8_t)pressed;
+        l->origin[l->n] = origin;
+    }
     l->n++;
 }
 #define TAP_ARG1  (MM_PRESS_TAP << MM_ARG1_PRESS_SHIFT)
@@ -596,9 +602,110 @@ static void bank_select_still_fires_other_pc_mappings(void) {
           "non-select mappings on the same PC still fire after bank select");
 }
 
+static void scoped_256_entry_shadowing_tap_hold_and_leds(void) {
+    /* 1. Scope wire encoding/decoding round-trip (Global 0xFF <-> 0x7F/0x7F; slots 0..149). */
+    uint8_t lo = 0u, hi = 0u;
+    midi_map_scope_encode(MM_SCOPE_GLOBAL, &lo, &hi);
+    CHECK(lo == 0x7Fu && hi == 0x7Fu && midi_map_scope_decode(lo, hi) == MM_SCOPE_GLOBAL, "global scope wire round-trip");
+    for (uint8_t s = 0u; s < 150u; s++) {
+        midi_map_scope_encode(s, &lo, &hi);
+        CHECK(lo < 0x80u && hi < 2u && midi_map_scope_decode(lo, hi) == s, "slot scope wire round-trip");
+    }
+    CHECK(midi_map_scope_decode(22u, 1u) == MM_SCOPE_GLOBAL, "out-of-range slot 150 clamps to global");
+
+    /* 2. 256-entry capacity + per-preset entries coexisting with Global on same control & function. */
+    midi_map_entry_t map[MIDI_MAP_V2_MAX];
+    uint8_t scope[MIDI_MAP_V2_MAX];
+    uint16_t count = 0u;
+
+    midi_map_entry_t g_drv = { MM_TYPE_CC, 0u, 20u, MM_ACT_TOGGLE_FX, 2u, 0u }; /* Global CC 20 -> Drive */
+    midi_map_entry_t p2_rev = { MM_TYPE_CC, 0u, 20u, MM_ACT_TOGGLE_FX, 8u, 0u }; /* Preset 2 CC 20 -> Reverb */
+    midi_map_entry_t g_tap = { MM_TYPE_CC, 0u, 21u, MM_ACT_TAP_TEMPO, 0u, (uint8_t)(MM_PRESS_TAP << MM_ARG1_PRESS_SHIFT) };
+    midi_map_entry_t g_hold = { MM_TYPE_CC, 0u, 21u, MM_ACT_TOGGLE_TUNER, 0u, (uint8_t)(MM_PRESS_HOLD << MM_ARG1_PRESS_SHIFT) };
+    midi_map_entry_t p2_tap = { MM_TYPE_CC, 0u, 21u, MM_ACT_TOGGLE_BYPASS, 0u, (uint8_t)(MM_PRESS_TAP << MM_ARG1_PRESS_SHIFT) };
+    midi_map_entry_t p2_hold = { MM_TYPE_CC, 0u, 21u, MM_ACT_NEXT_BANK, 0u, (uint8_t)(MM_PRESS_HOLD << MM_ARG1_PRESS_SHIFT) };
+
+    CHECK(midi_map_put_scoped(map, scope, &count, MIDI_MAP_V2_MAX, &g_drv, MM_SCOPE_GLOBAL) == 0, "put global drive");
+    CHECK(midi_map_put_scoped(map, scope, &count, MIDI_MAP_V2_MAX, &p2_rev, 2u) == 1, "put preset 2 reverb");
+    CHECK(midi_map_put_scoped(map, scope, &count, MIDI_MAP_V2_MAX, &g_tap, MM_SCOPE_GLOBAL) == 2, "put global tap");
+    CHECK(midi_map_put_scoped(map, scope, &count, MIDI_MAP_V2_MAX, &g_hold, MM_SCOPE_GLOBAL) == 3, "put global hold");
+    CHECK(midi_map_put_scoped(map, scope, &count, MIDI_MAP_V2_MAX, &p2_tap, 2u) == 4, "put preset 2 tap");
+    CHECK(midi_map_put_scoped(map, scope, &count, MIDI_MAP_V2_MAX, &p2_hold, 2u) == 5, "put preset 2 hold");
+    CHECK(count == 6u, "6 scoped entries stored");
+
+    /* Updating same control+function in same scope replaces in place, leaving other scope intact. */
+    CHECK(midi_map_put_scoped(map, scope, &count, MIDI_MAP_V2_MAX, &p2_rev, 2u) == 1 && count == 6u, "idempotent put in same scope");
+
+    /* 3. Shadowing on Preset 2 vs Global fallback on Preset 0. */
+    runlog_t log;
+    midi_press_t presses[MIDI_PRESS_MAX];
+    memset(&log, 0, sizeof(log));
+    memset(presses, 0, sizeof(presses));
+    midi_map_msg_t cc20 = { MM_TYPE_CC, 0u, 20u, 127u, 1 };
+    midi_map_dispatch_scoped(map, scope, count, 0u, presses, &cc20, 10u, 1u, log_run, &log);
+    CHECK(log.n == 1 && log.action[0] == MM_ACT_TOGGLE_FX && log.arg0[0] == 2u, "preset 0 falls back to global Drive");
+
+    memset(&log, 0, sizeof(log));
+    midi_map_dispatch_scoped(map, scope, count, 2u, presses, &cc20, 10u, 1u, log_run, &log);
+    CHECK(log.n == 1 && log.action[0] == MM_ACT_TOGGLE_FX && log.arg0[0] == 8u, "preset 2 shadows global Drive with Reverb");
+
+    /* 4. LED shadowing: on preset 2, entry 0 (Global) is inactive and entry 1 (Preset 2) is active. */
+    CHECK(midi_map_led_entry_active(map, scope, count, 0u, 0u) == 1, "preset 0: global LED active");
+    CHECK(midi_map_led_entry_active(map, scope, count, 1u, 0u) == 0, "preset 0: preset 2 LED inactive");
+    CHECK(midi_map_led_entry_active(map, scope, count, 0u, 2u) == 0, "preset 2: global LED shadowed");
+    CHECK(midi_map_led_entry_active(map, scope, count, 1u, 2u) == 1, "preset 2: preset 2 LED active");
+
+    /* 5. Tap / Hold isolation across preset switch: hold started on Preset 2 cancelled if switched to Preset 0. */
+    memset(&log, 0, sizeof(log));
+    memset(presses, 0, sizeof(presses));
+    midi_map_msg_t cc21_dn = { MM_TYPE_CC, 0u, 21u, 127u, 1 };
+    midi_map_msg_t cc21_up = { MM_TYPE_CC, 0u, 21u, 0u, 0 };
+    midi_map_dispatch_scoped(map, scope, count, 2u, presses, &cc21_dn, 100u, 1u, log_run, &log);
+    midi_map_tick_scoped(map, scope, count, 2u, presses, 160u, log_run, &log);
+    CHECK(log.n == 1 && log.action[0] == MM_ACT_NEXT_BANK, "preset 2 hold fires MM_ACT_NEXT_BANK (shadowing global Tuner)");
+    midi_map_dispatch_scoped(map, scope, count, 2u, presses, &cc21_up, 170u, 1u, log_run, &log);
+    CHECK(log.n == 1, "release after hold fires nothing");
+
+    /* Start hold on Preset 2, then switch to Preset 0 before 0.6 s -> tick clears press, nothing fires. */
+    memset(&log, 0, sizeof(log));
+    midi_map_dispatch_scoped(map, scope, count, 2u, presses, &cc21_dn, 200u, 1u, log_run, &log);
+    midi_map_tick_scoped(map, scope, count, 0u, presses, 265u, log_run, &log);
+    midi_map_dispatch_scoped(map, scope, count, 0u, presses, &cc21_up, 270u, 1u, log_run, &log);
+    CHECK(log.n == 0, "preset switch mid-hold cancels stale timed press");
+
+    /* Regression: Hold fires on Preset 2 (jumping to Preset 15 which has a non-timed override on CC 21);
+     * releasing on Preset 15 MUST clear presses[] so returning to Preset 2 accepts the next press. */
+    midi_map_entry_t p15_cc21 = { MM_TYPE_CC, 0u, 21u, MM_ACT_TOGGLE_FX, 7u, 0u };
+    CHECK(midi_map_put_scoped(map, scope, &count, MIDI_MAP_V2_MAX, &p15_cc21, 15u) >= 0, "put p15 non-timed cc21");
+    memset(&log, 0, sizeof(log));
+    midi_map_dispatch_scoped(map, scope, count, 2u, presses, &cc21_dn, 300u, 1u, log_run, &log);
+    midi_map_tick_scoped(map, scope, count, 2u, presses, 360u, log_run, &log);
+    CHECK(log.n == 1 && log.action[0] == MM_ACT_NEXT_BANK, "hold fired on Preset 2");
+    midi_map_dispatch_scoped(map, scope, count, 15u, presses, &cc21_up, 370u, 1u, log_run, &log);
+    CHECK(presses[0].used == 0u, "release on non-timed override clears tracked held press");
+    memset(&log, 0, sizeof(log));
+    midi_map_dispatch_scoped(map, scope, count, 2u, presses, &cc21_dn, 400u, 1u, log_run, &log);
+    midi_map_tick_scoped(map, scope, count, 2u, presses, 460u, log_run, &log);
+    CHECK(log.n == 1 && log.action[0] == MM_ACT_NEXT_BANK, "returning to Preset 2 fires hold again cleanly");
+    midi_map_dispatch_scoped(map, scope, count, 2u, presses, &cc21_up, 470u, 1u, log_run, &log);
+
+    /* 6. Fill all 256 entries cleanly and reject 257th. */
+    for (uint16_t k = count; k < MIDI_MAP_V2_MAX; k++) {
+        midi_map_entry_t e = { MM_TYPE_NOTE, (uint8_t)(k & 15u), (uint8_t)((k >> 4) & 0x7Fu),
+                               MM_ACT_SELECT_BANK, (uint8_t)(k % MM_NUM_BANKS), 0u };
+        CHECK(midi_map_put_scoped(map, scope, &count, MIDI_MAP_V2_MAX, &e, (uint8_t)(k % 150u)) == (int)k,
+              "fill up to 256 entries");
+    }
+    CHECK(count == MIDI_MAP_V2_MAX, "table reaches full 256 entries");
+    midi_map_entry_t extra = { MM_TYPE_CC, 15u, 127u, MM_ACT_PREV_BANK, 0u, 0u };
+    CHECK(midi_map_put_scoped(map, scope, &count, MIDI_MAP_V2_MAX, &extra, MM_SCOPE_GLOBAL) == -1,
+          "257th entry rejected when table full");
+}
+
 int main(void) {
     slot_150_midi_select_and_bank_select();
     bank_select_still_fires_other_pc_mappings();
+    scoped_256_entry_shadowing_tap_hold_and_leds();
     mmc_transport_buttons_reach_the_map();
     only_openrigs_sdp_reboot_reboots();
     tap_and_hold_on_one_button();

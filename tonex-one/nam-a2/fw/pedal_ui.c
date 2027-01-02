@@ -1,4 +1,7 @@
 #include "pedal_ui.h"
+#ifdef TONEX_PEDAL_IK129
+typedef int pedal_ui_ik129_unused_t;
+#else
 #include "fs_opts.h"
 #include "knob_pickup.h"
 #include "param_sysex.h"
@@ -771,3 +774,4 @@ void pedal_ui_tick(const board_controls_t *raw, uint32_t tick_count, int skip_le
     }
     draw_cues(skip_leds);
 }
+#endif /* !TONEX_PEDAL_IK129 */
