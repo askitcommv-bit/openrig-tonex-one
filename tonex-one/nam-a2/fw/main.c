@@ -1225,7 +1225,12 @@ static int switch_preset(int slot) {
 
 COLD_TEXT static void preset_changed_reports(int pedal_slot);
 
+/* Preset switch asked for on the pedal (footswitch, controller, Program Change): no-op when
+ * already on `slot` so re-sending PC for the active preset preserves live MIDI CC states and
+ * avoids an audio reload (matches app TonexIntent::SelectSlot, GitHub #206). Explicit reload
+ * uses reload_slot_and_notify(); app SysEx 0x27 uses select_slot_for_app(). */
 static void select_slot_and_notify(int slot) {
+    if (slot == (int)dsp_state()->active_slot) return;
     if (switch_preset(slot)) { /* 1 only with the cold code ready */
         preset_changed_reports(slot);
         pedal_ui_flash_all(15u);
@@ -6495,10 +6500,7 @@ COLD_TEXT static void dispatch_midi_map(const midi_map_msg_t *m) {
                 }
             }
             if (matched) {
-                if (switch_preset((int)bank_slot)) {
-                    preset_changed_reports(-1);
-                    pedal_ui_flash_all(12u);
-                }
+                select_slot_and_notify((int)bank_slot);
                 bank_fired = 1;
             }
         }

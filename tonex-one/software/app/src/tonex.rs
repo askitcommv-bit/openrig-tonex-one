@@ -20918,4 +20918,49 @@ mod undo_tests {
             matches!((p0_idx, sync_idx), (Some(p), Some(s)) if p < s)
         });
     }
+
+    #[test]
+    fn same_slot_midi_pc_preserves_live_block_bypass_without_reload() {
+        // Parity contract for GitHub #206: sending a MIDI PC for the already-active slot
+        // preserves live block bypass edits (e.g. Delay un-bypassed via CC) and does not
+        // send SYSEX_SELECT_SLOT (0x27) to reload the slot on the pedal.
+        let (dev, sent) = recording_pedal::connect();
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.fw_ver = Some((1, 4, 46));
+        mgr.device = Some(dev);
+        mgr.pedal_setlist = PedalSetlist::Known(mgr.active_setlist);
+        mgr.active_slot = 0;
+        mgr.selected_slot = 0;
+        mgr.set_slot_loaded(0, true);
+        mgr.set_slot_loaded(1, true);
+        mgr.fx[FX_DELAY].enabled = false;
+
+        // Toggle Delay ON via MIDI CC action, then clear sent frames.
+        mgr.apply_midi_action(TonexAction::ToggleBlock(FX_DELAY));
+        assert!(mgr.fx[FX_DELAY].enabled);
+        sent.lock().unwrap().clear();
+
+        // Re-select the already-active slot 0 via MIDI PC action.
+        mgr.apply_midi_action(TonexAction::SelectSlot(0));
+        assert!(mgr.fx[FX_DELAY].enabled, "same-slot PC must preserve live Delay bypass state");
+        assert_eq!(mgr.active_slot, 0);
+        let select_0 = vec![0xF0, 0x7D, 0x4E, 0x32, 0x27, 0, 0xF7];
+        assert!(
+            !sent.lock().unwrap().contains(&select_0),
+            "same-slot PC must not send SYSEX_SELECT_SLOT reload to pedal"
+        );
+
+        // Selecting a different slot still switches normally and sends SYSEX_SELECT_SLOT(1).
+        // Checking `!contains(select_0)` AFTER `select_1` arrives acts as a deterministic FIFO barrier
+        // on AsyncMidiOut's worker thread so a regression can never slip past asynchronously.
+        mgr.apply_midi_action(TonexAction::SelectSlot(1));
+        let select_1 = vec![0xF0, 0x7D, 0x4E, 0x32, 0x27, 1, 0xF7];
+        crate::eventually("different-slot PC sends SYSEX_SELECT_SLOT", || {
+            sent.lock().unwrap().contains(&select_1)
+        });
+        assert!(
+            !sent.lock().unwrap().contains(&select_0),
+            "same-slot PC must not send SYSEX_SELECT_SLOT reload to pedal"
+        );
+    }
 }

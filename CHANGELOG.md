@@ -2,6 +2,16 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.5-rc.2] - 2027-01-02
+
+Test build with bundled firmware **v1.4.46** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta).
+
+### Fixed
+- **Same-Slot MIDI Program Change Parity (`#206`, FW `v1.4.46`):**
+  - Sending a MIDI Program Change (or CC/Note slot select, including Bank Select `CC 32` + PC for slots 129-150) for the **already-active preset** on the pedal now preserves live MIDI CC states (such as an un-bypassed Delay or parameter tweak) instead of reloading the saved preset and wiping live changes, matching the OpenRig app's behavior whether running standalone or connected.
+  - Also routes banked `CC 32` + PC switches through `select_slot_and_notify` so the editor receives slot-change reports consistently for slots 129-150.
+  - Explicit reload paths are unchanged: TONEX Pedal's `Active preset's switch -> Reload` (`reload_slot_and_notify`) and the app's Reset / Reload actions (`SysEx 0x27`) still reload the saved preset as expected.
+
 ## [v1.6.5-rc.1] - 2027-01-02
 
 Test build with bundled firmware **v1.4.45** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta). Every addition is strictly opt-in or additive so existing presets and daily setups behave identically out of the box.

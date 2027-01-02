@@ -601,6 +601,14 @@ static void bank_select_still_fires_other_pc_mappings(void) {
     midi_map_dispatch(map, 3u, presses, &m, 100u, 1u, log_skip_select, &log);
     CHECK(log.n == 2 && log.action[0] == MM_ACT_TOGGLE_TUNER && log.action[1] == MM_ACT_TOGGLE_BYPASS,
           "non-select mappings on the same PC still fire after bank select");
+
+    /* Even when already on slot 133 (same-slot no-op in select_slot_and_notify, #206), bank_fired=1
+     * must still suppress the unbanked MM_ACT_SELECT_SLOT(5) so we do not jump back to slot 5. */
+    const uint8_t scope[3] = { MM_SCOPE_GLOBAL, MM_SCOPE_GLOBAL, MM_SCOPE_GLOBAL };
+    memset(&log, 0, sizeof(log));
+    midi_map_dispatch_scoped(map, scope, 3u, 133u, presses, &m, 110u, 1u, log_skip_select, &log);
+    CHECK(log.n == 2 && log.action[0] == MM_ACT_TOGGLE_TUNER && log.action[1] == MM_ACT_TOGGLE_BYPASS,
+          "same-slot banked PC suppresses unbanked SELECT_SLOT fallback while firing other PC actions");
 }
 
 static void scoped_256_entry_shadowing_tap_hold_and_leds(void) {
