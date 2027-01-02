@@ -2,3 +2,6 @@
 /dist/
 tone3000.key
 *.tmp
+assets/firmware/openrig_cybt.hcd
+assets/firmware/tonex_one_plus_cybt.bin
+assets/firmware/tonex_one_plus_cybt.cold.bin

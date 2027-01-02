@@ -193,12 +193,84 @@ static void balanced_mono_output_stage(void) {
     assert(fabsf(l[47] - 0.2f) < 1e-6f && fabsf(r[47] + 0.2f) < 1e-6f);
 }
 
+static void separate_lr_output_levels(void) {
+    /* 1. Gain curve endpoints, exact unity, +6 dB top, strict monotonicity across 0..127 */
+    assert(out_lr_cc_to_gain(0u) == 0.0f);
+    assert(out_lr_cc_to_gain(PARAM_OUT_LR_UNITY_CC) == 1.0f);
+    assert(fabsf(out_lr_cc_to_gain(48u) - powf(10.0f, -18.0f / 20.0f)) < 0.002f);
+    assert(fabsf(out_lr_cc_to_gain(127u) - powf(10.0f, 6.0f / 20.0f)) < 0.01f);
+    float prev_g = -1.0f;
+    for (int cc = 0; cc <= 127; cc++) {
+        float g = out_lr_cc_to_gain((uint8_t)cc);
+        assert(g > prev_g);
+        prev_g = g;
+    }
+
+    /* 2. Fast-path unity: inactive or active at (96, 96) is bit-exact pass-through */
+    float gl = 1.0f, gr = 1.0f;
+    float l[48], r[48];
+    for (int i = 0; i < 48; i++) {
+        l[i] = 0.73f * sinf(0.17f * (float)i);
+        r[i] = -0.41f * cosf(0.23f * (float)i);
+    }
+    float l_ref[48], r_ref[48];
+    for (int i = 0; i < 48; i++) { l_ref[i] = l[i]; r_ref[i] = r[i]; }
+    out_lr_trim_apply(l, r, 48, 0u, 0u, 127u, &gl, &gr);
+    assert(gl == 1.0f && gr == 1.0f);
+    for (int i = 0; i < 48; i++) assert(l[i] == l_ref[i] && r[i] == r_ref[i]);
+    out_lr_trim_apply(l, r, 48, 1u, 96u, 96u, &gl, &gr);
+    assert(gl == 1.0f && gr == 1.0f);
+    for (int i = 0; i < 48; i++) assert(l[i] == l_ref[i] && r[i] == r_ref[i]);
+
+    /* 3. Clickless 5 ms ramp from unity -> L muted (0), R at -18 dB (48) */
+    float prev_l = 0.5f, prev_r = 0.5f;
+    for (int blk = 0; blk < 5; blk++) {
+        for (int i = 0; i < 48; i++) { l[i] = 0.5f; r[i] = 0.5f; }
+        out_lr_trim_apply(l, r, 48, 1u, 0u, 48u, &gl, &gr);
+        for (int i = 0; i < 48; i++) {
+            assert(fabsf(l[i] - prev_l) <= 0.003f);
+            assert(fabsf(r[i] - prev_r) <= 0.003f);
+            prev_l = l[i];
+            prev_r = r[i];
+        }
+    }
+    assert(gl == 0.0f);
+    assert(fabsf(gr - out_lr_cc_to_gain(48u)) < 1e-6f);
+    assert(l[47] == 0.0f && fabsf(r[47] - 0.5f * out_lr_cc_to_gain(48u)) < 1e-5f);
+
+    /* 4. Independent L/R scaling + boost (+6 dB on L, unity on R) with soft-clip DAC protection */
+    gl = 1.0f; gr = 1.0f;
+    for (int blk = 0; blk < 6; blk++) {
+        for (int i = 0; i < 48; i++) { l[i] = 0.8f; r[i] = -0.3f; }
+        out_lr_trim_apply(l, r, 48, 1u, 127u, 96u, &gl, &gr);
+    }
+    assert(fabsf(gl - out_lr_cc_to_gain(127u)) < 1e-5f && gr == 1.0f);
+    /* 0.8 * ~2.0 = 1.6 -> soft-clipped smoothly strictly within (0.90, 1.0); R untouched at -0.3 */
+    assert(l[47] > 0.90f && l[47] < 1.0f);
+    assert(r[47] == -0.3f);
+    /* Small signals under boost stay transparent (below 0.90 knee) */
+    for (int i = 0; i < 48; i++) { l[i] = 0.25f; r[i] = -0.25f; }
+    out_lr_trim_apply(l, r, 48, 1u, 127u, 96u, &gl, &gr);
+    assert(fabsf(l[0] - 0.25f * gl) < 1e-6f && r[0] == -0.25f);
+
+    /* 5. Deactivation (active = 0, e.g. Linked or Balanced Mono) ramps smoothly back to unity 1.0 */
+    float before_deact_l = 0.4f * gl;
+    for (int blk = 0; blk < 6; blk++) {
+        for (int i = 0; i < 48; i++) { l[i] = 0.4f; r[i] = 0.4f; }
+        out_lr_trim_apply(l, r, 48, 0u, 127u, 0u, &gl, &gr);
+        if (blk == 0) assert(fabsf(l[0] - before_deact_l) <= 0.005f);
+    }
+    assert(gl == 1.0f && gr == 1.0f);
+    assert(l[47] == 0.4f && r[47] == 0.4f);
+}
+
 int main(void) {
     old_presets_sound_as_before();
     the_three_preset_example();
     per_preset_starts_from_what_plays_and_usb_can_be_off();
     legacy_route_param_and_wire();
     balanced_mono_output_stage();
+    separate_lr_output_levels();
     printf("test_out_route: OK\n");
     return 0;
 }

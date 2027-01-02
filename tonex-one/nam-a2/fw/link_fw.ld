@@ -4,9 +4,10 @@ MEMORY {
   OCRAM (rwx) : ORIGIN = 0x20220000, LENGTH = 0x22000   /* 136 KB code + rodata in OCRAM2 (safe above ROM stack): all of
                                                            the flash slot that holds this image (0x3000..0x25000) */
   USBDMA(rwx) : ORIGIN = 0x20242000, LENGTH = 0x06000   /*  24 KB USB1 DMA buffers & dQH/dTD (~16 KB used since the tuner
-                                                           buffers moved to ITCM; dQH 2 KB aligned) */
-  SLOTS (rwx) : ORIGIN = 0x20248000, LENGTH = 0x38000   /* 224 KB: 0x20248000..0x2027BFFF is boot-only cold
-                                                           staging (reclaimed from OCRAM2 preset pools in v1.4.0) */
+                                                           buffers moved to ITCM; dQH 2 KB aligned; NOLOAD, reused as boot-only
+                                                           cold staging start 0x20242000 before codec_init/usb_role_init) */
+  SLOTS (rwx) : ORIGIN = 0x20248000, LENGTH = 0x38000   /* 224 KB: 0x20248000..0x2027BFFF continues boot-only cold
+                                                           staging (0x20242000..0x2027C01F = 237,600 B in v1.4.45+) */
   /* External SDRAM CS0: cold code VMA. The first 256 KB are reserved so the bump
    * allocator starts after the window (128 KB until v1.3.83; sdram.h SDRAM_COLD_RESERVE). */
   SDRAM (rwx) : ORIGIN = 0x80000000, LENGTH = 0x40000   /* 256 KB cold window (v1.4.0) */
@@ -15,7 +16,7 @@ MEMORY {
    * grow - the 136 KB OCRAM region is already full. */
   COLDLMA (r) : ORIGIN = 0x90000000, LENGTH = 0x40000   /* the whole blob (SDRAM + ITCM parts): the
                                                            256 KB flash slot (cold.h COLD_FLASH_MAX). A
-                                                           RAM boot's staging holds 213,024 B:
+                                                           RAM boot's staging holds 237,600 B:
                                                            build_and_boot.py checks it */
 }
 

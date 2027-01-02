@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build ToneX One NAM A2-Lite USB Audio + USB MIDI firmware and boot it into RAM via FastSDP."""
-import os, re, shutil, struct, subprocess, sys, time
+import os, re, shutil, struct, subprocess, sys, time, zlib
 sys.stdout.reconfigure(line_buffering=True)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -166,8 +166,10 @@ def _tonex_one_defs():
     return defs
 
 
-def tonex_one_plus_sources():
+def tonex_one_plus_sources(cybt_central: bool = False):
     defs = _tonex_one_defs() + ["-DTONEX_ONE_PLUS"]
+    if cybt_central:
+        defs.append("-DTONEX_ONE_PLUS_BLE_CENTRAL")
     out = []
     for n, p, f in SOURCES:
         extra = list(defs) + list(f)
@@ -481,7 +483,7 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
     run([SIZE, "-A", elf])
     cold_len = os.path.getsize(cold_path)
     staging_max = cold_staging_max(COLD_STAGING_ADDR)
-    if name in ("tonex_nam_a2", "ik129", "tonex_one_plus"):
+    if name in ("tonex_nam_a2", "ik129", "tonex_one_plus", "tonex_one_plus_cybt"):
         verify_build_layout(elf, bin_path, cold_path, map_path, name, objs)
     else:
         print(f"OCRAM bin {os.path.getsize(bin_path)} bytes, cold {cold_len} bytes "
@@ -522,9 +524,10 @@ OCRAM_IMAGE_MAX = 0x22000
 ITCM_MAX        = 0x20000
 USBDMA_MAX      = 0x20248000
 # Must match COLD_STAGING_ADDR / COLD_PRELOAD_FLAG_ADDR / COLD_MAGIC in fw/cold.h.
-# Staging sits in the capture pool, which dsp_init fills only after sdram_init copies it out.
+# Staging starts at 0x20242000 (reclaiming NOLOAD .usbdma + OCRAM2 preset pools before
+# codec_init()/usb_role_init()/preset_store_init() run; +24 KB headroom on all 3 boards).
 # Do not run the stock DCD here: it rewrites PLL_USB1, PFD_480 and CBCDR's AHB divider.
-COLD_STAGING_ADDR = 0x20248000  # shared ToneX One & ik129 boot-only staging (v1.4.0)
+COLD_STAGING_ADDR = 0x20242000  # shared ToneX One / ik129 / ToneX One+ boot-only staging (v1.4.45+)
 COLD_PRELOAD_FLAG_ADDR = 0x2027C020
 COLD_FLASH_MAX = 0x40000  # the cold blob's flash slot (cold.h, 256 KB in v1.4.0)
 
@@ -587,7 +590,38 @@ def boot(bin_path: str):
     return 0
 
 
-def boot_tonex_one_plus(bin_path: str) -> int:
+def _audit_cybt_hcd(data: bytes) -> None:
+    off = 0
+    launches = 0
+    while off < len(data):
+        if off + 3 > len(data):
+            raise SystemExit("REFUSED: truncated CYBT HCD record header")
+        op, plen = struct.unpack_from("<HB", data, off)
+        if off + 3 + plen > len(data):
+            raise SystemExit("REFUSED: truncated CYBT HCD record payload")
+        payload = data[off + 3 : off + 3 + plen]
+        off += 3 + plen
+        if op == 0xFC4C:
+            if plen < 4:
+                raise SystemExit("REFUSED: short CYBT WRITE_RAM record")
+            addr = struct.unpack_from("<I", payload, 0)[0]
+            dlen = plen - 4
+            if addr >= 0x01000000 or dlen > (0x01000000 - addr):
+                raise SystemExit(f"REFUSED: non-RAM CYBT WRITE_RAM range 0x{addr:08X}+{dlen}")
+        elif op == 0xFC4E:
+            if plen != 4 or off != len(data):
+                raise SystemExit("REFUSED: CYBT LAUNCH_RAM must be a 4-byte final record")
+            launch_addr = struct.unpack_from("<I", payload, 0)[0]
+            if launch_addr >= 0x01000000 and launch_addr != 0xFFFFFFFF:
+                raise SystemExit(f"REFUSED: non-RAM CYBT LAUNCH_RAM address 0x{launch_addr:08X}")
+            launches += 1
+        else:
+            raise SystemExit(f"REFUSED: forbidden CYBT HCD opcode 0x{op:04X}")
+    if launches != 1:
+        raise SystemExit(f"REFUSED: expected 1 CYBT LAUNCH_RAM record, got {launches}")
+
+
+def boot_tonex_one_plus(bin_path: str, cybt_central: bool = False) -> int:
     """Strictly RAM-only SDP boot for TONEX ONE+ (zero flash writes; never touches other pedals)."""
     from pathlib import Path
     import ik129_boot
@@ -602,7 +636,21 @@ def boot_tonex_one_plus(bin_path: str) -> int:
     cold = cold_path.read_bytes()
     namb_bytes = namb.read_bytes()
     img = ik129_boot.build_ivt(code)
-    print(f"tonex-one-plus image: {len(img)} B, cold: {len(cold)} B, a2lite.namb: {len(namb_bytes)} B")
+    cybt_staged = b""
+    if cybt_central and os.environ.get("OPENRIG_CYBT_STOCK") != "1":
+        hcd_path = Path(SCRIPT_DIR) / "cybt" / "openrig_cybt.hcd"
+        if not hcd_path.exists():
+            hcd_path = Path(SCRIPT_DIR).parents[1] / "software" / "assets" / "firmware" / "openrig_cybt.hcd"
+        if hcd_path.exists():
+            hcd = hcd_path.read_bytes()
+            _audit_cybt_hcd(hcd)
+            if 16 + len(hcd) > ik129_boot.CYBT_HCD_STAGING_MAX:
+                raise SystemExit(f"REFUSED: openrig_cybt.hcd ({len(hcd)} B) exceeds OCRAM staging")
+            cybt_staged = struct.pack("<4I", ik129_boot.CYBT_HCD_MAGIC, len(hcd), zlib.crc32(hcd) & 0xFFFFFFFF, 0) + hcd
+        else:
+            print("NOTE: --cybt-central enabled but openrig_cybt.hcd not found; booting with stock IK BLE fallback.")
+    print(f"tonex-one-plus image: {len(img)} B, cold: {len(cold)} B, a2lite.namb: {len(namb_bytes)} B"
+          + (f", cybt_hcd: {len(cybt_staged) - 16} B" if cybt_staged else ""))
     if len(img) > OCRAM_IMAGE_MAX:
         raise SystemExit(f"REFUSED: image {len(img)} > OCRAM_IMAGE_MAX {OCRAM_IMAGE_MAX}")
     if len(cold) > COLD_STAGING_MAX:
@@ -666,6 +714,8 @@ def boot_tonex_one_plus(bin_path: str) -> int:
     with ik129_boot.Ik129Sdp() as sdp:
         hab, err = sdp.error_status()
         print(f"Connected to NXP SDP: HAB=0x{hab:08x} ERR=0x{err:08x}")
+        if cybt_staged:
+            sdp.write_cybt_hcd_ocram(cybt_staged)
         if cold:
             sdp.write_file_ocram(COLD_STAGING_ADDR, cold)
         sdp.write_file_ocram(NAMB_ADDR, namb_bytes)
@@ -683,7 +733,11 @@ if __name__ == "__main__":
     args = argparse.ArgumentParser(description="Builds the firmware, then starts it on the pedal from RAM (nothing is written to flash).")
     args.add_argument("--build-only", action="store_true", help="build, leave the pedal alone")
     args.add_argument("--board", choices=("tonex-one", "ik129", "tonex-one-plus"), default="tonex-one", help="ik129 = the full-size TONEX Pedal; tonex-one-plus = TONEX ONE+")
+    args.add_argument("--cybt-central", action="store_true", help="opt-in TONEX ONE+ build with RAM-only CYBT BLE-MIDI Central loader (also OPENRIG_CYBT_CENTRAL=1)")
     args = args.parse_args()
+    cybt_central = args.cybt_central or os.environ.get("OPENRIG_CYBT_CENTRAL") == "1"
+    if cybt_central and args.board != "tonex-one-plus":
+        raise SystemExit("ERROR: --cybt-central / OPENRIG_CYBT_CENTRAL=1 is only valid with --board tonex-one-plus")
     if args.board == "ik129":
         bin_path = build(sources=ik129_sources(), name="ik129")
         if not args.build_only:
@@ -694,9 +748,18 @@ if __name__ == "__main__":
                 namb = Path(NAMB_PATH)
             ik129_boot.boot_ik129(Path(bin_path), namb)
     elif args.board == "tonex-one-plus":
-        bin_path = build(sources=tonex_one_plus_sources(), name="tonex_one_plus")
+        out_name = "tonex_one_plus_cybt" if cybt_central else "tonex_one_plus"
+        bin_path = build(sources=tonex_one_plus_sources(cybt_central=cybt_central), name=out_name)
+        if cybt_central:
+            from pathlib import Path
+            bp = Path(bin_path)
+            assets_fw = Path(SCRIPT_DIR).parents[1] / "software" / "assets" / "firmware"
+            if assets_fw.is_dir():
+                shutil.copy2(bp, assets_fw / "tonex_one_plus_cybt.bin")
+                shutil.copy2(bp.with_suffix(".cold.bin"), assets_fw / "tonex_one_plus_cybt.cold.bin")
+                print(f"Staged local opt-in assets -> {assets_fw / 'tonex_one_plus_cybt.{bin,cold.bin}'}")
         if not args.build_only:
-            sys.exit(boot_tonex_one_plus(bin_path))
+            sys.exit(boot_tonex_one_plus(bin_path, cybt_central=cybt_central))
     else:
         t1_defs = _tonex_one_defs()
         t1_sources = [(n, p, list(t1_defs) + list(f)) for n, p, f in SOURCES]

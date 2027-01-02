@@ -5,3 +5,5 @@ fw/__pycache__/
 *.bin
 *.pyc
 fw/build_*/
+fw/cybt/_build/
+fw/cybt/openrig_cybt.hcd

@@ -183,6 +183,10 @@ mod tests {
         let mut dec = Vec::new();
         decode_capture_buffer(&raw, 2, fmt4, &mut dec);
         assert_eq!(dec, vec![[0.25, 0.25], [0.5, 0.5]]);
+        raw[24..28].copy_from_slice(&(-0.125f32).to_le_bytes());
+        dec.clear();
+        crate::convert::decode_capture_mapped(&raw, 2, fmt4, 2, &mut dec);
+        assert_eq!(dec, vec![[0.25, 0.0], [0.5, -0.125]]);
 
         // Mono input duplicates to stereo
         let fmt1 = StreamFormat {

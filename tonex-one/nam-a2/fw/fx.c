@@ -147,18 +147,22 @@ typedef fx_pitch_voice_t pitch_voice_t;
 
 /* Pitch / Octave: each instance has its own 4096-sample ring buffer */
 typedef struct {
+    float    ratio;
+    float    target;
+    int8_t   cand_semi;
+    uint8_t  cand_cnt;
+    uint16_t last_cfg;
+} harm_voice_t;
+
+typedef struct {
     int16_t      *buf;
     uint32_t      wr;
     pitch_voice_t v1, v2;
     float         lp_l, lp_r;
     /* Intelligent Diatonic Harmonizer (FX_PITCH model 6) state */
-    float         harm_ratio;
-    float         harm_target;
-    int8_t        harm_cand_semi;
-    uint8_t       harm_cand_cnt;
+    harm_voice_t  harm[2];       /* voice 1 (Interval) and voice 2 (fx_ext_p[0]) */
     uint8_t       harm_tick;
     uint8_t       harm_pending;
-    uint16_t      harm_last_cfg;
     /* Pitch Glide (model 7): where the pitch is (semitones), the wet fade, 1 while not at rest */
     float         glide_semi;
     float         glide_env;
@@ -180,7 +184,7 @@ typedef struct {
     float run_sum;
     float best_cmndf;
     float prev_cmndf;
-    uint8_t key, scale, iv;
+    uint8_t key, scale, iv, iv2;
     uint8_t idle_blks;
 } harm_job_t;
 static harm_job_t g_harm_job __attribute__((section(".dtcm")));
@@ -893,16 +897,12 @@ COLD_TEXT void fx_reset_pre_time_keep(uint16_t keep_slots, uint8_t keep_pitch) {
         g_pitch[k].lp_l = g_pitch[k].lp_r = 0.0f;
         g_pitch[k].v1.inited = 0u;
         g_pitch[k].v2.inited = 0u;
-        g_pitch[k].harm_ratio     = 1.0f;
-        g_pitch[k].harm_target    = 1.0f;
-        g_pitch[k].harm_cand_semi = 0;
-        g_pitch[k].harm_cand_cnt  = 0u;
+        for (int v = 0; v < 2; v++) g_pitch[k].harm[v] = (harm_voice_t){ 1.0f, 1.0f, 0, 0u, 0xFFFFu };
 #if DSP_HAS_SMALL_BLOCK
         g_pitch[k].harm_tick      = (uint8_t)((uint32_t)k * (4u * DSP_BLK_PER_MS));
 #else
         g_pitch[k].harm_tick      = 0u;
 #endif
-        g_pitch[k].harm_last_cfg  = 0xFFFFu;
         g_pitch[k].harm_pending   = 0u;
 #if DSP_HAS_SMALL_BLOCK
         if (g_harm_job.owner == &g_pitch[k]) g_harm_job.owner = 0;
@@ -1284,10 +1284,10 @@ COLD_TEXT void fx_beat_free(void) {
     g_beat_held = 0u;
 }
 
-COLD_TEXT static uint32_t beat_lfo(int slot_idx, uint32_t *trem_ph) {
+COLD_TEXT static uint32_t beat_lfo(int slot_idx, uint32_t *lock_ph, uint8_t shape_cc) {
     uint32_t cycles = g_fx_beat_cycles[slot_idx];
-    if (trem_ph && g_beat_held) {
-        *trem_ph = g_beat_phase * cycles + beat_clock_trem_offset(g_fx_ext_p[slot_idx][0]);
+    if (lock_ph && g_beat_held) {
+        *lock_ph = g_beat_phase * cycles + beat_clock_trem_offset(shape_cc);
     }
     return beat_u64_div_u32((uint64_t)g_beat_inc * (uint64_t)cycles + (uint64_t)(DSP_BLOCK_SIZE / 2u), (uint32_t)DSP_BLOCK_SIZE);
 }
@@ -1594,29 +1594,10 @@ static void harm_diff_lags(int tau, int n, float *out) {
 }
 #endif
 
-__attribute__((optimize("Os")))
-static void harm_track_finish(pitch_inst_t *P, int best_tau, int found_thresh, float best_cmndf,
-                              uint8_t key, uint8_t scale, uint8_t iv) {
-    if (best_tau < HARM_MIN_LAG || (!found_thresh && best_cmndf > 0.30f)) return;
-
-    float tau_f = (float)best_tau;
-    float d0 = g_harm_d[best_tau - 1];
-    float d1 = g_harm_d[best_tau];
-    float d2 = g_harm_d[best_tau + 1];
-    float denom = 2.0f * (d0 - 2.0f * d1 + d2);
-    if (f_abs(denom) > 1e-9f) {
-        float delta = (d0 - d2) / denom;
-        if (delta > -0.5f && delta < 0.5f) tau_f += delta;
-    }
-
-    float freq = 12000.0f / tau_f;
-    if (freq < 75.0f || freq > 1400.0f) return;
-    float midi_f = 69.0f + 12.0f * fast_log2(freq * (1.0f / 440.0f));
-    int midi = (int)(midi_f + ((midi_f >= 0.0f) ? 0.5f : -0.5f));
-
-    int pc = (midi - (int)key) % 12;
-    if (pc < 0) pc += 12;
-
+/* The ratio voice `V` plays for a note `pc` semitones above the key: `iv` steps along the scale.
+ * Placed in COLD_TEXT (0 B OCRAM, 0 B ITCM; runs once per 8 ms) and guarded by cold_code_ready(). */
+COLD_TEXT __attribute__((optimize("Os")))
+static void harm_voice_lock(harm_voice_t *V, int pc, uint8_t key, uint8_t scale, uint8_t iv) {
     int len = (scale == 5u) ? 5 : 7;
     const uint8_t *sc = k_harm_scales[scale];
     int deg = 0;
@@ -1640,18 +1621,47 @@ static void harm_track_finish(pitch_inst_t *P, int best_tau, int found_thresh, f
     if (semi >  12) semi =  12;
 
     uint16_t cfg_sig = (uint16_t)((key & 0x0Fu) | ((scale & 0x0Fu) << 4) | ((iv & 0x0Fu) << 8));
-    if (cfg_sig != P->harm_last_cfg) {
-        P->harm_last_cfg  = cfg_sig;
-        P->harm_cand_semi = (int8_t)semi;
-        P->harm_cand_cnt  = 2u;
-    } else if (semi == (int)P->harm_cand_semi) {
-        if (P->harm_cand_cnt < 4u) P->harm_cand_cnt++;
+    if (cfg_sig != V->last_cfg) {
+        V->last_cfg  = cfg_sig;
+        V->cand_semi = (int8_t)semi;
+        V->cand_cnt  = 2u;
+    } else if (semi == (int)V->cand_semi) {
+        if (V->cand_cnt < 4u) V->cand_cnt++;
     } else {
-        P->harm_cand_semi = (int8_t)semi;
-        P->harm_cand_cnt  = 1u;
+        V->cand_semi = (int8_t)semi;
+        V->cand_cnt  = 1u;
     }
-    if (P->harm_cand_cnt >= 2u) {
-        P->harm_target = fast_exp2((float)semi * (1.0f / 12.0f));
+    if (V->cand_cnt >= 2u) {
+        V->target = fast_exp2((float)semi * (1.0f / 12.0f));
+    }
+}
+
+__attribute__((optimize("Os")))
+static void harm_track_finish(pitch_inst_t *P, int best_tau, int found_thresh, float best_cmndf,
+                              uint8_t key, uint8_t scale, uint8_t iv, uint8_t iv2) {
+    if (best_tau < HARM_MIN_LAG || (!found_thresh && best_cmndf > 0.30f)) return;
+
+    float tau_f = (float)best_tau;
+    float d0 = g_harm_d[best_tau - 1];
+    float d1 = g_harm_d[best_tau];
+    float d2 = g_harm_d[best_tau + 1];
+    float denom = 2.0f * (d0 - 2.0f * d1 + d2);
+    if (f_abs(denom) > 1e-9f) {
+        float delta = (d0 - d2) / denom;
+        if (delta > -0.5f && delta < 0.5f) tau_f += delta;
+    }
+
+    float freq = 12000.0f / tau_f;
+    if (freq < 75.0f || freq > 1400.0f) return;
+    float midi_f = 69.0f + 12.0f * fast_log2(freq * (1.0f / 440.0f));
+    int midi = (int)(midi_f + ((midi_f >= 0.0f) ? 0.5f : -0.5f));
+
+    int pc = (midi - (int)key) % 12;
+    if (pc < 0) pc += 12;
+
+    if (cold_code_ready()) {
+        harm_voice_lock(&P->harm[0], pc, key, scale, iv);
+        if (iv2 > 0u) harm_voice_lock(&P->harm[1], pc, key, scale, (uint8_t)(iv2 - 1u));
     }
 }
 
@@ -1694,7 +1704,7 @@ static int harm_win_fill_step(pitch_inst_t *P) {
 }
 
 __attribute__((optimize("Os")))
-static int harm_track_start(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t scale, uint8_t iv) {
+static int harm_track_start(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t scale, uint8_t iv, uint8_t iv2) {
     if (g_harm_job.owner && g_harm_job.owner != P) {
         if (g_harm_job.idle_blks >= 2u) {
             g_harm_job.owner = 0;
@@ -1717,6 +1727,7 @@ static int harm_track_start(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t s
     g_harm_job.key          = key;
     g_harm_job.scale        = scale;
     g_harm_job.iv           = iv;
+    g_harm_job.iv2          = iv2;
     g_harm_job.idle_blks    = 0u;
     (void)harm_win_fill_step(P);
     return 1;
@@ -1793,7 +1804,7 @@ static void harm_track_step(pitch_inst_t *P) {
     if (done || tau > HARM_MAX_LAG + 1) {
         g_harm_job.owner = 0;
         harm_track_finish(P, best_tau, found_thresh, best_cmndf,
-                          g_harm_job.key, g_harm_job.scale, g_harm_job.iv);
+                          g_harm_job.key, g_harm_job.scale, g_harm_job.iv, g_harm_job.iv2);
     } else {
         g_harm_job.tau          = tau;
         g_harm_job.run_sum      = run_sum;
@@ -1805,7 +1816,7 @@ static void harm_track_step(pitch_inst_t *P) {
 }
 #else
 __attribute__((optimize("Os")))
-static void harm_track_update(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t scale, uint8_t iv) {
+static void harm_track_update(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t scale, uint8_t iv, uint8_t iv2) {
     const int n_win = HARM_W + HARM_MAX_LAG + 2;
     uint32_t start = wr - (uint32_t)(n_win * 4);
     float energy = 0.0f;
@@ -1878,7 +1889,7 @@ static void harm_track_update(pitch_inst_t *P, uint32_t wr, uint8_t key, uint8_t
         prev_cmndf = cmndf;
     }
 
-    harm_track_finish(P, best_tau, found_thresh, best_cmndf, key, scale, iv);
+    harm_track_finish(P, best_tau, found_thresh, best_cmndf, key, scale, iv, iv2);
 }
 #endif
 
@@ -2191,9 +2202,46 @@ EXT_ITCM static void drop_tune_block(pitch_inst_t *P, int inst, float l[DSP_MAX_
     P->lp_l = P->lp_r = lp;
 }
 
+/* Harmonizer 2-voice inner loop in COLD_TEXT (0 B OCRAM, 0 B ITCM; I-cached on Cortex-M7). */
+COLD_TEXT __attribute__((optimize("Os")))
+static void harm_dual_block(pitch_inst_t *P, uint32_t *wr_io, float *lpl_io, float *lpr_io,
+                            float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE],
+                            float dry_g, float wet_g, uint8_t bal_cc, uint8_t spr_cc) {
+    harm_voice_t *V2 = &P->harm[1];
+    if (V2->ratio < 0.4f || V2->ratio > 2.5f) {
+        V2->ratio  = 1.0f;
+        V2->target = 1.0f;
+    }
+    V2->ratio += (0.25f * DSP_BLK_MS_SCALE) * (V2->target - V2->ratio);
+
+    uint32_t wr = *wr_io;
+    float lpl = *lpl_io;
+    float lpr = *lpr_io;
+    const float ratio  = P->harm[0].ratio;
+    const float ratio2 = V2->ratio;
+    const uint8_t bal  = bal_cc ? bal_cc : 64u;
+    const float g1  = wet_g * ((bal <= 64u) ? 1.0f : (float)(127u - bal) * (1.0f / 63.0f));
+    const float g2  = wet_g * ((bal >= 64u) ? 1.0f : (float)(bal - 1u) * (1.0f / 63.0f));
+    const float far = 1.0f - (float)spr_cc * (1.0f / 127.0f); /* a voice's level on the other side */
+    const float g1r = g1 * far, g2l = g2 * far;
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        float x = 0.5f * (l[i] + r[i]);
+        P->buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
+        float w1 = pitch_voice_step(P->buf, PITCH_BUF_MASK, wr, &P->v1, 1024.0f, ratio);
+        float w2 = pitch_voice_step(P->buf, PITCH_BUF_MASK, wr, &P->v2, 1024.0f, ratio2);
+        lpl += 0.65f * (w1 - lpl); /* here lpl is voice 1's filter and lpr voice 2's */
+        lpr += 0.65f * (w2 - lpr);
+        l[i] = l[i] * dry_g + lpl * g1  + lpr * g2l;
+        r[i] = r[i] * dry_g + lpl * g1r + lpr * g2;
+        wr++;
+    }
+    *wr_io  = wr;
+    *lpl_io = lpl;
+    *lpr_io = lpr;
+}
+
 __attribute__((section(".itcm")))
 void fx_process_pitch(int slot_idx, int inst, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_BLOCK_SIZE], const fx_run_t *b) {
-    (void)slot_idx;
     pitch_inst_t *P = &g_pitch[inst & (FX_TIME_INSTANCES - 1)];
     uint8_t m = fx_sub_model(b->model);
     uint32_t wr = P->wr;
@@ -2254,45 +2302,58 @@ void fx_process_pitch(int slot_idx, int inst, float l[DSP_MAX_BLOCK_SIZE], float
         }
     } else if (m == 6u) {
         /* Intelligent Diatonic Scale Harmonizer:
-         * p0=Key (0..11: C..B), p1=Scale (0..5), p2=Interval (0..7: -6th..-3rd,+3rd..+6th), p3=Mix */
+         * p0=Key (0..11: C..B), p1=Scale (0..5), p2=Interval (0..7: -6th..-3rd,+3rd..+6th), p3=Mix
+         * Second voice, from the same tracked note (both shift the dry guitar, never each other):
+         * ext_p[0]=Interval (0=off, 1..8: -6th..-3rd,+3rd..+6th), ext_p[1]=Balance (0/64=both full,
+         * 1=voice 1 only, 127=voice 2 only), ext_p[2]=Spread (0=both centred .. 127=voice 1 left, 2 right) */
         uint8_t key   = (uint8_t)(((uint32_t)b->p[0] * 11u + 63u) / 127u);
         uint8_t scale = (uint8_t)(((uint32_t)b->p[1] * 5u  + 63u) / 127u);
         uint8_t iv    = (uint8_t)(((uint32_t)b->p[2] * 7u  + 63u) / 127u);
         if (key > 11u)  key = 11u;
         if (scale > 5u) scale = 5u;
         if (iv > 7u)    iv = 7u;
+        const uint8_t *ext = (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS) ? g_fx_ext_p[slot_idx] : 0;
+        uint8_t iv2   = ext ? ext[0] : 0u;
+        if (iv2 > 8u)   iv2 = 0u;
 
         float mix   = b->k[3] * (1.0f / 127.0f);
         float dry_g = (mix <= 0.5f) ? 1.0f : (2.0f * (1.0f - mix));
         float wet_g = (mix <= 0.5f) ? (2.0f * mix) : 1.0f;
 
-        if (P->harm_ratio < 0.4f || P->harm_ratio > 2.5f) {
-            P->harm_ratio = 1.0f;
-            P->harm_target = 1.0f;
+        harm_voice_t *V1 = &P->harm[0];
+        if (V1->ratio < 0.4f || V1->ratio > 2.5f) {
+            V1->ratio  = 1.0f;
+            V1->target = 1.0f;
         }
-        P->harm_ratio += (0.25f * DSP_BLK_MS_SCALE) * (P->harm_target - P->harm_ratio);
-        float ratio = P->harm_ratio;
+        V1->ratio += (0.25f * DSP_BLK_MS_SCALE) * (V1->target - V1->ratio);
+        float ratio = V1->ratio;
 
-        for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
-            float x = 0.5f * (l[i] + r[i]);
-            P->buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
-            float w = pitch_voice_step(P->buf, PITCH_BUF_MASK, wr, &P->v1, 1024.0f, ratio);
-            lpl += 0.65f * (w - lpl);
-            l[i] = l[i] * dry_g + lpl * wet_g;
-            r[i] = r[i] * dry_g + lpl * wet_g;
-            wr++;
+        if (iv2 == 0u || !cold_code_ready()) {
+            P->v2.inited = 0u;
+            P->harm[1].last_cfg = 0xFFFFu;
+            for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+                float x = 0.5f * (l[i] + r[i]);
+                P->buf[wr & PITCH_BUF_MASK] = f_to_q15(x);
+                float w = pitch_voice_step(P->buf, PITCH_BUF_MASK, wr, &P->v1, 1024.0f, ratio);
+                lpl += 0.65f * (w - lpl);
+                l[i] = l[i] * dry_g + lpl * wet_g;
+                r[i] = r[i] * dry_g + lpl * wet_g;
+                wr++;
+            }
+            lpr = lpl;
+        } else {
+            harm_dual_block(P, &wr, &lpl, &lpr, l, r, dry_g, wet_g, ext[1], ext[2]);
         }
-        lpr = lpl;
 #if DSP_HAS_SMALL_BLOCK
         uint8_t tick_due = ((P->harm_tick++ & (8u * DSP_BLK_PER_MS - 1u)) == 0u);
         if (g_harm_job.owner == P) {
             harm_track_step(P);
         } else if (tick_due || P->harm_pending) {
-            P->harm_pending = harm_track_start(P, wr, key, scale, iv) ? 0u : 1u;
+            P->harm_pending = harm_track_start(P, wr, key, scale, iv, iv2) ? 0u : 1u;
         }
 #else
         if ((P->harm_tick++ & (8u * DSP_BLK_PER_MS - 1u)) == 0u) {
-            harm_track_update(P, wr, key, scale, iv);
+            harm_track_update(P, wr, key, scale, iv, iv2);
         }
 #endif
     } else {
@@ -2366,7 +2427,13 @@ void fx_process_filter(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MA
     float k = 0.82f - q_n * 0.66f;
     float env = st->flt_env;
     uint32_t lph = st->flt_lfo_ph;
-    uint32_t dph = (uint32_t)((0.25f + p0 * 7.5f) * 89478.485f);
+    uint32_t dph = 0u;
+    if (m == 4u) {
+        dph = (uint32_t)(fx_curve_filter_lfo_hz(b->k[0]) * 89478.485f);
+        if (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS && g_fx_beat_cycles[slot_idx] && cold_code_ready()) {
+            dph = beat_lfo(slot_idx, &lph, 0u);
+        }
+    }
 
     float ic1l = st->flt_ic1_l, ic2l = st->flt_ic2_l;
     float ic1r = st->flt_ic1_r, ic2r = st->flt_ic2_r;
@@ -3008,7 +3075,7 @@ void fx_process_mod(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_B
     float rate_hz = fx_curve_mod_hz(mode, b->k[0]);
     uint32_t dph  = (uint32_t)(rate_hz * 89478.485f);
     if (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS && g_fx_beat_cycles[slot_idx] && cold_code_ready()) {
-        dph = beat_lfo(slot_idx, NULL);
+        dph = beat_lfo(slot_idx, NULL, 0u);
     }
     float depth   = b->k[1] * (1.0f / 127.0f);
     float mix     = b->k[2] * (1.0f / 127.0f);
@@ -3139,7 +3206,7 @@ void fx_process_mod2(int slot_idx, float l[DSP_MAX_BLOCK_SIZE], float r[DSP_MAX_
     uint32_t dph  = (uint32_t)(rate_hz * 89478.485f);
     uint32_t ph = st->mod2_phase;
     if (slot_idx >= 0 && slot_idx < FX_ASSIGNABLE_SLOTS && g_fx_beat_cycles[slot_idx] && cold_code_ready()) {
-        dph = beat_lfo(slot_idx, (mode == 3u || mode == 4u) ? &ph : NULL);
+        dph = beat_lfo(slot_idx, (mode == 3u || mode == 4u) ? &ph : NULL, g_fx_ext_p[slot_idx][0]);
     }
     float depth   = b->k[1] * (1.0f / 127.0f);
     float mix     = b->k[2] * (1.0f / 127.0f);

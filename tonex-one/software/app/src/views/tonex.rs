@@ -43,14 +43,15 @@ use pod_midi::tonex::{
     KNOB_EXT_CAB1_MIC1_POS, KNOB_EXT_CAB1_MIC2_DIST, KNOB_EXT_CAB1_MIC2_POS,
     KNOB_EXT_CAB1_MIC_BLEND, KNOB_EXT_CAB1_ROOM, KNOB_EXT_CAB2_MIC1_DIST, KNOB_EXT_CAB2_MIC1_POS,
     KNOB_EXT_CAB2_MIC2_DIST, KNOB_EXT_CAB2_MIC2_POS, KNOB_EXT_CAB2_MIC_BLEND, KNOB_EXT_CAB2_ROOM,
-    KNOB_EXT_HP_BOOST, KNOB_EXT_INPUT_TRIM, KNOB_EXT_SPLIT_BLEND, KNOB_EXT_SPLIT_LVL_A,
+    KNOB_EXT_HP_BOOST, KNOB_EXT_INPUT_TRIM, KNOB_EXT_OUT_LEVEL_L, KNOB_EXT_OUT_LEVEL_R,
+    KNOB_EXT_SPLIT_BLEND, KNOB_EXT_SPLIT_LVL_A,
     KNOB_EXT_SPLIT_LVL_B, KNOB_EXT_SPLIT_PAN_A, KNOB_EXT_SPLIT_PAN_B, KNOB_EXT_SPLIT_XOVER,
     KNOB_EXT_VOLUME,
     LANE_A, LANE_B, LANE_POST, LANE_PRE, NUM_SLOTS,
 };
 
 use extra_rows::{
-    delay_duck_row, freeze_motion_row, ring_mod_rows, shimmer_interval_row, twin_echo_rows, v143_ext_p_slider, v148_ext_p_slider, v16_ext_p_chips,
+    delay_duck_row, freeze_motion_row, harmonizer_rows, ring_mod_rows, shimmer_interval_row, twin_echo_rows, v143_ext_p_slider, v148_ext_p_slider, v16_ext_p_chips,
     v16_ext_p_slider, v16_ext_p_slider_gated, v16_out_vol_row, wet_cuts_row,
 };
 
@@ -3772,6 +3773,7 @@ fn pedal_fs_slot_label(tonex: &TonexManager, slot: pod_midi::tonex::TonexPedalFs
         }
         PEDAL_FS_NEXT_SCENE => "Next Scene".into(),
         PEDAL_FS_PREV_SCENE => "Previous Scene".into(),
+        PEDAL_FS_TOGGLE_STOMP_MODE => "Preset / Stomp Mode".into(),
         _ => "None (Off)".into(),
     }
 }
@@ -3786,7 +3788,7 @@ fn pedal_fs_slot_combo(
     saved_slot: Option<pod_midi::tonex::TonexPedalFsSlot>,
 ) {
     use pod_midi::tonex::*;
-    const UTILITY_ACTS: [u8; 11] = [
+    const UTILITY_ACTS: [u8; 12] = [
         PEDAL_FS_BYPASS,
         PEDAL_FS_TUNER,
         PEDAL_FS_TRAILS,
@@ -3798,6 +3800,7 @@ fn pedal_fs_slot_combo(
         PEDAL_FS_PREV_PRESET,
         PEDAL_FS_NEXT_PRESET,
         PEDAL_FS_SAVE,
+        PEDAL_FS_TOGGLE_STOMP_MODE,
     ];
     let cur_text = pedal_fs_slot_label(tonex, *slot_val);
     let combo = egui::ComboBox::from_id_salt(id_salt)
@@ -3838,10 +3841,19 @@ fn pedal_fs_slot_combo(
                 }
             });
             ui.separator();
+            let toggle_stomp_ok = !tonex.is_connected() || tonex.pedal_fw().pedal_fs_toggle_stomp();
             for &act in &UTILITY_ACTS {
                 let cand = TonexPedalFsSlot::simple(act);
                 let text = pedal_fs_slot_label(tonex, cand);
-                ui.selectable_value(slot_val, cand, text);
+                if act == PEDAL_FS_TOGGLE_STOMP_MODE && !toggle_stomp_ok {
+                    ui.add_enabled(
+                        false,
+                        egui::SelectableLabel::new(*slot_val == cand, format!("{text} (FW v1.4.45+)")),
+                    )
+                    .on_disabled_hover_text("Requires OpenRig firmware v1.4.45+");
+                } else {
+                    ui.selectable_value(slot_val, cand, text);
+                }
             }
         });
     if !enabled {
@@ -3953,6 +3965,20 @@ fn show_pedal_stomp_fs_editor(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut
                         ext_tip,
                         saved.map(|sv| sv.ext_switches[idx]),
                     );
+                }
+                let bulk_ext_ok = !tonex.is_connected() || tonex.pedal_fw().pedal_fs_toggle_stomp();
+                if ui
+                    .add_enabled(
+                        ext_ok && bulk_ext_ok,
+                        egui::Button::new(RichText::new("Apply Ext FS to all presets").size(11.0)),
+                    )
+                    .on_hover_text(
+                        "Copy these Ext FS 1 / Ext FS 2 assignments to every occupied preset in the active setlist",
+                    )
+                    .on_disabled_hover_text("Requires OpenRig firmware v1.4.45+")
+                    .clicked()
+                {
+                    out.push(Intent::Tonex(TonexIntent::ApplyExtFsToAllPresets));
                 }
             });
         });
@@ -5035,6 +5061,14 @@ fn input_inspector_card(
                 inline_label(ui, RichText::new("DI Riff Looper:").strong().size(12.0).color(theme::TEXT));
 
                 let is_rec = matches!(di.mode, LooperMode::Armed | LooperMode::Recording);
+                if is_rec && is_pedal {
+                    let source = match di.input {
+                        Some(crate::di_looper::DiInput::DedicatedThird) => "USB input 3 · Dry DI",
+                        Some(crate::di_looper::DiInput::SplitRight) => "USB input 2 · L=Wet / R=Dry",
+                        None => "Checking USB inputs...",
+                    };
+                    inline_label(ui, RichText::new(source).size(11.0).color(theme::CYAN));
+                }
                 let rec_lbl = match di.mode {
                     LooperMode::Armed => "■ Cancel Arm",
                     LooperMode::Recording => "■ Stop & Loop",
@@ -5702,6 +5736,81 @@ fn output_inspector_card(
                         ui.add_space(6.0);
                         cc_slider_fmt(ui, "Master Vol", CC_VOLUME, tonex.volume, |v| format!("{} % · {}", (u32::from(v) * 100) / 127, pod_midi::tonex::master_volume_label(v)), midi, out);
 
+                        let lr_supported = tonex.supports_out_lr_levels();
+                        let lr_active = tonex.out_lr_split && lr_supported;
+                        let bal_active = tonex.out_bal_mono && tonex.pedal_fw().out_bal_mono();
+                        let mut lr_on = lr_active;
+                        ui.add_space(2.0);
+                        adaptive::row(ui, |ui| {
+                            if ui.available_width() >= 430.0 {
+                                ui.add_space(132.0);
+                            }
+                            ui.add_enabled_ui(lr_supported, |ui| {
+                                let cb = ui
+                                    .checkbox(&mut lr_on, "Separate L / R global levels")
+                                    .on_hover_text(
+                                        "Optional independent global Left and Right analog output trims (0.0 dB at 96, -36..+6 dB or Mute; global setting, does not modify presets)",
+                                    )
+                                    .on_disabled_hover_text("Requires OpenRig firmware v1.4.45+");
+                                if cb.changed() {
+                                    out.push(Intent::Tonex(TonexIntent::SetCc {
+                                        cc: tonex_out::PARAM_OUT_LR_SPLIT,
+                                        value: if lr_on { 127 } else { 0 },
+                                    }));
+                                }
+                            });
+                            if lr_active {
+                                let at_unity = tonex.out_level_l_cc == tonex_out::OUT_LR_UNITY_CC
+                                    && tonex.out_level_r_cc == tonex_out::OUT_LR_UNITY_CC;
+                                if ui
+                                    .add_enabled(!bal_active && !at_unity, egui::Button::new("Reset 0 dB").small())
+                                    .on_hover_text("Reset both Output Left and Output Right to 0.0 dB (unity)")
+                                    .clicked()
+                                {
+                                    out.push(Intent::Tonex(TonexIntent::SetCc {
+                                        cc: tonex_out::PARAM_OUT_LEVEL_L,
+                                        value: tonex_out::OUT_LR_UNITY_CC,
+                                    }));
+                                    out.push(Intent::Tonex(TonexIntent::SetCc {
+                                        cc: tonex_out::PARAM_OUT_LEVEL_R,
+                                        value: tonex_out::OUT_LR_UNITY_CC,
+                                    }));
+                                }
+                            }
+                        });
+                        if lr_active {
+                            if bal_active {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Separate L/R output levels are paused while Balanced Mono is active.")
+                                            .size(10.5)
+                                            .color(theme::WARN),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            ui.add_enabled_ui(!bal_active, |ui| {
+                                cc_slider_fmt(
+                                    ui,
+                                    "Output Left",
+                                    tonex_out::PARAM_OUT_LEVEL_L,
+                                    tonex.out_level_l_cc,
+                                    tonex_out::format_out_lr_db,
+                                    midi,
+                                    out,
+                                );
+                                cc_slider_fmt(
+                                    ui,
+                                    "Output Right",
+                                    tonex_out::PARAM_OUT_LEVEL_R,
+                                    tonex.out_level_r_cc,
+                                    tonex_out::format_out_lr_db,
+                                    midi,
+                                    out,
+                                );
+                            });
+                        }
+
                         let mut boost_cc = tonex.hp_boost_cc;
                         let b_prev = boost_cc;
                         let boost_fmt = |cc: u8| {
@@ -5912,7 +6021,12 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
             let own = tonex_out::is_own(tonex.route_mode, o);
             openrig_core::widgets::form_row(ui, label_w, name, |ui| {
                 for &m in OutMode::choices(o) {
-                    let tip = format!("{hint}. {}", m.hint(o));
+                    let detail = if o == Output::Usb && m == OutMode::Off && tonex.has_usb_di() {
+                        "Mute inputs 1-2. On High-Speed USB, dry DI remains available on input 3"
+                    } else {
+                        m.hint(o)
+                    };
+                    let tip = format!("{hint}. {detail}");
                     if openrig_core::widgets::choice_chip(ui, cur == m, m.label(), theme::CYAN)
                         .on_hover_text(tip)
                         .clicked()
@@ -5922,6 +6036,18 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
                     }
                 }
             });
+            if o == Output::Usb && tonex.has_usb_di() {
+                let note = match tonex.usb_audio.map(|r| r.link) {
+                    Some(pod_midi::tonex::UsbLink::Uac2) =>
+                        "Routing affects USB inputs 1-2 only. Record dry DI on input 3 without changing the stereo mix.",
+                    Some(pod_midi::tonex::UsbLink::Uac1) =>
+                        "Two USB inputs: the DI looper temporarily uses L=Wet / R=Dry. Use High-Speed USB for dry input 3.",
+                    _ => "High-Speed USB adds dry DI on input 3, independent of inputs 1-2.",
+                };
+                openrig_core::widgets::form_row(ui, label_w, "", |ui| {
+                    ui.label(RichText::new(note).size(11.0).color(theme::MUTED));
+                });
+            }
             let apply = APPLY[if o == Output::Usb { 0 } else { 1 }];
             openrig_core::widgets::form_row(ui, label_w, "", |ui| {
                 let h = ui.spacing().interact_size.y;
@@ -6175,10 +6301,13 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             }
             6 => {
                 const KEYS: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
-                const IVS: [&str; 8] = ["-6th", "-5th", "-4th", "-3rd", "+3rd", "+4th", "+5th", "+6th"];
+                const IVS: [&str; 8] = pod_midi::tonex::HARMONY_INTERVALS;
                 let k = ((fb.p[0] as usize * 11 + 63) / 127).min(11);
                 let iv = ((fb.p[2] as usize * 7 + 63) / 127).min(7);
-                format!("Harmonizer ({} {})", KEYS[k], IVS[iv])
+                match tonex.v16_extras.fx_ext_p[blk][0] {
+                    v2 @ 1..=8 => format!("Harmonizer ({} {} {})", KEYS[k], IVS[iv], IVS[(v2 - 1) as usize]),
+                    _ => format!("Harmonizer ({} {})", KEYS[k], IVS[iv]),
+                }
             }
             pod_midi::tonex::PITCH_GLIDE => {
                 let st = (((fb.p[0] as f32 * 48.0 + 63.5) / 127.0) as i32 - 24).clamp(-24, 24);
@@ -6772,7 +6901,7 @@ fn block_inspector_card(
                         6 => {
                             const KEYS: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
                             const SCALES: [&str; 6] = ["Major", "Nat Minor", "Harm Minor", "Dorian", "Mixolydian", "Pent Minor"];
-                            const IVS: [&str; 8] = ["-6th", "-5th", "-4th", "-3rd", "+3rd", "+4th", "+5th", "+6th"];
+                            const IVS: [&str; 8] = pod_midi::tonex::HARMONY_INTERVALS;
                             fx_slider(ui, blk, 0, "Key", fb.p[0], |v| {
                                 KEYS[((v as usize * 11 + 63) / 127).min(11)].into()
                             }, out);
@@ -6786,6 +6915,7 @@ fn block_inspector_card(
                                 let pct = (v as u32 * 100 + 63) / 127;
                                 if pct == 50 { "50% (Dual)".into() } else { format!("{pct}%") }
                             }, out);
+                            harmonizer_rows(ui, tonex, blk, tonex.supports_harmony2(), out);
                         }
                         pod_midi::tonex::PITCH_GLIDE => {
                             // the firmware's curves (fx.c pitch_glide_block)
@@ -6864,7 +6994,10 @@ fn block_inspector_card(
                             _ => "Sensitivity",
                         };
                         if sub_m == 4 {
-                            fx_slider(ui, blk, 0, p0_lbl, fb.p[0], |v| format!("{:.2} Hz", 0.25 + v as f32 * (7.5 / 127.0)), out);
+                            let flt_fw_needed = (!tonex.filter_tempo_supported()).then_some(tempo::FILTER_TEMPO_FW);
+                            let flt_sixteenth = sixteenth || !tonex.filter_tempo_supported();
+                            tempo_sync_row(ui, blk, sync, bpm, None, flt_fw_needed, flt_sixteenth, out);
+                            fx_slider(ui, blk, 0, p0_lbl, fb.p[0], |v| format!("{:.2} Hz", tempo::filter_lfo_hz(v)), out);
                         } else {
                             fx_slider(ui, blk, 0, p0_lbl, fb.p[0], pct_fmt, out);
                         }
@@ -7354,7 +7487,7 @@ fn block_inspector_card(
                             v16_out_vol_row(ui, tonex, blk, out);
                         }
                         pod_midi::tonex::FXEXT_LOFI_DELAY => {
-                            tempo_sync_row(ui, blk, sync, bpm, Some(1500.0), on_pedal, sixteenth, out);
+                            tempo_sync_row(ui, blk, sync, bpm, Some(1500.0), (!on_pedal).then_some(tempo::TEMPO_FW), sixteenth, out);
                             fx_slider(ui, blk, 0, "Time", fb.p[0], |v| {
                                 let ms = tempo::lofi_delay_ms(v);
                                 if ms >= 1000.0 { format!("{:.2} s", ms / 1000.0) } else { format!("{ms:.0} ms") }
@@ -8154,7 +8287,7 @@ fn block_inspector_card(
                             fx_slider(ui, blk, 0, "Width", fb.p[0], |v| format!("{:.0}%", pod_midi::tonex::stereo_expander_width_pct(v)), out);
                         }
                         _ => {
-                            tempo_sync_row(ui, blk, sync, bpm, None, on_pedal, sixteenth, out);
+                            tempo_sync_row(ui, blk, sync, bpm, None, (!on_pedal).then_some(tempo::TEMPO_FW), sixteenth, out);
                             fx_slider(ui, blk, 0, "Rate",     fb.p[0], move |v| format!("{:.2} Hz", tempo::mod_rate_hz(shown_sub, v)), out);
                             fx_slider(ui, blk, 1, "Depth",    fb.p[1], pct_fmt, out);
                             fx_slider(ui, blk, 2, "Mix",      fb.p[2], pct_fmt, out);
@@ -8176,7 +8309,7 @@ fn block_inspector_card(
                         mod2_models,
                         out,
                     );
-                    tempo_sync_row(ui, blk, sync, bpm, None, on_pedal, sixteenth, out);
+                    tempo_sync_row(ui, blk, sync, bpm, None, (!on_pedal).then_some(tempo::TEMPO_FW), sixteenth, out);
                     if sub_m == pod_midi::tonex::FXMOD2_SLICER {
                         fx_slider(ui, blk, 0, "Rate", fb.p[0], |v| format!("{:.2} Hz", 0.5 + v as f32 * (11.5 / 127.0)), out);
                         fx_slider(ui, blk, 1, "Depth", fb.p[1], pct_fmt, out);
@@ -8234,7 +8367,7 @@ fn block_inspector_card(
                         pod_midi::tonex::DELAY_REVERSE if sdram_dly => Some(1000.0),
                         _ => None,
                     };
-                    tempo_sync_row(ui, blk, sync, bpm, max_sync_ms, on_pedal, sixteenth, out);
+                    tempo_sync_row(ui, blk, sync, bpm, max_sync_ms, (!on_pedal).then_some(tempo::TEMPO_FW), sixteenth, out);
                     let ms = move |v: u8| {
                         if sdram_dly {
                             pod_midi::tonex::delay_time_ms_sdram(sub_m, v)
@@ -8810,13 +8943,14 @@ fn recent_asset_menu(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tempo_sync_row(
     ui: &mut egui::Ui,
     blk: usize,
     current: TempoSubdiv,
     bpm: f32,
     max_ms: Option<f32>,
-    on_pedal: bool,
+    fw_needed: Option<(u8, u8, u8)>,
     sixteenth: bool,
     out: &mut Vec<Intent>,
 ) {
@@ -8869,12 +9003,14 @@ fn tempo_sync_row(
             .color(theme::WARN),
         );
     }
-    if !on_pedal && current != TempoSubdiv::Free {
+    if let Some((maj, min, pat)) = fw_needed.filter(|_| current != TempoSubdiv::Free) {
         // The rule: what the app shows, the pedal does alone; an exception says so.
         ui.label(
-            RichText::new("Follows the tempo only while OpenRig runs: update the pedal's firmware (v1.3.52) to keep it on the pedal.")
-                .size(10.5)
-                .color(theme::WARN),
+            RichText::new(format!(
+                "Follows the tempo only while OpenRig runs: update the pedal's firmware (v{maj}.{min}.{pat}) to keep it on the pedal."
+            ))
+            .size(10.5)
+            .color(theme::WARN),
         );
     }
 }
@@ -9271,7 +9407,7 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
             _ => pct_fmt(v),
         },
         FX_FILTER => match (sub_m, pidx) {
-            (4, 0) => format!("{:.2} Hz", 0.25 + v as f32 * (7.5 / 127.0)),
+            (4, 0) => format!("{:.2} Hz", tempo::filter_lfo_hz(v)),
             (5, 0) => format!("{:.0} Hz", 20.0 * 2.0_f32.powf(v as f32 * (7.965784 / 127.0))),
             (5, 2) => centered_12db_fmt(v),
             _ => pct_fmt(v),
@@ -9368,7 +9504,9 @@ fn cc_slider_fmt(
     let mut v = value;
     adaptive::row(ui, |ui| {
         let knob = unsaved::cc_setting(cc)
-            .or_else(|| (cc == CC_VOLUME).then_some((KNOB_BLK_EXT as usize, KNOB_EXT_VOLUME as usize)));
+            .or_else(|| (cc == CC_VOLUME).then_some((KNOB_BLK_EXT as usize, KNOB_EXT_VOLUME as usize)))
+            .or_else(|| (cc == tonex_out::PARAM_OUT_LEVEL_L).then_some((KNOB_BLK_EXT as usize, KNOB_EXT_OUT_LEVEL_L as usize)))
+            .or_else(|| (cc == tonex_out::PARAM_OUT_LEVEL_R).then_some((KNOB_BLK_EXT as usize, KNOB_EXT_OUT_LEVEL_R as usize)));
         if let Some((block, pidx)) = knob {
             knob_menu::remember_setting_name(ui.ctx(), block, pidx, label);
         }
@@ -9390,6 +9528,7 @@ fn cc_slider_fmt(
         }
         let def_cc = match cc {
             CC_HP_BOOST => 0,
+            tonex_out::PARAM_OUT_LEVEL_L | tonex_out::PARAM_OUT_LEVEL_R => tonex_out::OUT_LR_UNITY_CC,
             _ => 64,
         };
         rig::reset_on_double_click(ui, &mut r, &mut v, def_cc);
@@ -11797,6 +11936,79 @@ mod tests {
             pedal_texts.iter().any(|t| t.contains("Main Out R inverted")),
             "TONEX Pedal must clarify Main Out R inversion caveat, got: {pedal_texts:?}"
         );
+    }
+
+    #[test]
+    fn harmonizer_tile_names_both_voices_and_needs_the_firmware_that_has_them() {
+        use pod_midi::tonex::{FXCAT_PITCH, FX_PITCH, PITCH_HARMONIZER};
+        let mut tonex = crate::tonex::TonexManager::new(egui::Context::default());
+        tonex.fx[FX_PITCH].model = (FXCAT_PITCH << 3) | PITCH_HARMONIZER;
+        tonex.fx[FX_PITCH].p = [104, 0, 73, 64]; // A, Major, +3rd
+        assert_eq!(super::block_subtitle(&tonex, FX_PITCH), "Harmonizer (A +3rd)");
+        tonex.v16_extras.fx_ext_p[FX_PITCH][0] = 3;
+        assert_eq!(super::block_subtitle(&tonex, FX_PITCH), "Harmonizer (A +3rd -4th)");
+        tonex.v16_extras.fx_ext_p[FX_PITCH][0] = 8;
+        assert_eq!(super::block_subtitle(&tonex, FX_PITCH), "Harmonizer (A +3rd +6th)");
+        tonex.v16_extras.fx_ext_p[FX_PITCH][0] = 9;
+        assert_eq!(super::block_subtitle(&tonex, FX_PITCH), "Harmonizer (A +3rd)");
+        tonex.fw_ver = Some((1, 4, 44));
+        assert!(!tonex.supports_harmony2());
+        tonex.fw_ver = Some((1, 4, 45));
+        assert!(tonex.supports_harmony2());
+    }
+
+    #[test]
+    fn output_card_lr_levels_opt_in_and_balanced_mono_pause() {
+        let render = |fw: (u8, u8, u8), lr_on: bool, bal_on: bool| -> Vec<String> {
+            let ctx = egui::Context::default();
+            let mut tonex = TonexManager::new(ctx.clone());
+            tonex.fw_ver = Some(fw);
+            tonex.out_lr_split = lr_on;
+            tonex.out_bal_mono = bal_on;
+            let mut intents = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    openrig_core::layout::set(ctx, openrig_core::layout::Layout::classify(egui::vec2(960.0, 900.0), false));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        output_inspector_card(ui, &tonex, 0.0, false, None, &mut intents);
+                    });
+                },
+            );
+            out.shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::epaint::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Default OFF: checkbox present, zero extra L/R sliders.
+        let off = render((1, 4, 45), false, false);
+        assert!(off.iter().any(|t| t == "Separate L / R global levels"), "{off:?}");
+        assert!(!off.iter().any(|t| t == "Output Left" || t == "Output Right"));
+
+        // Opted IN: both sliders and Reset 0 dB visible.
+        let on = render((1, 4, 45), true, false);
+        assert!(on.iter().any(|t| t == "Output Left"), "{on:?}");
+        assert!(on.iter().any(|t| t == "Output Right"), "{on:?}");
+        assert!(on.iter().any(|t| t == "Reset 0 dB"), "{on:?}");
+        assert!(!on.iter().any(|t| t.contains("paused while Balanced Mono")));
+
+        // Opted IN + Balanced Mono active: pause note shown.
+        let paused = render((1, 4, 45), true, true);
+        assert!(
+            paused.iter().any(|t| t.contains("Separate L/R output levels are paused while Balanced Mono is active.")),
+            "{paused:?}"
+        );
+
+        // Older FW v1.4.44: hides L/R sliders even if flag were set.
+        let old = render((1, 4, 44), true, false);
+        assert!(!old.iter().any(|t| t == "Output Left" || t == "Output Right"));
     }
 }
 

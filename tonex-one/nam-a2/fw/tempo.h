@@ -141,16 +141,24 @@ static inline uint32_t beat_clock_trem_offset(uint8_t shape_cc) {
 
 /* ---- Which p0 gives that time or rate ---- */
 
-/* What follows the tempo: a Delay's Time (ms), a Mod's or a Mod 2's Rate (Hz), or Lo-Fi Delay Time (ms). */
-enum { TEMPO_KIND_NONE = 0, TEMPO_KIND_DELAY, TEMPO_KIND_MOD, TEMPO_KIND_MOD2, TEMPO_KIND_LOFI_DELAY };
+/* What follows the tempo: a Delay's Time (ms), a Mod's / Mod 2's / Filter LFO's Rate (Hz), or Lo-Fi Delay Time (ms). */
+enum {
+    TEMPO_KIND_NONE = 0,
+    TEMPO_KIND_DELAY,
+    TEMPO_KIND_MOD,
+    TEMPO_KIND_MOD2,
+    TEMPO_KIND_LOFI_DELAY,
+    TEMPO_KIND_FILTER
+};
 
 /* The block's Time / Rate at p0 (fx_curves.h). sdram matters for the Delay only. */
 static inline float tempo_curve(uint8_t kind, uint8_t sub, int sdram, uint8_t p0) {
     switch (kind) {
     case TEMPO_KIND_DELAY:      return fx_curve_delay_ms(sub, p0, sdram);
-    case TEMPO_KIND_LOFI_DELAY: return fx_curve_lofi_delay_ms(p0);
-    case TEMPO_KIND_MOD:        return fx_curve_mod_hz(sub, p0);
-    default:                    return fx_curve_mod2_hz(sub, p0);
+    case TEMPO_KIND_LOFI_DELAY: return fx_curve_lofi_delay_ms((float)p0);
+    case TEMPO_KIND_MOD:        return fx_curve_mod_hz(sub, (float)p0);
+    case TEMPO_KIND_FILTER:     return fx_curve_filter_lfo_hz((float)p0);
+    default:                    return fx_curve_mod2_hz(sub, (float)p0);
     }
 }
 

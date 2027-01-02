@@ -15,6 +15,8 @@ pub const OUT_LIMITER_FW: (u8, u8, u8) = (1, 3, 60);
 pub const OUT_PHASE_FW: (u8, u8, u8) = (1, 4, 37);
 /// First firmware with global TRS Balanced Mono output (SET_PARAM 48, GitHub #202).
 pub const OUT_BAL_MONO_FW: (u8, u8, u8) = (1, 4, 43);
+/// First firmware with separate global L/R analog output levels (SET_PARAM 49..51, GitHub #197).
+pub const OUT_LR_LEVELS_FW: (u8, u8, u8) = (1, 4, 45);
 
 pub const PARAM_OUT_USB: u8 = 37;
 pub const PARAM_OUT_HP: u8 = 38;
@@ -25,12 +27,44 @@ pub const PARAM_OUT_LIM_EN: u8 = 42;
 pub const PARAM_OUT_LIM_CEIL: u8 = 43;
 pub const PARAM_OUT_PHASE: u8 = 47;
 pub const PARAM_OUT_BAL_MONO: u8 = 48;
+pub const PARAM_OUT_LR_SPLIT: u8 = 49;
+pub const PARAM_OUT_LEVEL_L: u8 = 50;
+pub const PARAM_OUT_LEVEL_R: u8 = 51;
+/// Unity gain (0.0 dB) CC for `PARAM_OUT_LEVEL_L` and `PARAM_OUT_LEVEL_R`.
+pub const OUT_LR_UNITY_CC: u8 = 96;
 /// Default Output Limiter ceiling: CC 117 = -1.0 dBFS.
 pub const DEFAULT_OUT_LIM_CEIL_CC: u8 = 117;
 
 /// Converts `PARAM_OUT_LIM_CEIL` (0..=127) to dBFS (-12.7..=0.0 dB in 0.1 dB steps).
 pub fn out_lim_ceil_db(cc: u8) -> f32 {
     -((127u8.saturating_sub(cc.min(127))) as f32) * 0.1
+}
+
+/// Converts `PARAM_OUT_LEVEL_L` / `PARAM_OUT_LEVEL_R` (0..=127) to dB:
+/// `0` = `None` (Mute), `1..=95` = `-36.0..0.0 dB`, `96` = `0.0 dB`, `97..=127` = `0.0..+6.0 dB`.
+/// Mirrors `fw/out_route.h` `out_lr_cc_to_gain`.
+pub fn out_lr_cc_to_db(cc: u8) -> Option<f32> {
+    let cc = cc & 0x7F;
+    if cc == 0 {
+        return None;
+    }
+    if cc == OUT_LR_UNITY_CC {
+        return Some(0.0);
+    }
+    if cc < OUT_LR_UNITY_CC {
+        Some(-36.0 * (1.0 - f32::from(cc) / f32::from(OUT_LR_UNITY_CC)))
+    } else {
+        Some(6.0 * (f32::from(cc - OUT_LR_UNITY_CC) / 31.0))
+    }
+}
+
+/// Formats `PARAM_OUT_LEVEL_L` / `PARAM_OUT_LEVEL_R` for display ("Mute", "0.0 dB", "-12.0 dB", "+3.1 dB").
+pub fn format_out_lr_db(cc: u8) -> String {
+    match out_lr_cc_to_db(cc) {
+        None => "Mute".to_string(),
+        Some(db) if db.abs() < 0.05 => "0.0 dB".to_string(),
+        Some(db) => format!("{db:+.1} dB"),
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -252,5 +286,25 @@ mod tests {
         let b = set_own(norm(0), Usb, true, StereoDry);
         let b = set_mode(b, Usb, AmpLeftDryRight, &mut g);
         assert_eq!(own(set_own(b, Usb, true, StereoDry), Usb), AmpLeftDryRight);
+    }
+
+    #[test]
+    fn separate_lr_levels_db_and_formatting() {
+        assert_eq!(out_lr_cc_to_db(0), None);
+        assert_eq!(out_lr_cc_to_db(OUT_LR_UNITY_CC), Some(0.0));
+        assert!((out_lr_cc_to_db(48).unwrap() - (-18.0)).abs() < 1e-4);
+        assert!((out_lr_cc_to_db(64).unwrap() - (-12.0)).abs() < 1e-4);
+        assert!((out_lr_cc_to_db(127).unwrap() - 6.0).abs() < 1e-4);
+        let mut prev = f32::NEG_INFINITY;
+        for cc in 1..=127u8 {
+            let db = out_lr_cc_to_db(cc).unwrap();
+            assert!(db > prev, "non-monotonic at cc={cc}");
+            prev = db;
+        }
+        assert_eq!(format_out_lr_db(0), "Mute");
+        assert_eq!(format_out_lr_db(96), "0.0 dB");
+        assert_eq!(format_out_lr_db(64), "-12.0 dB");
+        assert_eq!(format_out_lr_db(112), "+3.1 dB");
+        assert_eq!(format_out_lr_db(127), "+6.0 dB");
     }
 }

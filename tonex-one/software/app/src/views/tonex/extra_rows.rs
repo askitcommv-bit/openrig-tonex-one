@@ -277,6 +277,23 @@ pub(super) fn v148_ext_p_slider(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn v16_ext_p_chips_gated(
+    ui: &mut egui::Ui,
+    tonex: &TonexManager,
+    blk: usize,
+    idx: usize,
+    help: &str,
+    choices: &[(u8, &str)],
+    enabled: bool,
+    disabled_tip: &str,
+    out: &mut Vec<Intent>,
+) {
+    let tip = if enabled { help } else { disabled_tip };
+    let named: Vec<(u8, &str, &str)> = choices.iter().map(|&(v, name)| (v, name, tip)).collect();
+    ext_p_chips(ui, tonex, blk, idx, enabled, &named, out);
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn v16_ext_p_chips(
     ui: &mut egui::Ui,
     tonex: &TonexManager,
@@ -286,10 +303,7 @@ pub(super) fn v16_ext_p_chips(
     choices: &[(u8, &str)],
     out: &mut Vec<Intent>,
 ) {
-    let enabled = tonex.supports_v16();
-    let tip = if enabled { help } else { NEEDS_V140 };
-    let named: Vec<(u8, &str, &str)> = choices.iter().map(|&(v, name)| (v, name, tip)).collect();
-    ext_p_chips(ui, tonex, blk, idx, enabled, &named, out);
+    v16_ext_p_chips_gated(ui, tonex, blk, idx, help, choices, tonex.supports_v16(), NEEDS_V140, out);
 }
 
 /// The type's own list setting `idx`, a hover text per choice.
@@ -358,6 +372,59 @@ pub(super) fn ring_mod_rows(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize,
         .map(|(v, label)| (v, label, if enabled { "Follow the played note or the Frequency knob" } else { NEEDS }))
         .collect();
     ext_p_chips(ui, tonex, blk, 2, enabled, &modes, out);
+}
+
+/// Harmonizer's second voice (`ext[0]` Voice 2, `ext[1]` Balance, `ext[2]` Spread), gated on FW v1.4.45+.
+pub(super) fn harmonizer_rows(ui: &mut egui::Ui, tonex: &TonexManager, blk: usize, enabled: bool, out: &mut Vec<Intent>) {
+    const NEEDS: &str = "Requires OpenRig firmware v1.4.45+ on the pedal.";
+    const CHOICES: [(u8, &str); 9] = [
+        (0, "Off"),
+        (1, "-6th"),
+        (2, "-5th"),
+        (3, "-4th"),
+        (4, "-3rd"),
+        (5, "+3rd"),
+        (6, "+4th"),
+        (7, "+5th"),
+        (8, "+6th"),
+    ];
+    v16_ext_p_chips_gated(
+        ui,
+        tonex,
+        blk,
+        0,
+        "A second harmony in the same key and scale. Both voices follow the guitar itself, not each other.",
+        &CHOICES,
+        enabled,
+        NEEDS,
+        out,
+    );
+    v16_ext_p_slider_gated(
+        ui,
+        tonex,
+        blk,
+        1,
+        "The two voices against each other: both at full level in the middle.",
+        enabled,
+        NEEDS,
+        |v| match v {
+            64 => "Equal".into(),
+            v if v < 64 => format!("V2 {}%", (u32::from(v.max(1) - 1) * 100 + 31) / 63),
+            v => format!("V1 {}%", (u32::from(127 - v) * 100 + 31) / 63),
+        },
+        out,
+    );
+    v16_ext_p_slider_gated(
+        ui,
+        tonex,
+        blk,
+        2,
+        "0% keeps both voices in the centre; 100% puts voice 1 left and voice 2 right.",
+        enabled,
+        NEEDS,
+        |v| format!("{}%", (u32::from(v) * 100 + 63) / 127),
+        out,
+    );
 }
 
 /// A Delay's or Reverb's two wet cuts; `saved` = (Low, High) of the saved preset.

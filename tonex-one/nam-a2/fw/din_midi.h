@@ -21,6 +21,9 @@ static inline void din_midi_reset(din_midi_parser_t *p) {
 
 static inline void din_midi_feed_byte(din_midi_parser_t *p, uint8_t b, din_midi_cb_t cb) {
     if (b >= 0xF8u) {
+        if ((b == 0xF8u || b == 0xFAu || b == 0xFBu || b == 0xFCu) && cb) {
+            cb(0x0Fu, b, 0u, 0u);
+        }
         return;
     }
     if (b == 0xF0u) {

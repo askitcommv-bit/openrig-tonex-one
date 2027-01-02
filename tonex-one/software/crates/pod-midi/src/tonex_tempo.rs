@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::tonex::{
     fx_effective_block, fx_sub_model, FXEXT_LOFI_DELAY, FXMOD2_SLICER, FXMOD_MODERN_STEREO, FX_DELAY, FX_DYNEQ,
-    FX_MOD, FX_MOD2, FX_NUM_BLOCKS,
+    FX_FILTER, FX_MOD, FX_MOD2, FX_NUM_BLOCKS,
 };
 
 /// First firmware that keeps the tempo and counts taps itself.
@@ -28,6 +28,9 @@ pub const PEDAL_ACT_TAP_TEMPO: u8 = 24;
 
 /// First firmware with exact beat-clock downbeat sync (`0x4F 04` Beat One, #141).
 pub const BEAT_CLOCK_FW: (u8, u8, u8) = (1, 4, 7);
+
+/// First firmware with LFO Auto-Filter tempo sync and 24-PPQN MIDI Clock follower (#193).
+pub const FILTER_TEMPO_FW: (u8, u8, u8) = (1, 4, 45);
 
 /// The pedal's MIDI map action for Beat One downbeat reset (`fw/midi_map.h` `MM_ACT_BEAT_ONE`).
 pub const PEDAL_ACT_BEAT_ONE: u8 = 27;
@@ -265,6 +268,8 @@ pub enum TempoKind {
     Mod2,
     /// Lo-Fi / Glitch Delay Time, in ms (quadratic 20..1500 ms).
     LofiDelay,
+    /// LFO Auto-Filter Rate (Filter sub-model 4), in Hz (0.25..7.75 Hz).
+    Filter,
 }
 
 /// Block `blk` with model `raw_model`: what it can sync, and its sub-model.
@@ -275,6 +280,7 @@ pub fn tempo_kind(blk: usize, raw_model: u8) -> Option<(TempoKind, u8)> {
         FX_MOD if sub < FXMOD_MODERN_STEREO => TempoKind::Mod,
         FX_MOD2 => TempoKind::Mod2,
         FX_DYNEQ if sub == FXEXT_LOFI_DELAY => TempoKind::LofiDelay,
+        FX_FILTER if sub == 4 => TempoKind::Filter,
         _ => return None,
     };
     Some((kind, sub))
@@ -303,6 +309,11 @@ pub fn lofi_delay_ms(p0: u8) -> f32 {
     20.0 + 1480.0 * t * t
 }
 
+/// LFO Auto-Filter Rate in Hz at `p0` (`fx_curve_filter_lfo_hz`: 0.25..7.75 Hz).
+pub fn filter_lfo_hz(p0: u8) -> f32 {
+    0.25 + p0 as f32 * (7.5 / 127.0)
+}
+
 /// The block's Time (ms) or Rate (Hz) at `p0`. `sdram`: the pedal runs the 2-second delays.
 pub fn curve(kind: TempoKind, sub: u8, sdram: bool, p0: u8) -> f32 {
     match kind {
@@ -311,6 +322,7 @@ pub fn curve(kind: TempoKind, sub: u8, sdram: bool, p0: u8) -> f32 {
         TempoKind::Mod => mod_rate_hz(sub, p0),
         TempoKind::Mod2 => mod2_rate_hz(sub, p0),
         TempoKind::LofiDelay => lofi_delay_ms(p0),
+        TempoKind::Filter => filter_lfo_hz(p0),
     }
 }
 
@@ -341,7 +353,7 @@ pub fn block_p0(blk: usize, raw_model: u8, div: TempoSubdiv, bpm: f32, sdram: bo
     let (kind, sub) = tempo_kind(blk, raw_model)?;
     let target = match kind {
         TempoKind::Delay | TempoKind::LofiDelay => div.delay_ms(bpm),
-        TempoKind::Mod | TempoKind::Mod2 => div.lfo_hz(bpm),
+        TempoKind::Mod | TempoKind::Mod2 | TempoKind::Filter => div.lfo_hz(bpm),
     };
     Some(p0_for(kind, sub, sdram, target))
 }
@@ -467,7 +479,7 @@ mod tests {
     /// The firmware's curves (fx_curves.h) and its p0 search, value for value.
     #[test]
     fn p0_is_the_nearest_on_every_curve() {
-        for kind in [TempoKind::Delay, TempoKind::Mod, TempoKind::Mod2, TempoKind::LofiDelay] {
+        for kind in [TempoKind::Delay, TempoKind::Mod, TempoKind::Mod2, TempoKind::LofiDelay, TempoKind::Filter] {
             for sub in 0..=6u8 {
                 for sdram in [false, true] {
                     let is_delay = matches!(kind, TempoKind::Delay | TempoKind::LofiDelay);
@@ -488,9 +500,17 @@ mod tests {
         assert!((lofi_delay_ms(0) - 20.0).abs() < 1e-4, "Lo-Fi Delay starts at 20 ms");
         assert!((lofi_delay_ms(127) - 1500.0).abs() < 1e-4, "Lo-Fi Delay tops out at 1500 ms");
         assert!((mod_rate_hz(4, 127) - 8.62).abs() < 1e-4, "Pitch Vibrato tops out at 8.62 Hz");
+        assert!((filter_lfo_hz(0) - 0.25).abs() < 1e-4, "LFO Auto-Filter starts at 0.25 Hz");
+        assert!((filter_lfo_hz(127) - 7.75).abs() < 1e-4, "LFO Auto-Filter tops out at 7.75 Hz");
         let lofi_raw = crate::tonex::fx_encode_model(FX_DELAY, FX_DYNEQ, FXEXT_LOFI_DELAY);
         assert_eq!(tempo_kind(FX_DELAY, lofi_raw), Some((TempoKind::LofiDelay, FXEXT_LOFI_DELAY)));
         assert!(block_p0(FX_DELAY, lofi_raw, TempoSubdiv::Quarter, 120.0, true).is_some());
+        assert_eq!(tempo_kind(FX_FILTER, 4), Some((TempoKind::Filter, 4)));
+        assert_eq!(tempo_kind(FX_FILTER, 0), None);
+        assert_eq!(tempo_kind(FX_FILTER, 5), None);
+        let p_flt = block_p0(FX_FILTER, 4, TempoSubdiv::Quarter, 120.0, true).unwrap();
+        assert!((filter_lfo_hz(p_flt) - 2.0).abs() < 0.04);
+        assert_eq!(tap_free_p0(FX_FILTER, 4, TempoSubdiv::Free, 120.0, true), None);
     }
 
     #[test]

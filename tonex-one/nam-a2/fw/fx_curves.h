@@ -65,6 +65,13 @@ static inline float fx_curve_mod2_hz(uint8_t mode, float k0) {
     return (mode == FX_MOD2_ROTARY) ? fx_curve_rotary_horn_hz(k0) : fx_curve_mod2_lfo_hz(mode, k0);
 }
 
+/* Filter sub-model 4 (LFO Auto-Filter) Rate: 0.25..7.75 Hz, linear. */
+#define FX_FLT_LFO 4u
+
+static inline float fx_curve_filter_lfo_hz(float k0) {
+    return 0.25f + (k0 * (7.5f / 127.0f));
+}
+
 /* #95 Audio Log MIX taper for Delay / Reverb / Plate (v1.6, PRESET_V2_FLAG_LOG_MIX).
  *   cc == 0        -> 0.0f
  *   u <= 0.20      -> -90 dB .. -50 dB (smooth ramp from 0 below u=0.05)

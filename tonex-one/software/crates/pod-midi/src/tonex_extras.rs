@@ -10,8 +10,8 @@
 
 use crate::tonex::{
     fx_block_to_cat, fx_effective_block, fx_is_assignable, fx_sub_model, DELAY_TWIN, FXCAT_ACOUSTIC, FXCAT_DELAY, FXCAT_DRIVE2,
-    FXCAT_EQ, FXCAT_EXT, FXCAT_FILTER, FXCAT_FREEZE, FXCAT_GATE, FXCAT_MOD2, FXCAT_REVERB, FXDRV2_BITCRUSH, FXDRV2_SAG, FXDRV2_TAPE,
-    FXEXT_AW_CYBERCITY, FXEXT_AW_GALACTIC, FXEXT_FB_LOOPER, FXEXT_LOFI_DELAY, FXEXT_LOFI_REVERB, FXEXT_RESONATOR,
+    FXCAT_EQ, FXCAT_EXT, FXCAT_FILTER, FXCAT_FREEZE, FXCAT_GATE, FXCAT_MOD2, FXCAT_PITCH, FXCAT_REVERB, FXDRV2_BITCRUSH, FXDRV2_SAG,
+    FXDRV2_TAPE, FXEXT_AW_CYBERCITY, FXEXT_AW_GALACTIC, FXEXT_FB_LOOPER, FXEXT_LOFI_DELAY, FXEXT_LOFI_REVERB, FXEXT_RESONATOR,
     FXFRZ_AUTO_SWELL, FXFRZ_GRABBER, FXMOD2_SLICER, FX_DELAY, TWIN_RATE_DEFAULT, TWIN_SAT_DEFAULT,
 };
 
@@ -130,6 +130,9 @@ const EXTRAS: &[(u8, &[u8], Extra)] = &[
     (FXCAT_EXT, &[FXEXT_FB_LOOPER], extra(0, "Polarity / Mode", Choice(3), 0)),
     (FXCAT_MOD2, &[3, 4], extra(0, "Shape", FromOne, 64)),
     (FXCAT_MOD2, &[FXMOD2_SLICER], extra(0, "Attack / Duty", FromOne, 64)),
+    (FXCAT_PITCH, &[6], extra(0, "Voice 2", Choice(9), 0)),
+    (FXCAT_PITCH, &[6], extra(1, "Balance", FromOne, 64)),
+    (FXCAT_PITCH, &[6], extra(2, "Spread", Full, 0)),
     (FXCAT_DELAY, &[], extra(EXTRA_LOW_CUT, "Wet Low Cut", Full, 0)),
     (FXCAT_DELAY, &[], extra(EXTRA_HIGH_CUT, "Wet High Cut", Full, 127)),
     (FXCAT_DELAY, &[], extra(EXTRA_DUCKING, "Ducking", Full, 0)),
@@ -206,7 +209,7 @@ mod tests {
         assert_eq!([0, 1, 64, 127].map(|c| Full.value(c)), [0, 1, 64, 127]);
         assert_eq!([0, 1, 64, 127].map(|c| FromOne.value(c)), [1, 1, 64, 127]);
         assert!((0..=127).all(|c| Switch.value(c) == Choice(2).value(c)));
-        for n in 2..=6 {
+        for n in 2..=9 {
             let seen: std::collections::BTreeSet<u8> = (0..=127).map(|c| Choice(n).value(c)).collect();
             assert_eq!(seen, (0..n).collect(), "{n} choices");
             assert_eq!((Choice(n).value(0), Choice(n).value(127)), (0, n - 1));
@@ -242,6 +245,7 @@ mod tests {
             (FXCAT_MOD2, 3, 0, 64.0, &f32::from),
             (FXCAT_MOD2, 4, 0, 64.0, &f32::from),
             (FXCAT_MOD2, FXMOD2_SLICER, 0, 0.5, &of_127),
+            (FXCAT_PITCH, 6, 1, 64.0, &f32::from),
             (FXCAT_REVERB, 2, 0, 8.5, &|v| from_one(v) * 18.7),
             (FXCAT_REVERB, 5, 0, 2.0, &|v| from_one(v) * 16.0),
             (FXCAT_REVERB, 6, 0, 6.0, &|v| from_one(v) * 16.0),
@@ -270,6 +274,7 @@ mod tests {
         assert_eq!(find(FXCAT_GATE, 2, 0).plays(0), 0, "an Expander's 0 is no limit, a value of its own");
         assert_eq!([0, 5, 6, 127].map(|v| find(FXCAT_EXT, FXEXT_RESONATOR, 0).plays(v)), [0, 5, 0, 0]);
         assert_eq!([0, 3, 4, 127].map(|v| find(FXCAT_DELAY, DELAY_TWIN, 3).plays(v)), [0, 3, 0, 0]);
+        assert_eq!([0, 8, 9, 127].map(|v| find(FXCAT_PITCH, 6, 0).plays(v)), [0, 8, 0, 0]);
         assert_eq!([0, 1, 2, 127].map(|v| find(FXCAT_EXT, FXEXT_AW_CYBERCITY, 0).plays(v)), [0, 1, 1, 1]);
     }
 

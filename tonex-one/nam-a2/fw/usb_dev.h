@@ -18,12 +18,20 @@ typedef void (*usb_midi_rx_cb_t)(uint8_t cin, uint8_t b0, uint8_t b1, uint8_t b2
 #define USB_LINK_UAC1 1u
 #define USB_LINK_UAC2 2u
 
+#ifdef TONEX_PEDAL_IK129
+#define USB_UAC2_IN_CHANNELS 3u
+#define USB_UAC2_SERIAL_DIGIT '3' /* new capture layout; don't reuse the host's stereo device */
+#else
+#define USB_UAC2_IN_CHANNELS 2u
+#define USB_UAC2_SERIAL_DIGIT '2'
+#endif
+
 /* The DSP's side of a UAC2 stream. Every hook runs in the USB interrupt, once per 125 us
- * microframe, so all of them must live in ITCM (EXT_ITCM). Samples are interleaved L/R, signed
- * 32-bit with the 24 valid bits at the top (the USB subslot format). */
+ * microframe, so all of them must live in ITCM (EXT_ITCM). Samples are interleaved signed
+ * 32-bit with the 24 valid bits at the top: L/R for playback, L/R[/DI] for capture. */
 typedef struct {
     uint32_t (*in_fill)(void);                          /* frames ready for the host */
-    void     (*in_take)(int32_t *lr, int frames);       /* pads with silence if fewer are ready */
+    void     (*in_take)(int32_t *samples, int frames);  /* pads with silence if fewer are ready */
     void     (*in_align)(uint32_t keep);                /* drop the oldest so at most keep remain */
     uint32_t (*out_fill)(void);                         /* host frames not yet played */
     void     (*out_put)(const int32_t *lr, int frames); /* from the host */

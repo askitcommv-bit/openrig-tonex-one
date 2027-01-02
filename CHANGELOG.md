@@ -2,6 +2,30 @@
 
 All notable changes to **OpenRig for ToneX One** (and its bundled ARM NAM A2-Lite firmware) are documented in this file.
 
+## [v1.6.5-rc.1] - 2027-01-02
+
+Test build with bundled firmware **v1.4.45** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta). Every addition is strictly opt-in or additive so existing presets and daily setups behave identically out of the box.
+
+### Added & Improved
+- **TONEX Pedal 3rd USB Capture Channel for Dry Guitar DI (`PR #198` by `@kevinlong206`, FW `v1.4.45`):**
+  - Upgrades full-size TONEX Pedal High-Speed USB (UAC2, `-U3`) to 3 capture channels: USB inputs 1-2 carry stereo wet audio while USB input 3 carries a dedicated pre-trim dry guitar DI (kept active even when USB 1-2 routing is set to `None`; silenced on tuner mute and flash hold).
+  - Adds hardware-agnostic `CaptureStream::select_right_channel` to `openrig-audio` (Windows WASAPI + macOS CoreAudio) so the built-in DI Looper automatically records dry guitar from input 3 on TONEX Pedal without switching stereo outputs (with 65 ms settle hardening and clean save/slot-switch teardown for 2-channel `SplitRight` capture).
+- **Harmonizer Optional 2nd Voice (`PR #168` by `@highway11`, FW `v1.4.45`):**
+  - Adds `Voice 2` (`Off`, `-6th` to `+6th`), `Balance` (center-equal crossfade between Voice 1 and Voice 2), and `Spread` (mono-to-full-stereo L/R placement) on the Intelligent Diatonic Harmonizer, sharing the single 12 kHz pitch tracker so both voices shift dry guitar independently. Existing 1-voice presets (`Voice 2 = Off`) stay bit-identical at zero extra CPU.
+- **LFO Auto-Filter Tempo Sync & Hardware 24-PPQN External MIDI Clock (`#193`, FW `v1.4.45`):**
+  - Adds BPM / Tap Tempo / Beat One synchronization (`Free`, `1/4`, `1/8d`, `1/8`, `1/8t`, `1/2`, `1/16`) to LFO Auto-Filter (retaining `Free` by default and falling back cleanly from the app on older firmware).
+  - Adds a hardware 24-PPQN external MIDI Clock follower (`0xF8` Clock, `0xFA` Start Beat One reset, `0xFB` Continue, `0xFC` Stop) across USB Device MIDI (CIN `0x0F`/`0x05`), USB Host MIDI, DIN MIDI, and BLE-MIDI with directional 0.3 BPM hysteresis and rate-limited editor updates so external loopers/clock masters (e.g. Boss RC-600, Helix) stay rock-solid without delay wobble.
+- **Optional Separate Global Left & Right Analog Output Levels (`#197`, FW `v1.4.45`):**
+  - Adds an opt-in **Separate L / R global levels** checkbox in the **Output** card (Linked / OFF by default with zero CPU overhead) giving independent global `Output Left` and `Output Right` trims (`Mute`, `-36.0` to `+6.0 dB`, unity `0.0 dB` at CC 96 with clickless 5 ms ramp and C1 soft-clip boost guard), auto-paused while Balanced Mono is active, persisted globally with zero flash migration, and assignable to MIDI CC, physical pedal knobs, and TONEX Pedal `EXT CONTROL` (`OUTL` / `OUTR`).
+- **TONEX Pedal `Preset / Stomp Mode` Footswitch Action & Atomic Bulk Ext FS Apply (`#200`, FW `v1.4.45`):**
+  - Adds `Preset / Stomp Mode` (`PEDAL_FS_TOGGLE_STOMP_MODE = 16`) for TONEX Pedal `EXT CONTROL` external footswitches and Stomp Mode `FS A/B/C`, toggling cleanly between Preset Mode and Stomp Mode (skipping Looper Mode, or exiting Looper straight to Preset Mode).
+  - Adds an **Apply Ext FS to all presets** button backed by an atomic 12-byte `0x6B 0x0D 0x02` firmware command that updates only `EXT CONTROL` switches across occupied presets while preserving every preset's custom `FS A/B/C` stomp assignments.
+- **TONEX Pedal OLED Real Effect Parameter Names (`#192`, FW `v1.4.45`):**
+  - Replaces generic `DRVP1` / `DLYP2` labels on the full-size TONEX Pedal 8-character display with real 4-character parameter names (`DRIV  42`, `FDBK  54`, `MIX  100`, `TIME  48`, etc.) auto-generated from the `openrig-fx` catalog in `COLD_RODATA` (0 B OCRAM).
+- **+24 KB RAM-Boot Cold Staging Unlock & TONEX ONE+ Opt-In Source-Only RAM-Only BLE-MIDI Central (`PR #179` by `@AgenticElemental`, FW `v1.4.45`):**
+  - Moves `COLD_STAGING_ADDR` down 24 KB (`0x20248000` -> `0x20242000`, reclaiming boot-only `.usbdma` prior to codec/USB init), expanding RAM-boot Cold capacity from `213,024 B` to `237,600 B` across all 3 boards with zero flash-layout change.
+  - Integrates opt-in source-only, RAM-only CYBT BLE-MIDI Central support (`--cybt-central` / `cybt-ble-central`, zero delta when off, 256-entry SDRAM scoped LED feedback, `0x6B 0x11` diagnostics) for direct wireless foot controllers on TONEX ONE+.
+
 ## [v1.6.4] - 2027-01-02
 
 Production release with bundled firmware **v1.4.44** for **ToneX One**, **TONEX Pedal** (full-size 3-footswitch), and **TONEX ONE+** (beta). Consolidates `v1.6.4-rc.1` through `v1.6.4-rc.9`.

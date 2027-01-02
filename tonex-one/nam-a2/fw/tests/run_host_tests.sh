@@ -41,3 +41,11 @@ gcc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-attributes -fsanitiz
     -fno-sanitize-recover=undefined -ffunction-sections -Wl,--gc-sections \
     -DDSP_BLOCK_SIZE=12 -o "$out/test_spillover_12" "$dir/test_spillover.c" -lm
 "$out/test_spillover_12"
+gcc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-attributes -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -ffunction-sections -Wl,--gc-sections \
+    -DDSP_BLOCK_SIZE=12 -o "$out/test_harmonizer_voices_12" "$dir/test_harmonizer_voices.c" -lm
+"$out/test_harmonizer_voices_12"
+gcc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-attributes -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -ffunction-sections -Wl,--gc-sections \
+    -DDSP_BLOCK_SIZE=12 -o "$out/test_tempo_12" "$dir/test_tempo.c" -lm
+"$out/test_tempo_12"

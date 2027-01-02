@@ -5,8 +5,9 @@
  * via MIDI PC/CC or the PRESET encoder.
  *
  * Each switch has (act, arg):
- *   act = PEDAL_FS_* (0..12)
- *   arg = block index (0..FX_NUM_BLOCKS-1) when act == PEDAL_FS_TOGGLE_BLOCK, else 0.
+ *   act = PEDAL_FS_* (0..PEDAL_FS_ACT_MAX)
+ *   arg = block index (0..FX_NUM_BLOCKS-1) when act == PEDAL_FS_TOGGLE_BLOCK,
+ *         scene index (0..3) when act == PEDAL_FS_SCENE, else 0.
  *
  * Unset / older presets (pedal_fs_magic != PEDAL_FS_MAGIC) default to:
  *   FS A = Toggle Drive (FX_DRIVE)
@@ -42,9 +43,10 @@ enum {
     PEDAL_FS_NEXT_PRESET  = 11u,
     PEDAL_FS_SAVE         = 12u,
     PEDAL_FS_SCENE        = 13u, /* arg = 0..3 (Scene 1..4) */
-    PEDAL_FS_NEXT_SCENE   = 14u,
-    PEDAL_FS_PREV_SCENE   = 15u,
-    PEDAL_FS_ACT_MAX      = 15u
+    PEDAL_FS_NEXT_SCENE        = 14u,
+    PEDAL_FS_PREV_SCENE        = 15u,
+    PEDAL_FS_TOGGLE_STOMP_MODE = 16u,
+    PEDAL_FS_ACT_MAX           = 16u
 };
 
 typedef struct {
@@ -183,6 +185,11 @@ static inline uint8_t pedal_fs_ik129_next_mode(uint8_t cur_mode) {
     if (cur_mode == 0u) return 1u;
     if (cur_mode == 1u) return 3u;
     return 0u;
+}
+
+/* Toggle Preset (0) <-> Stomp (1), exiting Looper (3 -> 0) cleanly. */
+static inline uint8_t pedal_fs_ik129_toggle_stomp(uint8_t cur_mode) {
+    return (cur_mode == 0u) ? 1u : 0u;
 }
 
 #endif /* TONEX_PEDAL_FS_H */

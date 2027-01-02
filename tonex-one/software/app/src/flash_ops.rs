@@ -25,6 +25,7 @@ fn bundled_images(image: &'static FirmwareImage) -> BundledImages<'static> {
         fw_bin: image.fw_bin,
         cold_bin: image.cold_bin,
         namb_bin: image.namb_bin,
+        cybt_hcd: image.cybt_hcd,
         fw_version: image.version,
         fw_ver: image.ver,
     }
@@ -255,8 +256,10 @@ mod tests {
         let (fw, namb, cold) = (image.fw_bin, image.namb_bin, image.cold_bin);
         let fcb = [0u8; 512];
         let img = build_openrig_qspi_image(&fcb, &bundled_images(image)).expect("bundled firmware fits");
-        assert_eq!(img.len(), 0x6_8000);
+        let expected_len = if image.cybt_hcd.is_some() { 0x8_0000 } else { 0x6_8000 };
+        assert_eq!(img.len(), expected_len);
         let u32_at = |o: usize| u32::from_le_bytes(img[o..o + 4].try_into().unwrap());
+        assert_eq!(u32_at(0x1024) as usize, expected_len);
         assert_eq!(u32_at(0x2080), 0x4742_524F); // "ORBG"
         assert_eq!(u32_at(0x2084), 0x6000_3000); // firmware in flash
         assert_eq!(u32_at(0x2088), 0x2022_0040); // firmware in RAM
@@ -265,6 +268,11 @@ mod tests {
         assert_eq!(&img[FW_SLOT_OFFSET..FW_SLOT_OFFSET + fw.len()], fw);
         assert_eq!(&img[NAMB_OFFSET..NAMB_OFFSET + namb.len()], namb);
         assert_eq!(&img[COLD_OFFSET..COLD_OFFSET + cold.len()], cold);
+        if let Some(hcd) = image.cybt_hcd {
+            assert_eq!(u32_at(pod_midi::tonex_flash::CYBT_HCD_OFFSET), pod_midi::tonex_flash::CYBT_HCD_MAGIC);
+            assert_eq!(u32_at(pod_midi::tonex_flash::CYBT_HCD_OFFSET + 4) as usize, hcd.len());
+            assert_eq!(&img[pod_midi::tonex_flash::CYBT_HCD_OFFSET + 16..pod_midi::tonex_flash::CYBT_HCD_OFFSET + 16 + hcd.len()], hcd);
+        }
         assert!(fw.len() <= FW_MAX_LEN && FW_MAX_LEN <= FW_SLOT_SIZE);
         assert!(cold.len() <= COLD_MAX_LEN);
         assert!(FW_SLOT_OFFSET + fw.len() <= NAMB_OFFSET);

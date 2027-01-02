@@ -16,6 +16,7 @@
 #define OUT_ROUTE_H
 
 #include <stdint.h>
+#include "dsp_math.h"
 
 /* Always inlined: an out-of-line copy would land in the full on-chip code space; inlined, each
  * use sits in its (mostly SDRAM / COLD_TEXT) caller. */
@@ -145,6 +146,75 @@ OR_FN void out_bal_mono_apply(float *l, float *r, int n, uint8_t enable, float *
         r[i] = ri + b * (-m - ri);
     }
     *bal_g = b;
+}
+
+/* Separate global L/R analog output levels (v1.4.45, GitHub #197):
+ *   cc == 0        -> 0.0f (Mute)
+ *   cc == 1..95    -> -36.0..0.0 dB smooth dB taper
+ *   cc == 96       -> exact 1.0f (0.0 dB unity)
+ *   cc == 97..127  -> 0.0..+6.0 dB boost
+ * Kept static inline (not always_inline) so callers can place it in EXT_ITCM / COLD_TEXT with
+ * zero OCRAM cost while still allowing direct host test inclusion. */
+#define PARAM_OUT_LR_UNITY_CC 96u
+
+static inline float out_lr_cc_to_gain(uint8_t cc) {
+    cc &= 0x7Fu;
+    if (cc == 0u) return 0.0f;
+    if (cc == PARAM_OUT_LR_UNITY_CC) return 1.0f;
+    float db = (cc < PARAM_OUT_LR_UNITY_CC)
+             ? (-36.0f * (1.0f - (float)cc * (1.0f / 96.0f)))
+             : (6.0f * ((float)(cc - PARAM_OUT_LR_UNITY_CC) * (1.0f / 31.0f)));
+    return db_to_lin_approx(db);
+}
+
+/* C1-continuous soft safety clip above 0.90 (-0.9 dBFS) so +6 dB L/R boost never hard-clips DAC. */
+static inline float out_lr_soft_clip(float x) {
+    float ax = f_abs(x);
+    if (ax <= 0.90f) return x;
+    float over = (ax - 0.90f) * 10.0f;
+    float y = 0.90f + 0.10f * (over / (1.0f + over));
+    return (x < 0.0f) ? -y : y;
+}
+
+/* Independent L/R output trim stage with clickless ~5.0 ms linear slew (240 samples @ 48 kHz).
+ * Caller initializes *gl_state = 1.0f, *gr_state = 1.0f.
+ * Fast-paths to zero CPU and bit-identical output when inactive or at unity. */
+static inline void out_lr_trim_apply(float *l, float *r, int n, uint8_t active,
+                                     uint8_t cc_l, uint8_t cc_r,
+                                     float *gl_state, float *gr_state) {
+    const uint8_t cl = active ? (uint8_t)(cc_l & 0x7Fu) : PARAM_OUT_LR_UNITY_CC;
+    const uint8_t cr = active ? (uint8_t)(cc_r & 0x7Fu) : PARAM_OUT_LR_UNITY_CC;
+    float gl = *gl_state;
+    float gr = *gr_state;
+    if (gl == 1.0f && gr == 1.0f && cl == PARAM_OUT_LR_UNITY_CC && cr == PARAM_OUT_LR_UNITY_CC) return;
+
+    const float tl = (cl == PARAM_OUT_LR_UNITY_CC) ? 1.0f : out_lr_cc_to_gain(cl);
+    const float tr = (cr == PARAM_OUT_LR_UNITY_CC) ? 1.0f : out_lr_cc_to_gain(cr);
+    const float step = 1.0f / 240.0f; /* 5.0 ms per 1.0 gain step @ 48 kHz */
+    for (int i = 0; i < n; i++) {
+        if (gl < tl) {
+            gl += step;
+            if (gl >= tl - 1e-5f) gl = tl;
+        } else if (gl > tl) {
+            gl -= step;
+            if (gl <= tl + 1e-5f) gl = tl;
+        }
+        if (gr < tr) {
+            gr += step;
+            if (gr >= tr - 1e-5f) gr = tr;
+        } else if (gr > tr) {
+            gr -= step;
+            if (gr <= tr + 1e-5f) gr = tr;
+        }
+        float xl = l[i] * gl;
+        float xr = r[i] * gr;
+        if (gl > 1.0f) xl = out_lr_soft_clip(xl);
+        if (gr > 1.0f) xr = out_lr_soft_clip(xr);
+        l[i] = xl;
+        r[i] = xr;
+    }
+    *gl_state = gl;
+    *gr_state = gr;
 }
 
 #endif

@@ -27,16 +27,26 @@ pub const SDP_PID: u16 = 0x0135;
 
 pub const FW_BASE_ADDR: u32 = 0x2022_0000;
 pub const NAMB_ADDR: u32 = 0x2027_D000;
+/// Shared RAM-boot cold staging start across all 3 boards (fw/cold.h COLD_STAGING_ADDR, v1.4.45+):
+/// reclaims NOLOAD `.usbdma` (0x2024_2000..0x2024_7FFF, untouched until codec_init/usb_role_init)
+/// plus OCRAM2 preset pools (0x2024_8000..0x2027_BFFF), giving +24 KB staging headroom.
+pub const COLD_STAGING_ADDR: u32 = 0x2024_2000;
 /// Where a RAM boot parks the cold blob, and the word after it that tells the firmware it's there.
 const COLD_PRELOAD_FLAG_ADDR: u32 = 0x2027_C020;
+/// Maximum cold blob size for a RAM boot (`0x2027_C020 - 0x2024_2000` = 237,600 B = 0x3A020).
+pub const COLD_STAGING_MAX: usize = (COLD_PRELOAD_FLAG_ADDR - COLD_STAGING_ADDR) as usize;
 /// The cold blob's 256 KB flash slot (fw/cold.h COLD_FLASH_MAX): the firmware never copies more.
 const COLD_FLASH_MAX: usize = 0x4_0000;
+/// Boot-only OCRAM2 staging window for RAM-only CYW20706A2 dual-role BLE firmware (.hcd).
+const CYBT_HCD_STAGING_ADDR: u32 = 0x2020_8000;
+const CYBT_HCD_STAGING_MAX: usize = 0x1_8000;
+const CYBT_HCD_MAGIC: u32 = 0x4843_4442; // "BDCH"
 /// OCRAM image must stay inside this window (fw link_fw.ld; v1.3.53+ uses its whole 136 KB flash
 /// slot). Past it is the USB DMA region.
 const OCRAM_IMAGE_MAX: usize = 0x2_2000;
-/// The version of both pedals' firmware.
-pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 4, 44);
-pub const BUNDLED_FW_VERSION: &str = "v1.4.44";
+/// The version of all pedals' firmware.
+pub const BUNDLED_FW_VER: (u8, u8, u8) = (1, 4, 45);
+pub const BUNDLED_FW_VERSION: &str = "v1.4.45";
 
 /// Compiled ToneX One Open Firmware binary (`nam-a2/fw/build/tonex_nam_a2.bin`) bundled in RAM.
 pub const BUNDLED_FW_BIN: &[u8] = include_bytes!("../../../assets/firmware/tonex_nam_a2.bin");
@@ -65,6 +75,10 @@ pub struct FirmwareImage {
     pub cold_bin: &'static [u8],
     /// Default NAM A2-Lite weights.
     pub namb_bin: &'static [u8],
+    /// Optional RAM-only CYW20706A2 dual-role BLE firmware (`.hcd`), staged to `0x2020_8000` on
+    /// RAM boot and written to QSPI `0x6_8000` on Step 3 install (never flashed to CYBT SFLASH).
+    /// `None` in default builds; populated when compiled with `--features cybt-ble-central`.
+    pub cybt_hcd: Option<&'static [u8]>,
     /// Where a RAM boot parks `cold_bin` (fw/cold.h COLD_STAGING_ADDR of the build it came from).
     pub cold_staging: u32,
 }
@@ -87,7 +101,8 @@ pub const TONEX_ONE_FW: FirmwareImage = FirmwareImage {
     fw_bin: BUNDLED_FW_BIN,
     cold_bin: BUNDLED_COLD_BIN,
     namb_bin: BUNDLED_NAMB_BIN,
-    cold_staging: 0x2024_8000,
+    cybt_hcd: None,
+    cold_staging: COLD_STAGING_ADDR,
 };
 
 /// The full-size TONEX Pedal's firmware (`nam-a2/fw/build_ik129/ik129.bin`), the image Step 3
@@ -103,12 +118,16 @@ pub const TONEX_PEDAL_FW: FirmwareImage = FirmwareImage {
     fw_bin: include_bytes!("../../../assets/firmware/tonex_pedal.bin"),
     cold_bin: include_bytes!("../../../assets/firmware/tonex_pedal.cold.bin"),
     namb_bin: BUNDLED_NAMB_BIN,
-    // Shared cold staging start for v1.4.0+: room for the expanded cold slot.
-    cold_staging: 0x2024_8000,
+    cybt_hcd: None,
+    // Shared cold staging start for v1.4.45+ (+24 KB headroom reclaiming NOLOAD .usbdma).
+    cold_staging: COLD_STAGING_ADDR,
 };
 
-/// The ToneX One+ firmware (`nam-a2/fw/build_tonex_one_plus/tonex_one_plus.bin`), running with
-/// IK's untouched stock CYBT-343026-01 Bluetooth module firmware (never written to CYBT SFLASH).
+/// The ToneX One+ firmware. Default builds bundle stock-BLE firmware (`cybt_hcd: None`, IK's
+/// untouched stock CYBT-343026-01 Bluetooth module firmware). Local opt-in builds with
+/// `--features cybt-ble-central` bundle the `--cybt-central` firmware plus the locally compiled
+/// RAM-only dual-role CYW20706A2 `.hcd` image (never written to CYBT SFLASH).
+#[cfg(not(feature = "cybt-ble-central"))]
 pub const TONEX_ONE_PLUS_FW: FirmwareImage = FirmwareImage {
     pedal: "ToneX One+",
     ver: BUNDLED_FW_VER,
@@ -117,7 +136,51 @@ pub const TONEX_ONE_PLUS_FW: FirmwareImage = FirmwareImage {
     fw_bin: include_bytes!("../../../assets/firmware/tonex_one_plus.bin"),
     cold_bin: include_bytes!("../../../assets/firmware/tonex_one_plus.cold.bin"),
     namb_bin: BUNDLED_NAMB_BIN,
-    cold_staging: 0x2024_8000,
+    cybt_hcd: None,
+    cold_staging: COLD_STAGING_ADDR,
+};
+
+/// Local opt-in ToneX One+ firmware with RAM-only dual-role CYW20706A2 BLE-MIDI Central support
+/// (`--features cybt-ble-central`; see `nam-a2/fw/cybt/README.md`).
+#[cfg(feature = "cybt-ble-central")]
+pub const TONEX_ONE_PLUS_FW: FirmwareImage = FirmwareImage {
+    pedal: "ToneX One+",
+    ver: BUNDLED_FW_VER,
+    board_build: 0,
+    version: BUNDLED_FW_VERSION,
+    fw_bin: include_bytes!("../../../assets/firmware/tonex_one_plus_cybt.bin"),
+    cold_bin: include_bytes!("../../../assets/firmware/tonex_one_plus_cybt.cold.bin"),
+    namb_bin: BUNDLED_NAMB_BIN,
+    cybt_hcd: Some(include_bytes!("../../../assets/firmware/openrig_cybt.hcd")),
+    cold_staging: COLD_STAGING_ADDR,
+};
+
+#[cfg(feature = "cybt-ble-central")]
+const _: () = {
+    const HAY: &[u8] = TONEX_ONE_PLUS_FW.cold_bin;
+    const NEEDLE: &[u8] = b"OR_CYBT_CENTRAL";
+    let mut i = 0;
+    let mut found = false;
+    while i + NEEDLE.len() <= HAY.len() {
+        let mut j = 0;
+        let mut eq = true;
+        while j < NEEDLE.len() {
+            if HAY[i + j] != NEEDLE[j] {
+                eq = false;
+                break;
+            }
+            j += 1;
+        }
+        if eq {
+            found = true;
+            break;
+        }
+        i += 1;
+    }
+    assert!(
+        found,
+        "tonex_one_plus_cybt.cold.bin was not built with --cybt-central (missing OR_CYBT_CENTRAL marker)"
+    );
 };
 
 /// How long a RAM boot waits for the user to answer the OS's USB permission prompt (Android: the
@@ -191,7 +254,7 @@ fn open_loader(timeout: Duration, on_progress: &dyn Fn(f32, &str)) -> Result<Sdp
                 if !asked {
                     asked = true;
                     deadline = deadline.max(Instant::now() + PERMISSION_WAIT);
-                    on_progress(0.05, "Allow OpenRig to use the pedal's loader in the USB prompt…");
+                    on_progress(0.05, "Allow OpenRig to use the pedal's loader in the USB prompt...");
                 }
                 if Instant::now() >= deadline {
                     bail!(
@@ -216,6 +279,61 @@ fn open_loader(timeout: Duration, on_progress: &dyn Fn(f32, &str)) -> Result<Sdp
     }
 }
 
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn audit_cybt_hcd_ram_only(data: &[u8]) -> Result<()> {
+    let mut off = 0usize;
+    let mut launches = 0usize;
+    while off < data.len() {
+        if off + 3 > data.len() {
+            bail!("Refusing RAM boot: truncated CYBT HCD record header");
+        }
+        let op = u16::from_le_bytes([data[off], data[off + 1]]);
+        let plen = data[off + 2] as usize;
+        if off + 3 + plen > data.len() {
+            bail!("Refusing RAM boot: truncated CYBT HCD record payload");
+        }
+        let payload = &data[off + 3..off + 3 + plen];
+        off += 3 + plen;
+        match op {
+            0xFC4C => {
+                if plen < 4 {
+                    bail!("Refusing RAM boot: short CYBT WRITE_RAM record");
+                }
+                let addr = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let dlen = (plen - 4) as u32;
+                if addr >= 0x0100_0000 || dlen > 0x0100_0000 - addr {
+                    bail!("Refusing RAM boot: forbidden non-RAM CYBT WRITE_RAM range 0x{addr:08X}+{dlen}");
+                }
+            }
+            0xFC4E => {
+                if plen != 4 || off != data.len() {
+                    bail!("Refusing RAM boot: CYBT LAUNCH_RAM must be a 4-byte final record");
+                }
+                let addr = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if addr >= 0x0100_0000 && addr != 0xFFFF_FFFF {
+                    bail!("Refusing RAM boot: forbidden non-RAM CYBT LAUNCH_RAM address 0x{addr:08X}");
+                }
+                launches += 1;
+            }
+            _ => bail!("Refusing RAM boot: forbidden CYBT HCD opcode 0x{op:04X}"),
+        }
+    }
+    if launches != 1 {
+        bail!("Refusing RAM boot: expected 1 CYBT LAUNCH_RAM record, got {launches}");
+    }
+    Ok(())
+}
+
 /// Opens SDP (waiting up to `timeout`), parks `fw`'s cold code, uploads its `a2lite.namb` and
 /// IVT-wrapped image to OCRAM, and jumps to `FW_BASE_ADDR`. Returns the HAB status word
 /// (`0x56787856` on open chips).
@@ -224,11 +342,11 @@ pub fn boot_ram_firmware_with_timeout(
     timeout: Duration,
     on_progress: &dyn Fn(f32, &str),
 ) -> Result<u32> {
-    let FirmwareImage { fw_bin, cold_bin, namb_bin, version, cold_staging, .. } = *fw;
+    let FirmwareImage { fw_bin, cold_bin, namb_bin, cybt_hcd, version, cold_staging, .. } = *fw;
     let staging_max = fw.cold_staging_max();
     let mut dev = open_loader(timeout, on_progress)?;
 
-    on_progress(0.08, "Connected to NXP SDP loader — reading HAB status…");
+    on_progress(0.08, "Connected to NXP SDP loader - reading HAB status...");
     let hab = dev.read_status()?;
 
     let img = build_ivt(fw_bin);
@@ -237,6 +355,20 @@ pub fn boot_ram_firmware_with_timeout(
             "Refusing RAM boot: firmware image is {} bytes and the OCRAM slot is {OCRAM_IMAGE_MAX}.",
             img.len()
         );
+    }
+    if let Some(hcd) = cybt_hcd {
+        audit_cybt_hcd_ram_only(hcd)?;
+        if 16 + hcd.len() > CYBT_HCD_STAGING_MAX {
+            bail!("CYBT HCD ({} B) exceeds OCRAM staging ({CYBT_HCD_STAGING_MAX} B).", 16 + hcd.len());
+        }
+        on_progress(0.09, "Parking RAM-only Bluetooth firmware in OCRAM staging...");
+        let mut staged = Vec::with_capacity(16 + hcd.len());
+        staged.extend_from_slice(&CYBT_HCD_MAGIC.to_le_bytes());
+        staged.extend_from_slice(&(hcd.len() as u32).to_le_bytes());
+        staged.extend_from_slice(&crc32_ieee(hcd).to_le_bytes());
+        staged.extend_from_slice(&0u32.to_le_bytes());
+        staged.extend_from_slice(hcd);
+        dev.write_file(CYBT_HCD_STAGING_ADDR, &staged, |_| {})?;
     }
     if !cold_bin.is_empty() {
         // The image's RAM-boot staging area up to the preload flag at 0x2027_C020 (the
@@ -248,33 +380,33 @@ pub fn boot_ram_firmware_with_timeout(
             bail!("Refusing RAM boot: the cold-code bytes are still inside the OCRAM image.");
         }
         // Park in OCRAM staging. The firmware copies it into SDRAM after SEMC init.
-        on_progress(0.10, "Parking SDRAM cold code in RAM staging…");
+        on_progress(0.10, "Parking SDRAM cold code in RAM staging...");
         dev.write_file(cold_staging, cold_bin, |_| {})?;
     }
     let total_bytes = (namb_bin.len() + img.len()).max(1) as f32;
 
-    on_progress(0.12, &format!("Uploading default NAM weights ({} B) to RAM…", namb_bin.len()));
+    on_progress(0.12, &format!("Uploading default NAM weights ({} B) to RAM...", namb_bin.len()));
     dev.write_file(NAMB_ADDR, namb_bin, |sent| {
         let frac = 0.12 + 0.10 * (sent as f32 / namb_bin.len().max(1) as f32);
-        on_progress(frac, "Uploading default NAM weights to RAM…");
+        on_progress(frac, "Uploading default NAM weights to RAM...");
     })?;
 
     on_progress(
         0.22,
-        &format!("Uploading Open Firmware {version} ({} KB) to RAM…", img.len() / 1024),
+        &format!("Uploading Open Firmware {version} ({} KB) to RAM...", img.len() / 1024),
     );
     dev.write_file(FW_BASE_ADDR, &img, |sent| {
         let frac = 0.22 + 0.72 * ((namb_bin.len() + sent) as f32 / total_bytes);
         on_progress(
             frac.min(0.95),
-            &format!("Uploading Open Firmware {version} to RAM ({}/{} KB)…", sent / 1024, img.len() / 1024),
+            &format!("Uploading Open Firmware {version} to RAM ({}/{} KB)...", sent / 1024, img.len() / 1024),
         );
     })?;
 
     if !cold_bin.is_empty() {
         dev.write_file(COLD_PRELOAD_FLAG_ADDR, &0x444C_4F43u32.to_le_bytes(), |_| {})?;
     }
-    on_progress(0.97, "Jumping to Open Firmware in RAM (zero flash writes)…");
+    on_progress(0.97, "Jumping to Open Firmware in RAM (zero flash writes)...");
     dev.jump_and_run(FW_BASE_ADDR)?;
     drop(dev);
     std::thread::sleep(Duration::from_millis(600));
@@ -303,15 +435,63 @@ mod bundled_version_tests {
     /// and each enumerates under its own pedal's USB name.
     #[test]
     fn every_image_fits_the_ram_boot() {
+        assert_eq!(COLD_STAGING_ADDR, 0x2024_2000);
+        assert_eq!(COLD_STAGING_MAX, 237_600);
         let has = |hay: &[u8], s: &str| hay.windows(s.len()).any(|w| w == s.as_bytes());
         for fw in [TONEX_ONE_FW, TONEX_PEDAL_FW, TONEX_ONE_PLUS_FW] {
+            assert_eq!(fw.cold_staging, COLD_STAGING_ADDR, "{}", fw.pedal);
+            assert_eq!(fw.cold_staging_max(), COLD_STAGING_MAX, "{}", fw.pedal);
             assert!(build_ivt(fw.fw_bin).len() <= OCRAM_IMAGE_MAX, "{}", fw.pedal);
             assert!(!fw.cold_bin.is_empty() && fw.cold_bin.len() <= fw.cold_staging_max(), "{} cold blob reaches the preload flag", fw.pedal);
             assert!(!fw.fw_bin.windows(fw.cold_bin.len()).any(|w| w == fw.cold_bin), "{}", fw.pedal);
             assert!(has(fw.fw_bin, fw.pedal), "{} image doesn't name its pedal", fw.pedal);
+            if let Some(hcd) = fw.cybt_hcd {
+                audit_cybt_hcd_ram_only(hcd).expect("CYBT HCD must be strictly RAM-only");
+                assert!(16 + hcd.len() <= CYBT_HCD_STAGING_MAX);
+                assert!(has(fw.cold_bin, "OR_CYBT_CENTRAL"), "CYBT HCD requires --cybt-central cold blob");
+            }
         }
         assert!(!has(TONEX_PEDAL_FW.fw_bin, "ToneX One") && !has(TONEX_ONE_FW.fw_bin, "ToneX Pedal"));
         assert!(!has(TONEX_ONE_FW.fw_bin, "ToneX One+") && !has(TONEX_PEDAL_FW.fw_bin, "ToneX One+"));
+    }
+
+    #[test]
+    fn cybt_hcd_auditor_allows_only_volatile_ram_records() {
+        let mut valid = Vec::new();
+        // 0xFC4C WRITE_RAM at 0x0020_0000 with 2 payload bytes
+        valid.extend_from_slice(&0xFC4Cu16.to_le_bytes());
+        valid.push(6);
+        valid.extend_from_slice(&0x0020_0000u32.to_le_bytes());
+        valid.extend_from_slice(&[0xAA, 0x55]);
+        // 0xFC4E LAUNCH_RAM final record
+        valid.extend_from_slice(&0xFC4Eu16.to_le_bytes());
+        valid.push(4);
+        valid.extend_from_slice(&0x0024_04F0u32.to_le_bytes());
+        audit_cybt_hcd_ram_only(&valid).expect("valid RAM-only HCD");
+
+        // Reject flash-range write (>= 0x0100_0000)
+        let mut flash_write = valid.clone();
+        flash_write[3..7].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        assert!(audit_cybt_hcd_ram_only(&flash_write).is_err());
+
+        // Reject forbidden opcode (e.g. 0xFCCE erase)
+        let mut bad_op = valid.clone();
+        bad_op[0..2].copy_from_slice(&0xFCCEu16.to_le_bytes());
+        assert!(audit_cybt_hcd_ram_only(&bad_op).is_err());
+
+        // Accept ROM default-entry sentinel 0xFFFF_FFFF emitted by Infineon cgs
+        let mut rom_sentinel = valid.clone();
+        let launch_off = rom_sentinel.len() - 4;
+        rom_sentinel[launch_off..].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        audit_cybt_hcd_ram_only(&rom_sentinel).expect("0xFFFF_FFFF ROM sentinel LAUNCH_RAM");
+
+        // Reject non-RAM LAUNCH_RAM address (>= 0x0100_0000, excluding 0xFFFF_FFFF)
+        let mut bad_launch = valid.clone();
+        bad_launch[launch_off..].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        assert!(audit_cybt_hcd_ram_only(&bad_launch).is_err());
+
+        // Reject missing LAUNCH_RAM
+        assert!(audit_cybt_hcd_ram_only(&valid[..9]).is_err());
     }
 }
 

@@ -65,6 +65,10 @@ impl PedalSession {
         self.names_supported()
     }
 
+    pub fn has_feature(&self, feature: u16) -> bool {
+        self.hello.as_ref().is_some_and(|h| h.proto_major == PROTO_MAJOR && h.has(feature))
+    }
+
     /// The pedal stores display names (PRESET_SET_NAME): firmware v1.3.46 or later speaking
     /// protocol v1 with the preset-names feature. Older firmware doesn't answer HELLO at all.
     pub fn names_supported(&self) -> bool {

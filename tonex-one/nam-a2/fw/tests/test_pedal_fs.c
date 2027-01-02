@@ -88,10 +88,37 @@ static void test_ik129_mode_cycle(void) {
     CHECK(pedal_fs_ik129_next_mode(4u) == 0u);
 }
 
+static void test_toggle_stomp_mode(void) {
+    /* Sanitization: PEDAL_FS_TOGGLE_STOMP_MODE (16) is valid and clamps arg to 0 */
+    pedal_fs_cfg_t raw, clean;
+    raw.act[0] = PEDAL_FS_TOGGLE_STOMP_MODE;         raw.arg[0] = 42u;
+    raw.act[1] = 0x80u | PEDAL_FS_TOGGLE_STOMP_MODE; raw.arg[1] = 0x7Fu;
+    raw.act[2] = PEDAL_FS_TOGGLE_STOMP_MODE + 1u;    raw.arg[2] = 5u; /* OOB -> NONE */
+    pedal_fs_sanitize(&clean, &raw);
+    CHECK(clean.act[0] == PEDAL_FS_TOGGLE_STOMP_MODE && clean.arg[0] == 0u);
+    CHECK(clean.act[1] == PEDAL_FS_TOGGLE_STOMP_MODE && clean.arg[1] == 0u);
+    CHECK(clean.act[2] == PEDAL_FS_NONE && clean.arg[2] == 0u);
+
+    /* Ext FS also accepts PEDAL_FS_TOGGLE_STOMP_MODE and clamps arg to 0 */
+    ext_fs_cfg_t eraw = { { PEDAL_FS_TOGGLE_STOMP_MODE, PEDAL_FS_NONE }, { 9u, 3u } };
+    ext_fs_cfg_t eclean;
+    ext_fs_sanitize(&eclean, &eraw);
+    CHECK(eclean.act[0] == PEDAL_FS_TOGGLE_STOMP_MODE && eclean.arg[0] == 0u);
+    CHECK(eclean.act[1] == PEDAL_FS_NONE && eclean.arg[1] == 0u);
+
+    /* Mode toggle helper: Preset (0) <-> Stomp (1), Looper (3) -> Preset (0) */
+    CHECK(pedal_fs_ik129_toggle_stomp(0u) == 1u);
+    CHECK(pedal_fs_ik129_toggle_stomp(1u) == 0u);
+    CHECK(pedal_fs_ik129_toggle_stomp(3u) == 0u);
+    CHECK(pedal_fs_ik129_toggle_stomp(2u) == 0u);
+    CHECK(pedal_fs_ik129_toggle_stomp(4u) == 0u);
+}
+
 int main(void) {
     test_defaults_and_sanitize();
     test_wire_roundtrip();
     test_ik129_mode_cycle();
+    test_toggle_stomp_mode();
     if (g_failed) return 1;
     printf("test_pedal_fs: ALL PASSED\n");
     return 0;

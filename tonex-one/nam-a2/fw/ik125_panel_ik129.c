@@ -6,6 +6,7 @@
 #include "dsp.h"
 #include "freeze.h"
 #include "fs_opts.h"
+#include "ik125_param_names.h"
 #include "ik125_tuner_text.h"
 #include "knob_pickup.h"
 #include "looper.h"
@@ -377,10 +378,6 @@ COLD_RODATA static const char k_cat_short[16][5] = {
 COLD_RODATA static const char k_ext_short[8][5] = {
     "DYNE", "GALC", "CYBR", "LFDL", "LFRV", "RESO", "FBLP", "DBLR"
 };
-COLD_RODATA static const char k_cat_pfx[16][4] = {
-    "FXP", "GAT", "CMP", "DRV", "EQP", "FLT", "M1P", "M2P",
-    "PTC", "DLY", "REV", "ACU", "FRZ", "DR2", "FBK", "EXT"
-};
 
 COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk) {
     if (blk == FX_NAM1) return "AMP1";
@@ -433,49 +430,31 @@ static void fmt_knob_0_10(const char *lbl4, float pos, uint16_t ticks) {
     set_overlay(buf, ticks);
 }
 
-COLD_TEXT static void ik125_block_param_prefix3(const dsp_state_t *st, uint8_t blk, char out3[4]) {
-    const char *p = "FXP";
-    if (blk == FX_NAM1) p = "A1P";
-    else if (blk == FX_NAM2) p = "A2P";
-    else if (blk == FX_CAB1) p = "C1P";
-    else if (blk == FX_CAB2) p = "C2P";
-    else {
-        uint8_t model = st->fx[blk].model;
-        uint8_t cat = fx_effective_cat(blk, model);
-        uint8_t sub = fx_sub_model(model);
-        if (cat == FXCAT_FILTER && sub == FXFLT_RINGMOD) p = "RNG";
-        else if (cat == FXCAT_EXT && sub < 8u) p = k_ext_short[sub];
-        else if (cat < 16u) p = k_cat_pfx[cat];
-    }
-    out3[0] = p[0];
-    out3[1] = p[1];
-    out3[2] = p[2];
-    out3[3] = '\0';
+COLD_TEXT static void ik125_param_label4(const dsp_state_t *st, uint8_t blk, uint8_t pidx, char out4[5]) {
+    uint8_t model = (st && blk < FX_NUM_BLOCKS) ? st->fx[blk].model : 0u;
+    ik125_param_label4_from(blk, model, pidx, out4);
 }
 
-COLD_RODATA static const char k_ik125_ext_lbl[34][4] = {
+COLD_RODATA static const char k_ik125_ext_lbl[36][4] = {
     "MVOL", "IN  ", "HP  ", "BLND", "XOVR", "LVLA", "LVLB", "PANA", "PANB",
     "LCUT", "HCUT",
     "C1M1", "C1D1", "C1M2", "C1D2", "C1BL", "C1RM",
     "C2M1", "C2D1", "C2M2", "C2D2", "C2BL", "C2RM",
     "EQ01", "EQ02", "EQ03", "EQ04", "EQ05", "EQ06", "EQ07", "EQ08", "EQ09", "EQ10",
-    "SCNE"
+    "SCNE",
+    "OUTL", "OUTR"
 };
+_Static_assert((sizeof(k_ik125_ext_lbl) / sizeof(k_ik125_ext_lbl[0])) >= KNOB_EXT_COUNT,
+               "k_ik125_ext_lbl covers KNOB_EXT_COUNT");
 
 COLD_TEXT static int ik125_target_label(const dsp_state_t *st, knob_target_t t, const char *fallback, char lbl4[5]) {
-    if (t.block == KNOB_BLK_EXT && t.pidx < KNOB_EXT_COUNT) {
+    if (t.block == KNOB_BLK_EXT && t.pidx < (sizeof(k_ik125_ext_lbl) / sizeof(k_ik125_ext_lbl[0]))) {
         memcpy(lbl4, k_ik125_ext_lbl[t.pidx], 4u);
         lbl4[4] = '\0';
         return (t.pidx == 1u) ? 1 : ((t.pidx == 33u) ? 2 : 0);
     }
     if (t.block < FX_NUM_BLOCKS && t.pidx < 4u) {
-        char pfx[4];
-        ik125_block_param_prefix3(st, t.block, pfx);
-        lbl4[0] = pfx[0];
-        lbl4[1] = pfx[1];
-        lbl4[2] = pfx[2];
-        lbl4[3] = (char)('1' + t.pidx);
-        lbl4[4] = '\0';
+        ik125_param_label4(st, t.block, t.pidx, lbl4);
         return 0;
     }
     memcpy(lbl4, fallback, 5u);
@@ -567,20 +546,11 @@ COLD_TEXT static void fmt_block_state(const dsp_state_t *st, uint8_t blk, uint16
 }
 
 COLD_TEXT static void fmt_block_param(const dsp_state_t *st, uint8_t blk, uint8_t pidx, uint16_t ticks) {
-    const char *nm = block_short_name(st, blk);
+    char lbl4[5];
+    ik125_param_label4(st, blk, pidx, lbl4);
     int pct = (int)ik125_param_pct_from_cc(st->fx[blk].p[pidx & 3u]);
     char buf[9];
-    buf[0] = nm[0]; buf[1] = nm[1]; buf[2] = nm[2];
-    buf[3] = 'P';
-    buf[4] = (char)('1' + (pidx & 3u));
-    if (pct >= 100) {
-        buf[5] = '1'; buf[6] = '0'; buf[7] = '0';
-    } else {
-        buf[5] = ' ';
-        buf[6] = (pct >= 10) ? (char)('0' + (pct / 10)) : ' ';
-        buf[7] = (char)('0' + (pct % 10));
-    }
-    buf[8] = '\0';
+    ik125_fmt_param_pct(buf, lbl4, pct);
     set_overlay(buf, ticks);
 }
 
@@ -844,6 +814,14 @@ COLD_TEXT static void ik125_run_fs_action(dsp_state_t *st, uint8_t act, uint8_t 
             (void)g_host.select_scene_and_notify(prev);
         }
         break;
+    case PEDAL_FS_TOGGLE_STOMP_MODE:
+        if (tuner_state()->active) set_tuner_on(0);
+        st->stomp_mode = pedal_fs_ik129_toggle_stomp(st->stomp_mode);
+        g_host.send_param_report(PARAM_STOMP_MODE, param_stomp_mode_value(st->stomp_mode));
+        g_bank_preview = 0u;
+        g_bank_preview_t = 0u;
+        set_overlay((st->stomp_mode == 1u) ? "MODE STMP" : "MODE PRST", 150u);
+        break;
     default:
         break;
     }
@@ -1021,6 +999,9 @@ static void update_leds_and_display(dsp_state_t *st, uint32_t tick_count, int sk
                 case PEDAL_FS_PREV_SCENE:
                     if (g_stomp_flash[i] > 0u) { r = 0u; g = 230u; b = 255u; }
                     else if (st->scene_count > 1u) { r = 0u; g = 16u; b = 20u; }
+                    break;
+                case PEDAL_FS_TOGGLE_STOMP_MODE:
+                    g = 220u; b = 90u;
                     break;
                 default:
                     break;

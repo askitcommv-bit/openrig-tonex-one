@@ -257,6 +257,9 @@ TT_RO static const tt_extra_t TT_EXTRA[] = {
     {  59u, 0u, 1u }, /* mod2.opto_trem: Shape */
     {  60u, 0u, 1u }, /* mod2.harmonic_trem: Shape */
     {  62u, 0u, 1u }, /* mod2.slicer: Attack / Duty */
+    {  70u, 0u, 9u }, /* pitch.harmonizer: Voice 2 */
+    {  70u, 1u, 1u }, /* pitch.harmonizer: Balance */
+    {  70u, 2u, 0u }, /* pitch.harmonizer: Spread */
     {  72u, 5u, 0u }, /* delay.tape: Wet Low Cut */
     {  72u, 6u, 0u }, /* delay.tape: Wet High Cut */
     {  72u, 7u, 0u }, /* delay.tape: Ducking */

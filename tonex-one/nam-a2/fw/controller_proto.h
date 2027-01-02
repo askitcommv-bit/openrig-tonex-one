@@ -84,6 +84,7 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_FEAT_SCENES        0x400u /* v1.4.40: per-preset gapless Scenes 1..4 (0x6B 0x0E) */
 #define PROTO_FEAT_OUT_BAL_MONO  0x800u /* v1.4.43 (#202): global TRS balanced mono output (PARAM 48) */
 #define PROTO_FEAT_MIDI_MAP_V2   0x1000u /* v1.4.44 (#178): 256-entry scoped standalone MIDI map (0x6B 0x0F) + Bank actions */
+#define PROTO_FEAT_USB_DI        0x2000u /* v1.4.45 (#198): TONEX Pedal dry guitar DI on UAC2 capture ch 3 */
 
 /* ERROR codes. */
 #define PROTO_ERR_UNKNOWN 1u /* unknown command */
@@ -102,7 +103,7 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_PAGE_MAX        16u           /* max presets per PRESETS_PAGE (0x0F) response */
 #define PROTO_BLOCKS          FX_NUM_BLOCKS /* block id = the firmware's FX_* index */
 #define PROTO_PARAM_FIRST     14u           /* PARAM_GAIN (param_sysex.h) */
-#define PROTO_PARAM_COUNT     35u           /* 14..48 (v1.4.43: +Out Bal Mono; v1.4.37: +Out Phase) */
+#define PROTO_PARAM_COUNT     38u           /* 14..51 (v1.4.45: +Out L/R Split/L/R; v1.4.43: +Out Bal Mono) */
 #define PROTO_NAME_MAX        19u           /* preset_slot_t.name[20] */
 #define PROTO_STREAM_TIMEOUT  500u          /* 100 Hz ticks: subscriptions end after 5 s of silence */
 

@@ -170,8 +170,12 @@ F0 7D 4E 32 65 <proto_major> <proto_minor> <role> <fw_major> <fw_minor> <fw_patc
 - `fw_*`: the firmware version, for example `1 3 46`.
 - `installed`: `1` running from flash, `0` loaded into RAM for a test (it won't survive power off).
 - `features` (u14 bit field): bit 0 looper, bit 1 tuner stream, bit 2 meters, bit 3 preset names,
-  bit 4 blocks, bit 5 chain topology (`CHAIN_GET`). Check a bit before using its messages; other
-  bits are reserved and read as 0.
+  bit 4 blocks, bit 5 chain topology (`CHAIN_GET`), bit 6 150-slot paged directory (`PRESETS_PAGE_GET`),
+  bit 7 exact beat clock (`0x4F 04`), bit 8 per-preset 180-deg output phase invert (`PARAM 47`),
+  bit 9 TONEX Pedal Stomp Mode FS A/B/C (`0x6B 0x0D`), bit 10 per-preset gapless Scenes 1-4 (`0x6B 0x0E`),
+  bit 11 global TRS balanced mono (`PARAM 48`), bit 12 256-entry scoped MIDI map (`0x6B 0x0F`),
+  bit 13 (`PROTO_FEAT_USB_DI = 0x2000`) TONEX Pedal dry guitar DI on UAC2 capture channel 3.
+  Check a bit before using its messages; other bits are reserved and read as 0.
 
 A controller with a newer `proto_minor` than the pedal's uses only what the pedal's minor version
 supports. A different `proto_major` means incompatible: show "update the pedal / controller" and
@@ -220,6 +224,13 @@ so mappings and old charts read the same. Values are `0`–`127`.
 | 42 | Output Limiter (v1.3.60) | 64–127 on: a stereo-linked peak limiter after the master volume, for all presets |
 | 43 | Output Limiter ceiling (v1.3.60) | 0–127 = −12.7 to 0.0 dBFS in 0.1 dB steps (117 = −1.0 dB, the default) |
 | 44 | Knob lock (Pedal Lock, v1.3.70; knobs only from v1.3.74) | 0–42 off, 43–127 the 4 knobs do nothing. Reported as 0 / 64. Kept in flash. Toggling it on the pedal (hold ALT 3 s) reports the new value. v1.3.70–v1.3.73 also locked ALT at 43–85 and the footswitch at 86–127: send 64 for on |
+| 45 | Knob Soft Takeover / Pickup (v1.4.6) | 64-127 on (global, persisted) |
+| 46 | Hardware Analog Input Pad (v1.4.6) | 64-127 on (global, persisted) |
+| 47 | Output 180-deg Phase Invert (v1.4.37) | 64-127 inverted (per preset) |
+| 48 | TRS Balanced Mono Output (v1.4.43) | 64-127 on: Tip = +S, Ring = -S on analog out (global, persisted) |
+| 49 | Separate Global L/R Output Levels (v1.4.45) | 64-127 on: independent L/R analog trim active unless Balanced Mono is on (global, persisted) |
+| 50 | Global Output Level Left (v1.4.45) | 0 = Mute, 1-95 = -36..0 dB, 96 = 0.0 dB unity (default), 97-127 = 0..+6 dB (global, persisted; also `KNOB_EXT` 34) |
+| 51 | Global Output Level Right (v1.4.45) | 0 = Mute, 1-95 = -36..0 dB, 96 = 0.0 dB unity (default), 97-127 = 0..+6 dB (global, persisted; also `KNOB_EXT` 35) |
 
 **Output modes (v1.3.51).** Each preset, per output, follows one shared **Global** value or keeps
 its **own** mode. Setting 37 / 38 while the preset follows Global changes the Global value (every
@@ -506,7 +517,11 @@ All messages use the standard header `F0 7D 4E 32 6B <sub> ... F7` and reply wit
 | `0x06` | Footswitch Hold Action & Arg (global) | `<op 0=get\|1=set> [<action 0..7> <arg0 0..127>]` | `<action> <arg0>` |
 | `0x07` | Bulk GET all v1.6 preset extras | `<slot\|0x7F>` | `<slot_lo7> <flags_lo7> <flags_hi7> <looper_pos> <14 x fx_out_vol> <56 B fx_ext_p[14][4]> [<slot_hi7>]` |
 | `0x08` | Envelope trigger (firmware v1.4.4) | `<op 0=get\|1=set> <slot\|0x7F> [<11 B env_trig_cfg_t>]` | `<slot_lo7> <11 B env_trig_cfg_t> [<slot_hi7>]` |
-| `0x09` | Footswitch options (global, firmware v1.4.15) | `<op 0=get\|1=set> [<trigger 0..2> <active 0..2> <cycle 0..15>]` | `<trigger> <active> <cycle>` |
+| `0x09` | Footswitch options (global, firmware v1.4.15) | `<op 0=get\|1=set> [<trigger 0..2> <active 0..2> <cycle 0..15> [ext_ctrl_mode]]` | `<trigger> <active> <cycle> <ext_ctrl_mode>` |
+| `0x0D` | TONEX Pedal Stomp & Ext FS (v1.4.39/v1.4.45) | `<op 0=get\|1=set> <slot\|0x7F> [<6 B FS A/B/C> [4 B Ext FS 1/2]]` or `<op=2> <4 B Ext FS 1/2>` (`SET_ALL_EXT_FS`, editor only) | `<slot_lo7> <6 B FS A/B/C> <4 B Ext FS 1/2> [<slot_hi7>]` or `<0x02> <4 B Ext FS 1/2>` |
+| `0x0E` | Per-preset Scenes 1-4 (v1.4.40) | `<op 0..8> ...` | `<op> ...` |
+| `0x0F` | 256-entry Scoped MIDI Map (v1.4.44) | `<op 0..4> ...` | `<op> ...` |
+| `0x11` | TONEX ONE+ BLE-MIDI Central diag/radar (opt-in `--cybt-central`, USB editor only, v1.4.45) | `<op 0=diag\|1=radar_scan\|2=radar_entry <idx>\|3=ping>` | `<op> ...` (7-bit packed telemetry/radar) |
 
 Flag bits (`preset_v2_flags`):
 - `0x01`: `PRESET_V2_FLAG_LOG_MIX` (audio log wet mix taper on Delay/Reverb/Plate)
@@ -520,6 +535,16 @@ Flag bits (`preset_v2_flags`):
 - `fx_ext_p[blk][1..3]` on the Twin Echo (Delay type 8, `v1.4.16`): `[1]` Mod Rate (`0`=default 0.5 Hz,
   `1..127`=0.1..10 Hz), `[2]` Saturation (`0`=default 30%, `1..127`=0..100%), `[3]` Spacing, the first echo's
   place in the second's time (`0`=3/4, `1`=2/3, `2`=1/2, `3`=0.62; anything higher plays 3/4).
+- `fx_ext_p[blk][0..2]` on the Harmonizer (Pitch type 6, `v1.4.45`, PR #168): second harmony voice shifted from
+  the dry guitar using the same tracked pitch: `[0]` Voice 2 Interval (`0`=Off, `1..8`=`-6th..-3rd, +3rd..+6th`),
+  `[1]` Balance (`0` or `64`=both full, `1`=Voice 1 only, `127`=Voice 2 only), `[2]` Stereo Spread (`0`=both
+  centered, `127`=Voice 1 left / Voice 2 right).
+- TONEX Pedal Stomp & Ext FS action `16` (`PEDAL_FS_TOGGLE_STOMP_MODE`, `v1.4.45`, `#200`): toggles between
+  Preset Mode (0) and Stomp Mode (1), exiting Looper Mode cleanly back to Preset Mode.
+- TONEX Pedal bulk `SET_ALL_EXT_FS` (`0x6B 0x0D 0x02 <e0_act> <e0_arg> <e1_act> <e1_arg>`, editor only, `v1.4.45`):
+  atomically sanitizes and writes the 2 external footswitch pairs to live `g_dsp.ext_fs` and every occupied preset slot
+  in SDRAM `preset_store` (leaving each slot's `pedal_fs[0..2]`, scenes, effects, and name untouched), marking each
+  updated slot dirty for persistence, and replies `0x53 0x0D 0x02 <e0_act> <e0_arg> <e1_act> <e1_arg>`.
 
 Footswitch options (`0x09`); older firmware answers `ERROR` code 1 (unknown command):
 - `trigger`: `0`=when a footswitch is let go, `1`=on press, after the 40 ms in which A+B or B+C can still come
@@ -545,3 +570,23 @@ momentary (>=250 ms), `4`=Tap Tempo (>=250 ms), `5`=Toggle Block (`arg0` = `0..1
     flash) so controllers can update tempo per song without flash wear; when BPM changes, synced
     blocks update and the pedal sends `0x73` FX state.
 - MIDI map action `MM_ACT_BEAT_ONE` (`27`) triggers Beat One directly from a mapped controller.
+- **LFO Auto-Filter tempo sync and 24-PPQN external MIDI Clock (`v1.4.45`, `#193`):**
+  - Filter sub-model 4 (LFO Auto-Filter) supports beat divisions (`TEMPO_KIND_FILTER`) and locks phase to the
+    exact beat clock / Beat One.
+  - Incoming MIDI System Real-Time bytes (`0xF8` Clock, `0xFA` Start, `0xFB` Continue, `0xFC` Stop) are
+    accepted on all four transports (USB Device MIDI, USB Host Controller MIDI, 5-pin DIN MIDI, and BLE-MIDI).
+    `0xF8` updates the live volatile BPM (40.0-240.0 BPM, no flash writes or preset dirtying), and `0xFA` Start
+    locks Beat One immediately.
+
+### Changelog (v1.4.45)
+
+- firmware v1.4.45 (still 1.0):
+  - `PROTO_FEAT_USB_DI` (`0x2000`, bit 13) advertises the TONEX Pedal's dedicated UAC2 capture channel 3 dry DI.
+  - `PARAMS` carries 38 values (ids 14-51), adding global separate L/R analog output levels (`PARAM 49..51`) and
+    assignable knob targets `KNOB_EXT` 34 (`OUTL`) and 35 (`OUTR`).
+  - LFO Auto-Filter (Filter sub 4) tempo sync plus 24-PPQN external MIDI Clock (`0xF8`/`0xFA`/`0xFB`/`0xFC`)
+    across USB Device, USB Host, DIN MIDI, and BLE-MIDI.
+  - Harmonizer (Pitch sub 6) dual-voice `fx_ext_p[0..2]` (Voice 2 interval, balance, stereo spread).
+  - TONEX Pedal Stomp/Ext FS action `PEDAL_FS_TOGGLE_STOMP_MODE = 16` and atomic bulk Ext FS op `0x6B 0x0D 0x02`
+    (`SET_ALL_EXT_FS`).
+  - Opt-in TONEX ONE+ `--cybt-central` diagnostics/radar under `0x6B 0x11` (USB editor only).

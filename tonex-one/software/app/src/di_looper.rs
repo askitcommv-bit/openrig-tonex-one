@@ -1,6 +1,6 @@
-//! PC-side Dry DI Riff Looper for ToneX One:
-//!   - Captures pure pre-amp dry guitar DI from the ToneX One's input (`Line (ToneX One)` on
-//!     Windows) Right channel (while ToneX is briefly in `L=Wet / R=Dry`), with optional
+//! PC-side Dry DI Riff Looper:
+//!   - Captures the TONEX Pedal's dedicated USB input 3, or input 2 while temporarily
+//!     in `L=Wet / R=Dry` on stereo devices, with optional
 //!     Auto-Start on Strum + 25 ms pre-roll so pick attacks are never clipped.
 //!   - Loops `[trim_start .. trim_end]` seamlessly with a 15 ms cosine crossfade directly into
 //!     the ToneX One's output (`USB Re-Amp` ON) so you can put your guitar down and tweak NAM
@@ -13,6 +13,7 @@ mod io;
 pub use io::{MUTED_NOTE as OS_VOLUME_MUTED_NOTE, VOLUME_LABEL as OS_VOLUME_LABEL};
 
 use anyhow::{anyhow, bail, Context, Result};
+use pod_midi::tonex::Board;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,7 @@ pub const SAMPLE_RATE: u32 = 48_000;
 const MAX_RECORD_SAMPLES: usize = (SAMPLE_RATE as usize) * 30; // 30 seconds max
 const PREROLL_SAMPLES: usize = (SAMPLE_RATE as usize) / 40;    // 25 ms pre-roll
 const STRUM_THRESH: f32 = 0.015;                               // ~-36 dBFS strum trigger
+const SPLIT_ROUTE_SETTLE: Duration = Duration::from_millis(65); // let in-flight wet frames drain after SplitRight flip
 const XFADE_SAMPLES: usize = 720;                              // 15 ms smooth loop crossfade
 const WAVEFORM_BINS: usize = 160;
 
@@ -34,6 +36,12 @@ pub enum LooperMode {
     Armed,
     Recording,
     Playing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiInput {
+    DedicatedThird,
+    SplitRight,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +64,7 @@ pub struct OsVolume {
 #[derive(Debug, Clone)]
 pub struct LooperSnapshot {
     pub mode: LooperMode,
+    pub input: Option<DiInput>,
     pub auto_start: bool,
     pub sample_count: usize,
     pub trim_start: f32, // 0.0 .. 1.0
@@ -74,6 +83,11 @@ pub struct LooperSnapshot {
 
 struct SharedState {
     mode: LooperMode,
+    board: Option<Board>,
+    take: u64,
+    input: Option<DiInput>,
+    /// Earliest instant at which captured samples are guaranteed dry (`None` until UI confirms route).
+    route_ready_at: Option<Instant>,
     auto_start: bool,
     samples: Vec<f32>,
     trim_start: f32,
@@ -96,6 +110,10 @@ impl Default for SharedState {
     fn default() -> Self {
         SharedState {
             mode: LooperMode::Idle,
+            board: None,
+            take: 0,
+            input: None,
+            route_ready_at: None,
             auto_start: true,
             samples: Vec::new(),
             trim_start: 0.0,
@@ -175,6 +193,7 @@ impl DiLooper {
         };
         LooperSnapshot {
             mode: g.mode,
+            input: g.input,
             auto_start: g.auto_start,
             sample_count: g.samples.len(),
             trim_start: g.trim_start,
@@ -211,8 +230,32 @@ impl DiLooper {
         g.auto_start = on;
     }
 
+    pub fn set_board(&self, board: Option<Board>) {
+        let mut g = self.shared.lock().unwrap();
+        if g.board != board {
+            g.board = board;
+            g.take = g.take.wrapping_add(1);
+            g.input = None;
+            g.route_ready_at = None;
+        }
+    }
+
+    pub fn confirm_input(&self, input: DiInput) {
+        let mut g = self.shared.lock().unwrap();
+        if g.input == Some(input) && g.route_ready_at.is_none() {
+            let settle = match input {
+                DiInput::DedicatedThird => Duration::ZERO,
+                DiInput::SplitRight => SPLIT_ROUTE_SETTLE,
+            };
+            g.route_ready_at = Some(Instant::now() + settle);
+        }
+    }
+
     pub fn start_record(&self) {
         let mut g = self.shared.lock().unwrap();
+        g.take = g.take.wrapping_add(1);
+        g.input = None;
+        g.route_ready_at = None;
         g.samples.clear();
         g.waveform.clear();
         g.trim_start = 0.0;
@@ -528,6 +571,7 @@ fn read_wav_mono_48k(path: &Path) -> Result<(String, Vec<f32>)> {
 /// (the user may move it in the OS at any time) and applies slider moves asked for by the UI.
 struct VolumeWatch {
     endpoint: Option<io::EndpointVolume>,
+    board: Option<Board>,
     next_open: Instant,
     next_read: Instant,
 }
@@ -538,18 +582,25 @@ impl VolumeWatch {
 
     fn new() -> Self {
         let now = Instant::now();
-        VolumeWatch { endpoint: None, next_open: now, next_read: now }
+        VolumeWatch { endpoint: None, board: None, next_open: now, next_read: now }
     }
 
     fn poll(&mut self, shared: &Mutex<SharedState>) {
         use io::{find_tonex_endpoint, EndpointVolume, Flow};
-        if shared.lock().map(|g| g.demo).unwrap_or(false) {
+        let Ok(g) = shared.lock() else { return };
+        if g.demo {
             return; // a screenshot's demo loop: neither read nor set this PC's volume
         }
         let now = Instant::now();
+        if self.board != g.board {
+            self.endpoint = None;
+            self.board = g.board;
+            self.next_open = now;
+        }
+        drop(g);
         if self.endpoint.is_none() && now >= self.next_open {
             self.next_open = now + Self::RETRY_EVERY;
-            self.endpoint = find_tonex_endpoint(Flow::Playback).and_then(|id| EndpointVolume::open(&id).ok());
+            self.endpoint = find_tonex_endpoint(Flow::Playback, self.board).and_then(|id| EndpointVolume::open(&id).ok());
             self.next_read = now;
         }
         let pending = shared.lock().ok().and_then(|mut g| g.set_os_volume.take());
@@ -590,6 +641,8 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
     use io::{find_tonex_endpoint, Capture, Flow, Render};
 
     let mut cap: Option<Capture> = None;
+    let mut active_take = 0;
+    let mut discard_pending = false;
     let mut ren: Option<Render> = None;
     let mut cap_queue: VecDeque<[f32; 2]> = VecDeque::with_capacity(4096);
     let mut preroll: VecDeque<f32> = VecDeque::with_capacity(PREROLL_SAMPLES + 512);
@@ -600,7 +653,10 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
 
     while !stop.load(Ordering::Relaxed) {
         volume.poll(&shared);
-        let mode = shared.lock().map(|g| g.mode).unwrap_or(LooperMode::Idle);
+        let (mode, board, take) = {
+            let g = shared.lock().unwrap();
+            (g.mode, g.board, g.take)
+        };
 
         match mode {
             LooperMode::Idle => {
@@ -612,11 +668,24 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
             }
             LooperMode::Armed | LooperMode::Recording => {
                 ren = None;
+                if active_take != take {
+                    active_take = take;
+                    cap = None;
+                    next_retry = Instant::now();
+                }
                 if cap.is_none() {
                     if Instant::now() >= next_retry {
-                        if let Some(id) = find_tonex_endpoint(Flow::Recording) {
-                            match Capture::open(&id) {
+                        if let Some(id) = find_tonex_endpoint(Flow::Recording, board) {
+                            match Capture::open(&id, board == Some(Board::ToneXPedal)) {
                                 Ok(c) => {
+                                    let mut g = shared.lock().unwrap();
+                                    if g.take != take || !matches!(g.mode, LooperMode::Armed | LooperMode::Recording) {
+                                        continue;
+                                    }
+                                    let dedicated = c.dedicated_di();
+                                    g.input = Some(if dedicated { DiInput::DedicatedThird } else { DiInput::SplitRight });
+                                    g.route_ready_at = dedicated.then(Instant::now);
+                                    discard_pending = !dedicated;
                                     cap = Some(c);
                                     cap_queue.clear();
                                     preroll.clear();
@@ -639,22 +708,37 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
                 if let Some(c) = cap.as_mut() {
                     if c.read(&mut cap_queue).is_err() {
                         cap = None;
+                        let mut g = shared.lock().unwrap();
+                        if g.take == take {
+                            g.input = None;
+                            g.route_ready_at = None;
+                        }
                         next_retry = Instant::now() + Duration::from_millis(800);
                     } else if !cap_queue.is_empty() {
                         let mut g = shared.lock().unwrap();
-                        while let Some([_wet_l, dry_r]) = cap_queue.pop_front() {
+                        let now = Instant::now();
+                        let ready = g.take == take && g.route_ready_at.is_some_and(|at| now >= at);
+                        // Don't arm or record on wet samples queued before the stereo split settles.
+                        if !ready || discard_pending {
+                            cap_queue.clear();
+                            if ready {
+                                discard_pending = false;
+                            }
+                        }
+                        // The backend maps the selected physical input into the right slot.
+                        while let Some([_, dry]) = cap_queue.pop_front() {
                             if g.mode == LooperMode::Armed {
-                                preroll.push_back(dry_r);
+                                preroll.push_back(dry);
                                 while preroll.len() > PREROLL_SAMPLES {
                                     preroll.pop_front();
                                 }
-                                if dry_r.abs() >= STRUM_THRESH {
+                                if dry.abs() >= STRUM_THRESH {
                                     g.mode = LooperMode::Recording;
                                     g.samples.extend(preroll.drain(..));
                                     g.note = Some("Recording dry guitar DI…".into());
                                 }
                             } else if g.mode == LooperMode::Recording {
-                                g.samples.push(dry_r);
+                                g.samples.push(dry);
                                 if g.samples.len() >= MAX_RECORD_SAMPLES {
                                     g.waveform = compute_waveform(&g.samples);
                                     g.trim_start = 0.0;
@@ -683,7 +767,7 @@ fn run_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<SharedState>>) {
                 preroll.clear();
                 if ren.is_none() {
                     if Instant::now() >= next_retry {
-                        if let Some(id) = find_tonex_endpoint(Flow::Playback) {
+                        if let Some(id) = find_tonex_endpoint(Flow::Playback, board) {
                             match Render::open(&id) {
                                 Ok(r) => ren = Some(r),
                                 Err(e) => {
@@ -808,5 +892,37 @@ mod tests {
         let looper = idle_looper();
         publish_os_volume(&looper.shared, Some(OsVolume { level: 0.5, db: -6.0, muted: false }));
         assert_eq!(looper.snapshot().os_volume.map(|v| v.level), Some(0.5));
+    }
+
+    #[test]
+    fn split_right_confirm_waits_for_settle_and_is_idempotent_while_dedicated_is_immediate() {
+        let looper = idle_looper();
+        {
+            let mut g = looper.shared.lock().unwrap();
+            g.input = Some(DiInput::SplitRight);
+            g.route_ready_at = None;
+        }
+        let before = Instant::now();
+        looper.confirm_input(DiInput::SplitRight);
+        let first_at = looper.shared.lock().unwrap().route_ready_at.expect("settle deadline armed");
+        assert!(
+            first_at >= before + SPLIT_ROUTE_SETTLE - Duration::from_millis(5),
+            "SplitRight must wait ~65 ms before arming STRUM_THRESH"
+        );
+        // Repeated per-frame confirm_input calls must not push the settle deadline out again.
+        thread::sleep(Duration::from_millis(5));
+        looper.confirm_input(DiInput::SplitRight);
+        assert_eq!(looper.shared.lock().unwrap().route_ready_at, Some(first_at));
+
+        // DedicatedThird has zero settle delay since channel 3 is always dry.
+        {
+            let mut g = looper.shared.lock().unwrap();
+            g.input = Some(DiInput::DedicatedThird);
+            g.route_ready_at = None;
+        }
+        let t0 = Instant::now();
+        looper.confirm_input(DiInput::DedicatedThird);
+        let ded_at = looper.shared.lock().unwrap().route_ready_at.expect("dedicated ready immediately");
+        assert!(ded_at <= Instant::now() && ded_at >= t0);
     }
 }

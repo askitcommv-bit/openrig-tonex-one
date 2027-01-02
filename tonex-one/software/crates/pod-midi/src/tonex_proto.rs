@@ -69,6 +69,8 @@ pub const FEATURE_PEDAL_FS: u16 = 1 << 9;
 pub const FEATURE_SCENES: u16 = 1 << 10;
 pub const FEATURE_OUT_BAL_MONO: u16 = 1 << 11;
 pub const FEATURE_MIDI_MAP_V2: u16 = 1 << 12;
+/// TONEX Pedal: UAC2 capture has a third channel carrying the dry guitar DI.
+pub const FEATURE_USB_DI: u16 = 1 << 13;
 
 /// Maximum entries returned in one `PRESETS_PAGE` (`0x0F`) reply.
 pub const PRESETS_PAGE_MAX: usize = 16;

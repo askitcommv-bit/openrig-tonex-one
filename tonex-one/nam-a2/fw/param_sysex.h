@@ -71,7 +71,11 @@ enum {
     PARAM_OUT_PHASE = 47,       /* >= 64: Invert 180 deg, < 64: Normal (0 deg) */
     /* v1.4.43 (#202): global differential balanced mono on the physical 1/4" TRS output */
     PARAM_OUT_BAL_MONO = 48,    /* >= 64: Balanced Mono ON (Tip = +S, Ring = -S), < 64: Stereo OFF */
-    PARAM_FIRST = PARAM_GAIN, PARAM_LAST = PARAM_OUT_BAL_MONO
+    /* v1.4.45 (#197): optional separate global Left & Right analog output levels */
+    PARAM_OUT_LR_SPLIT = 49,    /* >= 64: separate L/R analog trim ON (global, persisted), < 64: Linked OFF */
+    PARAM_OUT_LEVEL_L = 50,     /* 0=Mute, 1..95=-36..0 dB, 96=0.0 dB unity (default), 97..127=0..+6 dB */
+    PARAM_OUT_LEVEL_R = 51,     /* 0=Mute, 1..95=-36..0 dB, 96=0.0 dB unity (default), 97..127=0..+6 dB */
+    PARAM_FIRST = PARAM_GAIN, PARAM_LAST = PARAM_OUT_LEVEL_R
 };
 
 /* Knob lock 0 / 1 <-> PARAM_PEDAL_LOCK value. v1.3.70-73 had a third level at 86-127 (the footswitch

@@ -46,4 +46,19 @@ size_t sdram_bytes_free(void);
  * pointer. */
 COLD_CALL uint32_t sdram_march(uint32_t offset, uint32_t nbytes);
 
+#ifdef TONEX_ONE_PLUS_BLE_CENTRAL
+/* Boot-only OCRAM2 staging window (below 0x20220000 IVT, above 0x20207FFF ROM scratch) for
+ * RAM-only CYW20706A2 dual-role BLE firmware (.hcd). Copied to SDRAM inside sdram_init() before
+ * dsp_init() claims FXRAM at 0x20200000. */
+#define CYBT_HCD_STAGING_ADDR   0x20208000u
+#define CYBT_HCD_STAGING_MAX    0x18000u
+#define CYBT_HCD_MAGIC          0x48434442u /* "BDCH" little-endian */
+/* QSPI Flash slot for cold-boot RAM-only CYW20706A2 .hcd (96 KB right after 256 KB .cold.bin at
+ * 0x028000..0x067FFF, well below persisted storage at 0x100000 / 0x200000). */
+#define CYBT_HCD_FLASH_OFFSET   0x00068000u
+#define CYBT_HCD_FLASH_AHB_ADDR (0x60000000u + CYBT_HCD_FLASH_OFFSET)
+
+COLD_CALL const uint8_t *sdram_cybt_hcd(uint32_t *len_out, uint32_t *crc_out);
+#endif
+
 #endif /* TONEX_SDRAM_H */

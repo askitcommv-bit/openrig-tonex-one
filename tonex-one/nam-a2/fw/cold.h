@@ -14,18 +14,20 @@
 /* OCRAM word the host sets, after every other SDP write. Not at the top of
  * OCRAM: the ROM's stack lives there and was wiping the flag before the jump. */
 #define COLD_PRELOAD_FLAG_ADDR 0x2027C020u
-/* Boot-only parking spot reclaiming OCRAM2 preset pools (0x20248000..0x2027BFFF).
- * Copied to SDRAM before preset_store_init() runs. Must stay below the preload flag.
- * Both ToneX One and TONEX Pedal (ik129) share 0x20248000 in v1.4.0+. */
+/* Boot-only parking spot reclaiming .usbdma (0x20242000..0x20247FFF, NOLOAD, untouched until
+ * codec_init() / usb_role_init()) plus OCRAM2 preset pools (0x20248000..0x2027BFFF).
+ * Copied to SDRAM inside sdram_init() before codec/USB/preset_store run. Must stay below the
+ * preload flag. All three boards share 0x20242000 in v1.4.45+ (+24 KB staging headroom). */
 #ifndef COLD_STAGING_ADDR
-#define COLD_STAGING_ADDR      0x20248000u
+#define COLD_STAGING_ADDR      0x20242000u
 #endif
 /* Ends at the preload flag, which sits inside the pool: a longer blob would have its own word at
  * the flag overwritten by COLD_MAGIC, then zeroed (#32). Every host that RAM-boots checks this. */
 #define COLD_STAGING_MAX       (COLD_PRELOAD_FLAG_ADDR - COLD_STAGING_ADDR)
-/* QSPI Flash offset where Step 3 installs tonex_nam_a2.cold.bin (128 KB slot since v1.3.53, right
- * after the 12 KB default NAMB at 0x25000..0x27FFF, well below persisted presets at 0x100000).
- * On cold QSPI boot ("FLSH" at 0x2027FFE0), FlexSPI AHB is live at 0x60000000. */
+/* QSPI Flash offset where Step 3 installs tonex_nam_a2.cold.bin (256 KB slot since v1.4.0,
+ * COLD_FLASH_MAX = 0x40000, right after the 12 KB default NAMB at 0x25000..0x27FFF, well below
+ * persisted presets at 0x100000). On cold QSPI boot ("FLSH" at 0x2027FFE0), FlexSPI AHB is live
+ * at 0x60000000. */
 #define COLD_FLASH_OFFSET      0x00028000u
 #define COLD_FLASH_AHB_ADDR    (0x60000000u + COLD_FLASH_OFFSET)
 #define COLD_FLASH_BOOT_FLAG   0x2027FFE0u
@@ -64,7 +66,7 @@ int cold_code_ready(void);
 #define EXT_ITCM_MAGIC 0x58544349u /* "ICTX" little-endian, the first word of .ext_itcm */
 /* The cold blob's flash slot (COLD_FLASH_OFFSET, 256 KB since v1.4.0, was 128 KB): the SDRAM part
  * and the ITCM part together must fit. Must match COLD_MAX_LEN in the app's flash_ops.rs.
- * A RAM boot parks the blob in COLD_STAGING_MAX (213,024 B up to COLD_PRELOAD_FLAG_ADDR). */
+ * A RAM boot parks the blob in COLD_STAGING_MAX (237,600 B up to COLD_PRELOAD_FLAG_ADDR). */
 #define COLD_FLASH_MAX 0x40000u
 extern uint32_t __ext_itcm_start;
 extern uint32_t __ext_itcm_end;

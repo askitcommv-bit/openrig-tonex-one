@@ -1956,6 +1956,8 @@ pub enum TonexIntent {
     SetExtCtrlKnob { target: Option<TonexKnobTarget> },
     /// Set full-size TONEX Pedal per-preset Stomp Mode FS A/B/C assignments (`0x6B 0x0D`, FW v1.4.39+).
     SetPedalFs(pod_midi::tonex::TonexPedalFsCfg),
+    /// Copy the active preset's EXT CONTROL external footswitch assignments to every preset in the active setlist.
+    ApplyExtFsToAllPresets,
     /// Select per-preset gapless Scene `0..=3` (FW v1.4.40+).
     SelectScene(u8),
     /// Jump directly to preset `slot` on `scene` in one action (FW v1.4.41+ atomic; fallback on older FW).
@@ -2796,6 +2798,10 @@ pub struct TonexManager {
     pub hp_mix_usb: bool,
     /// Global TRS balanced mono output (firmware v1.4.43+, #202): Tip = +S, Ring = -S.
     pub out_bal_mono: bool,
+    /// Optional separate global Left & Right analog output levels (firmware v1.4.45+, #197).
+    pub out_lr_split: bool,
+    pub out_level_l_cc: u8,
+    pub out_level_r_cc: u8,
     /// Global Output Limiter (firmware v1.3.60+, #46): protects all 16 presets globally.
     pub out_lim_en: bool,
     /// 0..=127 -> -12.7..=0.0 dBFS in 0.1 dB steps (default 117 = -1.0 dBFS).
@@ -3280,6 +3286,9 @@ impl TonexManager {
             out_hp_g: OutMode::StereoAmp,
             hp_mix_usb: true,
             out_bal_mono: false,
+            out_lr_split: false,
+            out_level_l_cc: tonex_out::OUT_LR_UNITY_CC,
+            out_level_r_cc: tonex_out::OUT_LR_UNITY_CC,
             out_lim_en: false,
             out_lim_ceil_cc: tonex_out::DEFAULT_OUT_LIM_CEIL_CC,
             out_lim_gr_db: 0.0,
@@ -3711,6 +3720,10 @@ impl TonexManager {
     fn switch_setlist_to(&mut self, idx: usize, slot: Option<u8>) {
         let pedal = self.pedal_name();
         let old_idx = self.active_setlist;
+        if self.di_pre_rec_route.is_some() {
+            self.di_looper.stop();
+            self.restore_di_route();
+        }
         if old_idx != idx {
             self.stash_active_if_dirty();
             let old_drafts = std::mem::replace(&mut self.unsaved_drafts, vec![None; MAX_NUM_SLOTS]);
@@ -3827,7 +3840,7 @@ impl TonexManager {
             treble: self.treble,
             volume: self.volume,
             color_idx: self.color_idx,
-            route_mode: self.route_mode,
+            route_mode: self.di_pre_rec_route.unwrap_or(self.route_mode),
             chain_order: self.chain_order,
             block_lane: self.block_lane,
             split: self.split,
@@ -4605,7 +4618,30 @@ impl TonexManager {
         self.send_live_scenes_if_needed(snap);
         // Last: a Time / Rate the chain sent frees that block on the pedal, the divisions put it back.
         if self.pedal_fw().tempo() {
-            if hw.is_none_or(|h| h.tempo.map(|t| t.cfg) != Some(snap.tempo)) {
+            let mut pushed_filter_fallback = false;
+            if !self.pedal_fw().filter_tempo() {
+                let sdram = self.sdram_delay_supported();
+                for blk in 0..FX_NUM_BLOCKS {
+                    if !matches!(
+                        tempo::tempo_kind(blk, snap.fx[blk].model),
+                        Some((tempo::TempoKind::Filter, _))
+                    ) {
+                        continue;
+                    }
+                    if let Some(p0) = tempo::block_p0(blk, snap.fx[blk].model, snap.tempo.get(blk), self.bpm, sdram) {
+                        self.fx[blk].p[0] = p0;
+                        if snap.fx[blk].p[0] != p0
+                            || hw.is_none_or(|h| h.blocks[blk].p[0] != p0 || h.blocks[blk].model != snap.fx[blk].model)
+                        {
+                            if let Some(dev) = self.device.as_mut() {
+                                let _ = dev.set_fx_param(blk as u8, 0, p0);
+                                pushed_filter_fallback = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if pushed_filter_fallback || hw.is_none_or(|h| h.tempo.map(|t| t.cfg) != Some(snap.tempo)) {
                 if let Some(dev) = self.device.as_mut() {
                     let _ = dev.set_tempo_sync(0x7F, &snap.tempo);
                 }
@@ -4751,6 +4787,53 @@ impl TonexManager {
     /// True offline or when connected to OpenRig firmware v1.4.0+ (controls UI visibility).
     pub fn supports_v16(&self) -> bool {
         self.fw_ver.is_none_or(|v| v >= (1, 4, 0))
+    }
+
+    /// The pedal's UAC2 capture carries the dry guitar DI on input 3 (TONEX Pedal).
+    pub fn has_usb_di(&self) -> bool {
+        self.pedal_session.has_feature(pod_midi::tonex_proto::FEATURE_USB_DI)
+    }
+
+    /// True offline or when connected to firmware with the Harmonizer's second voice (v1.4.45+).
+    pub fn supports_harmony2(&self) -> bool {
+        self.pedal_fw().harmony2()
+    }
+
+    /// True offline or when connected to firmware with LFO Auto-Filter tempo sync (v1.4.45+).
+    pub fn filter_tempo_supported(&self) -> bool {
+        self.pedal_fw().filter_tempo()
+    }
+
+    /// True offline or when connected to firmware with separate global L/R analog output levels (v1.4.45+).
+    pub fn supports_out_lr_levels(&self) -> bool {
+        self.pedal_fw().out_lr_levels()
+    }
+
+    /// Enables or disables separate global Left/Right analog output levels without dirtying the active preset.
+    #[allow(dead_code)]
+    pub fn set_out_lr_split(&mut self, on: bool) {
+        self.apply(TonexIntent::SetCc {
+            cc: tonex_out::PARAM_OUT_LR_SPLIT,
+            value: if on { 127 } else { 0 },
+        });
+    }
+
+    /// Sets the global Left analog output level (`0..=127`, `96` = `0.0 dB`) without dirtying the active preset.
+    #[allow(dead_code)]
+    pub fn set_out_level_l(&mut self, cc: u8) {
+        self.apply(TonexIntent::SetCc {
+            cc: tonex_out::PARAM_OUT_LEVEL_L,
+            value: cc.min(127),
+        });
+    }
+
+    /// Sets the global Right analog output level (`0..=127`, `96` = `0.0 dB`) without dirtying the active preset.
+    #[allow(dead_code)]
+    pub fn set_out_level_r(&mut self, cc: u8) {
+        self.apply(TonexIntent::SetCc {
+            cc: tonex_out::PARAM_OUT_LEVEL_R,
+            value: cc.min(127),
+        });
     }
 
     /// True when connected to OpenRig firmware v1.4.0+, or to a pedal that hasn't said yet what it
@@ -6189,12 +6272,17 @@ impl TonexManager {
         }
         self.keep_drafts(false);
         self.pump_auto_push();
-        // Handle 30s auto-stop of DI recording -> switch ToneX One into USB Re-Amp & restore Stereo Wet!
+        // Only the opened audio stream knows whether the host exposes input 3.
         if self.di_looper.take_auto_finished_rec() {
             self.finish_di_record_routing(true);
         }
-        let di_mode = self.di_looper.snapshot().mode;
-        if di_mode != crate::di_looper::LooperMode::Idle {
+        let di = self.di_looper.snapshot();
+        if matches!(di.mode, crate::di_looper::LooperMode::Armed | crate::di_looper::LooperMode::Recording) {
+            if let Some(input) = di.input {
+                self.route_di_input(input);
+            }
+        }
+        if di.mode != crate::di_looper::LooperMode::Idle {
             self.ctx.request_repaint_after(Duration::from_millis(33));
         }
 
@@ -6671,6 +6759,12 @@ impl TonexManager {
                     }
                     let s = self.clamp_slot(slot);
                     if s != self.active_slot {
+                        if self.di_pre_rec_route.is_some() {
+                            // Pedal already switched away: stop SplitRight recording and drop the old slot's route
+                            // without pushing it onto the new slot.
+                            self.di_looper.stop();
+                            self.di_pre_rec_route = None;
+                        }
                         self.stash_active_if_dirty();
                         self.clear_pending_slot_sends();
                         self.active_slot = s;
@@ -6908,6 +7002,7 @@ impl TonexManager {
         self.fw_ver = None;
         self.fw_from_flash = None;
         self.board = None;
+        self.di_looper.set_board(None);
         self.board_build = 0;
         self.board_variant = 0;
         self.chip_uid = None;
@@ -6930,6 +7025,9 @@ impl TonexManager {
         self.knob_pickup = false;
         self.input_pad = false;
         self.out_bal_mono = false;
+        self.out_lr_split = false;
+        self.out_level_l_cc = tonex_out::OUT_LR_UNITY_CC;
+        self.out_level_r_cc = tonex_out::OUT_LR_UNITY_CC;
         self.ac200_slots = Default::default();
         self.waits_for_fw = None;
         self.presets_page_discovery.reset();
@@ -6948,7 +7046,10 @@ impl TonexManager {
         if self.status.as_deref() == Some(connected_status(self.pedal_name()).as_str()) {
             self.status = Some(connected_status(t.board.usb_name()));
         }
-        self.board = Some(t.board);
+        if self.board != Some(t.board) {
+            self.board = Some(t.board);
+            self.di_looper.set_board(self.board);
+        }
         self.last_board = Some(t.board);
         self.board_build = t.board_build;
         self.board_variant = t.board_variant;
@@ -7082,6 +7183,10 @@ impl TonexManager {
         let browsing_other = self.is_browsing_other_setlist();
         let mut slot_requested = false;
         if !browsing_other && new_slot != self.active_slot && !suppressed {
+            if self.di_pre_rec_route.is_some() {
+                self.di_looper.stop();
+                self.di_pre_rec_route = None;
+            }
             self.stash_active_if_dirty();
             self.clear_pending_slot_sends();
             self.active_slot = new_slot;
@@ -7959,6 +8064,10 @@ impl TonexManager {
             return;
         }
         if slot_changed {
+            if self.di_pre_rec_route.is_some() {
+                self.di_looper.stop();
+                self.di_pre_rec_route = None;
+            }
             self.stash_active_if_dirty();
             self.clear_pending_slot_sends();
             self.draft_replayed_slot = None;
@@ -8262,6 +8371,11 @@ impl TonexManager {
             }
         }
         self.out_bal_mono = get(tonex_out::PARAM_OUT_BAL_MONO).is_some_and(|bm| bm >= 64);
+        self.out_lr_split = get(tonex_out::PARAM_OUT_LR_SPLIT).is_some_and(|v| v >= 64);
+        self.out_level_l_cc = get(tonex_out::PARAM_OUT_LEVEL_L)
+            .map_or(tonex_out::OUT_LR_UNITY_CC, |v| v.min(127));
+        self.out_level_r_cc = get(tonex_out::PARAM_OUT_LEVEL_R)
+            .map_or(tonex_out::OUT_LR_UNITY_CC, |v| v.min(127));
     }
 
     /// What an output plays for the live preset.
@@ -8326,6 +8440,9 @@ impl TonexManager {
             tonex_out::PARAM_OUT_LIM_CEIL => self.out_lim_ceil_cc = value.min(127),
             tonex_out::PARAM_OUT_PHASE => self.v16_extras.set_out_phase_inv(value >= 64),
             tonex_out::PARAM_OUT_BAL_MONO => self.out_bal_mono = value >= 64,
+            tonex_out::PARAM_OUT_LR_SPLIT => self.out_lr_split = value >= 64,
+            tonex_out::PARAM_OUT_LEVEL_L => self.out_level_l_cc = value.min(127),
+            tonex_out::PARAM_OUT_LEVEL_R => self.out_level_r_cc = value.min(127),
             CC_COLOR => self.color_idx = value & 7,
             CC_VOL_FOLLOW => self.vol_follow_knob = value >= 64,
             CC_HP_BOOST => self.hp_boost_cc = value.min(127),
@@ -8907,6 +9024,7 @@ impl TonexManager {
     /// block's Time / Rate from the app, as before.
     pub(crate) fn apply_tempo(&mut self, push_cfg: bool) {
         let fw_tempo = self.pedal_fw().tempo();
+        let fw_filter_tempo = self.pedal_fw().filter_tempo();
         let sdram = self.sdram_delay_supported();
         let mut moved = Vec::new();
         for blk in 0..FX_NUM_BLOCKS {
@@ -8918,9 +9036,22 @@ impl TonexManager {
             }
         }
         let tempo = self.tempo.clone();
+        let fx = self.fx;
         if let Some(dev) = self.live_device() {
             if fw_tempo {
-                if push_cfg {
+                let mut pushed_filter = false;
+                if !fw_filter_tempo {
+                    for (b, p0) in moved {
+                        if matches!(
+                            tempo::tempo_kind(b as usize, fx[b as usize].model),
+                            Some((tempo::TempoKind::Filter, _))
+                        ) {
+                            let _ = dev.set_fx_param(b, 0, p0);
+                            pushed_filter = true;
+                        }
+                    }
+                }
+                if push_cfg || pushed_filter {
                     let _ = dev.set_tempo_sync(0x7F, &tempo);
                 }
             } else {
@@ -9447,6 +9578,17 @@ impl TonexManager {
         };
         let record = |label: String, merge_key: Option<String>| UndoKind::Record { label, merge_key };
         match intent {
+            TonexIntent::SetCc { cc, .. }
+                if matches!(
+                    *cc,
+                    tonex_out::PARAM_OUT_BAL_MONO
+                        | tonex_out::PARAM_OUT_LR_SPLIT
+                        | tonex_out::PARAM_OUT_LEVEL_L
+                        | tonex_out::PARAM_OUT_LEVEL_R
+                ) =>
+            {
+                UndoKind::Keep
+            }
             TonexIntent::SetCc { cc, .. } => {
                 let name = match *cc {
                     CC_GAIN => "Gain",
@@ -9535,6 +9677,7 @@ impl TonexManager {
             TonexIntent::SetV16FsModeCfg(_) | TonexIntent::SetV16FsHoldCfg(_) | TonexIntent::SetV16FsOptsCfg(_) | TonexIntent::SetDspAudioMode(_) | TonexIntent::BeatOne => UndoKind::Keep,
             TonexIntent::SetKnob { .. } | TonexIntent::SetExtCtrlKnob { .. } | TonexIntent::SetKnobMode(_) => record("Knob assignment".into(), None),
             TonexIntent::SetPedalFs(_) => record("Stomp switches".into(), Some("pedalfs".into())),
+            TonexIntent::ApplyExtFsToAllPresets => UndoKind::ForgetAll,
             TonexIntent::SelectScene(_) | TonexIntent::StepScene { .. } => record("Switch scene".into(), None),
             TonexIntent::SelectSlotScene { .. } | TonexIntent::SetStartupScene { .. } => UndoKind::Keep,
             TonexIntent::AddScene { .. } => record("Add scene".into(), None),
@@ -10003,6 +10146,10 @@ impl TonexManager {
                     return;
                 }
                 if slot != self.active_slot {
+                    if self.di_pre_rec_route.is_some() {
+                        self.di_looper.stop();
+                        self.restore_di_route();
+                    }
                     self.stash_active_if_dirty();
                     self.clear_pending_slot_sends();
                     self.pending_save_restore = None;
@@ -10172,6 +10319,12 @@ impl TonexManager {
                 if (cc == tonex::CC_KNOB_PICKUP && !self.has_knob_pickup())
                     || (cc == tonex::CC_INPUT_PAD && !self.has_input_pad())
                     || (cc == tonex_out::PARAM_OUT_BAL_MONO && !self.pedal_fw().out_bal_mono())
+                    || (matches!(
+                        cc,
+                        tonex_out::PARAM_OUT_LR_SPLIT
+                            | tonex_out::PARAM_OUT_LEVEL_L
+                            | tonex_out::PARAM_OUT_LEVEL_R
+                    ) && !self.supports_out_lr_levels())
                 {
                     return;
                 }
@@ -10216,6 +10369,10 @@ impl TonexManager {
             TonexIntent::SaveSlot(slot) => {
                 let slot = self.clamp_setlist_slot(slot);
                 let idx = slot as usize;
+                if slot == self.active_slot && self.di_pre_rec_route.is_some() {
+                    self.di_looper.stop();
+                    self.restore_di_route();
+                }
                 // If saving a non-active slot that has a stashed unsaved draft, save ITS draft
                 // silently to ToneX One background RAM (cmd 0x35) without interrupting playback!
                 let snap = if slot == self.active_slot {
@@ -11134,6 +11291,9 @@ impl TonexManager {
                     }
                 }
             }
+            TonexIntent::ApplyExtFsToAllPresets => {
+                self.apply_ext_fs_to_all_presets();
+            }
             TonexIntent::SelectScene(idx) => {
                 self.select_scene_action(idx);
             }
@@ -11911,16 +12071,15 @@ impl TonexManager {
                     let has_audio = self.di_looper.stop_record_and_play();
                     self.finish_di_record_routing(has_audio);
                 } else {
-                    // Remember previous route_mode (except internal Test Riff -> restore to Stereo Wet)
-                    self.di_pre_rec_route = Some(self.route_mode);
+                    let was_test_riff = self.test_riff;
                     self.set_test_riff(false);
-                    // Turn off USB Re-Amp during recording so we record live 1/4" guitar cleanly,
-                    // and switch ToneX One to L=Wet / R=Dry so Right USB channel carries pure dry DI!
+                    if was_test_riff {
+                        self.push_route_live();
+                    }
+                    // Capture the live guitar, never the previous loop.
                     if let Some(dev) = self.device.as_mut() {
                         let _ = dev.set_param(CC_USB_REAMP, 0);
                     }
-                    self.route_mode = 1; // L amp / R dry, so the right USB channel carries the dry DI
-                    self.push_route_live();
                     self.di_looper.start_record();
                 }
             }
@@ -11981,12 +12140,10 @@ impl TonexManager {
                 Ok(name) => {
                     self.di_save_name = name.clone();
                     if self.di_looper.start_play() {
-                        {
-                            self.set_test_riff(false);
-                        }
-                        self.set_di_reamp(true);
+                        self.set_test_riff(false);
+                        self.finish_di_record_routing(true);
                     }
-                    self.status = Some(format!("Looping DI riff \"{name}\" → {pedal}"));
+                    self.status = Some(format!("Looping DI riff \"{name}\" -> {pedal}"));
                 }
                 Err(e) => self.error = Some(format!("Could not load DI riff: {e}")),
             },
@@ -13368,6 +13525,61 @@ impl TonexManager {
         Ok(format!("Changed block to {}", block_category_title(target_cat_block)))
     }
 
+    fn apply_ext_fs_to_all_presets(&mut self) {
+        let ext = self.v16_extras.pedal_fs.sanitized().ext_switches;
+        self.v16_extras.pedal_fs.ext_switches = ext;
+        let sl_idx = self.active_setlist;
+        let active_slot = self.active_slot as usize;
+        let mut updated = 0usize;
+        if let Some(sl) = self.setlists.get_mut(sl_idx) {
+            for (i, p) in sl.slots.iter_mut().enumerate() {
+                if preset_holds_something(p) || i == active_slot {
+                    p.v16_extras.pedal_fs.ext_switches = ext;
+                    updated += 1;
+                }
+            }
+        }
+        if let Some(b) = self.baseline.as_mut() {
+            b.v16_extras.pedal_fs.ext_switches = ext;
+        }
+        for draft in self.unsaved_drafts.iter_mut().flatten() {
+            draft.v16_extras.pedal_fs.ext_switches = ext;
+        }
+        for stored in self.pedal_stored.iter_mut().flatten() {
+            stored.v16_extras.pedal_fs.ext_switches = ext;
+        }
+        self.save_bank();
+
+        let mut pushed_to_pedal = false;
+        let flush_persist = self.supports_flush_persist();
+        if self.is_active_setlist_on_pedal() && self.pedal_fw().pedal_fs_toggle_stomp() {
+            let ext_pairs = [(ext[0].act, ext[0].arg), (ext[1].act, ext[1].arg)];
+            if let Some(dev) = self.device.as_mut() {
+                if dev.set_all_ext_fs(&ext_pairs).is_ok() {
+                    if flush_persist {
+                        let _ = dev.flush_persist();
+                    }
+                    pushed_to_pedal = true;
+                }
+            }
+            if pushed_to_pedal {
+                self.arm_readback_suppression(500);
+            }
+        }
+        let persist_note = if pushed_to_pedal {
+            match self.fw_from_flash {
+                Some(false) => self.ram_persist_note(),
+                Some(true) if flush_persist => STORING_NOTE,
+                _ => "",
+            }
+        } else {
+            ""
+        };
+        self.status = Some(format!(
+            "Applied EXT CONTROL switches to {updated} preset(s){persist_note}"
+        ));
+    }
+
     fn set_di_reamp(&mut self, playing: bool) {
         let want_reamp = playing || self.audio.input_send_enabled;
         if let Some(dev) = self.device.as_mut() {
@@ -13375,10 +13587,28 @@ impl TonexManager {
         }
     }
 
+    fn route_di_input(&mut self, input: crate::di_looper::DiInput) {
+        if input == crate::di_looper::DiInput::SplitRight {
+            if self.di_pre_rec_route.is_none() {
+                self.di_pre_rec_route = Some(self.route_mode);
+                self.route_mode = 1;
+                self.push_route_live();
+            }
+        } else {
+            self.restore_di_route();
+        }
+        self.di_looper.confirm_input(input);
+    }
+
+    fn restore_di_route(&mut self) {
+        if let Some(restore) = self.di_pre_rec_route.take() {
+            self.route_mode = restore;
+            self.push_route_live();
+        }
+    }
+
     fn finish_di_record_routing(&mut self, start_playing: bool) {
-        let restore = self.di_pre_rec_route.take().unwrap_or(0);
-        self.route_mode = restore;
-        self.push_route_live();
+        self.restore_di_route();
         self.set_di_reamp(start_playing);
     }
 
@@ -14110,6 +14340,7 @@ impl TonexManager {
         self.scene_rx_parts.clear();
         self.pending_jump_scene = None;
         self.scenes_hydrated_slot = None;
+        self.restore_di_route();
         self.spectrum_asked = None;
         self.spectrum_of = None;
         self.clear_fw_status();
@@ -14379,10 +14610,7 @@ impl Drop for TonexManager {
                 let _ = dev.set_param(CC_USB_REAMP, 0);
             }
         }
-        if let Some(restore) = self.di_pre_rec_route.take() {
-            self.route_mode = restore;
-            self.push_route_live();
-        }
+        self.restore_di_route();
         // Last: whatever was saved above is on disk before the app is gone.
         self.bank_writer.flush();
     }
@@ -20443,5 +20671,251 @@ mod undo_tests {
         assert!(mgr.out_bal_mono);
         mgr.clear_fw_status();
         assert!(!mgr.out_bal_mono, "clear_fw_status must reset out_bal_mono on disconnect");
+    }
+
+    #[test]
+    fn di_input_routing_only_overrides_a_stereo_capture() {
+        use crate::di_looper::DiInput;
+        let mut mgr = TonexManager::new(eframe::egui::Context::default());
+        let original = tonex_out::set_own(0, Output::Headphones, true, OutMode::StereoDry);
+        mgr.route_mode = original;
+        mgr.route_di_input(DiInput::DedicatedThird);
+        assert_eq!((mgr.route_mode, mgr.di_pre_rec_route), (original, None));
+        mgr.finish_di_record_routing(false);
+        assert_eq!(mgr.route_mode, original);
+
+        mgr.route_di_input(DiInput::SplitRight);
+        mgr.route_di_input(DiInput::SplitRight);
+        assert_eq!(mgr.out_mode(Output::Usb), OutMode::AmpLeftDryRight);
+        mgr.finish_di_record_routing(true);
+        assert_eq!(mgr.route_mode, original);
+
+        // A re-open can expose input 3 again during the same take.
+        mgr.route_di_input(DiInput::SplitRight);
+        mgr.route_di_input(DiInput::DedicatedThird);
+        assert_eq!((mgr.route_mode, mgr.di_pre_rec_route), (original, None));
+
+        // Temporary SplitRight override must never mark the preset dirty, never save route_mode=1,
+        // and must restore before SelectSlot switches away so the new slot is never clobbered.
+        mgr.baseline = Some(mgr.live_snapshot());
+        assert!(!mgr.is_dirty());
+        mgr.route_di_input(DiInput::SplitRight);
+        assert_eq!(mgr.route_mode, 1);
+        assert_eq!(mgr.live_snapshot().route_mode, original);
+        assert!(!mgr.is_dirty(), "SplitRight override must not mark preset unsaved");
+
+        let slot1_route = tonex_out::set_own(0, Output::Usb, true, OutMode::StereoDry);
+        mgr.presets_mut()[1].route_mode = slot1_route;
+        mgr.apply(TonexIntent::SelectSlot(1));
+        assert_eq!(mgr.active_slot, 1);
+        assert_eq!(mgr.di_pre_rec_route, None, "SelectSlot must clear temporary DI route before switching");
+        assert_eq!(mgr.route_mode, slot1_route, "new slot must keep its own route_mode");
+
+        // SaveSlot while SplitRight override is active restores and saves the real route_mode.
+        mgr.route_di_input(DiInput::SplitRight);
+        assert_eq!(mgr.route_mode, 1);
+        mgr.apply(TonexIntent::SaveSlot(1));
+        assert_eq!(mgr.di_pre_rec_route, None);
+        assert_eq!(mgr.route_mode, slot1_route);
+        assert_eq!(mgr.presets()[1].route_mode, slot1_route);
+    }
+
+    #[test]
+    fn pedal_fs_toggle_stomp_mode_round_trip_and_apply_ext_fs_to_all_presets() {
+        use pod_midi::tonex::{
+            TonexPedalFsCfg, TonexPedalFsSlot, PEDAL_FS_NONE, PEDAL_FS_TAP_TEMPO,
+            PEDAL_FS_TOGGLE_STOMP_MODE,
+        };
+        let mut cfg = TonexPedalFsCfg::default();
+        cfg.ext_switches[0] = TonexPedalFsSlot::simple(PEDAL_FS_TOGGLE_STOMP_MODE);
+        cfg.ext_switches[1] = TonexPedalFsSlot::simple(PEDAL_FS_TAP_TEMPO);
+        let wire = cfg.to_wire_v2();
+        let decoded = TonexPedalFsCfg::from_wire(&wire);
+        assert_eq!(decoded, cfg.sanitized());
+        assert_eq!(decoded.ext_switches[0], TonexPedalFsSlot::simple(PEDAL_FS_TOGGLE_STOMP_MODE));
+
+        // ApplyExtFsToAllPresets copies current ext_switches to occupied presets only,
+        // preserves per-preset FS A/B/C switches, leaves empty trailing slots untouched,
+        // never invents pedal_stored entries, and sends ONE atomic 0x6B 0x0D 0x02 frame on FW >= 1.4.45.
+        let (dev, sent) = recording_pedal::connect();
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.fw_ver = Some((1, 4, 45));
+        mgr.fw_from_flash = Some(false);
+        mgr.device = Some(dev);
+        mgr.pedal_setlist = PedalSetlist::Known(mgr.active_setlist);
+        mgr.presets_mut()[2].v16_extras.pedal_fs.switches[0] = TonexPedalFsSlot::simple(PEDAL_FS_TAP_TEMPO);
+        let expected_occupied = mgr
+            .presets()
+            .iter()
+            .enumerate()
+            .filter(|&(i, p)| preset_holds_something(p) || i == mgr.active_slot as usize)
+            .count();
+        assert!(expected_occupied < mgr.presets().len(), "fixture must have trailing empty slots");
+
+        mgr.apply(TonexIntent::SetPedalFs(cfg));
+        let want_live = pod_midi::tonex::TonexMidi::v16_set_pedal_fs_msg(None, &cfg);
+        crate::eventually("live SetPedalFs flushed before bulk test", || {
+            sent.lock().unwrap().contains(&want_live)
+        });
+        sent.lock().unwrap().clear();
+        mgr.apply(TonexIntent::ApplyExtFsToAllPresets);
+
+        for (i, p) in mgr.presets().iter().enumerate() {
+            if preset_holds_something(p) || i == mgr.active_slot as usize {
+                assert_eq!(
+                    p.v16_extras.pedal_fs.ext_switches,
+                    cfg.ext_switches,
+                    "occupied slot {i} must receive bulk Ext FS assignments"
+                );
+            } else {
+                assert_eq!(
+                    p.v16_extras.pedal_fs.ext_switches,
+                    [TonexPedalFsSlot::simple(PEDAL_FS_NONE); 2],
+                    "empty trailing slot {i} must not be mutated"
+                );
+            }
+        }
+        assert_eq!(
+            mgr.presets()[2].v16_extras.pedal_fs.switches[0],
+            TonexPedalFsSlot::simple(PEDAL_FS_TAP_TEMPO),
+            "per-preset FS A/B/C switches must stay untouched"
+        );
+        assert!(
+            mgr.pedal_stored.iter().all(Option::is_none),
+            "must never invent pedal_stored entries for unvisited slots"
+        );
+        assert!(
+            mgr.status.as_deref().is_some_and(|s| s.starts_with(&format!(
+                "Applied EXT CONTROL switches to {expected_occupied} preset(s)"
+            ))),
+            "unexpected status: {:?}",
+            mgr.status
+        );
+        let want_bulk = pod_midi::tonex::set_all_ext_fs_msg(&[
+            (PEDAL_FS_TOGGLE_STOMP_MODE, 0),
+            (PEDAL_FS_TAP_TEMPO, 0),
+        ]);
+        let want_flush = vec![0xF0, 0x7D, 0x4E, 0x32, 0x54, 0xF7];
+        crate::eventually("single atomic SET_ALL_EXT_FS + flush_persist sent", || {
+            let frames = sent.lock().unwrap();
+            frames.contains(&want_bulk) && frames.contains(&want_flush)
+        });
+        let frames = sent.lock().unwrap();
+        assert!(
+            !frames.iter().any(|f| {
+                f.len() >= 8
+                    && f[..4] == [0xF0, 0x7D, 0x4E, 0x32]
+                    && f[4] == pod_midi::tonex::SYSEX_V16_CMD
+                    && f[5] == pod_midi::tonex::V16_SUB_PEDAL_FS
+                    && f[6] == 1
+            }),
+            "must not send per-slot 0x6B 0x0D 0x01 SysEx burst"
+        );
+    }
+
+    #[test]
+    fn out_lr_levels_global_setting_syncs_without_dirtying_preset() {
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.fw_ver = Some((1, 4, 45));
+        mgr.baseline = Some(mgr.live_snapshot());
+        assert!(!mgr.out_lr_split);
+        assert_eq!(mgr.out_level_l_cc, tonex_out::OUT_LR_UNITY_CC);
+        assert_eq!(mgr.out_level_r_cc, tonex_out::OUT_LR_UNITY_CC);
+        assert!(mgr.supports_out_lr_levels());
+
+        // Enabling and adjusting separate L/R levels must NOT dirty the active preset.
+        mgr.set_out_lr_split(true);
+        mgr.set_out_level_l(80);
+        mgr.set_out_level_r(110);
+        assert!(mgr.out_lr_split);
+        assert_eq!((mgr.out_level_l_cc, mgr.out_level_r_cc), (80, 110));
+        assert!(!mgr.has_unsaved_changes(), "Global L/R levels must not dirty active preset");
+
+        // 38-param PARAMS (0x77) report covering 14..=51 syncs all three values cleanly.
+        let mut vals = vec![0u8; 38];
+        vals[(tonex_out::PARAM_HP_MIX - 14) as usize] = 127;
+        vals[(tonex_out::PARAM_OUT_LR_SPLIT - 14) as usize] = 127;
+        vals[(tonex_out::PARAM_OUT_LEVEL_L - 14) as usize] = 72;
+        vals[(tonex_out::PARAM_OUT_LEVEL_R - 14) as usize] = 104;
+        mgr.apply_params_report(14, &vals, 0);
+        assert!(mgr.out_lr_split);
+        assert_eq!((mgr.out_level_l_cc, mgr.out_level_r_cc), (72, 104));
+
+        // Older firmware (< v1.4.45) resets stale L/R state on 35-param PARAMS and ignores SetCc.
+        mgr.fw_ver = Some((1, 4, 44));
+        assert!(!mgr.supports_out_lr_levels());
+        let mut old_vals = vec![0u8; 35];
+        old_vals[(tonex_out::PARAM_HP_MIX - 14) as usize] = 127;
+        mgr.apply_params_report(14, &old_vals, 0);
+        assert!(!mgr.out_lr_split);
+        assert_eq!(
+            (mgr.out_level_l_cc, mgr.out_level_r_cc),
+            (tonex_out::OUT_LR_UNITY_CC, tonex_out::OUT_LR_UNITY_CC)
+        );
+        mgr.set_out_lr_split(true);
+        mgr.set_out_level_l(40);
+        assert!(!mgr.out_lr_split);
+        assert_eq!(mgr.out_level_l_cc, tonex_out::OUT_LR_UNITY_CC);
+
+        // Disconnect resets cleanly.
+        mgr.fw_ver = Some((1, 4, 45));
+        mgr.set_out_lr_split(true);
+        mgr.set_out_level_r(55);
+        mgr.clear_fw_status();
+        assert!(!mgr.out_lr_split);
+        assert_eq!(
+            (mgr.out_level_l_cc, mgr.out_level_r_cc),
+            (tonex_out::OUT_LR_UNITY_CC, tonex_out::OUT_LR_UNITY_CC)
+        );
+    }
+
+    #[test]
+    fn filter_lfo_tempo_sync_uses_app_fallback_on_pre_1445_fw() {
+        let (dev, sent) = recording_pedal::connect();
+        let mut mgr = TonexManager::new(egui::Context::default());
+        mgr.fw_ver = Some((1, 4, 44));
+        mgr.device = Some(dev);
+        mgr.bpm = 120.0;
+        mgr.fx[FX_FILTER].model = fx_encode_model(FX_FILTER, FX_FILTER, 4);
+        mgr.fx[FX_FILTER].p[0] = 0;
+        assert!(!mgr.filter_tempo_supported());
+
+        mgr.apply(TonexIntent::SetTempoSync { block: FX_FILTER, subdiv: TempoSubdiv::Quarter });
+        let want_p0 = tempo::block_p0(FX_FILTER, mgr.fx[FX_FILTER].model, TempoSubdiv::Quarter, 120.0, true)
+            .expect("LFO Auto-Filter p0");
+        assert_eq!(mgr.fx[FX_FILTER].p[0], want_p0);
+        let expect_msg = vec![0xF0, 0x7D, 0x4E, 0x32, 0x30, FX_FILTER as u8, 0, want_p0, 0xF7];
+        crate::eventually("pre-v1.4.45 firmware receives fallback set_fx_param for synced FX_FILTER/4", || {
+            sent.lock().unwrap().contains(&expect_msg)
+        });
+
+        // send_snapshot_live_diff() (draft replay / undo / A-B) also pushes synced FX_FILTER/4 p0 on FW 1.3.52..1.4.44.
+        let mut snap = mgr.live_snapshot();
+        snap.fx[FX_FILTER].p[0] = 0; // stale saved p0 from another BPM
+        mgr.bpm = 90.0;
+        let want_90 = tempo::block_p0(FX_FILTER, snap.fx[FX_FILTER].model, TempoSubdiv::Quarter, 90.0, true)
+            .expect("LFO Auto-Filter p0 at 90 BPM");
+        let expect_90 = vec![0xF0, 0x7D, 0x4E, 0x32, 0x30, FX_FILTER as u8, 0, want_90, 0xF7];
+        sent.lock().unwrap().clear();
+        mgr.send_snapshot_live_diff(&snap, None);
+        assert_eq!(mgr.fx[FX_FILTER].p[0], want_90);
+        crate::eventually("send_snapshot_live_diff pushes synced FX_FILTER/4 p0 on pre-v1.4.45 FW", || {
+            sent.lock().unwrap().contains(&expect_90)
+        });
+
+        // SetBpm calls apply_tempo(false) and must also re-send set_tempo_sync after Filter fallback p0
+        // so pre-v1.4.45 firmware does not leave FX_FILTER cleared to TEMPO_FREE on the next 0x73 reply.
+        sent.lock().unwrap().clear();
+        mgr.apply(TonexIntent::SetBpm(140.0));
+        let want_140 = tempo::block_p0(FX_FILTER, mgr.fx[FX_FILTER].model, TempoSubdiv::Quarter, 140.0, true)
+            .expect("LFO Auto-Filter p0 at 140 BPM");
+        let expect_140 = vec![0xF0, 0x7D, 0x4E, 0x32, 0x30, FX_FILTER as u8, 0, want_140, 0xF7];
+        let want_sync = tempo::msg_set_all(0x7F, &mgr.tempo);
+        crate::eventually("SetBpm pushes Filter p0 and re-sends set_tempo_sync on pre-v1.4.45 FW", || {
+            let frames = sent.lock().unwrap();
+            let p0_idx = frames.iter().position(|f| f == &expect_140);
+            let sync_idx = frames.iter().rposition(|f| f == &want_sync);
+            matches!((p0_idx, sync_idx), (Some(p), Some(s)) if p < s)
+        });
     }
 }

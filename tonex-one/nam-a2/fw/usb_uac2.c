@@ -38,8 +38,13 @@
 #define U2_BIT_OUT       (1u << 1)
 #define U2_BIT_IN        (1u << 17)
 #define U2_BIT_FB        (1u << 19)
-#define U2_MAXPKT        64u          /* 8 frames x 2 ch x 4 B */
-#define U2_FRAME_BYTES   8u
+#define U2_OUT_FRAME_BYTES 8u         /* 2 ch x 4 B */
+#define U2_IN_FRAME_BYTES (USB_UAC2_IN_CHANNELS * 4u)
+#define U2_OUT_MAXPKT    (8u * U2_OUT_FRAME_BYTES)
+#define U2_IN_MAXPKT     (8u * U2_IN_FRAME_BYTES)
+#define U2_IN_BUF_BYTES  ((USB_UAC2_IN_CHANNELS == 3u) ? 128u : 64u)
+/* The DI is not a center/surround speaker. Advertise discrete channels on the 3-channel device. */
+#define U2_IN_CH_CONFIG  ((USB_UAC2_IN_CHANNELS == 3u) ? 0x00u : 0x03u)
 #define U2_NOM_FRAMES    6u           /* 48 kHz / 8000 microframes */
 #define U2_OUT_Q         4u
 #define U2_IN_Q          3u
@@ -64,7 +69,7 @@ COLD_RODATA static const uint8_t U2_DEV_DESC[18] = {
     (uint8_t)(USB_VID & 0xFFu), (uint8_t)(USB_VID >> 8),
     (uint8_t)(USB_PID & 0xFFu), (uint8_t)(USB_PID >> 8),
     0x00, 0x02,                 /* bcdDevice 2.00 (UAC1 mode is 0.02) */
-    1, 2, 3,                    /* manufacturer, product, serial (usb_dev.c: "-U2" in this mode) */
+    1, 2, 3,                    /* manufacturer, product, serial */
     1
 };
 
@@ -87,7 +92,7 @@ COLD_RODATA static const uint8_t U2_CFG_DESC[U2_CFG_LEN] = {
     /* OT 2 Speaker (12): from IT 1 ("Speakers (ToneX One)") */
     12, 0x24, 0x03, 2, 0x01, 0x03, 0, 1, 0x10, 0x00, 0x00, 0,
     /* IT 3 Line connector (17): the rig ("Line (ToneX One)") */
-    17, 0x24, 0x02, 3, 0x03, 0x06, 0, 0x10, 2, 0x03, 0x00, 0x00, 0x00, 0, 0x00, 0x00, 0,
+    17, 0x24, 0x02, 3, 0x03, 0x06, 0, 0x10, USB_UAC2_IN_CHANNELS, U2_IN_CH_CONFIG, 0, 0, 0, 0, 0, 0, 0,
     /* OT 4 USB streaming (12): from IT 3 */
     12, 0x24, 0x03, 4, 0x01, 0x01, 0, 3, 0x10, 0x00, 0x00, 0,
 
@@ -99,7 +104,7 @@ COLD_RODATA static const uint8_t U2_CFG_DESC[U2_CFG_LEN] = {
     /* Format type I (6): 4-byte subslot, 24 bits */
     6, 0x24, 0x02, 0x01, 4, 24,
     /* EP 1 OUT (7): iso async, 64 B, every microframe */
-    7, 0x05, 0x01, 0x05, (uint8_t)U2_MAXPKT, 0, 1,
+    7, 0x05, 0x01, 0x05, (uint8_t)U2_OUT_MAXPKT, 0, 1,
     /* CS iso EP (8) */
     8, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
     /* EP 3 IN feedback (7): iso, usage feedback, 4 B, every 8 microframes (1 ms) */
@@ -108,10 +113,10 @@ COLD_RODATA static const uint8_t U2_CFG_DESC[U2_CFG_LEN] = {
     /* IF 2 Audio Streaming IN (pedal -> host) */
     9, 0x04, 2, 0, 0, 0x01, 0x02, 0x20, 0,     /* alt 0: idle */
     9, 0x04, 2, 1, 1, 0x01, 0x02, 0x20, 0,     /* alt 1: data */
-    16, 0x24, 0x01, 4, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 2, 0x03, 0x00, 0x00, 0x00, 0,
+    16, 0x24, 0x01, 4, 0x00, 0x01, 0x01, 0, 0, 0, USB_UAC2_IN_CHANNELS, U2_IN_CH_CONFIG, 0, 0, 0, 0,
     6, 0x24, 0x02, 0x01, 4, 24,
-    /* EP 1 IN (7): iso async, 64 B, every microframe */
-    7, 0x05, 0x81, 0x05, (uint8_t)U2_MAXPKT, 0, 1,
+    /* EP 1 IN (7): iso async, every microframe */
+    7, 0x05, 0x81, 0x05, (uint8_t)U2_IN_MAXPKT, 0, 1,
     8, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
 
     /* IAD: MIDI function, IF 3..4 (8) */
@@ -144,12 +149,12 @@ COLD_TEXT const uint8_t *usb_uac2_config_desc(uint32_t *len) {
 
 /* ---------------------------------------------------------------- state */
 
-/* DMA memory (OCRAM2). 64-byte buffers aligned to 64 never cross a 4 KB page. */
+/* DMA memory (OCRAM2). Pad each row to its alignment so no packet crosses a 4 KB page. */
 static usb_dtd_t s_out_dtd[U2_OUT_Q] __attribute__((section(".usbdma"), aligned(32)));
 static usb_dtd_t s_in_dtd[U2_IN_Q]   __attribute__((section(".usbdma"), aligned(32)));
 static usb_dtd_t s_fb_dtd            __attribute__((section(".usbdma"), aligned(32)));
-static uint32_t  s_out_buf[U2_OUT_Q][U2_MAXPKT / 4u] __attribute__((section(".usbdma"), aligned(64)));
-static uint32_t  s_in_buf[U2_IN_Q][U2_MAXPKT / 4u]   __attribute__((section(".usbdma"), aligned(64)));
+static uint32_t  s_out_buf[U2_OUT_Q][U2_OUT_MAXPKT / 4u] __attribute__((section(".usbdma"), aligned(64)));
+static uint32_t  s_in_buf[U2_IN_Q][U2_IN_BUF_BYTES / 4u] __attribute__((section(".usbdma"), aligned(U2_IN_BUF_BYTES)));
 static uint32_t  s_fb_buf                            __attribute__((section(".usbdma"), aligned(32)));
 
 typedef struct {
@@ -240,12 +245,12 @@ EXT_ITCM static void out_service(const usb_uac2_dsp_t *dsp) {
             break;
         }
         uint32_t rem = (tok >> 16) & 0x7FFFu;
-        uint32_t got = (rem <= U2_MAXPKT) ? (U2_MAXPKT - rem) : 0u;
+        uint32_t got = (rem <= U2_OUT_MAXPKT) ? (U2_OUT_MAXPKT - rem) : 0u;
         if (tok & USB_DTD_ERRORS) {
             s_st.out_errs++;
-        } else if (got >= U2_FRAME_BYTES) {
+        } else if (got >= U2_OUT_FRAME_BYTES) {
             if (!s_hold) {
-                dsp->out_put((const int32_t *)s_out_buf[h], (int)(got / U2_FRAME_BYTES));
+                dsp->out_put((const int32_t *)s_out_buf[h], (int)(got / U2_OUT_FRAME_BYTES));
                 s_out_got = 1u;
             }
             s_st.out_pkts++;
@@ -256,7 +261,7 @@ EXT_ITCM static void out_service(const usb_uac2_dsp_t *dsp) {
     while (s_outq.count < U2_OUT_Q) {
         uint32_t i = (s_outq.head + s_outq.count) % U2_OUT_Q;
         usb_dtd_t *prev = s_outq.count ? &s_out_dtd[(i + U2_OUT_Q - 1u) % U2_OUT_Q] : 0;
-        dtd_set(&s_out_dtd[i], s_out_buf[i], U2_MAXPKT);
+        dtd_set(&s_out_dtd[i], s_out_buf[i], U2_OUT_MAXPKT);
         q_link(U2_QH_OUT, U2_BIT_OUT, prev, &s_out_dtd[i]);
         s_outq.count++;
     }
@@ -337,8 +342,8 @@ EXT_ITCM static void in_service(const usb_uac2_dsp_t *dsp) {
         while (s_inq.count < U2_IN_Q) {
             uint32_t i = (s_inq.head + s_inq.count) % U2_IN_Q;
             usb_dtd_t *prev = s_inq.count ? &s_in_dtd[(i + U2_IN_Q - 1u) % U2_IN_Q] : 0;
-            for (uint32_t k = 0u; k < U2_NOM_FRAMES * 2u; k++) s_in_buf[i][k] = 0u;
-            dtd_set(&s_in_dtd[i], s_in_buf[i], U2_NOM_FRAMES * U2_FRAME_BYTES);
+            for (uint32_t k = 0u; k < U2_NOM_FRAMES * USB_UAC2_IN_CHANNELS; k++) s_in_buf[i][k] = 0u;
+            dtd_set(&s_in_dtd[i], s_in_buf[i], U2_NOM_FRAMES * U2_IN_FRAME_BYTES);
             q_link(U2_QH_IN, U2_BIT_IN, prev, &s_in_dtd[i]);
             s_inq.count++;
             s_st.in_pkts++;
@@ -388,7 +393,7 @@ EXT_ITCM static void in_service(const usb_uac2_dsp_t *dsp) {
         fill = (fill > n) ? (fill - n) : 0u;
         if (n > U2_NOM_FRAMES) s_st.in_adj += 1u;
         else if (n < U2_NOM_FRAMES) s_st.in_adj += 0x10000u;
-        dtd_set(&s_in_dtd[i], s_in_buf[i], n * U2_FRAME_BYTES);
+        dtd_set(&s_in_dtd[i], s_in_buf[i], n * U2_IN_FRAME_BYTES);
         q_link(U2_QH_IN, U2_BIT_IN, prev, &s_in_dtd[i]);
         s_inq.count++;
         s_st.in_pkts++;
@@ -426,10 +431,10 @@ COLD_TEXT void usb_uac2_reset(void) {
 COLD_TEXT void usb_uac2_configure(const usb_uac2_dsp_t *dsp) {
     usb_uac2_reset();
     s_dsp = dsp;
-    /* EP 1 OUT / IN: isochronous, 64 B, one transaction per microframe; EP 3 IN: the feedback */
-    g_usb_dqh[U2_QH_OUT].capabilities = (1u << 30) | (U2_MAXPKT << 16) | (1u << 29);
+    /* EP 1 OUT / IN: isochronous, one transaction per microframe; EP 3 IN: the feedback */
+    g_usb_dqh[U2_QH_OUT].capabilities = (1u << 30) | (U2_OUT_MAXPKT << 16) | (1u << 29);
     g_usb_dqh[U2_QH_OUT].next = USB_DTD_TERMINATE;
-    g_usb_dqh[U2_QH_IN].capabilities = (1u << 30) | (U2_MAXPKT << 16) | (1u << 29);
+    g_usb_dqh[U2_QH_IN].capabilities = (1u << 30) | (U2_IN_MAXPKT << 16) | (1u << 29);
     g_usb_dqh[U2_QH_IN].next = USB_DTD_TERMINATE;
     g_usb_dqh[U2_QH_FB].capabilities = (1u << 30) | (4u << 16) | (1u << 29);
     g_usb_dqh[U2_QH_FB].next = USB_DTD_TERMINATE;

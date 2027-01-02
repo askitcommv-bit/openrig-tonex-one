@@ -164,13 +164,19 @@ fn header() -> String {
     s
 }
 
-/// The firmware tree paired with this app tree (as `sysex_catalog.rs` finds it).
+/// The firmware tree paired with this app tree (as `fw_contract.rs` finds it).
 fn header_path() -> PathBuf {
     let app = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fw = std::env::var_os("OPENRIG_FW_DIR").map(PathBuf::from).unwrap_or_else(|| {
         let name = app.canonicalize().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-        let paired = name.map(|n| app.join("..").join(n.replacen("software", "nam-a2", 1)));
-        paired.filter(|p| p.join("docs").is_dir()).unwrap_or_else(|| app.join("../nam-a2"))
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(n) = name {
+            candidates.push(app.join("..").join(n.replacen("software", "firmware", 1)));
+            candidates.push(app.join("..").join(n.replacen("software", "nam-a2", 1)));
+        }
+        candidates.push(app.join("../firmware"));
+        candidates.push(app.join("../nam-a2"));
+        candidates.into_iter().find(|p| p.join("fw").is_dir()).unwrap_or_else(|| app.join("../nam-a2"))
     });
     fw.join("fw/type_table.h")
 }

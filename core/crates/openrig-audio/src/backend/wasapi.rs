@@ -37,7 +37,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 
 use crate::backend::{StreamInfo, StreamLost, WaitOutcome};
-use crate::convert::{decode_capture_append, encode_render_buffer, SampleFormat, StreamFormat};
+use crate::convert::{decode_capture_mapped, encode_render_buffer, SampleFormat, StreamFormat};
 use crate::types::{
     is_likely_bluetooth_name, AudioEndpoint, BufferPreference, ChannelMix, EndpointSelector, Flow,
     LatencyMode,
@@ -743,6 +743,7 @@ fn wait_event(handle: HANDLE, timeout_ms: u32) -> WaitOutcome {
 
 /// Event-driven low-latency WASAPI capture stream.
 pub struct CaptureStream {
+    right: usize,
     client: IAudioClient,
     capture: IAudioCaptureClient,
     event: HANDLE,
@@ -773,6 +774,7 @@ impl CaptureStream {
                 }
             };
             Ok(Self {
+                right: 1,
                 client: opened.client,
                 capture,
                 event: opened.event,
@@ -797,8 +799,17 @@ impl CaptureStream {
                     return Err(e.into());
                 }
             };
-            Ok(Self { client: opened.client, capture, event: opened.event, info: opened.info, started: false })
+            Ok(Self { right: 1, client: opened.client, capture, event: opened.event, info: opened.info, started: false })
         }
+    }
+
+    /// Before starting, map a zero-based input from the negotiated format to R.
+    pub fn select_right_channel(&mut self, channel: usize) -> bool {
+        if self.started || channel >= self.info.format.channels as usize {
+            return false;
+        }
+        self.right = channel;
+        true
     }
 
     pub fn start(&mut self) -> anyhow::Result<()> {
@@ -860,7 +871,7 @@ impl CaptureStream {
                 } else {
                     let byte_len = n * block_align;
                     let raw = std::slice::from_raw_parts(data as *const u8, byte_len);
-                    decode_capture_append(raw, n, self.info.format, out);
+                    decode_capture_mapped(raw, n, self.info.format, self.right, out);
                 }
                 self.capture.ReleaseBuffer(frames).map_err(|_| StreamLost)?;
                 total += n;

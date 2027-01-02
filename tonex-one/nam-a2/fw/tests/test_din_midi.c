@@ -64,14 +64,20 @@ static void realtime_bytes_do_not_break_running_or_partial_messages(void) {
     reset_capture(&p);
 
     const uint8_t stream[] = {
-        0xB0u, 0xF8u, 0x10u, 0xFEu, 0x40u,     /* Clock + Active Sensing mid-CC */
-        0xF8u, 0x11u, 0xFAu, 0x20u             /* Running status CC across Clock + Start */
+        0xB0u, 0xF8u, 0x10u, 0xFEu, 0x40u,     /* Clock (forwarded as CIN 0x0F) + Active Sensing (ignored) mid-CC */
+        0xF8u, 0x11u, 0xFAu, 0x20u,            /* Running status CC across Clock + Start */
+        0xFBu, 0xFCu                           /* Continue + Stop forwarded as CIN 0x0F */
     };
     feed_bytes(&p, stream, sizeof(stream));
 
-    CHECK(g_evt_count == 2);
-    CHECK(g_evts[0].cin == 0x0Bu && g_evts[0].b0 == 0xB0u && g_evts[0].b1 == 0x10u && g_evts[0].b2 == 0x40u);
-    CHECK(g_evts[1].cin == 0x0Bu && g_evts[1].b0 == 0xB0u && g_evts[1].b1 == 0x11u && g_evts[1].b2 == 0x20u);
+    CHECK(g_evt_count == 7);
+    CHECK(g_evts[0].cin == 0x0Fu && g_evts[0].b0 == 0xF8u && g_evts[0].b1 == 0x00u && g_evts[0].b2 == 0x00u);
+    CHECK(g_evts[1].cin == 0x0Bu && g_evts[1].b0 == 0xB0u && g_evts[1].b1 == 0x10u && g_evts[1].b2 == 0x40u);
+    CHECK(g_evts[2].cin == 0x0Fu && g_evts[2].b0 == 0xF8u && g_evts[2].b1 == 0x00u && g_evts[2].b2 == 0x00u);
+    CHECK(g_evts[3].cin == 0x0Fu && g_evts[3].b0 == 0xFAu && g_evts[3].b1 == 0x00u && g_evts[3].b2 == 0x00u);
+    CHECK(g_evts[4].cin == 0x0Bu && g_evts[4].b0 == 0xB0u && g_evts[4].b1 == 0x11u && g_evts[4].b2 == 0x20u);
+    CHECK(g_evts[5].cin == 0x0Fu && g_evts[5].b0 == 0xFBu && g_evts[5].b1 == 0x00u && g_evts[5].b2 == 0x00u);
+    CHECK(g_evts[6].cin == 0x0Fu && g_evts[6].b0 == 0xFCu && g_evts[6].b1 == 0x00u && g_evts[6].b2 == 0x00u);
 }
 
 static void sysex_and_system_common_are_ignored_and_clear_running_status(void) {
@@ -81,7 +87,7 @@ static void sysex_and_system_common_are_ignored_and_clear_running_status(void) {
 
     const uint8_t stream[] = {
         0xC0u, 0x01u,                          /* Establish running status */
-        0xF0u, 0x7Du, 0x4Eu, 0xF8u, 0x32u, 0xF7u, /* SysEx (with clock inside) ignored */
+        0xF0u, 0x7Du, 0x4Eu, 0xF8u, 0x32u, 0xF7u, /* SysEx ignored; embedded 0xF8 clock still forwarded */
         0x02u,                                 /* Orphan data byte after SysEx: must be ignored */
         0xC0u, 0x04u,                          /* Fresh PC works */
         0xF2u, 0x10u, 0x20u,                   /* Song Position Pointer clears running status */
@@ -91,10 +97,11 @@ static void sysex_and_system_common_are_ignored_and_clear_running_status(void) {
     };
     feed_bytes(&p, stream, sizeof(stream));
 
-    CHECK(g_evt_count == 3);
+    CHECK(g_evt_count == 4);
     CHECK(g_evts[0].cin == 0x0Cu && g_evts[0].b0 == 0xC0u && g_evts[0].b1 == 0x01u);
-    CHECK(g_evts[1].cin == 0x0Cu && g_evts[1].b0 == 0xC0u && g_evts[1].b1 == 0x04u);
-    CHECK(g_evts[2].cin == 0x08u && g_evts[2].b0 == 0x80u && g_evts[2].b1 == 0x40u && g_evts[2].b2 == 0x00u);
+    CHECK(g_evts[1].cin == 0x0Fu && g_evts[1].b0 == 0xF8u && g_evts[1].b1 == 0x00u && g_evts[1].b2 == 0x00u);
+    CHECK(g_evts[2].cin == 0x0Cu && g_evts[2].b0 == 0xC0u && g_evts[2].b1 == 0x04u);
+    CHECK(g_evts[3].cin == 0x08u && g_evts[3].b0 == 0x80u && g_evts[3].b1 == 0x40u && g_evts[3].b2 == 0x00u);
 }
 
 int main(void) {

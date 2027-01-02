@@ -108,7 +108,8 @@ static void the_app_messages_carry_the_old_numbers(void) {
     CHECK(PARAM_OUT_USB == 37 && PARAM_OUT_HP == 38 && PARAM_HP_MIX == 41, "output mode ids (v1.3.51)");
     CHECK(PARAM_OUT_PHASE == 47, "output phase invert id (v1.4.37)");
     CHECK(PARAM_OUT_BAL_MONO == 48, "output balanced mono id (v1.4.43)");
-    CHECK(PARAM_LAST - PARAM_FIRST + 1 == 35, "35 parameters, 14..48");
+    CHECK(PARAM_OUT_LR_SPLIT == 49 && PARAM_OUT_LEVEL_L == 50 && PARAM_OUT_LEVEL_R == 51, "separate global L/R output levels (v1.4.45)");
+    CHECK(PARAM_LAST - PARAM_FIRST + 1 == 38, "38 parameters, 14..51");
 
     uint8_t p[PARAM_REPORT_LEN];
     param_report_sysex(p, PARAM_BYPASS, 127u);

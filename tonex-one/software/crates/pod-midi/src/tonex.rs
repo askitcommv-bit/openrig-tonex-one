@@ -1138,6 +1138,26 @@ impl PedalFw {
         self.0.is_none_or(|v| v >= crate::tonex_out::OUT_BAL_MONO_FW)
     }
 
+    /// Has optional separate global Left & Right analog output levels ([`crate::tonex_out::OUT_LR_LEVELS_FW`]).
+    pub fn out_lr_levels(self) -> bool {
+        self.0.is_none_or(|v| v >= crate::tonex_out::OUT_LR_LEVELS_FW)
+    }
+
+    /// Has Harmonizer optional 2nd voice (`fx_ext_p[b][0..=2]`, [`HARMONY2_FW`]).
+    pub fn harmony2(self) -> bool {
+        self.0.is_none_or(|v| v >= HARMONY2_FW)
+    }
+
+    /// LFO Auto-Filter (`FX_FILTER / 4`) follows the pedal's tempo ([`crate::tonex_tempo::FILTER_TEMPO_FW`]).
+    pub fn filter_tempo(self) -> bool {
+        self.0.is_none_or(|v| v >= crate::tonex_tempo::FILTER_TEMPO_FW)
+    }
+
+    /// Has TONEX Pedal `Toggle Preset / Stomp Mode` footswitch action ([`PEDAL_FS_TOGGLE_STOMP_FW`]).
+    pub fn pedal_fs_toggle_stomp(self) -> bool {
+        self.0.is_none_or(|v| v >= PEDAL_FS_TOGGLE_STOMP_FW)
+    }
+
     /// Has 256-entry scoped (Global + Per-Preset) standalone MIDI map (`0x6B 0x0F`) and standalone
     /// Bank MIDI actions ([`MIDI_MAP_V2_FW`]).
     pub fn midi_map_v2(self) -> bool {
@@ -1254,6 +1274,26 @@ const SYSEX_SET_PARAM: u8 = 0x26;
 const SYSEX_SELECT_SLOT: u8 = 0x27;
 const SYSEX_REPORT_PARAM: u8 = 0x5D;
 const SYSEX_REPORT_SLOT: u8 = 0x5E;
+
+/// Encodes `SET_ALL_EXT_FS` (`0x6B 0x0D 0x02`): atomically applies `ext_switches[0..2]`
+/// to the live preset and every occupied slot in firmware `preset_store` without touching
+/// per-preset FS A/B/C switches (`FW >= v1.4.45`).
+pub fn set_all_ext_fs_msg(ext_switches: &[(u8, u8); 2]) -> Vec<u8> {
+    vec![
+        0xF0,
+        0x7D,
+        0x4E,
+        0x32,
+        SYSEX_V16_CMD,
+        V16_SUB_PEDAL_FS,
+        0x02,
+        ext_switches[0].0 & 0x7F,
+        ext_switches[0].1 & 0x7F,
+        ext_switches[1].0 & 0x7F,
+        ext_switches[1].1 & 0x7F,
+        0xF7,
+    ]
+}
 
 /// Sets pedal parameter `id`: SysEx SET_PARAM, or a CC on channel 1 for firmware before `SYSEX_PARAMS_FW`.
 /// `CC_AB_SLOT_A` / `CC_AB_SLOT_B` with `value >= 128` wrap in `PROTO_CMD_SLOT_EXT` (`0x6A`).
@@ -1372,7 +1412,7 @@ where
 /// non-FX parameter (Input Trim, Headphone Boost, Split Blend/Xover/Levels/Pans, EQ Cuts,
 /// Cab Mics, Multi-band EQ bands) to the physical pedal knobs (Firmware v1.3.27+).
 pub const KNOB_BLK_EXT: u8 = 14;
-pub const KNOB_EXT_COUNT: u8 = 34;
+pub const KNOB_EXT_COUNT: u8 = 36;
 pub const KNOB_EXT_VOLUME: u8 = 0;
 pub const KNOB_EXT_INPUT_TRIM: u8 = 1;
 pub const KNOB_EXT_HP_BOOST: u8 = 2;
@@ -1397,6 +1437,8 @@ pub const KNOB_EXT_CAB2_MIC2_DIST: u8 = 20;
 pub const KNOB_EXT_CAB2_MIC_BLEND: u8 = 21;
 pub const KNOB_EXT_CAB2_ROOM: u8 = 22;
 pub const KNOB_EXT_SCENE: u8 = 33;
+pub const KNOB_EXT_OUT_LEVEL_L: u8 = 34;
+pub const KNOB_EXT_OUT_LEVEL_R: u8 = 35;
 
 #[inline]
 pub const fn knob_target_valid(block: u8, pidx: u8) -> bool {
@@ -1440,6 +1482,8 @@ pub fn knob_ext_label(pidx: u8) -> &'static str {
         31 => "EQ · Band 9 Gain",
         32 => "EQ · Band 10 Gain",
         33 => "Preset · Scene (1-4)",
+        34 => "Output · Left Level",
+        35 => "Output · Right Level",
         _ => "Extended Param",
     }
 }
@@ -2645,6 +2689,12 @@ pub const DLY_KILL_DRY_OFF: u8 = 1;
 pub const DLY_KILL_DRY_ON: u8 = 2;
 /// First firmware with per-block Delay Kill Dry (#90) and Spring Reverb Drip (#76).
 pub const V148_FW: (u8, u8, u8) = (1, 4, 8);
+/// The Harmonizer's second voice in `fx_ext_p[b]`: `[0]` its interval (0 = off, 1..=8 as
+/// [`HARMONY_INTERVALS`]), `[1]` Balance (0 / 64 = both full), `[2]` Spread.
+pub const PITCH_HARMONIZER: u8 = 6;
+pub const HARMONY_INTERVALS: [&str; 8] = ["-6th", "-5th", "-4th", "-3rd", "+3rd", "+4th", "+5th", "+6th"];
+/// First firmware with the Harmonizer's second voice.
+pub const HARMONY2_FW: (u8, u8, u8) = (1, 4, 45);
 /// First firmware with Stereo Expanders (Mod 1 subs 5..7) and Attack Doubler (Extended FX sub 7).
 pub const STEREO_EXPANDERS_FW: (u8, u8, u8) = (1, 4, 18);
 /// First firmware with [`CC_PEDAL_LOCK`].
@@ -2729,6 +2779,9 @@ pub fn param_name(id: u8) -> Option<(&'static str, &'static str)> {
         CC_PEDAL_LOCK => ("Knob lock", "0-42 off, 43-127 the 4 knobs do nothing"),
         CC_KNOB_PICKUP => ("Knob pickup", "0-63 jump, 64-127 soft takeover"),
         CC_INPUT_PAD => ("Input pad", "0-63 off, 64-127 analog pad on"),
+        crate::tonex_out::PARAM_OUT_LR_SPLIT => ("Output L/R Split", "0-63 linked, 64-127 separate L/R levels"),
+        crate::tonex_out::PARAM_OUT_LEVEL_L => ("Output Level L", "0 mute, 1-95 -36..0 dB, 96 0.0 dB, 97-127 0..+6 dB"),
+        crate::tonex_out::PARAM_OUT_LEVEL_R => ("Output Level R", "0 mute, 1-95 -36..0 dB, 96 0.0 dB, 97-127 0..+6 dB"),
         _ => return None,
     })
 }
@@ -2941,7 +2994,10 @@ pub const PEDAL_FS_SAVE: u8 = 12;
 pub const PEDAL_FS_SCENE: u8 = 13;
 pub const PEDAL_FS_NEXT_SCENE: u8 = 14;
 pub const PEDAL_FS_PREV_SCENE: u8 = 15;
-pub const PEDAL_FS_ACT_MAX: u8 = 15;
+pub const PEDAL_FS_TOGGLE_STOMP_MODE: u8 = 16;
+pub const PEDAL_FS_ACT_MAX: u8 = 16;
+/// First firmware with TONEX Pedal `Toggle Preset / Stomp Mode` footswitch action (#200).
+pub const PEDAL_FS_TOGGLE_STOMP_FW: (u8, u8, u8) = (1, 4, 45);
 
 /// One footswitch assignment for full-size TONEX Pedal Stomp Mode (FS A / B / C).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -4874,6 +4930,9 @@ impl TonexMidi {
     }
     pub fn set_pedal_fs(&mut self, slot: Option<u8>, cfg: &TonexPedalFsCfg) -> Result<()> {
         self.output.send(&Self::v16_set_pedal_fs_msg(slot, cfg)).map_err(|e| anyhow!("{e}"))
+    }
+    pub fn set_all_ext_fs(&mut self, ext_switches: &[(u8, u8); 2]) -> Result<()> {
+        self.output.send(&set_all_ext_fs_msg(ext_switches)).map_err(|e| anyhow!("{e}"))
     }
     pub fn get_scenes_meta(&mut self, slot: Option<u8>) -> Result<()> {
         self.output.send(&crate::tonex_scenes::v16_scenes_meta_get_msg(slot)).map_err(|e| anyhow!("{e}"))
@@ -7165,6 +7224,10 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                         let (block, pidx) = (p[2] & 0x7F, p[3] & 0x7F);
                         let ext_ctrl = knob_target_valid(block, pidx).then_some(TonexKnobTarget { block, pidx });
                         return Some(TonexEvent::V16ExtCtrl { target, ext_ctrl });
+                    }
+                    V16_SUB_PEDAL_FS if p.len() == 2 + EXT_FS_WIRE_LEN && p[1] == 0x02 => {
+                        // Ack for atomic SET_ALL_EXT_FS (0x6B 0x0D 0x02): absorb cleanly.
+                        return None;
                     }
                     V16_SUB_PEDAL_FS if p.len() >= 2 + PEDAL_FS_WIRE_LEN => {
                         let has_ext = p.len() >= 2 + PEDAL_FS_WIRE_V2;
@@ -11554,6 +11617,17 @@ mod master_volume_tests {
         assert_eq!(
             TonexMidi::v16_set_pedal_fs_msg(Some(149), &pfs),
             vec![0xF0, 0x7D, 0x4E, 0x32, 0x6A, 21, 1, SYSEX_V16_CMD, V16_SUB_PEDAL_FS, 1, 21, 1, FX_NAM2 as u8, 5, 0, 6, 0, 13, 3, 0, 0, 0xF7]
+        );
+        // Atomic bulk SET_ALL_EXT_FS (0x6B 0x0D 0x02) exact 12-byte wire format & 0x53 0x0D 0x02 reply
+        let bulk_ext_msg = set_all_ext_fs_msg(&[(PEDAL_FS_TOGGLE_STOMP_MODE, 0), (PEDAL_FS_SCENE | 0x80, 3 | 0x80)]);
+        assert_eq!(
+            bulk_ext_msg,
+            vec![0xF0, 0x7D, 0x4E, 0x32, 0x6B, 0x0D, 0x02, PEDAL_FS_TOGGLE_STOMP_MODE, 0, PEDAL_FS_SCENE, 3, 0xF7]
+        );
+        assert_eq!(bulk_ext_msg.len(), 12);
+        assert_eq!(
+            parse_incoming(&[0xF0, 0x7D, 0x4E, 0x32, 0x53, 0x0D, 0x02, PEDAL_FS_TOGGLE_STOMP_MODE, 0, PEDAL_FS_SCENE, 3, 0xF7]),
+            None
         );
         // v1.4.41+ 10-byte replies (live + extended slot 149)
         assert_eq!(

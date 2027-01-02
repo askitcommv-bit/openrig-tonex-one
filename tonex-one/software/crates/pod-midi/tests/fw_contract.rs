@@ -18,7 +18,7 @@ use pod_midi::tonex_tempo::{PEDAL_ACT_BEAT_ONE, PEDAL_ACT_TAP_TEMPO};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Paired firmware tree (`OPENRIG_FW_DIR`, or sibling `software*` -> `nam-a2*`).
+/// Paired firmware tree (`OPENRIG_FW_DIR`, sibling `firmware*`, or legacy `nam-a2*`).
 /// Fails loudly when `OPENRIG_FW_REQ=1` and the firmware directory is missing.
 fn find_fw_dir() -> Option<PathBuf> {
     let app = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -29,10 +29,19 @@ fn find_fw_dir() -> Option<PathBuf> {
                 .canonicalize()
                 .ok()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-            let paired = name.map(|n| app.join("..").join(n.replacen("software", "nam-a2", 1)));
-            paired
-                .filter(|p| p.join("fw").is_dir())
-                .unwrap_or_else(|| app.join("../nam-a2"))
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(ref n) = name {
+                candidates.push(app.join("..").join(n.replacen("software", "firmware", 1)));
+            }
+            candidates.push(app.join("../firmware"));
+            if let Some(ref n) = name {
+                candidates.push(app.join("..").join(n.replacen("software", "nam-a2", 1)));
+            }
+            candidates.push(app.join("../nam-a2"));
+            candidates
+                .into_iter()
+                .find(|p| p.join("fw").is_dir())
+                .unwrap_or_else(|| app.join("../firmware"))
         });
     if fw.join("fw").is_dir() {
         Some(fw)
@@ -525,6 +534,10 @@ fn the_twin_echo_is_offered_from_a_firmware_that_exists() {
     assert!(tonex::SOFT_GATE_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::SOFT_GATE_FW);
     assert!(tonex_out::OUT_BAL_MONO_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex_out::OUT_BAL_MONO_FW);
     assert!(tonex::MIDI_MAP_V2_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::MIDI_MAP_V2_FW);
+    assert!(tonex::HARMONY2_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::HARMONY2_FW);
+    assert!(pod_midi::tonex_tempo::FILTER_TEMPO_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", pod_midi::tonex_tempo::FILTER_TEMPO_FW);
+    assert!(tonex::PEDAL_FS_TOGGLE_STOMP_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex::PEDAL_FS_TOGGLE_STOMP_FW);
+    assert!(tonex_out::OUT_LR_LEVELS_FW <= tree, "the app waits for {:?}, the firmware here is {tree:?}", tonex_out::OUT_LR_LEVELS_FW);
 }
 
 #[test]
@@ -631,6 +644,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PROTO_FEAT_SCENES", tonex_proto::FEATURE_SCENES),
         ("PROTO_FEAT_OUT_BAL_MONO", tonex_proto::FEATURE_OUT_BAL_MONO),
         ("PROTO_FEAT_MIDI_MAP_V2", tonex_proto::FEATURE_MIDI_MAP_V2),
+        ("PROTO_FEAT_USB_DI", tonex_proto::FEATURE_USB_DI),
     ];
     let c_feats: BTreeSet<&str> = env
         .keys()
@@ -685,6 +699,9 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PARAM_INPUT_PAD", tonex::CC_INPUT_PAD),
         ("PARAM_OUT_PHASE", tonex_out::PARAM_OUT_PHASE),
         ("PARAM_OUT_BAL_MONO", tonex_out::PARAM_OUT_BAL_MONO),
+        ("PARAM_OUT_LR_SPLIT", tonex_out::PARAM_OUT_LR_SPLIT),
+        ("PARAM_OUT_LEVEL_L", tonex_out::PARAM_OUT_LEVEL_L),
+        ("PARAM_OUT_LEVEL_R", tonex_out::PARAM_OUT_LEVEL_R),
     ];
     let c_params: BTreeSet<&str> = env
         .keys()
@@ -899,10 +916,10 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
     assert_eq!(c_usize(&env, "COLD_FLASH_OFFSET"), COLD_OFFSET);
     assert_eq!(c_usize(&env, "COLD_FLASH_MAX"), COLD_MAX_LEN);
     assert_eq!(env.get("COLD_PRELOAD_FLAG_ADDR").copied(), Some(0x2027_C020));
-    assert_eq!(env.get("COLD_STAGING_ADDR").copied(), Some(0x2024_8000));
+    assert_eq!(env.get("COLD_STAGING_ADDR").copied(), Some(0x2024_2000));
     assert_eq!(
         env.get("COLD_STAGING_MAX").copied(),
-        Some(0x2027_C020 - 0x2024_8000)
+        Some(0x2027_C020 - 0x2024_2000)
     );
     if let Some(&slots) = env.get("DSP_NUM_SLOTS") {
         assert_eq!(slots as usize, tonex::MAX_NUM_SLOTS);
@@ -1003,7 +1020,15 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         assert_eq!(c_u8(&sc_env, "PEDAL_FS_SCENE"), tonex::PEDAL_FS_SCENE);
         assert_eq!(c_u8(&sc_env, "PEDAL_FS_NEXT_SCENE"), tonex::PEDAL_FS_NEXT_SCENE);
         assert_eq!(c_u8(&sc_env, "PEDAL_FS_PREV_SCENE"), tonex::PEDAL_FS_PREV_SCENE);
+        assert_eq!(c_u8(&sc_env, "PEDAL_FS_TOGGLE_STOMP_MODE"), tonex::PEDAL_FS_TOGGLE_STOMP_MODE);
         assert_eq!(c_u8(&sc_env, "PEDAL_FS_ACT_MAX"), tonex::PEDAL_FS_ACT_MAX);
+    }
+    // 10. Firmware v1.4.45 Extended knob targets (dsp.h: Out Level L/R).
+    if fw.join("fw/dsp.h").is_file() {
+        let dsp_env = parse_headers(&fw, &["dsp.h"]);
+        assert_eq!(c_u8(&dsp_env, "KNOB_EXT_OUT_LEVEL_L"), tonex::KNOB_EXT_OUT_LEVEL_L);
+        assert_eq!(c_u8(&dsp_env, "KNOB_EXT_OUT_LEVEL_R"), tonex::KNOB_EXT_OUT_LEVEL_R);
+        assert_eq!(c_u8(&dsp_env, "KNOB_EXT_COUNT"), tonex::KNOB_EXT_COUNT);
     }
 }
 

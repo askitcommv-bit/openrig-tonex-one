@@ -77,8 +77,10 @@ typedef struct {
 #define KNOB_ALL_COUNT    4u    /* 0 = Bass, 1 = Mid, 2 = Treble, 3 = Main */
 #define KNOB_LAYERS       2u    /* 0 = Main, 1 = ALT */
 #define KNOB_BUILTIN      0x7Fu /* target.block: the knob's built-in job */
-#define KNOB_BLK_EXT      14u   /* virtual block for non-FX parameters (Input/Output/Split/Cab Mics/EQ) */
-#define KNOB_EXT_COUNT    34u   /* pidx 0..33 under KNOB_BLK_EXT (33 = Scene 1..4) */
+#define KNOB_BLK_EXT         14u   /* virtual block for non-FX parameters (Input/Output/Split/Cab Mics/EQ) */
+#define KNOB_EXT_OUT_LEVEL_L 34u   /* global Left analog output level (PARAM_OUT_LEVEL_L) */
+#define KNOB_EXT_OUT_LEVEL_R 35u   /* global Right analog output level (PARAM_OUT_LEVEL_R) */
+#define KNOB_EXT_COUNT       36u   /* pidx 0..35 under KNOB_BLK_EXT (33 = Scene 1..4, 34/35 = Out L/R) */
 #define KNOB_MAP_MAGIC      0x4Bu /* 'K' */
 #define KNOB_EXT_CTRL_MAGIC 0x45u /* 'E': ext_ctrl_packed valid (v1.4.32, #183) */
 #define KNOB_MAIN_MAGIC   0x4Du /* 'M': main_packed[0..1] valid (v1.3.10+) */
@@ -182,6 +184,9 @@ typedef struct {
     uint8_t    out_lim_en;      /* v1.3.60 (#46): 1 = Global stereo-linked Output Limiter enabled */
     uint8_t    out_lim_ceil_cc; /* v1.3.60 (#46): 0..127 -> -12.7..0.0 dBFS (default 117 = -1.0 dB) */
     uint8_t    out_bal_mono;    /* v1.4.43 (#202): 1 = Global TRS balanced mono on analog out (L=+S, R=-S) */
+    uint8_t    out_lr_split;    /* v1.4.45 (#197): 1 = Separate global L/R analog output levels */
+    uint8_t    out_level_l_cc;  /* v1.4.45 (#197): 0..127 (96 = 0.0 dB unity) */
+    uint8_t    out_level_r_cc;  /* v1.4.45 (#197): 0..127 (96 = 0.0 dB unity) */
     uint8_t    test_riff;       /* v1.3.51: live-only internal test riff (was route_mode 2) */
     uint8_t    trails_en;       /* 1 = Delay & Reverb Spillover/Trails + Gapless switching (default ON) */
     uint8_t    tuner_hold_en;     /* 1 = Hold Stomp 3.0s runs stomp_hold_action (CC 31, default ON) */
